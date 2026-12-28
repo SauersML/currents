@@ -135,7 +135,7 @@ def main():
         rc, out = run_client(a.currents, env, "start", "fern", "--no-relay", "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api,
                              "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM), timeout=150)
         if not check("a computer with a node", rc == 0, out[-400:]):
-            return
+            report(work)  # ends it, as failed
         install(1, seconds=8)
         tools = Tools(probed, env, work)
         failed, said = tools.call("who")
@@ -198,6 +198,17 @@ def main():
                 os.kill(calls()[-1]["pid"], signal.SIGKILL)
             failed, said = tools.call("who")
             check("a process that was killed while nobody asked it anything is not noticed", not failed and "fern" in said, said[-300:])
+
+            # One that hangs while it waits, and then is given more than fits into a pipe.
+            stopped = calls()[-1]
+            os.kill(stopped["pid"], signal.SIGSTOP)
+            t = time.monotonic()
+            failed, said = tools.call("send", to="fern", text="x" * 300000)
+            check("a helper that no longer reads is given up in time", failed is True and "did not answer within 8 seconds" in said
+                  and time.monotonic() - t < 14, "%.0f s: %s" % (time.monotonic() - t, said[-300:]))
+            check("and it is gone", soon(lambda: not alive(stopped), timeout=10), stopped)
+            failed, said = tools.call("who")
+            check("and the next call works", not failed and "fern" in said, said[-300:])
 
         # An update.
         install(2, seconds=8)

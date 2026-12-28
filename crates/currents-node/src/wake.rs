@@ -332,6 +332,22 @@ impl Node {
         Ok(n)
     }
 
+    /// How many of the node's notices about who reads along in its currents `name` has not read, without those of `notices_held`.
+    pub(crate) fn readers_held(&self, name: &str) -> Result<i64> {
+        let ids: Vec<(i64, bool)> = {
+            let db = self.store.read();
+            let mut st = db.prepare_cached("SELECT a.id, max(NOT EXISTS (SELECT 1 FROM wake_choice c WHERE c.agent = ?1 AND c.thread = a.thread AND c.choice = 'never'))
+                FROM notice_about a JOIN messages m ON m.id = a.id WHERE a.told = 0 AND m.thread = 'readers' AND m.sender_sub = ?2
+                AND m.readers = ',' || ?1 || ',' AND m.meta IS NOT NULL GROUP BY a.id")?;
+            let rows = st.query_map(params![norm(name), currents_core::wire::NOTICE_SUB], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        let mut n = 0;
+        // One set to never may count no more, once the agent has left and come back.
+        for (id, other) in ids { n += (other || !self.about_never(name, id)?) as i64; }
+        Ok(n)
+    }
+
     fn still_chosen(&self, current: &str, name: &str, choice: &str, at: &str) -> Result<Option<Choice>> {
         Ok(if self.steps(current, name)?.left.as_str() < at {
             // A word of a later version means less waking than the default, never more.

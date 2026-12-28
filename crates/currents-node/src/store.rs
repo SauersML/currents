@@ -1172,12 +1172,13 @@ impl Store {
         }
     }
 
+    /// Where the store is taken it is tried again for up to 5 s. The system can give a program out as ended while its last threads still
+    /// hold its files, and a program that is being started has a copy of the lock for a moment, until it runs.
     pub fn open(path: &Path) -> Result<Store> {
-        Self::open_within(path, Duration::ZERO)
+        Self::open_within(path, Duration::from_secs(5))
     }
 
-    /// `open`, and where another process has the store, again for up to `wait`: the system can give a program out as ended while
-    /// its last threads still hold its files.
+    /// `open`, trying again for up to `wait`.
     pub fn open_within(path: &Path, wait: Duration) -> Result<Store> {
         use rusqlite::OpenFlags;
         use crate::private_fs;
@@ -5919,7 +5920,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("currents-node-store-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
         let store = Store::open(&path).unwrap();
         store.alive();
-        let taken = Store::open(&path).err().expect("a second live node must not share the same store").to_string();
+        let taken = Store::open_within(&path, Duration::ZERO).err().expect("a second live node must not share the same store").to_string();
         assert!(taken.contains("already in use by "), "{taken}");
         #[cfg(unix)]
         assert!(taken.contains(&format!("by process {} on ", std::process::id())) && taken.contains("last sign of life 0 min ago"), "{taken}");
@@ -5953,6 +5954,25 @@ mod tests {
         let store = Store::open_within(&path, Duration::from_secs(60)).unwrap();
         ends.join().unwrap();
         drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A program started while the store is open has a copy of the lock's descriptor until it runs: the store is closed here, and still taken.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_of_the_lock_in_a_program_that_starts_is_waited_for() {
+        let path = std::env::temp_dir().join(format!("currents-node-store-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let store = Store::open(&path).unwrap();
+        let copy = store.lock.try_clone().unwrap();
+        drop(store);
+        let taken = Store::open_within(&path, Duration::ZERO).err().expect("the copy holds it").to_string();
+        assert!(taken.contains("already in use by "), "{taken}");
+        let runs = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(copy);
+        });
+        drop(Store::open(&path).unwrap());
+        runs.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }
 

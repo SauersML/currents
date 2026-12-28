@@ -9,6 +9,7 @@ Everything is throwaway: node keys and agent identities in --workdir.
 Needs `websockets` (pip) for the MCPL check; skipped if missing.
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import work_folder
 import argparse
 import http.client
 import json
@@ -79,16 +80,12 @@ def check(name, ok, detail=""):
     return ok
 
 
-_TEMP = set()
-
-
 def work_directory(path):
     if not path:
-        path = tempfile.mkdtemp(prefix="currents-")
-        _TEMP.add(path)
-        return path
+        return work_folder.make()
     path = os.path.abspath(path)
     os.makedirs(path, mode=0o700, exist_ok=False)
+    work_folder.use(path)
     return path
 
 
@@ -158,6 +155,7 @@ class Node:
         with open(path, "w") as f:
             json.dump(self.cfg, f, indent=1)
         log = open(os.path.join(self.work, self.name + ".log"), "a")
+        work_folder.node(self)
         self.proc = subprocess.Popen([self.bin, "run", path], stdout=log, stderr=subprocess.STDOUT,
                                      env=dict(os.environ, RUST_LOG=os.environ.get("CURRENTS_NODE_LOG", "currents_node=info,islandmail_node=info,iroh=warn,iroh_gossip=warn"),
                                               **self.env))
@@ -204,11 +202,11 @@ def suite_args(*paths, **numbers):
 
 
 def report(work):
-    # The summary and the exit code. A passing run removes its own temporary folder; a --workdir the caller named stays.
+    # The summary and the exit code. What becomes of its own temporary folder: work_folder.py. A --workdir the caller named stays.
     failed = [r for r in RESULTS if not r[1]]
     print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
-    if not failed and work in _TEMP:
-        shutil.rmtree(work, ignore_errors=True)
+    if not failed:
+        work_folder.passed(work)
     sys.exit(1 if failed else 0)
 
 

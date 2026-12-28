@@ -104,7 +104,8 @@ pub(crate) fn exchange(node: &Node, local: &str, remote: &str, file: &str) -> Re
     ensure!(peers.next().is_none(), "more than one node covers that name");
     let peer = parse_key(&other.key)?;
     ensure!(crate::people::may_exchange(node, &peer, local, remote)?, "this name is not shared with that node");
-    let (mut certs, mut revoked) = node.store.trust_of(|n, _, _| addr::same(n, local))?;
+    let mut certs = node.store.certs_of(|n, _, _| addr::same(n, local))?;
+    let mut revoked = node.store.revocations_of(|n, _, _| addr::same(n, local))?;
     certs.retain(|c| c.node == me);
     revoked.retain(|r| r.node == me);
     ensure!(!certs.is_empty(), "no local certificate for that name");

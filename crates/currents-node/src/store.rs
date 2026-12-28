@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS certs (node TEXT NOT NULL, key TEXT NOT NULL, lname T
 CREATE INDEX IF NOT EXISTS certs_lname ON certs (lname);
 CREATE TABLE IF NOT EXISTS revocations (node TEXT NOT NULL, key TEXT NOT NULL, ts INTEGER NOT NULL, json TEXT NOT NULL,
   PRIMARY KEY (node, key));
+-- By a guest's node: the agents' keys whose certificates by this node it was given, so that it gets their revocations, too.
+CREATE TABLE IF NOT EXISTS guest_certs (guest TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (guest, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revoke_requests (lname TEXT PRIMARY KEY, last_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, sub TEXT NOT NULL, seen INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cursors (sub TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
@@ -2429,19 +2431,46 @@ impl Store {
         Ok((certs, revocations, more))
     }
 
-    /// The certificates that `may_know` takes by name, agent's key and node, at most MAX_SYNC_CERTS, and the revocations likewise.
-    /// Only those are parsed: with hundreds of guests, each asks twice a minute.
-    pub fn trust_of(&self, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<(Vec<currents_core::Cert>, Vec<currents_core::Revocation>)> {
-        fn rows<T: serde::de::DeserializeOwned>(db: &Connection, table: &str, may_know: &dyn Fn(&str, &str, &str) -> bool) -> Result<Vec<T>> {
-            let mut st = db.prepare(&format!("SELECT json->>'name', key, node, json FROM {table} ORDER BY node, key"))?;
-            let (mut rows, mut out) = (st.query([])?, Vec::new());
-            while let Some(r) = rows.next()?.filter(|_| out.len() < MAX_SYNC_CERTS) {
-                if may_know(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?) { out.push(serde_json::from_str(&r.get::<_, String>(3)?)?); }
-            }
-            Ok(out)
-        }
+    /// The certificates that `may_know` takes by name, agent's key and node, at most MAX_SYNC_CERTS.
+    pub fn certs_of(&self, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<Vec<currents_core::Cert>> {
+        self.trust_of("certs", may_know)
+    }
+
+    /// The same of the revocations.
+    pub fn revocations_of(&self, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<Vec<currents_core::Revocation>> {
+        self.trust_of("revocations", may_know)
+    }
+
+    /// Only what `may_know` takes is parsed: with hundreds of guests, each asks twice a minute.
+    fn trust_of<T: serde::de::DeserializeOwned>(&self, table: &str, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<Vec<T>> {
         let db = self.read_trust();
-        Ok((rows(&db, "certs", &may_know)?, rows(&db, "revocations", &may_know)?))
+        let mut st = db.prepare(&format!("SELECT json->>'name', key, node, json FROM {table} ORDER BY node, key"))?;
+        let (mut rows, mut out) = (st.query([])?, Vec::new());
+        while let Some(r) = rows.next()?.filter(|_| out.len() < MAX_SYNC_CERTS) {
+            if may_know(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?) { out.push(serde_json::from_str(&r.get::<_, String>(3)?)?); }
+        }
+        Ok(out)
+    }
+
+    /// The agents' keys whose certificates by this node the node `guest` was given.
+    pub fn given_certs(&self, guest: &str) -> Result<std::collections::HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT key FROM guest_certs WHERE guest = ?")?;
+        let keys = st.query_map([guest], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
+    pub fn note_given_certs(&self, guest: &str, keys: &[&str]) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for key in keys { tx.execute("INSERT OR IGNORE INTO guest_certs (guest, key) VALUES (?, ?)", [guest, key])?; }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether a letter of `sub` waits here for its time or stays here for good (`held`).
+    pub fn any_held_of(&self, sub: &str) -> Result<bool> {
+        Ok(self.read().prepare_cached("SELECT 1 FROM held h CROSS JOIN messages m ON m.env_id = h.env_id WHERE m.sender_sub = ?")?.exists([sub])?)
     }
 
     /// Ok(true) when new or earlier than the one held (the earliest revocation of a (node, key) counts).
@@ -2962,12 +2991,14 @@ impl Store {
 
     /// When the agent `sub`, in a row after `after`, first wrote a private letter to one of `names` or added one to a
     /// current; and the last row here. Reads the index, and of the rows only the agent's own.
-    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, Option<String>)> {
+    /// `out`: only what has gone out, not what waits here (`held`).
+    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, out: bool, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, Option<String>)> {
         let db = self.read();
         let last: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
         let mut st = db.prepare("SELECT recipient, kind, meta, node, ts FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
-                                 AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post')))")?;
-        let mut rows = st.query(params![after, last, sub])?;
+                                 AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post'))) \
+                                 AND NOT (? AND day = 'local')")?;
+        let mut rows = st.query(params![after, last, sub, out])?;
         let mut first: Option<String> = None;
         while let Some(r) = rows.next()? {
             let (to, kind, meta): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);

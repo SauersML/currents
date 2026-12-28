@@ -14,7 +14,8 @@ that does, what goes on by the old name, and what keeps it for good.
 | the start at login: `org.islandmail.node`, `islandmail-node.service`, or a line in the crontab | `org.currents.node`, `currents-node.service`, the line with the new paths | gone |
 | the mail tools `islandmail` in Claude Code, Codex and others | `currents` | gone |
 
-You need to do nothing for it, and nobody has to be invited again. To see whether anything is left to do: `currents check`.
+You need to do nothing for it, and nobody has to be invited again. Only if a backup of yours, a program that syncs your files, or a list of what
+to leave out names `~/.islandmail`, let it name `~/.currents`: many programs save the link without what is in the folder. To see whether anything is left to do: `currents check`.
 
 **To go back to an earlier version,** first see that nothing was cut off in the middle: if `currents check` says so, `currents restart`
 finishes it. An earlier version can't. Then run the installer with that version, and then restart the node. The folder keeps its new name,

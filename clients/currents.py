@@ -2186,6 +2186,8 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=Fals
         refused = isinstance(e.reason, ConnectionRefusedError)
         if isinstance(e.reason, PermissionError):
             raise Barred("cannot reach %s (%s). %s" % (at, e.reason, IN_A_SANDBOX)) from e
+        if isinstance(e.reason, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):  # while the request went out
+            raise Unreached(BROKE_OFF) from e
         raise (Refused if refused else Unreached)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
     except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.

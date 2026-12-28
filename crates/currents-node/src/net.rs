@@ -5353,9 +5353,9 @@ mod tests {
         Ok(())
     }
 
-    /// The limit only catches a hang: a busy machine may need its time.
+    /// The limit only catches a hang: a busy machine may need its time, Windows several minutes for 4,000 days of letters.
     async fn until(what: &str, f: impl Fn() -> bool) {
-        let ok = tokio::time::timeout(Duration::from_secs(180), async {
+        let ok = tokio::time::timeout(Duration::from_secs(900), async {
             while !f() { tokio::time::sleep(Duration::from_millis(200)).await; }
         }).await;
         assert!(ok.is_ok(), "{what}");

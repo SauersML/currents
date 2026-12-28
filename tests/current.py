@@ -714,10 +714,14 @@ def mcpl_checks(api, cl, token):
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "channels/close", "params": {"channelId": "room:alice/plan"}}))
         await ws.send(json.dumps({"jsonrpc": "2.0", "id": 4, "method": "channels/close", "params": {"channelId": "room:dm:alice+ops.bob"}}))
         await recv_until(lambda m: m.get("id") == 4)
+        # The node reads the list of currents again for each, but not twice in 15 s: nothing waits for the second read.
+        for op in ("remove", "add"):
+            rc, out = cl("alice", "current", op, "alice/crew", "dev.carol")
+            check("who is in another current changes: %s" % op, rc == 0, out[-300:])
         cl("alice", "current", "send", "alice/plan", "no mention here on a closed channel")
         cl("alice", "current", "send", "alice/plan", "@ops.bob closed-channel mention")
         m = await recv_until(lambda m: m.get("method") == "push/event"
-                             and "closed-channel mention" in m["params"]["payload"]["content"][0]["text"])
+                             and "closed-channel mention" in m["params"]["payload"]["content"][0]["text"], timeout=10)
         check("a mention on a closed channel wakes via push/event", m and "chat:mention" in m["params"]["tags"]
               and m["params"]["origin"].get("isMention") is True, str(m and m["params"]["tags"]))
         cl("alice", "dm", "ops.bob", "a dm for the host")

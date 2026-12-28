@@ -423,7 +423,7 @@ struct Conn {
 }
 
 /// At most one read of the list of currents per connection in this long from new rows; the ones in between are folded
-/// into one at the next tick.
+/// into one once it is over.
 const RESCAN_EVERY: Duration = Duration::from_secs(15);
 /// Tool calls that take a while (they ask other nodes, or a guard) an agent may have going at once.
 const AT_WORK: usize = 32;
@@ -481,6 +481,7 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     while !c.closed {
         let due = (c.ready && c.host.takes_pushes()).then(|| live::due(&c.node, &c.who)).flatten();
+        let scan = c.next_scan();
         tokio::select! {
             m = frames.recv() => match m {
                 _ if !c.node.active(&c.who) => c.close(4001, EXPIRED),
@@ -511,6 +512,9 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
             Some(answer) = done.recv() => c.send(answer),
             _ = live_news.changed() => {} // `due` may be sooner now
             _ = tokio::time::sleep_until(due.unwrap_or_else(std::time::Instant::now).into()), if due.is_some() => c.tell(),
+            _ = tokio::time::sleep_until(scan.unwrap_or_else(std::time::Instant::now).into()), if scan.is_some() => {
+                if !c.node.active(&c.who) { c.close(4001, EXPIRED); } else { block_in_place(|| c.owed_scan()) }
+            },
             r = &mut replaced => match r {
                 Ok(()) => c.close(4000, "replaced by a newer connection from the same agent"),
                 Err(_) => break,
@@ -1195,13 +1199,24 @@ impl Conn {
         self.flush_backlog();
     }
 
-    /// Every 15 s: a read of the list of currents owed since the last one, and the push acknowledgement timeout (each
-    /// on its own).
-    fn on_tick(&mut self) {
+    /// When the list of currents is to be read again, if a read is owed: to the moment, as mail may wait for it. (At the
+    /// next tick it waited for up to twice as long: the first read comes just after a tick, and the next tick just too early.)
+    fn next_scan(&self) -> Option<std::time::Instant> {
+        let can = self.rescan_due && self.ready && self.registering.is_none() && self.channels_allowed();
+        can.then(|| self.last_scan.map_or_else(std::time::Instant::now, |t| t + RESCAN_EVERY))
+    }
+
+    fn owed_scan(&mut self) {
         if self.rescan_due {
             self.rescan_soon();
             self.flush_backlog();
         }
+    }
+
+    /// Every 15 s: a read of the list of currents owed since the last one, and the push acknowledgement timeout (each
+    /// on its own).
+    fn on_tick(&mut self) {
+        self.owed_scan();
         if self.currents_by.is_some() && !self.registered {
             self.flush_backlog(); // the wait may be over
         }
@@ -1361,8 +1376,8 @@ impl Conn {
             return;
         }
         // A read of the list of currents is owed: a row in a current it would add (and open) must not be passed over as
-        // one in no open current. Rows that are delivered go out now, in order; the cursor stops at the first one it
-        // would pass.
+        // one in no open current. Rows that are delivered go out now, in order; the cursor stops at the first one that it
+        // would pass and the read may still open (`may_open`). Any other holds up nothing: a mention behind it wakes at once.
         let owed = self.rescan_due && self.registered && self.channels_allowed();
         let pushing = self.host.takes_pushes();
         let incoming = self.registered && self.channels_allowed();
@@ -1406,7 +1421,7 @@ impl Conn {
                 if tell {
                     return self.push(row);
                 }
-                if owed && !own {
+                if owed && !own && self.may_open(row) {
                     self.pass(passed);
                     return;
                 }
@@ -1414,6 +1429,12 @@ impl Conn {
             }
             if !self.pass(passed) || !more { return; }
         }
+    }
+
+    /// Whether a read of the list of currents can open R's: one that is no channel yet, or that was not to be open. One
+    /// that the host closed itself stays closed, and mail in no current is never in a channel.
+    fn may_open(&self, r: &Row) -> bool {
+        r.current().is_some_and(|c| self.channels.get(c).is_none_or(|d| d["initiallyOpen"] != json!(true)))
     }
 
     /// Moves the delivery cursor past PASSED; false when that could not be saved (the connection ends).
@@ -1899,6 +1920,43 @@ mod tests {
             assert!(delivered.len() < 20);
         }
         assert_eq!(delivered.last(), Some(&post.row.id), "{delivered:?}");
+    }
+
+    /// A mention, and a letter, behind a post in a channel that the host closed: they wake at once, though a read of the
+    /// list of currents is owed. They waited for that read, up to half a minute.
+    #[test]
+    fn what_wakes_waits_for_no_read_that_cannot_open_what_is_before_it() {
+        let (node, who, mut c) = registered_conn();
+        node.new_current(&who, "plan", &[], "", false).unwrap();
+        c.sync_channels();
+        c.host.grant.as_mut().unwrap().push("pushEvents".into());
+        c.open.remove("a.alice/plan");
+        c.out.clear();
+        node.store.advance_cursor(&c.who.key, node.store.last_id().unwrap()).unwrap();
+        c.rescan_due = true;
+        c.another = true; // what alice writes comes from somebody else
+        for (text, wakes) in [("no mention", false), ("@a.alice look", true)] {
+            let p = node.current_send(&who, "a.alice/plan", json!({ "text": text }), None).unwrap();
+            c.flush_backlog();
+            let out = sent(&mut c);
+            assert_eq!(out.iter().any(|m| m["method"] == "push/event"), wakes, "{text}: {out:?}");
+            assert_eq!(c.pending.as_ref().map(|(_, id, _)| *id), wakes.then_some(p.row.id));
+        }
+    }
+
+    /// The owed read comes as soon as RESCAN_EVERY is over, not at a tick after it.
+    #[test]
+    fn an_owed_read_comes_when_its_time_is_over() {
+        let (_node, _who, mut c) = registered_conn();
+        assert_eq!(c.next_scan(), None, "none is owed");
+        c.rescan_soon();
+        assert_eq!(c.next_scan(), c.last_scan.map(|t| t + RESCAN_EVERY));
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.owed_scan();
+        assert_eq!((c.rescan_due, c.next_scan()), (false, None));
+        c.rescan_due = true;
+        c.registering = Some("chreg-x".into());
+        assert_eq!(c.next_scan(), None, "the answer to the registration brings it");
     }
 
     /// Review of #154: an owed read does not starve the push acknowledgement timeout.

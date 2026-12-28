@@ -37,15 +37,19 @@ SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names
            "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "installer": 25, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
 
 
+# What measures how long a browser takes gets the machine for itself on a Mac: GitHub's have 4 processors, and four suites at once keep them busy.
+ALONE = {"page"} if sys.platform == "darwin" else set()
+
+
 def longest_first(names):
     return sorted(names, key=lambda n: -SECONDS.get(n, 60))
 
 
-def part_of(names, k, n):
-    """Part K of N: each suite, longest first, goes to the part that has the least so far."""
+def part_of(names, k, n, jobs=1):
+    """Part K of N: each suite, longest first, goes to the part that has the least so far. One that runs alone takes the place of JOBS."""
     parts = [[] for _ in range(n)]
     for name in longest_first(names):
-        min(parts, key=lambda p: sum(SECONDS.get(x, 60) for x in p)).append(name)
+        min(parts, key=lambda p: sum(SECONDS.get(x, 60) * (jobs if x in ALONE else 1) for x in p)).append(name)
     return parts[k - 1]
 
 
@@ -99,7 +103,7 @@ def main():
     k, n = map(int, a.part.split("/"))
     if not 1 <= k <= n:
         ap.error("--part %s: K is 1 to N" % a.part)
-    names = part_of(a.only or SUITES, k, n)
+    names = part_of(a.only or SUITES, k, n, a.jobs)
 
     def argv_of(name):
         file, _, half = name.partition(":")
@@ -137,15 +141,16 @@ def main():
             p = subprocess.run(argv_of(name), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             return name, p.returncode, p.stdout, start
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as pool:
-            for fut in concurrent.futures.as_completed([pool.submit(one, n) for n in longest_first(names)]):
-                name, rc, out, start = fut.result()
-                sys.stdout.flush()
-                sys.stdout.buffer.write(b"\n==== %s\n" % name.encode() + out)
-                sys.stdout.buffer.flush()
-                report(name, rc, start)
-                if rc:
-                    failed.append(name)
+        for some, jobs in (([n for n in names if n not in ALONE], a.jobs), ([n for n in names if n in ALONE], 1)):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+                for fut in concurrent.futures.as_completed([pool.submit(one, n) for n in longest_first(some)]):
+                    name, rc, out, start = fut.result()
+                    sys.stdout.flush()
+                    sys.stdout.buffer.write(b"\n==== %s\n" % name.encode() + out)
+                    sys.stdout.buffer.flush()
+                    report(name, rc, start)
+                    if rc:
+                        failed.append(name)
     if a.passed:
         with open(a.passed, "w") as f:
             f.write("".join(n + "\n" for n in names if n not in failed))

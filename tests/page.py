@@ -907,7 +907,10 @@ def in_a_long_thread(d):
     check("a line stands where the new letters begin", got == [["New from here", True]], got)
     d.letter("heron", long, "do you still have it?")
     d.until("V.msgs.innerText.includes('do you still have it?')", 20)
-    d.js("window.ask = S.msgs.find(m => m.text === 'do you still have it?'); jumpTo(%s, %s); 1" % (json.dumps(first), "S.currents.find(r => r.id === S.cur).last.seq - 14"))
+    # Its place, as a quote or a letter that was found gives it. Counted back from the list's last letter it was wrong as soon as the list had the newest.
+    d.js("window.place = 0; call('/ui/api/messages?' + qs({ current: S.cur, limit: 50 })).then(r => { place = (r.j.messages.find(m => m.id === %s) || {}).seq; }); 1" % json.dumps(first))
+    check("the node says where the first letter stands", d.until("place > 0"), d.js("place"))
+    d.js("window.ask = S.msgs.find(m => m.text === 'do you still have it?'); jumpTo(%s, place); 1" % json.dumps(first))
     got = d.until("(() => { const n = document.querySelector('.here'); if (!n || !n.innerText.includes('the very first letter')) return false; const b = n.getBoundingClientRect(); return b.top > 0 && b.bottom < innerHeight; })()", 12)
     check("an old letter is found with one press, and is in sight", got, d.js("[S.msgs.map(m => m.text.slice(0, 20)), V.said.textContent]"))
     check("and those that came after it follow", d.js("!V.later.hidden && !S.tail"))

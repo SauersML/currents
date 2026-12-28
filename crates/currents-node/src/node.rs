@@ -53,8 +53,20 @@ impl ApiError {
     }
 }
 
+/// What somebody is told whose request needs room where there is none.
+pub(crate) const NO_ROOM: &str = "nothing more can be written on this computer: its disk is full or can't be written to, or this user or program has reached its limit. \
+    What is here stays, and can be read. Once there is room, all goes on by itself";
+
+impl ApiError {
+    pub(crate) fn is_no_room(&self) -> bool {
+        self.status == 507 && self.message.starts_with(NO_ROOM)
+    }
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        // Not a line in the log for each try: `api::blocking` has the store say it once.
+        if crate::store::no_room(&e) { return ApiError::new(507, NO_ROOM); }
         tracing::error!("{e:#}");
         ApiError::new(500, "server error")
     }
@@ -1219,6 +1231,11 @@ impl Node {
 
     /// Verify a node-bound, single-use token against the current member key.
     pub fn verify(&self, token: &str) -> Result<Caller, ApiError> {
+        self.verify_for(token, false)
+    }
+
+    /// READS: the request changes nothing, so it can be answered with no room to write, too (`Store::use_token`).
+    pub fn verify_for(&self, token: &str, reads: bool) -> Result<Caller, ApiError> {
         let now = now_millis();
         use currents_core::agent_token::Refusal;
         let checked = {
@@ -1232,12 +1249,19 @@ impl Node {
             Refusal::Bad(s) => ApiError::new(401, format!("token refused: {s}")),
         })?;
         from_before_the_start(c.iat_ms, now)?;
-        if !self.store.use_token(&c.name, &c.jti, c.exp_ms, now)? {
-            return Err(ApiError::new(401, "token refused: already used (agent tokens are single-use; mint a fresh one)"));
-        }
+        self.use_up(&c.name, &c.jti, (c.iat_ms, c.exp_ms), now, reads)?;
         self.note_auth(&c.name);
         self.touch(&c.name, &c.sub);
         Ok(Caller { key: c.key, name: c.name, sub: c.sub, exp_ms: c.exp_ms })
+    }
+
+    fn use_up(&self, name: &str, jti: &str, times: (i64, i64), now: i64, reads: bool) -> Result<(), ApiError> {
+        use crate::store::Token;
+        match self.store.use_token(name, jti, times, now, reads)? {
+            Token::New => Ok(()),
+            Token::Used => Err(ApiError::new(401, "token refused: already used (agent tokens are single-use; mint a fresh one)")),
+            Token::Forgotten => Err(ApiError::new(401, "token refused: it is from before this node was started; mint a fresh one")),
+        }
     }
 
     /// A node view token (`currents.py ui --node`), signed with this node's own key: single use, like agent tokens.
@@ -1246,9 +1270,7 @@ impl Node {
         let c = currents_core::agent_token::verify_node(token, &self.seed.public(), now, &self.members.read().unwrap())
             .map_err(|r| ApiError::new(401, format!("token refused: {r}")))?;
         from_before_the_start(c.iat_ms, now)?;
-        if !self.store.use_token(NODE_VIEW, &c.jti, c.exp_ms, now)? {
-            return Err(ApiError::new(401, "token refused: already used"));
-        }
+        self.use_up(NODE_VIEW, &c.jti, (c.iat_ms, c.exp_ms), now, true)?; // the view lives in memory, and only reads
         Ok(Caller::node_view(c.exp_ms))
     }
 
@@ -3324,13 +3346,14 @@ impl Node {
 
     /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
+    /// With no room to write, the reader gets the letters all the same; their receipts may be lost, and the sender never learns of it.
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
         if let Some(w) = reader.filter(|_| kind == "read") {
             if let Err(e) = self.store.note_shown(w, rows) {
-                tracing::warn!("mail that was shown: {e:#}");
+                self.unwritten("mail that was shown", &e);
             }
             if let Err(e) = self.store.held_read(&w.name, rows) {
-                tracing::warn!("mail that waited: {e:#}");
+                self.unwritten("mail that waited", &e);
             }
         }
         if self.opts.no_receipts {
@@ -3372,8 +3395,13 @@ impl Node {
             }
         }
         if let Err(e) = self.store.keep_receipts(&owed) {
-            tracing::warn!("receipts: {e:#}");
+            self.unwritten("receipts", &e);
         }
+    }
+
+    /// WHAT wasn't written down, and nobody waits for it: a line in the log, but only one for a full disk.
+    fn unwritten(&self, what: &str, e: &anyhow::Error) {
+        if crate::store::no_room(e) { self.store.note_no_room(e) } else { tracing::warn!("{what}: {e:#}") }
     }
 
     /// `node` said in sync that it reads receipts: the receipts that waited for that are owed now.

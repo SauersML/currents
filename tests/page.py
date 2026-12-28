@@ -603,8 +603,8 @@ def stays_put(d):
         d.click("V.more")
         d.until("S.msgs.length > %d" % n)
     past = "V.scroll.scrollTop += document.querySelector('#main .pic').getBoundingClientRect().top - V.scroll.getBoundingClientRect().top + %d; 1"
-    d.js(past % 200)
-    d.until("!!go")
+    # Again until it is asked for: the letters that came last may still move what one reads into its place after this.
+    check("a picture that comes into sight is asked for", d.until("(() => { %s; return !!window.go; })()" % (past % 200)))
     d.js(past % 60)
     time.sleep(0.3)
     first = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 0').getBoundingClientRect().top"
@@ -685,7 +685,7 @@ def asks_somebody(d):
     got = d.js("[V.msgs.querySelector('.text').innerText.trim(), %s.querySelector('.s').innerText]" % d.row(d.new("key")))
     check("somebody has joined, without the key of their computer", got == ["joined with your invite", "basil: joined with your invite"], got)
     d.thread(club, "la la")
-    got = d.js("[V.head.querySelector('.title span').innerText, V.head.querySelectorAll('.av').length, %s.querySelector('.p').innerText]" % d.row(club))
+    got = d.js("[V.head.querySelector('.title span, .title .sub').innerText, V.head.querySelectorAll('.av').length, %s.querySelector('.p').innerText]" % d.row(club))
     check("who has left stands neither at the top nor in the list", all("heron" not in x for x in (got[0], got[2])) and got[1] == 2, got)
     check("what the node says itself is called that", d.until("/notices? of this node/.test(document.querySelector('.alerts').textContent)", 3), d.js("alertsEl.textContent"))
     check("no line says who vouched for computers", "vouched" not in d.js("listEl.innerText"))

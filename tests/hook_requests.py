@@ -28,6 +28,9 @@ class Counted(socket.socket):
     def connect(self, at):
         note("connection")
         return super().connect(at)
+    def connect_ex(self, at):  # so the client does it on Windows, to an address of this computer
+        note("connection")
+        return super().connect_ex(at)
     def sendall(self, data, *more):
         m = re.match(rb"(GET|POST) (/[^? ]*)", bytes(data))
         if m:

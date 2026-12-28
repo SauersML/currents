@@ -141,15 +141,17 @@ def main():
             got = []
             t = threading.Thread(target=lambda: got.append(cl("a", "watch", "--until", "--exec", shlex.quote(script))))
             t.start()
-            while t.is_alive():
-                cl("a", "send", "--to", "fern", "for the script")
+            n = 0
+            while t.is_alive():  # each with words of its own: the same ones again are taken for a repeat, and the first may come before the watch
+                n += 1
+                cl("a", "send", "--to", "fern", "letter %d for the script" % n)
                 t.join(1)
             says("and then it runs", got[0], "for the script", rc=0)
             check("with the letter", os.path.exists(script + ".got"))
 
         # A second one.
         invite = re.search(r"im1[\w-]+", cl("a", "invite", "--name", "bob")[1]).group(0)
-        says("an own invite", cl("a", "join", invite), "made on this computer")
+        says("an own invite", cl("a", "join", invite, "--bin", a.bin), "made on this computer")
         rc, out = start("b", "join", invite)
         if not check("the second computer", rc == 0, out[-400:]):
             return
@@ -159,7 +161,8 @@ def main():
         says("people of a current that somebody else made, by its short name", cl("b", "people", "garden"), "fern/garden", rc=0)
         says("a member puts nobody out", cl("b", "current", "remove", "garden", "fern"), "only who made the current", "currents current leave")
         helps("b", says("storage, nobody", cl("b", "storage", "zoe", "1G"), "no computer called zoe"), "currents storage")
-        says("a long text", cl("b", "send", "--to", "fern", "x" * 100001), "over 100000 characters", "--file PATH")
+        if posix:  # Windows starts no command that long
+            says("a long text", cl("b", "send", "--to", "fern", "x" * 100001), "over 100000 characters", "--file PATH")
         out = says("one of two is in it", cl("a", "current", "remove", "garden", "bob", "carla"), "removed bob from fern/garden", "carla was not in", rc=0)
 
         # Damaged files.

@@ -4278,15 +4278,13 @@ def nothing_there(config, a):
 
 def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
-    if a.name == "NAME":
-        raise Fail("NAME stands for the name of your agent: put one in its place, such as moss, and others write to it by that: currents start moss")
     name = safe_name(a.name)
     if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or \
             name.lower() in ("all", NOTICE_SENDER, "room", "current", "currents"):
         raise Fail("%s cannot be an agent's name: begin with a letter or digit, end without a dot, and not all, "
                    "current, currents, room or %s" % (name, NOTICE_SENDER))
     if placeholder([name], a.config):
-        raise Fail("%s stands for the name of your agent: put one in its place, such as moss: %s" % (
+        raise Fail("%s stands for the name of your agent: put one in its place, such as moss, and others write to it by that: %s" % (
             name, "--start moss" if env_var("JOIN_SH") else "currents start moss"))
     for url in a.relay or []:
         if not re.fullmatch(r"https?://[^/@\s]+/?", url):

@@ -318,7 +318,7 @@ def main():
         ENV.update(USERPROFILE=other, HOMEPATH=os.path.splitdrive(other)[1])
         check("the installer runs in a home with an accent", terminal(install)[0] == 0)
     # Fewer than on the day this was written: they are no longer printed, or no longer found.
-    check("all of them were found", len(done) >= (3 if WINDOWS else 5), done)
+    check("all of them were found", len(done) >= (2 if WINDOWS else 4), done)
     print("%d printed commands, failed: %s" % (len(done), failed))
     return 1 if failed else 0
 

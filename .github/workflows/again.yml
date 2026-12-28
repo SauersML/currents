@@ -1,0 +1,32 @@
+name: again
+
+# A tag's or a night's build for which GitHub had no Mac: the jobs that never began are started again, without anybody waiting for it.
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  again:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      (github.event.workflow_run.event == 'schedule' ||
+       github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write   # to start them again
+      checks: read     # what GitHub says about a job
+      contents: read
+    steps:
+      # This branch's own copy, never that of the run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/again.py "$RUN" --do
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENTS_REPO: ${{ github.repository }}
+          RUN: ${{ github.event.workflow_run.id }}

@@ -52,7 +52,7 @@ def at_home(home, **more):
 
 
 def client_of(home):
-    exe = os.path.join(home, ".local", "bin", "currents.exe")   # releases before 0.5.10 have a .cmd
+    exe = os.path.join(home, ".local", "bin", "currents.exe")   # releases before 0.5.13 have a .cmd
     return exe if os.path.exists(exe) else os.path.join(home, ".local", "bin", "currents.cmd" if WINDOWS else "currents")
 
 

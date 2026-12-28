@@ -74,8 +74,8 @@ def main():
     for way, start in ways.items():
         for what, text in dict(TEXTS, **(QUOTES if way in ("a list of arguments", "PowerShell 7", "Git Bash") else {})).items():
             # In cmd a command ends with its line, and a backslash before the last quote belongs to the quote.
-            # PowerShell 5.1 leaves out an empty argument, and the quotes inside one.
-            if way == "cmd" and what in ("several lines", "a backslash at the end") or way == "PowerShell 5.1" and what == "nothing":
+            # PowerShell 5.1 leaves out an empty argument and the quotes inside one, and has the same trouble with that backslash.
+            if way == "cmd" and what in ("several lines", "a backslash at the end") or way == "PowerShell 5.1" and what in ("nothing", "a backslash at the end"):
                 continue
             one("%s, %s" % (way, what), start, text)
     code = subprocess.run([exe, "-"], env=env, input="gr\u00fc\u00dfe\n".encode()).returncode

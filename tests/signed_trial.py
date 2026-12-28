@@ -75,7 +75,7 @@ class Computer:
             r = subprocess.run(c, env=dict(s.env, **(env or {})), cwd=s.home, input=input and input.encode(), stdin=None if input else subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
             f.seek(0); return r.returncode, f.read().decode("utf-8", "replace").replace("\r\n", "\n")
     def ps(s, text): return s.run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference = 'Stop'; " + text)
-    def cur(s, *a, **k):   # releases before 0.5.10 have a .cmd on Windows
+    def cur(s, *a, **k):   # releases before 0.5.13 have a .cmd on Windows
         exe = os.path.join(s.bin, "currents.exe"); return s.run(exe if os.path.exists(exe) else os.path.join(s.bin, "currents.cmd" if WIN else "currents"), *a, **k)
     def me(s, *a): return s.cur("--as", s.name, *a)
     def install(s, tag=TAG, where=DIST):

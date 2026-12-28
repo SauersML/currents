@@ -82,7 +82,7 @@ def main():
     python = os.path.join(venv, *(("Scripts", "python.exe") if WINDOWS else ("bin", "python")))
     bins = os.path.join(home, ".local", "bin")
 
-    def client():   # as the shells find it; releases before 0.5.10 have only the .cmd
+    def client():   # as the shells find it; releases before 0.5.13 have only the .cmd
         return os.path.join(bins, "currents" if not WINDOWS else "currents.exe" if os.path.exists(os.path.join(bins, "currents.exe")) else "currents.cmd")
 
     def run(argv, **more):

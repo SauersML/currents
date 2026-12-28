@@ -47,6 +47,7 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.f.outputs.code }}
+      systems: ${{ steps.f.outputs.systems }}
       matrix: ${{ steps.f.outputs.matrix }}
       codex: ${{ steps.f.outputs.codex }}
     steps:
@@ -91,6 +92,7 @@ jobs:
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "matrix=$(jq -c . <<< "$all")" >> "$GITHUB_OUTPUT"
+          echo "systems=$(jq -r 'map(.asset) | join(" ")' <<< "$all")" >> "$GITHUB_OUTPUT"
           # One system of each kind for codex-wakes.
           echo "codex=$(jq -c 'map(select(.asset | IN("aarch64-macos", "x86_64-linux", "x86_64-windows.exe")))' <<< "$all")" >> "$GITHUB_OUTPUT"
           echo "code=$code"; jq -r '.[].os' <<< "$all"
@@ -262,7 +264,8 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.codex) }}
-    runs-on: ${{ matrix.os }}
+    # An Apple Silicon machine that didn't come (again.yml): from the second try on macOS 26, of which there are others.
+    runs-on: ${{ matrix.os == 'macos-15' && github.run_attempt > 1 && 'macos-26' || matrix.os }}
     timeout-minutes: 60
     defaults:
       run:
@@ -298,6 +301,23 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then python=python; python -m pip install -q pywinpty==3.1.2; fi
           "$python" tests/codex_wakes.py dist
 
+  # The parts together are all: every suite and every Rust test passed once on each system of this run.
+  complete:
+    needs: [changes, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: passed
+          pattern: suites-passed-*
+          merge-multiple: true
+      - run: python3 tests/run.py --complete passed ${{ needs.changes.outputs.systems }}
+
   # The files of a release, from the binaries built and tested above at that exact commit, signed: GitHub's build
   # attestation of all of them is release.sigstore.json, which the installers check. For a pushed tag v*, and as a trial
   # by hand (pack), which the check has to refuse, because it's not built from a tag.
@@ -323,7 +343,7 @@ jobs:
           path: passed
           pattern: suites-passed-*
           merge-multiple: true
-      - name: Every suite passed on every system, once
+      - name: Every suite and every Rust test passed on every system, once
         run: python3 tests/run.py --complete passed aarch64-macos x86_64-macos x86_64-linux aarch64-linux x86_64-windows.exe
       - name: Assemble
         run: |

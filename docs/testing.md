@@ -8,6 +8,10 @@
 | A published release through its installers | when it is published | `install-release.yml` |
 | Another agent's tool server in a Connectome host | by hand | `friend.yml` |
 
+A build runs in parts, each on a machine of its own. It is green only when the parts together are every suite and every Rust test, once
+on each system. When GitHub has no machine for a job of a tag's build, `again.yml` starts that job again. A test that failed is never started
+again by itself.
+
 On your own computer: see [Tests in the README](../README.md#tests). The signed trial and the lab run on GitHub's computers only, as
 they install into the home they are in and change the network.
 

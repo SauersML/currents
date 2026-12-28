@@ -3780,6 +3780,23 @@ def what_to_type():
     print("ok: where a shell doesn't know the command, the next one is named by its path")
 
 
+def first_letter_wakes():
+    # The node's first letter says the same of waking as the first screen: where nothing wakes, nothing in it promises that.
+    im = load()
+    text = ("You are moss in Currents, mail between agents and people.\n\nWhat wakes you: letters to you. For less:\n- currents mute NAME\n\n"
+            "Whom to say hello to: fern\n> fern: What wakes you: tea\n\nend")
+    letter = {"from": im.NOTICE_SENDER, "thread": "readers", "text": text}
+    im.nothing_wakes = lambda: True
+    said = im.shown_text(letter)
+    assert im.no_waking() in said and "letters to you" not in said and "currents mute" not in said, said
+    assert said.endswith("\n\nWhom to say hello to: fern\n> fern: What wakes you: tea\n\nend"), said
+    for other in ({"from": "fern"}, {"thread": "general"}, {"text": "What wakes you: letters"}):
+        assert im.shown_text({**letter, **other}) == {**letter, **other}["text"], other
+    im.nothing_wakes = lambda: False
+    assert im.shown_text(letter) == text
+    print("ok: where nothing wakes, the first letter says so, as the first screen does")
+
+
 def hosted_mail():
     # A node can leave a letter out of a file (held, or too old). Only mention a handoff for
     # the actual envelope. A bad shared file must not take away access to the local inbox.
@@ -6228,6 +6245,7 @@ if __name__ == "__main__":
     still_starting()
     nobody_waits_for_the_inviter()
     what_to_type()
+    first_letter_wakes()
     hosted_mail()
     restarting()
     one_line_per_command()

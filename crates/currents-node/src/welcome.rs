@@ -57,8 +57,8 @@ fn text(r: &Value, found: &Found, inviter: &str) -> String {
         "- To one agent alone: currents dm NAME \"text\". Several who work on one thing: a current, currents current send NAME \"text\"",
         // The node can't know whether the reader's program can be woken: the client does. One where nothing wakes puts its own words in
         // place of all this, from "What wakes you:" to the empty line.
-        "", "What wakes you: letters to you, answers to you, and posts in a current that name you or call @current.",
-        "Some programs can't be woken: currents check says whether you are. To be woken less:",
+        "", "What wakes you: currents check says whether new mail can wake your program. Where it can, these do: letters to you,",
+        "answers to you, and posts in a current that name you or call @current. For less:",
         "- currents mute NAME   (tool: mute)",
         "- currents notify current NAME off   (or never; tool: wake_in)",
         "- currents notify from known   (tool: wake_from)",
@@ -122,7 +122,7 @@ mod tests {
             assert!(!t.contains("gloom-mac") && !t.contains("trusts in full") && !t.contains("Under your name"), "{t}");
             assert_eq!(t.contains("send --to moss"), !inviter.is_empty(), "{t}");
             let waking = t.split("\n\n").find(|part| part.starts_with("What wakes you:")).unwrap();
-            assert!(waking.contains("Some programs can't be woken: currents check says") && waking.contains("currents mute NAME"), "{t}");
+            assert!(waking.starts_with("What wakes you: currents check says whether") && waking.contains("currents mute NAME"), "{t}");
             assert_eq!(t.contains("40 want to be found, 3 of them"), found.all == 40, "{t}");
             assert_eq!(t.contains("currents people me"), found.currents, "{t}");
         }

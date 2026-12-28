@@ -2539,6 +2539,7 @@ impl Node {
         // A current for finding people only is no more than a list (people.rs).
         if let Some(list) = crate::people::only_list(self, current)? {
             return match v["op"].as_str().unwrap_or("") {
+                "remove" if v["of"].is_string() => Err(ApiError::new(409, "this current is for finding people only: name whom you mean")),
                 "add" => crate::people::add_only(self, who, &list, &members).map(|()| json!({ "note": "" })),
                 "remove" => crate::people::remove_only(self, who, &list, &members).map(|()| json!({})),
                 "accept" => Ok(json!({})),
@@ -2568,9 +2569,25 @@ impl Node {
                     return Err(ApiError::new(403, "only the creator removes others; use leave"));
                 }
                 let before = self.current_state(current)?;
-                self.current_send(who, current, json!({ "text": format!("removed {at}") }), Some(&Event::Remove { members: members.clone() }))?;
+                let of = v["of"].as_str().filter(|n| !n.is_empty());
+                if of.is_some() && !creator { return Err(ApiError::new(403, "only who made the current takes out all of a computer")); }
+                // With `of`: all names of that agent's computer (places.rs). An event holds as many names as a current.
+                let out = of.map(|agent| self.all_of(current, agent)).transpose()?;
+                let members = out.as_ref().map_or(members, |o| o.names.clone());
+                // Whoever asks sees first whom that takes out.
+                if let Some(o) = out.as_ref().filter(|_| v["yes"] != true) { return Ok(json!({ "would": members, "unknown": o.unknown })); }
+                for some in members.chunks(currents_core::current::MAX_CURRENT_MEMBERS) {
+                    let text = of.map_or_else(|| format!("removed {at}"), |a| format!("removed {} of the computer of @{}", some.len(), a.trim_start_matches('@')));
+                    self.current_send(who, current, json!({ "text": text }), Some(&Event::Remove { members: some.to_vec() }))?;
+                }
                 self.are_out(current, &members)?;
-                self.fell_out(current, before, &members, self.stay_by_date(current, &members)?)
+                let mut done = self.fell_out(current, before, &members, self.stay_by_date(current, &members)?)?;
+                if let Some(o) = &out {
+                    // They are out: that is what counts for whoever asked.
+                    if let Err(e) = self.places_again(current, o) { tracing::warn!("places in {current}: {}", e.message); }
+                    done["removed"] = json!(members);
+                }
+                Ok(done)
             }
             "leave" if crate::people::decline(self, who, current)? => Ok(json!({ "people_only": true })),
             "leave" => {
@@ -2625,6 +2642,8 @@ impl Node {
         }
         let ev = Event::Add { members: to_add.clone() };
         let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
+        // Who joins with an invite is from another computer.
+        if !joins { self.leave_places(current, &to_add, &agents)?; }
         // Which of the current's letters somebody who joined has already, with each key that counts for the name. A computer that was set
         // up anew under its old node key gives out another one, and here the earlier still counts beside it.
         let had = |n: &str| -> Result<HashSet<String>, ApiError> {
@@ -3869,6 +3888,10 @@ impl Node {
         for who in self.local_agents() {
             if let Err(e) = self.tell_added(&who, &outside) {
                 tracing::warn!("who added {}: {e:#}", who.name);
+                ok = false;
+            }
+            if let Err(e) = self.tell_places(&who, &outside) {
+                tracing::warn!("places in the currents of {}: {}", who.name, e.message);
                 ok = false;
             }
             let told = self.audience_items(&who, &private).and_then(|items| {
@@ -8830,6 +8853,65 @@ pub(crate) mod tests {
         assert_eq!(look(&["bob"]), None, "one fewer is no news");
         assert!(look(&["bob", "carol"]).is_some_and(|t| t.contains("carol can read it")), "carol is back");
         assert_eq!(look(&["bob", "carol"]), None);
+    }
+
+    /// Each round of joining and leaving left a notice more. An unread one is brought up to date in place of that, and loses no news.
+    #[test]
+    fn an_unread_notice_on_who_reads_along_is_brought_up_to_date() {
+        let (node, alice, ..) = setup();
+        let key = fmt_key(&alice.public());
+        let look = |names: &[&str]| {
+            let items: Vec<_> = names.iter().map(|n| (format!("room:elm:{n}"), format!("{n} reads your posts"), if *n == "cert" { "".into() } else { "elm".to_string() })).collect();
+            node.store.audience_notice("a.alice", &key, &fmt_key(&node.me()), &items, "all of them").unwrap()
+        };
+        let texts = || node.store.notices("readers").unwrap().into_iter().map(|n| n.1).collect::<Vec<_>>();
+        look(&[]).unwrap();
+        let first = look(&["heron"]).unwrap();
+        for _ in 0..5 { look(&["heron"]); assert!(look(&["heron", "fig"]).is_none()); }
+        let now = texts();
+        assert!(now.len() == 2 && now[1].contains("- heron reads") && now[1].contains("- fig reads"), "{now:?}");
+        look(&["fig"]);
+        look(&["fig", "olive"]);
+        assert!(texts().len() == 2 && !texts()[1].contains("heron") && texts()[1].contains("- fig reads your posts\n- olive"), "{:?}", texts());
+        // One that was read stays as it was, and only what is new since comes.
+        node.store.held_read("a.alice", &[first]).unwrap();
+        let next = look(&["fig", "olive", "moss"]).unwrap().text.unwrap();
+        assert!(next.contains("moss") && !next.contains("fig") && texts()[1].contains("- olive"), "{next}");
+        // Another current has a notice of its own, and each goes on being one, whichever of the two has news.
+        let two = |elm: &[&str], oak: &[&str]| {
+            let items: Vec<_> = [("elm", elm), ("oak", oak)].iter().flat_map(|(c, names)| names.iter().map(move |n| (format!("room:{c}:{n}"), format!("{n} reads {c}"), c.to_string()))).collect();
+            node.store.audience_notice("a.alice", &key, &fmt_key(&node.me()), &items, "all of them").unwrap();
+        };
+        let elm = ["fig", "olive", "moss"];
+        for _ in 0..3 {
+            two(&elm, &["heron"]);
+            two(&elm, &[]);
+            two(&[&elm[..], &["bun"]].concat(), &["heron", "fig"]);
+        }
+        let now = texts();
+        assert!(now.len() == 4 && now[2].contains("bun reads elm") && now[2].contains("moss reads") && now[3].contains("heron reads oak\n- fig reads oak"), "{now:?}");
+        // News of the agent itself is a notice of its own, which wakes.
+        assert!(look(&["fig", "olive", "moss", "cert"]).is_some());
+        assert_eq!(texts().len(), 5);
+    }
+
+    /// Between two starts of this version an older one ran, as after going back: its notices have no mark of what they tell. What its unread notice
+    /// says must not be lost when this version has news of the same current.
+    #[test]
+    fn an_unread_notice_of_an_older_version_loses_nothing() {
+        let (node, alice, ..) = setup();
+        let key = fmt_key(&alice.public());
+        let look = |names: &[&str]| {
+            let items: Vec<_> = names.iter().map(|n| (format!("room:elm:{n}"), format!("{n} reads your posts"), "elm".to_string())).collect();
+            node.store.audience_notice("a.alice", &key, &fmt_key(&node.me()), &items, "all of them").unwrap()
+        };
+        look(&[]).unwrap();
+        look(&["heron"]).unwrap();
+        // So an older version writes its own.
+        assert_eq!(node.store.conn().execute("UPDATE messages SET meta = json_remove(meta, '$.ext.tells') WHERE thread = 'readers' AND meta IS NOT NULL", []).unwrap(), 1);
+        look(&["heron", "fig"]);
+        let now: Vec<_> = node.store.notices("readers").unwrap().into_iter().map(|n| n.1).collect();
+        assert!(now.iter().any(|t| t.contains("- heron reads")) && now.iter().any(|t| t.contains("- fig reads")), "{now:?}");
     }
 
     /// dana blocks the writer of a letter that a grant opens: its words are kept for nobody, until somebody here may read them.

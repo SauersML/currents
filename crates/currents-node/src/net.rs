@@ -2556,6 +2556,9 @@ impl Ctx {
         };
         // Of a guest's node and its inviting node, the guest's keeps the connection.
         let (scoped_here, scoped_there) = (node.members.read().unwrap().is_scoped(peer.as_bytes()), trust.can("scoped", currents_core::now_millis()));
+        if let Err(e) = block_in_place(|| node.store.set_guest_there(&currents_core::keys::fmt_key(peer.as_bytes()), scoped_there)) {
+            tracing::warn!("keeping how a peer trusts this computer: {e:#}");
+        }
         let (seen, keeps) = (trust.seen.take().filter(|_| scoped_here || scoped_there), scoped_there && !scoped_here);
         let now = currents_core::now_millis();
         {

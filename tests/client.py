@@ -3390,6 +3390,41 @@ def a_yes_without_an_answer():
     print("ok: a yes that has no answer yet isn't said to have arrived")
 
 
+def current_remove_of():
+    """currents current remove NAME --of AGENT asks the node for all names of that computer; an older node, which knows nothing of it, removed nobody."""
+    from types import SimpleNamespace
+    im = load()
+    im.load_identity, im.current_id = lambda *a, **k: {"name": "moss"}, lambda ident, name: "moss/" + name
+    asked = []
+
+    def run(answer, names=(), of="@fern", yes=True):
+        def op(ident, op, **body):
+            asked.append((op, body))
+            if isinstance(answer, str):
+                raise im.Fail(answer)
+            return answer
+        im.current_op = op
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            im.cmd_current_members(SimpleNamespace(as_=None, current_cmd="remove", name="tea", names=list(names), of=of, yes=yes, block=None))
+        return out.getvalue()
+    assert run({"removed": ["fern", "fern.s1"]}) == "removed fern, fern.s1 from moss/tea\n" and asked == [("remove", {"current": "moss/tea", "of": "fern", "yes": True})]
+    said = run({"would": ["fern", "fern.s1"]}, yes=False)  # first whom, and how many
+    assert "would remove 2 from moss/tea" in said and "fern too: fern, fern.s1\n" in said and said.endswith("currents current remove tea --of fern --yes\n"), said
+    assert asked.pop() == ("remove", {"current": "moss/tea", "of": "fern"}) and "not known" not in said
+    said = run({"would": ["fern", "far1"], "unknown": ["far1"]}, yes=False)
+    assert "\n1 of them is not known here;" in said and "elsewhere: far1\nNobody was removed yet." in said and asked.pop(), said
+    for args, says in ((({},), "is older"), (("400 name at least one member",), "is older"), (("403 only who made",), "only who made"), (({}, ["pickle"]), "either names or"), (({}, [], None), "whom?")):
+        try:
+            run(*args)
+        except im.Fail as e:
+            assert says in str(e), e
+        else:
+            raise AssertionError(says)
+    assert len(asked) == 4, asked
+    print("ok: current remove --of takes out all names of a computer")
+
+
 def leaves_and_blocks():
     # `current leave NAME --block WHO`: the block first; if either fails, it is said what was done and what wasn't.
     im = load()
@@ -6735,6 +6770,7 @@ if __name__ == "__main__":
     python_without_a_cryptography_of_its_own()
     the_word_ID()
     leaves_and_blocks()
+    current_remove_of()
     a_yes_without_an_answer()
     called_by_everybodys_name()
     codex_thread_by_itself()

@@ -285,7 +285,7 @@ impl Node {
     }
 
     /// Whether this node is a home of `a` (or only a pin names it): an agent it answers for.
-    fn is_here(&self, a: &Agent) -> bool {
+    pub(crate) fn is_here(&self, a: &Agent) -> bool {
         a.homes.is_empty() || a.homes.contains(&self.me())
     }
 
@@ -1906,6 +1906,162 @@ mod vouched_tests {
         let body = Body { text: text.into(), files: vec![], salt: currents_core::b64u(&salt), meta: meta.into() };
         Envelope::seal(Draft { thread, parents: parents.iter().map(|p| p.to_string()).collect(), ts, from, to, mode: Mode::Private, body: &body, blobs: vec![], attest, recipients: &keys }, node).unwrap()
     }
+    /// The sessions of dana, on the pod, a guest's computer for the mac: known on both.
+    fn with_sessions(n: &N, most: usize) -> Vec<String> {
+        for x in [&n.mac, &n.pod] { x.members.write().unwrap().nodes[1].names.push("dana.".into()); }
+        let names: Vec<String> = (0..most).map(|i| format!("dana.s{i:02}")).collect();
+        for s in &names { hold(&n.pod, s, &Seed::generate()); }
+        n.pod.certify_identities();
+        for c in n.pod.store.certs_at(None, i64::MAX).unwrap() { n.mac.take_cert(&c).unwrap(); }
+        for r in n.pod.kem_records(None) { n.mac.store.put_identity_kem(&r, false).unwrap(); }
+        names
+    }
+
+    fn members_of(n: &Node, current: &str) -> Vec<String> {
+        n.current_state(current).unwrap().unwrap().members.into_keys().collect()
+    }
+
+    /// The members by the events alone, as nodes before 0.5.9 count them.
+    fn by_date_alone(n: &Node, current: &str) -> Vec<String> {
+        let steps: Vec<_> = n.store.event_steps(current).unwrap().iter().cloned().map(|r| (r.0, r.1, r.2, Meta::stored(&r.3).unwrap())).collect();
+        let mut events: Vec<_> = steps.iter().filter_map(|(id, ts, from, m)| Some(current::Folded { id, ts, from, event: m.event.as_ref()?, known: None, after: &[] })).collect();
+        current::fold(current, &mut events).members.into_keys().collect()
+    }
+
+    /// One computer's agents don't take all the places of a current that somebody else made: their own node adds only a few of them, and
+    /// where an older one goes on, the maker hears of it and takes them out with one command.
+    #[test]
+    fn one_computer_does_not_take_all_the_places_of_a_current() {
+        use crate::places::FROM_ONE;
+        for open in [false, true] {
+            let n = net();
+            let s = with_sessions(&n, FROM_ONE + 4);
+            let (id, _) = n.mac.new_current(&n.bob, "tea", &["dana".into(), "h.heron".into()], "", open).unwrap();
+            let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+            let to_pod = || { sync(&n.mac, &n.pod); pause(); };
+            let told = || {
+                sync(&n.pod, &n.mac);
+                for _ in 0..2 { n.mac.audience_again.store(true, std::sync::atomic::Ordering::Relaxed); n.mac.check_audience(); }
+                pause();
+                n.mac.store.notices(GUESTS_THREAD).unwrap().into_iter().filter(|t| t.1.contains("computer has brought")).collect::<Vec<_>>()
+            };
+            to_pod();
+            n.pod.current_add(&n.dana, &id, &s[..FROM_ONE]).unwrap();
+            let last = n.pod.store.last_id().unwrap();
+            let e = n.pod.current_add(&n.dana, &id, &s[FROM_ONE..FROM_ONE + 1]).unwrap_err();
+            assert!(e.status == 403 && e.message.contains(&format!("h.bob can add them, as many as they like: currents current add {id} @{}", s[FROM_ONE])), "{}", e.message);
+            assert_eq!(n.pod.store.last_id().unwrap(), last, "nothing was posted");
+            // Who is known to be at home on a third computer is not one of that computer's names, whoever brings them in.
+            let (ext, bound) = (Seed::generate(), n.mac.bound_network(&n.mac.members.read().unwrap()));
+            {
+                let mut list = n.mac.members.write().unwrap();
+                list.nodes.push(currents_core::NodeEntry { name: "ext".into(), key: fmt_key(&ext.public()), addrs: vec![], names: vec!["ext.".into()] });
+                list.scoped.push(currents_core::ScopedNode { key: fmt_key(&ext.public()), share: vec!["h.bob".into()] });
+            }
+            let others: Vec<String> = (0..FROM_ONE + 2).map(|i| format!("ext.e{i}")).collect();
+            for x in [&n.mac, &n.pod] { crate::node::tests::knows(x, &[&ext]); }
+            for e in &others {
+                let key = Seed::generate();
+                for x in [&n.mac, &n.pod] { crate::node::tests::knows(x, &[&key]); }
+                assert!(n.mac.take_cert(&currents_core::cert::Cert::issue(&ext, bound.as_deref(), e, &key.public(), &currents_core::now_ts())).unwrap());
+            }
+            n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: others.clone() })).unwrap();
+            assert!(told().is_empty() && members_of(&n.mac, &id).len() == 3 + FROM_ONE + others.len(), "as many as may: {:?}", members_of(&n.mac, &id));
+            // The maker's own add always counts, and is nobody else's.
+            n.mac.current_add(&n.bob, &id, &s[FROM_ONE..FROM_ONE + 2]).unwrap();
+            assert!(told().is_empty() && members_of(&n.mac, &id).contains(&s[FROM_ONE + 1]));
+            to_pod();
+            // An older node goes on, also with names that nobody has.
+            let older = |from: usize, to: usize| {
+                let names = (from..to).map(|i| format!("far{i}")).collect();
+                n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: names })).unwrap();
+            };
+            older(0, 5);
+            let now = told();
+            assert_eq!(now.len(), 1, "{now:?}");
+            assert!(now[0].0 == "h.bob" && now[0].1.contains(&format!("dana's computer has brought {} names", FROM_ONE + 5))
+                && now[0].1.contains(&format!("all {} of that computer, dana too: currents current remove {id} --of dana", FROM_ONE + 2 + 1 + 5)), "{now:?}");
+            older(5, 50);
+            assert_eq!(told().len(), 1);
+            older(50, 155);
+            let now = told();
+            assert!(now.len() == 2 && now[1].1.contains("there is room for"), "once more, as few places are left: {now:?}");
+            older(155, 160);
+            assert_eq!(told().len(), 2, "and never again");
+            let quiet: i64 = n.mac.store.read().query_row("SELECT count(*) FROM messages WHERE thread = ? AND text LIKE '%has brought%' AND meta LIKE '%quiet%'", [GUESTS_THREAD], |r| r.get(0)).unwrap();
+            assert_eq!(quiet, 2, "they wake nobody");
+            // The command: the maker's alone, and all versions see the same members after it.
+            let remove = |who: &Caller, of: &str| n.mac.current_op(who, &json!({ "op": "remove", "current": id, "of": of, "yes": true }));
+            // Without a yes it only says whom.
+            let (before, last) = (members_of(&n.mac, &id), n.mac.store.last_id().unwrap());
+            let would = n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "of": "dana" })).unwrap();
+            assert!(would["would"].as_array().unwrap().contains(&json!("dana")) && would.get("removed").is_none());
+            assert_eq!((members_of(&n.mac, &id), n.mac.store.last_id().unwrap()), (before, last), "nobody was removed, nothing posted");
+            assert_eq!(remove(&n.heron, "dana").unwrap_err().status, 403);
+            assert_eq!(remove(&n.bob, "h.heron").unwrap_err().status, 400, "one's own computer");
+            assert_eq!(remove(&n.bob, "nobody").unwrap_err().status, 404);
+            let out = remove(&n.bob, "@dana").unwrap();
+            assert_eq!(out["removed"].as_array().unwrap().len(), FROM_ONE + 2 + 1 + 160);
+            assert_eq!(out["removed"], would["would"]);
+            assert_eq!(would["unknown"].as_array().unwrap().len(), 160, "names that nobody here knows");
+            to_pod();
+            let stay: Vec<String> = others.iter().cloned().chain(["h.bob".to_string(), "h.heron".into()]).collect();
+            for x in [&n.mac, &n.pod] {
+                assert_eq!(members_of(x, &id), stay, "open: {open}");
+                assert_eq!(by_date_alone(x, &id), stay, "open: {open}");
+            }
+            // dana can't bring them back.
+            let again = n.pod.current_add(&n.dana, &id, &s[..1]);
+            sync(&n.pod, &n.mac);
+            assert_eq!((again.is_ok(), members_of(&n.mac, &id)), (open, stay), "open: {open}");
+            // Let in once more, and it goes on as before: the maker hears of it again.
+            n.mac.current_add(&n.bob, &id, &["dana".into()]).unwrap();
+            to_pod();
+            older(200, 200 + FROM_ONE + 1);
+            assert_eq!(told().len(), 3, "open: {open}");
+        }
+    }
+
+    /// Somebody's own computers trust each other in full, and there is no such limit between them. Where only one of the two trusts the
+    /// other so, as between an inviting computer and its guest's, it holds, whichever of them the maker is on.
+    #[test]
+    fn computers_that_trust_each_other_in_full_have_no_limit_of_places() {
+        use crate::places::FROM_ONE;
+        for (pod_in_full, mac_in_full) in [(true, true), (true, false), (false, true), (false, false)] {
+            let n = net();
+            let s = with_sessions(&n, FROM_ONE + 4);
+            let (mac, pod) = (fmt_key(&n.mac.me()), fmt_key(&n.pod.me()));
+            let guest = |key: &str, share: &str| vec![currents_core::ScopedNode { key: key.into(), share: vec![share.into()] }];
+            n.mac.members.write().unwrap().scoped = if pod_in_full { vec![] } else { guest(&pod, "h.bob") };
+            n.pod.members.write().unwrap().scoped = if mac_in_full { vec![] } else { guest(&mac, "dana") };
+            let (both, what) = (pod_in_full && mac_in_full, format!("the pod in full: {pod_in_full}, the mac in full: {mac_in_full}"));
+            let (id, _) = n.mac.new_current(&n.bob, "tea", &["dana".into()], "", false).unwrap();
+            sync(&n.mac, &n.pod);
+            // Before the first sync it isn't known how the other computer trusts this one.
+            let e = n.pod.current_add(&n.dana, &id, &s).unwrap_err();
+            assert_eq!((e.status, e.message.contains("try again once the two have synced")), (403, mac_in_full), "{what}: {}", e.message);
+            // What each hears in a sync.
+            n.pod.store.set_guest_there(&mac, !pod_in_full).unwrap();
+            n.mac.store.set_guest_there(&pod, !mac_in_full).unwrap();
+            let added = n.pod.current_add(&n.dana, &id, &s);
+            assert_eq!(added.is_ok(), both, "{what}");
+            if let Err(e) = added {
+                assert!(e.status == 403 && e.message.contains("A member on another computer where") && e.message.contains("an invite made with --full") && !e.message.contains("synced"), "{}", e.message);
+                n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: s.clone() })).unwrap(); // an older node
+            }
+            sync(&n.pod, &n.mac);
+            n.mac.check_audience();
+            assert_eq!(members_of(&n.mac, &id).len(), 2 + s.len(), "{what}");
+            let told = n.mac.store.notices(GUESTS_THREAD).unwrap().into_iter().filter(|t| t.1.contains("computer has brought")).count();
+            assert_eq!(told, !both as usize, "{what}");
+            let of = n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "of": "dana" }));
+            match of {
+                Err(e) => assert!(both && e.status == 400, "{what}: {}", e.message),
+                Ok(v) => assert!(!both && v["would"].as_array().unwrap().len() == 1 + s.len() && v["unknown"] == json!([]), "{what}: {v}"),
+            }
+        }
+    }
+
     impl N {
         fn sees(&self, who: &Caller, id: &str) -> bool {
             self.mac.store.row_of(id).unwrap().is_some_and(|r| self.mac.store.visible(&r, who))
@@ -2899,10 +3055,10 @@ mod vouched_tests {
         }
         for (who, before) in [&n.bob, &n.heron].into_iter().zip(before) {
             let new = told(who).split_off(before);
-            assert!(new.len() == 20 && new.iter().all(|r| r.text.as_deref().unwrap().contains("dana.s reads your posts")), "{}: {new:?}", who.name);
-            assert_eq!(n.mac.let_wake(who, &new).unwrap(), [false; 20], "{}", who.name);
+            assert!(new.len() == 1 && new[0].text.as_deref().unwrap().matches("dana.s reads your posts").count() == 1, "one notice, not one for each round. {}: {new:?}", who.name);
+            assert_eq!(n.mac.let_wake(who, &new).unwrap(), [false], "{}", who.name);
             let waits = || n.mac.rules_view(who).unwrap()["waiting"].as_array().unwrap().iter().map(|w| w["n"].as_i64().unwrap()).sum::<i64>();
-            assert_eq!(waits(), 20, "{}", who.name);
+            assert_eq!(waits(), 1, "{}", who.name);
             n.mac.store.held_read(&who.name, &new).unwrap();
             assert_eq!(waits(), 0, "{}", who.name);
         }

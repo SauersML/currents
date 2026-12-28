@@ -2546,9 +2546,9 @@ mod tests {
     fn a_push_says_what_else_waits_unread() {
         let (node, [dana, eve, finn]) = three();
         let _carol = crate::node::tests::callers(&node, ["h.carol"]);
-        for name in ["den", "lab"] { node.new_current(&eve, name, &["dana".into()], "", false).unwrap(); }
+        for name in ["den", "hut", "lab"] { node.new_current(&eve, name, &["dana".into()], "", false).unwrap(); }
         node.check_audience();
-        node.choose(&dana, "h.eve/den", "never", false).unwrap();
+        for name in ["h.eve/den", "h.eve/hut"] { node.choose(&dana, name, "never", false).unwrap(); }
         node.current_add(&eve, "h.eve/den", &["h.finn".into()]).unwrap();
         node.check_audience();
         let mut c = conn(node.clone(), dana.clone());
@@ -2559,8 +2559,8 @@ mod tests {
         assert_eq!(line(&first), 1, "{first}");
         assert_eq!(line(&pushed(&mut c, &letter("milk?"))), 0, "said once");
 
-        // A second one waits: said again, now in an open channel, and never with a post that wakes nobody.
-        node.current_add(&eve, "h.eve/den", &["h.carol".into()]).unwrap();
+        // A second one waits, of another current: said again, now in an open channel, and never with a post that wakes nobody.
+        node.current_add(&eve, "h.eve/hut", &["h.carol".into()]).unwrap();
         node.check_audience();
         let said = |c: &mut Conn, text: &str, woke: bool| {
             let r = node.current_send(&eve, "h.eve/lab", json!({ "text": text }), None).unwrap().row;

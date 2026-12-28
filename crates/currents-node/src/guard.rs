@@ -1351,6 +1351,27 @@ mod tests {
         waits(0);
     }
 
+    /// What is over the limit needs no further news to be told of: once the hour has room again, one notice does it, and that one wakes.
+    #[test]
+    fn the_nodes_own_notices_that_waited_wake_once_the_hour_is_over() {
+        let (node, alice, ..) = setup();
+        let (who, me) = (caller(&alice), fmt_key(&node.me()));
+        let rows: Vec<Row> = (0..60).map(|_| node.store.insert_notice(&me, "a.alice", &who.key, "joined", "x").unwrap().unwrap()).collect();
+        assert_eq!(woken(&node, &who, &rows), NOTICES);
+        let told = || {
+            let q = crate::store::Query { thread: Some("waiting".into()), ..Default::default() };
+            node.store.query(&q, &who, 100).unwrap().0
+        };
+        node.tell_waiting_at(now_millis()).unwrap();
+        assert!(told().is_empty(), "not yet");
+        an_hour_passes(&node);
+        for _ in 0..2 { node.tell_waiting_at(now_millis()).unwrap(); }
+        let told = told();
+        assert!(told.len() == 1 && told[0].text.as_deref().unwrap().starts_with("54 letters waited"), "{told:?}");
+        assert_eq!(woken(&node, &who, &told), 1, "it wakes");
+        assert!(node.store.waiting("a.alice").unwrap().is_empty());
+    }
+
     /// Two agents that only currents vouch for have the same name: an answer to one is none to the other, and each has
     /// its own ten.
     #[test]

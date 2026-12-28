@@ -6517,8 +6517,9 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
             if str(e).startswith("404 "):
                 raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
             if "no trusted node for that name" in str(e):
-                raise Fail("no other computer has the name %s here, so there is no file for it. If they gave you an answer to your invite: "
-                           "currents accept REPLY.%s" % (_name(peer), to_let_in(_addr(peer)))) from None
+                raise Fail("no other computer has the name %s here, and letters as files, too, go only between two computers of one network. If "
+                           "they gave you an answer to your invite: currents accept REPLY. If they have Currents already, they invite you: %s.%s"
+                           % (_name(peer), JOIN_AGAIN, to_let_in(_addr(peer)))) from None
             raise
 
     # Serialize the snapshot and replacement together. Otherwise a slower, older
@@ -6562,14 +6563,7 @@ def cmd_exchange(a):
     if a.include is not None and not re.fullmatch(r"[0-9a-f]{64}", a.include):
         raise Fail("--include needs the full envelope hash from the retry command")
     local = load_identity(a.as_, create=False)["name"]
-    try:
-        path, added, count = exchange(local, a.peer, a.config, a.file, a.folder, expected=a.include)
-    except Fail as e:
-        if "no trusted node for that name" not in str(e):
-            raise
-        raise Fail("no computer of %s is known here, and letters as files, too, go only between two computers of one network. If they have "
-                   "Currents already, they invite you: %s. If not, you invite them: currents invite --name %s"
-                   % (_name(a.peer), JOIN_AGAIN, shlex.quote(a.peer))) from None
+    path, added, count = exchange(local, a.peer, a.config, a.file, a.folder, expected=a.include)
     if a.include:
         print("File includes the requested letter, delivery unconfirmed.")
     print("%d new %s here. Read with currents read --to-me" % (added, "letter" if added == 1 else "letters"))

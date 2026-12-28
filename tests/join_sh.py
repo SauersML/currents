@@ -137,7 +137,7 @@ def main():
         rc, out = paste("kelp", invite("kelp"), also={"CURRENTS_EPHEMERAL": "1"})
         check("where every program ends with the turn, it says so, and promises no letter that goes out by itself", rc == 0 and "begin each turn with" in out
               and "goes out by itself" not in out and out.splitlines()[-1] == "done: you are kelp", out)
-        heard = [m for m in json.loads(currents("moss", "read", "--to-me", "--peek", "--json")[1]) if "joined with your invite" in m["text"]]
+        heard = "joined with your invite" in currents("moss", "read", "--to-me", "--peek")[1]
         check("  whoever invited is told before the line ends, or as good as", heard or wait_for(lambda: "joined with your invite" in currents(
             "moss", "read", "--to-me", "--peek")[1], timeout=20)[0], out)
 

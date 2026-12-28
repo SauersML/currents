@@ -703,6 +703,7 @@ mod tests {
             ("/api/invites/revoke", "signed by the owner"),
             ("/api/accepts", "signed by the owner"),
             ("/api/joins", "signed by the owner"),
+            ("/api/stop", "signed by the owner; the node ends"),
             ("/api/exchange", "letters that are sealed already, in a file for the owner"),
         ];
         // Nothing an agent says here goes to another computer; at most a yes or no of its own does (ui-consent, receipts, live/close).

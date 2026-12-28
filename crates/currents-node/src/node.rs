@@ -53,8 +53,20 @@ impl ApiError {
     }
 }
 
+/// What somebody is told whose request needs room where there is none.
+pub(crate) const NO_ROOM: &str = "nothing more can be written on this computer: its disk is full, or this user or program has reached its limit. \
+    What is here stays, and can be read. Once there is room, all goes on by itself";
+
+impl ApiError {
+    pub(crate) fn is_no_room(&self) -> bool {
+        self.status == 507 && self.message.starts_with(NO_ROOM)
+    }
+}
+
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
+        // Not a line in the log for each try: `api::blocking` has the store say it once.
+        if crate::store::no_room(&e) { return ApiError::new(507, NO_ROOM); }
         tracing::error!("{e:#}");
         ApiError::new(500, "server error")
     }
@@ -1235,9 +1247,16 @@ impl Node {
         if !self.store.use_token(&c.name, &c.jti, c.exp_ms, now)? {
             return Err(ApiError::new(401, "token refused: already used (agent tokens are single-use; mint a fresh one)"));
         }
+        self.not_from_before_with_no_room(c.iat_ms)?;
         self.note_auth(&c.name);
         self.touch(&c.name, &c.sub);
         Ok(Caller { key: c.key, name: c.name, sub: c.sub, exp_ms: c.exp_ms })
+    }
+
+    /// While nothing can be written, used tokens are only in memory, and one that the node had before it was started anew is forgotten.
+    fn not_from_before_with_no_room(&self, iat_ms: i64) -> Result<(), ApiError> {
+        if self.store.no_room_since().is_none() || iat_ms + 1000 > self.store.opened { return Ok(()); }
+        Err(ApiError::new(401, "token refused: it is from before this node started; mint a fresh one"))
     }
 
     /// A node view token (`currents.py ui --node`), signed with this node's own key: single use, like agent tokens.
@@ -1249,6 +1268,7 @@ impl Node {
         if !self.store.use_token(NODE_VIEW, &c.jti, c.exp_ms, now)? {
             return Err(ApiError::new(401, "token refused: already used"));
         }
+        self.not_from_before_with_no_room(c.iat_ms)?;
         Ok(Caller::node_view(c.exp_ms))
     }
 

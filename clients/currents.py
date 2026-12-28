@@ -383,6 +383,23 @@ class Changed(Exception):
     pass
 
 
+NO_ROOM = {errno.ENOSPC, errno.EFBIG, getattr(errno, "EDQUOT", errno.ENOSPC)}  # a full disk, a limit on this program, this user's share
+_unnoted = []
+
+
+def noted_if_room(write):
+    # A small note of the client's own, as what was read up to where: a full disk keeps nobody from their mail for it. Said once.
+    try:
+        write()
+    except OSError as e:
+        if e.errno not in NO_ROOM:
+            raise
+        if not _unnoted:
+            _unnoted.append(e)
+            sys.stderr.write("currents: this computer's disk is full, so it couldn't be noted which session this is, or what you have read. "
+                             "Nothing is lost; the same letters may be shown again\n")
+
+
 def write_private(path, data, *, create=False, create_dirs=True, still=None):
     # STILL is asked right before each try to replace the file at PATH, which can take a while on Windows; if it says no, the file
     # stays as it is (Changed).
@@ -413,6 +430,10 @@ def write_private(path, data, *, create=False, create_dirs=True, still=None):
                 _while_open_elsewhere(os.replace, tmp, path)
         else:
             _while_open_elsewhere(replace)
+    except OSError as e:
+        if e.errno in NO_ROOM and not e.filename:
+            raise OSError(e.errno, e.strerror, path) from None  # so that it can be said what wasn't written
+        raise
     finally:
         try:
             _while_open_elsewhere(os.unlink, tmp)
@@ -548,7 +569,7 @@ def _load_identity(name, create=True):
             prefix = own_prefix()
             if not prefix or not _covers(prefix, name):
                 raise Fail(name_refusal(name))
-            with Book() as book:
+            with Book(note=True) as book:
                 cover_name(name, book)
         try:
             ident = new_identity(name, network=node_info().get("network"))
@@ -844,7 +865,11 @@ def read_book():
 
 
 class Book:
-    # The book under its lock, written back when it changed and nothing failed.
+    # The book under its lock, written back when it changed and nothing failed. NOTE: what is written is only what
+    # is noted on the way of a command, and a full disk doesn't end that command.
+    def __init__(self, note=False):
+        self.note = note
+
     def __enter__(self):
         if not os.path.isdir(DIR):
             write_private(book_path(), "{}")  # makes the folder, owner-only
@@ -861,7 +886,9 @@ class Book:
     def __exit__(self, kind, *rest):
         try:
             if kind is None and json.dumps(self.book) != self.was:
-                write_private(book_path(), json.dumps(self.book, indent=1))
+                def write():
+                    write_private(book_path(), json.dumps(self.book, indent=1))
+                noted_if_room(write) if self.note else write()
         finally:
             self.lock.__exit__()
 
@@ -1257,7 +1284,7 @@ def named_identity(key, name, own):
     # NAME's identity for session KEY, which the caller has just booked or is about to use: a first use makes the key.
     # A name the node refuses leaves nothing in the book either.
     try:
-        with Book() as book:
+        with Book(note=True) as book:
             if name not in identities_here():
                 if book["main"] is None and main_name(book):
                     book["main"] = main_name(book)  # its only name so far: written down before there are two
@@ -1270,7 +1297,7 @@ def named_identity(key, name, own):
             pass
         return ident
     except Fail:
-        with Book() as book:
+        with Book(note=True) as book:
             if name not in identities_here() and (book["names"].get(name) or {}).get("session") == key:
                 del book["names"][name]
         raise
@@ -1287,7 +1314,7 @@ def session_identity(key, pid=None, prefer=None, alone=None):
     # The identity session KEY writes as when it names none: the name it has; else the one it had, PREFER or the
     # computer's own if no running session holds it; else one made from its ID. ALONE (None: look): nobody is at the
     # session, so it doesn't get the computer's own name, which a window somebody has open would then miss.
-    with Book() as book:
+    with Book(note=True) as book:
         seen_session(book, key, pid)
         name = own_name(book, key)
         if not name and not prefer and key.startswith("antigravity:"):
@@ -1318,14 +1345,14 @@ def session_notes(key):
     # What session KEY has to be told, once.
     if not (read_book()["sessions"].get(key) or {}).get("notes"):
         return ""
-    with Book() as book:
+    with Book(note=True) as book:
         return "\n".join(map(_one_line, book["sessions"].get(key, {}).pop("notes", None) or []))
 
 
 def use_at_terminal(name, using):
     # Outside of any session: a name that a running session holds is that session's, unless --take says otherwise; then
     # the session hears of it. A host's own agent (MCPL) runs its commands without saying which session they are from.
-    with Book() as book:
+    with Book(note=True) as book:
         other = held_by_other(book, name, None)
         if not other or other.startswith("mcpl:"):
             return
@@ -1349,7 +1376,7 @@ def old_tools_identity(name, key, pid):
     ident = session_identity(key, pid, name)
     if _addr(ident["name"]) != _addr(name):
         _old_tools_seen["was"] = name
-        with Book() as book:
+        with Book(note=True) as book:
             s = book["sessions"].setdefault(key, {})
             if s.get("old_tools") != ident["name"]:
                 s["old_tools"] = ident["name"]
@@ -1380,7 +1407,7 @@ def take_from(book, other, name, key):
 
 def use_name(name, key, pid=None):
     # `--as NAME` inside session KEY: fine unless another running session holds it, and --take doesn't say otherwise.
-    with Book() as book:
+    with Book(note=True) as book:
         seen_session(book, key, pid)
         other = held_by_other(book, name, key)
         if other and _take:
@@ -5702,6 +5729,14 @@ def check_disk():
     while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
         folder = os.path.dirname(folder)
     free = shutil.disk_usage(folder).free
+    try:  # asked now: it can have found out only through this command. It knows of a quota and of a limit, too
+        since = http("GET", MAIL + "/api/node", timeout=5).get("no_room_since")
+    except (Fail, OSError):
+        since = None
+    if since and free >= 200 << 20:
+        return "wrong", ("the node can write nothing since %s, although the disk has %s free: this user's share of the disk is used up, or the node "
+                         "was started with a limit on the size of files (ulimit -f). What is here can be read, and nothing is lost. Once there is "
+                         "room it goes on by itself. What the mail takes up" % (_one_line(since), size_text(free))), "currents storage"
     if free < 200 << 20:
         return "wrong", "%s free: too little, so all mail waits. What the mail takes up" % size_text(free), "currents storage"
     if free < 5 << 30:
@@ -5819,7 +5854,7 @@ CODES = {
                ("O5", "but no relay"), ("O9", "refuses the relays"), ("O6", "your network is fine"), ("O7", "blocks the way"),
                ("O8", "the settings name no relay")),
     "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
-    "disk": (("D1", "too little"), ("D2", "With less than")),
+    "disk": (("D1", "too little"), ("D1", "can write nothing"), ("D2", "With less than")),
     "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken"), ("S3", "which session has which name")),
 }
 
@@ -7387,7 +7422,7 @@ def own_watcher(ident, name):
     path = watch_cursor(ident, "main-session")
     if not os.path.exists(path):
         try:
-            write_private(path, str(read_cursor(watch_cursor(ident, "main"))), create=True)
+            noted_if_room(lambda: write_private(path, str(read_cursor(watch_cursor(ident, "main"))), create=True))
         except (FileExistsError, FileNotFoundError):
             pass  # no watch here yet: it starts at the newest letter
     return "main-session"
@@ -7415,7 +7450,7 @@ def advance_watch_cursor(ident, a, msgs):
     ids = [m["seq"] for m in msgs]
     start, newest = (a.after if a.after is not None else min(ids)), max(ids)
     if start <= cursor < newest:
-        write_private(path, str(newest))
+        noted_if_room(lambda: write_private(path, str(newest)))
 
 
 def pass_watch(ident, newest):
@@ -7423,7 +7458,7 @@ def pass_watch(ident, newest):
     path = watch_cursor(ident, own_watcher(ident, "main"))
     try:
         if read_cursor(path) < newest:
-            write_private(path, str(newest))
+            noted_if_room(lambda: write_private(path, str(newest)))
     except FileNotFoundError:
         pass
 
@@ -13588,7 +13623,7 @@ def cmd_notify_hook(a):
             return  # Claude Code ended before this hook began (`claude -p`): nobody is left to wake
         # Looked up once, here: a window closed while this hook is still starting would else count as open for good.
         key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), int(named) if started else claude_pid()
-        with Book() as book:
+        with Book(note=True) as book:
             seen_session(book, key, pid, goes_on=event.get("source") == "clear", now=started)
         if kind in ("SessionStart", "Stop"):
             began = time.time()
@@ -13672,7 +13707,7 @@ def hook_name(key, given, look=False):
     if held_by_other(book, given, key) or nobody_there(key):
         return None
     if not look:
-        with Book() as book:
+        with Book(note=True) as book:
             if held_by_other(book, given, key):
                 return None
             take_name(book, given, key, not own_name(book, key))
@@ -15271,7 +15306,8 @@ def for_the_person(e):
         return text + ". What is in the way: currents check"
     if isinstance(e, OSError) and e.errno and isinstance(e.filename, str):
         why = {errno.ENOENT: "there is no file %s", errno.EISDIR: "%s is a folder, and a file is needed",
-               errno.EACCES: "%s can't be opened: this user may not", errno.ENOSPC: "the disk is full, so %s couldn't be written"}.get(e.errno)
+               errno.EACCES: "%s can't be opened: this user may not",
+               **dict.fromkeys(NO_ROOM, "the disk is full, or this user has no room left on it, so %s couldn't be written")}.get(e.errno)
         return why % e.filename if why else "%s: %s" % (e.filename, e.strerror)
     m = re.match(r"[45]\d\d /api/\S*: (?=\S)", text)
     said = text[m.end():] if m else text

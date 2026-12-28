@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 
-from two_nodes import Network, check, client_env, free_port, report, run_client, suite_args, wait_for
+from two_nodes import Network, check, client_env, free_port, report, req, run_client, suite_args, wait_for
 
 
 def patched(net, h, lines, *args, **env):
@@ -233,6 +233,61 @@ def full_disk(net):
     check("one that fails with room on the disk: not the disk", rc == 1 and "server error" in out and "disk" not in out, out)
 
 
+def no_room_for_the_client(net):
+    """The client's own small notes find no room: reading works all the same, and what a person decides is not lost in silence."""
+    no = "real = os.fsync\ndef fsync(fd): raise OSError(28, 'No space left on device')\nos.fsync = fsync"
+    net.client("b", "send", "--to", "moss", "for a full disk")
+    wait_for(lambda: "for a full disk" in net.client("a", "read", "--peek", "--latest", "5")[1], timeout=60, every=1)
+    session = {"CURRENTS_SESSION": "codex:0b0e7c5e-1111-4222-8333-444455556666"}
+    rc, out = patched(net, "a", no, "--as", "moss", "read", "--latest", "5", **session)
+    check("with no room for its notes, read shows the letters", rc == 0 and "for a full disk" in out and "Traceback" not in out, out[-600:])
+    check("and says once that nothing could be noted", out.count("disk is full") == 1, out[-600:])
+    rc, out = patched(net, "a", no, "name", "tests", **session)
+    check("a name that somebody chooses isn't lost in silence", rc == 1 and "disk is full" in out, out[-400:])
+
+
+def no_room_for_the_node(net):
+    """The node may write no more, though the disk has room, as with a quota: reading goes on, and what doesn't is said."""
+    if not sys.platform.startswith("linux"):
+        return  # elsewhere nobody can take the room of a program that runs
+    import resource
+    node = net.nodes["a"]
+    log = os.path.join(net.work, "a.log")
+
+    def said(words):
+        with open(log, encoding="utf-8", errors="replace") as f:
+            return f.read().count(words)
+    hard = resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE)[1]
+    net.client("b", "send", "--to", "moss", "before it was full")
+    wait_for(lambda: "before it was full" in net.client("a", "read", "--peek", "--latest", "5")[1], timeout=60, every=1)
+    resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE, (0, hard))
+    try:
+        rc, out = net.client("a", "read", "--peek", "--latest", "5")
+        check("a node that can write nothing: the letters can be read", rc == 0 and "before it was full" in out, out[-600:])
+        rc, out = net.client("a", "read", "--to-me")
+        check("also without --peek", rc == 0 and "before it was full" in out, out[-600:])
+        once = net.token("a")
+        got = [req("GET", net.api["a"], "/api/messages?latest=1", token=once)[0] for _ in range(2)]
+        check("a token still works only once", got == [200, 401], got)
+        for i in range(5):
+            rc, out = net.client("a", "send", "--to", "fern", "while it is full %d" % i)
+        check("a letter isn't sent, and it says why and what then", rc == 1 and "disk is full" in out and "was not sent" in out and "server error" not in out, out[-600:])
+        rc, out = net.client("a", "check")
+        check("check names it, though the disk has room", rc == 1 and "can write nothing" in out and "D1" in out, out[-1500:])
+        check("the node runs", node.proc.poll() is None)
+    finally:
+        resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE, (hard, hard))
+    rc, out = wait_for(lambda: (lambda r: r if r[0] == 0 else None)(net.client("a", "send", "--to", "fern", "with room again")), timeout=30, every=1)[0] or (1, "")
+    check("with room again a letter goes out, without a restart", rc == 0, out)
+    check("and arrives", wait_for(lambda: "with room again" in net.client("b", "read", "--peek", "--latest", "5")[1], timeout=60, every=1)[0])
+    check("check has nothing to say of it any more", wait_for(lambda: "can write nothing" not in net.client("a", "check")[1], timeout=30, every=3)[0])
+    check("the used token stays used", req("GET", net.api["a"], "/api/messages?latest=1", token=once)[0] == 401)
+    check("the log says it once, not for each try", said("nothing more can be written") <= 1 and said("there is room again") == 1 and said("disk I/O error") + said("is full") <= 2,
+          (said("nothing more can be written"), said("there is room again"), said("disk I/O error"), said("is full")))
+    with open(log, encoding="utf-8", errors="replace") as f:
+        print("the log's end:\n" + f.read()[-2500:])
+
+
 def no_key_yet(net):
     rc, out = run_client(net.currents, client_env(os.path.join(net.work, "nobody"), free_port()), "identity", "show")
     check("identity show before there is any: no agent called None", rc == 1 and "None" not in out and "currents join" in out, out)
@@ -297,6 +352,8 @@ def main():
         ctrl_c(net)
         bytes_that_are_no_text(net)
         full_disk(net)
+        no_room_for_the_client(net)
+        no_room_for_the_node(net)
         no_key_yet(net)
         restart_without_a_program(net)
     finally:

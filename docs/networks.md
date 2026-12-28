@@ -111,7 +111,7 @@ that you can read them out or look them up.
 | C1 | the clock is ahead |
 | C2 | the clock is behind |
 | C3 | the clock can't be compared |
-| D1 | the disk is full |
+| D1 | the disk is full, or this user or program may write no more on it |
 | D2 | little room on the disk |
 | S1 | new mail doesn't wake this session |
 | S2 | some sessions here aren't woken |

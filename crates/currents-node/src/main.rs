@@ -148,6 +148,10 @@ fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 }
 
 async fn run(path: &Path) -> Result<()> {
+    // A file that may grow no longer (`ulimit -f`) is an error like a full disk, and doesn't end the node.
+    #[cfg(unix)]
+    // SAFETY: no handler of ours runs; the signal is only ignored.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
     use tracing_subscriber::{filter::dynamic_filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer};
     // iroh logs an error when a network closes that is being closed on purpose. At any other time it is a real one.
     let real = dynamic_filter_fn(|m, _| m.target() != "iroh::socket::transports::relay" || !net::closing());

@@ -360,6 +360,10 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
     if let Some(e) = nonce.as_ref().and_then(|n| for_another_address(n, &s.addresses)) {
         return e.into_response();
     }
+    let no_room = match s.node.store.no_room_since() {
+        Some(t) => blocking(&s.node, |n| Ok(n.store.look_for_room())).await.unwrap_or(Some(t)),
+        None => None,
+    };
     let members = s.node.members.read().unwrap();
     let mut info = json!({ "node": currents_core::keys::fmt_key(&s.node.seed.public()), "network": members.network, "network_id": currents_core::b64u(&members.topic()),
                 // The client protocol (unchanged by envelope v2, which clients never handle).
@@ -370,6 +374,8 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 // No other node on the trust file: these agents write to each other on this computer only.
                 "this_computer_only": members.nodes.len() < 2,
                 "stood_still": s.node.stood_still(),
+                // Since when nothing can be written here, as on a full disk.
+                "no_room_since": no_room.map(currents_core::ts_from_millis),
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),
                 "agent_token": { "format": "PASETO v4.public", "implicit_assertion": currents_core::wire::AGENT_TOKEN,
                                  "max_lifetime_s": currents_core::agent_token::MAX_LIFETIME_S } });
@@ -403,7 +409,11 @@ pub const NODE_PROOF: &str = currents_core::wire::NODE_PROOF;
 pub async fn blocking<T: Send + 'static>(node: &Arc<Node>, f: impl FnOnce(&Node) -> Result<T, ApiError> + Send + 'static)
                                         -> Result<T, ApiError> {
     let node = node.clone();
-    tokio::task::spawn_blocking(move || in_lane(Lane::Request, || f(&node))).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
+    tokio::task::spawn_blocking(move || {
+        let done = in_lane(Lane::Request, || f(&node));
+        if let Err(e) = &done { if e.is_no_room() { node.store.note_no_room(&anyhow::anyhow!("a request")); } }
+        done
+    }).await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?
 }
 
 pub fn parse_json(body: &[u8]) -> Result<Value, ApiError> {
@@ -638,7 +648,10 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
         // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
         None => n.send(&who, &v),
-    }).await?;
+    }).await.map_err(|mut e| {
+        if e.is_no_room() { e.message.push_str(". This was not sent: send it again then"); }
+        e
+    })?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);

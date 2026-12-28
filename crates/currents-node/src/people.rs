@@ -1836,7 +1836,8 @@ async fn say(node: &Arc<Node>, to: &NodeEntry, call: Vec<u8>, wait: Duration) ->
     {
         let stand_in = tests::STAND_INS.lock().unwrap().get(&to.key).cloned();
         if let Some(f) = stand_in {
-            let call = serde_json::from_slice(&call).unwrap();
+            // A letter left with others stands after the call.
+            let call = serde_json::Deserializer::from_slice(&call).into_iter::<Call>().next().unwrap().unwrap();
             // On a thread of its own: it may take its time.
             let r = tokio::time::timeout(wait, tokio::task::spawn_blocking(move || f(&call))).await;
             return r.map(|r| r.unwrap()).map_err(|_| Unreached::Failed("no answer in time".into()));

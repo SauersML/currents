@@ -294,6 +294,14 @@ pub fn bearer(headers: &HeaderMap) -> Option<String> {
     Some(t.trim().to_string())
 }
 
+/// With no room to write: that nothing came of this request.
+fn undone(mut e: ApiError, path: &str) -> ApiError {
+    if e.is_no_room() {
+        e.message.push_str(if path == "/api/messages" { ". This was not sent: send it again then" } else { ". This was not done: do it again then" });
+    }
+    e
+}
+
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
 
@@ -301,7 +309,8 @@ impl FromRequestParts<AppState> for Caller {
         let token = bearer(&parts.headers).ok_or_else(|| ApiError::new(401, "sign in first"))?;
         // verify records the token's use in the store (a synced write behind the store's one lock): off the async
         // workers, so requests waiting on that lock never leave the runtime without a thread to accept or answer.
-        blocking(&state.node, move |n| n.verify(&token)).await
+        let reads = parts.method.is_safe();
+        blocking(&state.node, move |n| n.verify_for(&token, reads)).await.map_err(|e| if reads { e } else { undone(e, parts.uri.path()) })
     }
 }
 
@@ -648,10 +657,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
         // and mode. `open`: it is for everyone (`Node::meant_for_all`).
         Some(current) => n.current_send(&who, current, v.clone(), None),
         None => n.send(&who, &v),
-    }).await.map_err(|mut e| {
-        if e.is_no_room() { e.message.push_str(". This was not sent: send it again then"); }
-        e
-    })?;
+    }).await.map_err(|e| undone(e, "/api/messages"))?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);

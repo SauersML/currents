@@ -1231,6 +1231,11 @@ impl Node {
 
     /// Verify a node-bound, single-use token against the current member key.
     pub fn verify(&self, token: &str) -> Result<Caller, ApiError> {
+        self.verify_for(token, false)
+    }
+
+    /// READS: the request changes nothing, so it can be answered with no room to write, too (`Store::use_token`).
+    pub fn verify_for(&self, token: &str, reads: bool) -> Result<Caller, ApiError> {
         let now = now_millis();
         use currents_core::agent_token::Refusal;
         let checked = {
@@ -1244,19 +1249,19 @@ impl Node {
             Refusal::Bad(s) => ApiError::new(401, format!("token refused: {s}")),
         })?;
         from_before_the_start(c.iat_ms, now)?;
-        if !self.store.use_token(&c.name, &c.jti, c.exp_ms, now)? {
-            return Err(ApiError::new(401, "token refused: already used (agent tokens are single-use; mint a fresh one)"));
-        }
-        self.not_from_before_with_no_room(c.iat_ms)?;
+        self.use_up(&c.name, &c.jti, (c.iat_ms, c.exp_ms), now, reads)?;
         self.note_auth(&c.name);
         self.touch(&c.name, &c.sub);
         Ok(Caller { key: c.key, name: c.name, sub: c.sub, exp_ms: c.exp_ms })
     }
 
-    /// While nothing can be written, used tokens are only in memory, and one that the node had before it was started anew is forgotten.
-    fn not_from_before_with_no_room(&self, iat_ms: i64) -> Result<(), ApiError> {
-        if self.store.no_room_since().is_none() || iat_ms + 1000 > self.store.opened { return Ok(()); }
-        Err(ApiError::new(401, "token refused: it is from before this node started; mint a fresh one"))
+    fn use_up(&self, name: &str, jti: &str, times: (i64, i64), now: i64, reads: bool) -> Result<(), ApiError> {
+        use crate::store::Token;
+        match self.store.use_token(name, jti, times, now, reads)? {
+            Token::New => Ok(()),
+            Token::Used => Err(ApiError::new(401, "token refused: already used (agent tokens are single-use; mint a fresh one)")),
+            Token::Forgotten => Err(ApiError::new(401, "token refused: it is from before this node was started; mint a fresh one")),
+        }
     }
 
     /// A node view token (`currents.py ui --node`), signed with this node's own key: single use, like agent tokens.
@@ -1265,10 +1270,7 @@ impl Node {
         let c = currents_core::agent_token::verify_node(token, &self.seed.public(), now, &self.members.read().unwrap())
             .map_err(|r| ApiError::new(401, format!("token refused: {r}")))?;
         from_before_the_start(c.iat_ms, now)?;
-        if !self.store.use_token(NODE_VIEW, &c.jti, c.exp_ms, now)? {
-            return Err(ApiError::new(401, "token refused: already used"));
-        }
-        self.not_from_before_with_no_room(c.iat_ms)?;
+        self.use_up(NODE_VIEW, &c.jti, (c.iat_ms, c.exp_ms), now, true)?; // the view lives in memory, and only reads
         Ok(Caller::node_view(c.exp_ms))
     }
 

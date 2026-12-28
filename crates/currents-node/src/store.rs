@@ -668,10 +668,19 @@ struct Room {
     none_since: Mutex<Option<i64>>,
     tokens: Mutex<HashMap<(String, String), i64>>,
     looked: Mutex<Option<Instant>>,
+    /// A file beside the store that is there as long as every used token is written down. It is taken away before one is kept in memory
+    /// alone, which needs no room. A store that is opened without it had such tokens, and they are forgotten.
+    all_written: std::path::PathBuf,
+    /// Tokens issued up to then don't count: the use of some of them is forgotten. 0: of none.
+    tokens_from: i64,
 }
 
-/// So many tokens are kept in memory at most. After that nobody gets in until there is room.
-const TOKENS_IN_MEMORY: usize = 100_000;
+/// What a token is worth.
+#[derive(Debug, PartialEq)]
+pub enum Token { New, Used, /** From before a start with which used tokens were forgotten. */ Forgotten }
+
+/// So many tokens are kept in memory at most, some 30 MB. After that nobody gets in until there is room: none that may still count is forgotten.
+const TOKENS_IN_MEMORY: usize = if cfg!(test) { 40 } else { 100_000 };
 /// What has to fit on the disk before there is room again: the mail of a while, not a last crumb.
 const ROOM: usize = 1 << 20;
 
@@ -1291,7 +1300,37 @@ impl Store {
         *store.newest.get_mut() = newest(store.db.get_mut().unwrap())?;
         store.set_cache_mb(CACHE_MB)?;
         store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
+        store.look_for_forgotten_tokens(path)?;
         Ok(store)
+    }
+
+    fn look_for_forgotten_tokens(&mut self, path: &Path) -> Result<()> {
+        let mut file = path.as_os_str().to_owned();
+        file.push(".tokens");
+        self.room.all_written = file.into();
+        let from: Option<i64> = self.conn().query_row("SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'tokens_from'", [], |r| r.get(0)).optional()?;
+        let there = self.room.all_written.exists();
+        // None: a store of a version that kept no token in memory alone.
+        self.room.tokens_from = match from { Some(_) if !there => self.opened, from => from.unwrap_or(0) };
+        if from.is_some() && there { return Ok(()); }
+        match self.write_tokens_down() {
+            Err(e) if no_room(&e) => { self.note_no_room(&e); Ok(()) }
+            done => done,
+        }
+    }
+
+    /// All that is only in memory, and then the file that says so.
+    fn write_tokens_down(&self) -> Result<()> {
+        let mut kept = self.room.tokens.lock().unwrap();
+        self.note(|db| {
+            db.execute("INSERT INTO settings (k, v) VALUES ('tokens_from', ?) ON CONFLICT DO UPDATE SET v = excluded.v", [self.room.tokens_from.to_string()])?;
+            let mut put = db.prepare_cached("INSERT OR IGNORE INTO used_tokens (name, jti, exp) VALUES (?, ?, ?)")?;
+            for ((name, jti), until) in kept.iter() { put.execute(params![name, jti, until])?; }
+            Ok(())
+        })?;
+        if !self.room.all_written.exists() { crate::private_fs::write(&self.room.all_written, b"")?; }
+        kept.clear();
+        Ok(())
     }
 
     /// Keep `mb` MiB of decrypted pages in memory (config "cache_mb"), an equal share for each connection but `trust`.
@@ -2257,22 +2296,31 @@ impl Store {
     /// Records an agent token's jti as used. Ok(false): it was used before (a replay). Rows are kept until the token
     /// expires (plus the clock skew), so the check survives a restart; expired rows are dropped as new ones come in.
     /// Every request does this, so it is a note: what a power cut can take away here, `Node::verify` refuses by its age.
-    /// While there is no room to write it down, it is kept in memory: reading goes on, and a token still works once.
-    pub fn use_token(&self, name: &str, jti: &str, exp_ms: i64, now_ms: i64) -> Result<bool> {
+    /// While there is no room to write it down, the token of a request that only READS is kept in memory: reading goes on, and a token
+    /// still works once. Any other is refused, as what it asks for would find no room either; its token is as good as before.
+    /// A token can count for a day (`MAX_LIFETIME_S`). So after a start with which such tokens were forgotten, none from before it counts.
+    pub fn use_token(&self, name: &str, jti: &str, (iat_ms, exp_ms): (i64, i64), now_ms: i64, reads: bool) -> Result<Token> {
+        if iat_ms <= self.room.tokens_from { return Ok(Token::Forgotten); }
         let id = (norm(name), jti.to_string());
         let mut kept = self.room.tokens.lock().unwrap();
-        if kept.contains_key(&id) { return Ok(false); }
+        if kept.contains_key(&id) { return Ok(Token::Used); }
         match self.write_token(name, jti, exp_ms, now_ms) {
             Err(e) if no_room(&e) => {
                 self.note_no_room(&e);
-                if self.read().query_row("SELECT EXISTS (SELECT 1 FROM used_tokens WHERE name = ? AND jti = ?)", params![id.0, jti], |r| r.get(0))? { return Ok(false); }
+                // One dated ahead could look as if it was issued after the next start.
+                if !reads || iat_ms > now_ms { return Err(e); }
+                if self.read().query_row("SELECT EXISTS (SELECT 1 FROM used_tokens WHERE name = ? AND jti = ?)", params![id.0, jti], |r| r.get(0))? { return Ok(Token::Used); }
                 let until = exp_ms + currents_core::agent_token::SKEW_S * 1000;
                 if kept.len() >= TOKENS_IN_MEMORY { kept.retain(|_, t| *t >= now_ms); }
                 if kept.len() >= TOKENS_IN_MEMORY { return Err(e); }
+                match std::fs::remove_file(&self.room.all_written) {
+                    Err(gone) if gone.kind() != std::io::ErrorKind::NotFound => return Err(e.context(gone)),
+                    _ => {}
+                }
                 kept.insert(id, until);
-                Ok(true)
+                Ok(Token::New)
             }
-            done => done,
+            done => done.map(|new| if new { Token::New } else { Token::Used }),
         }
     }
 
@@ -2316,14 +2364,7 @@ impl Store {
             let _ = std::fs::remove_file(&path);
             wrote?;
         }
-        let mut kept = self.room.tokens.lock().unwrap();
-        self.note(|db| {
-            let mut put = db.prepare_cached("INSERT OR IGNORE INTO used_tokens (name, jti, exp) VALUES (?, ?, ?)")?;
-            for ((name, jti), until) in kept.iter() { put.execute(params![name, jti, until])?; }
-            Ok(())
-        })?;
-        kept.clear();
-        Ok(())
+        self.write_tokens_down()
     }
 
     /// A note that may get lost where there is no room: without it a letter is shown once more, never less.
@@ -5070,37 +5111,113 @@ mod tests {
         Ok(())
     }
 
+    /// No page more in S, as on a full disk; tokens are used, from the FIRST-th on, until that shows. The next one.
+    fn fill(s: &Store, iat: i64, first: usize) -> Result<usize> {
+        let pages: i64 = s.conn().query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        s.conn().query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))?;
+        let mut n = first;
+        while s.no_room_since().is_none() {
+            assert_eq!(used(s, n, iat, true)?, Token::New);
+            n += 1;
+            assert!(n < first + 1000, "it never got full");
+        }
+        Ok(n)
+    }
+
+    /// The N-th token, so long that each needs pages of its own.
+    fn used(s: &Store, n: usize, iat: i64, reads: bool) -> Result<Token> {
+        s.use_token("a", &format!("{n}-{}", "x".repeat(1500)), (iat, iat + 86_400_000), currents_core::now_millis(), reads)
+    }
+
+    fn room_again(s: &Store) -> Result<()> {
+        s.conn().query_row("PRAGMA max_page_count = 1000000", [], |_| Ok(()))?;
+        *s.room.looked.lock().unwrap() = None;
+        assert_eq!((s.look_for_room(), s.no_room_since()), (None, None));
+        Ok(())
+    }
+
     /// With no room to write, a token still works, and once; all of them are written down as soon as there is room.
     #[test]
     fn tokens_count_once_with_no_room_to_write_them() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("currents-no-room-{:?}", std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!("currents-no-room-{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
-        let path = dir.join("store");
+        let (path, now) = (dir.join("store"), currents_core::now_millis());
         let s = Store::open(&path)?;
-        let (now, exp) = (currents_core::now_millis(), currents_core::now_millis() + 600_000);
-        assert!(s.use_token("a", "before", exp, now)?);
-        let pages: i64 = s.conn().query_row("PRAGMA page_count", [], |r| r.get(0))?;
-        s.conn().query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))?;
-        let long = |i: usize| format!("{i}-{}", "x".repeat(1500));
-        let mut n = 0;
-        while s.no_room_since().is_none() {
-            assert!(s.use_token("a", &long(n), exp, now)?);
-            n += 1;
-            assert!(n < 1000, "it never got full");
-        }
-        for i in n..n + 5 { assert!(s.use_token("a", &long(i), exp, now)?, "it goes on with no room"); }
-        for i in 0..n + 5 { assert!(!s.use_token("a", &long(i), exp, now)?, "{i} counts once"); }
-        assert!(!s.use_token("a", "before", exp, now)?);
-        assert!(s.room.tokens.lock().unwrap().len() >= 5);
+        assert!(s.room.all_written.exists());
+        let n = fill(&s, now, 0)?;
+        for i in n..n + 5 { assert_eq!(used(&s, i, now, true)?, Token::New, "it goes on with no room"); }
+        for i in 0..n + 5 { assert_eq!(used(&s, i, now, true)?, Token::Used, "{i} counts once"); }
+        assert!(s.room.tokens.lock().unwrap().len() >= 5 && !s.room.all_written.exists());
+        // A request that writes is refused, and its token is as good as before.
+        for _ in 0..2 { assert!(no_room(&used(&s, 9000, now, false).unwrap_err())); }
+        assert_eq!(used(&s, 9000, now, true)?, Token::New);
+        assert!(no_room(&used(&s, 9001, now + 250_000, true).unwrap_err()), "dated ahead");
         assert!(s.look_for_room().is_some(), "still none");
-        s.conn().query_row("PRAGMA max_page_count = 1000000", [], |_| Ok(()))?;
-        assert!(s.look_for_room().is_some(), "not looked again at once");
-        *s.room.looked.lock().unwrap() = None;
-        assert_eq!((s.look_for_room(), s.no_room_since()), (None, None));
-        assert!(s.room.tokens.lock().unwrap().is_empty() && !dir.join("room.tmp").exists());
+        room_again(&s)?;
+        assert!(s.room.tokens.lock().unwrap().is_empty() && s.room.all_written.exists() && !dir.join("room.tmp").exists());
         drop(s);
+        // They are written down, so nothing is forgotten with the next start: one that was never used still works.
         let s = Store::open(&path)?;
-        for i in 0..n + 5 { assert!(!s.use_token("a", &long(i), exp, now)?, "{i} is written down"); }
+        for i in (0..n + 5).chain([9000]) { assert_eq!(used(&s, i, now, true)?, Token::Used, "{i} is written down"); }
+        assert_eq!(used(&s, 9001, now, true)?, Token::New);
+        drop(s);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// The node ends while used tokens are only in memory. After its next start no token from before counts, for good; one issued since does at
+    /// once, with room and without.
+    #[test]
+    fn a_start_that_forgets_used_tokens_takes_none_from_before() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("currents-forgotten-{}", std::process::id()));
+        for room in [true, false] {
+            std::fs::create_dir_all(&dir)?;
+            let (path, before) = (dir.join("store"), currents_core::now_millis());
+            let s = Store::open(&path)?;
+            let n = fill(&s, before, 0)?;
+            assert_eq!(used(&s, n, before, true)?, Token::New);
+            drop(s);
+            std::thread::sleep(Duration::from_millis(5));
+            let s = Store::open(&path)?; // this connection may write again: the start itself made room, say
+            let old = |s: &Store| -> Result<()> {
+                for i in [n, n + 1] { assert_eq!(used(s, i, before, true)?, Token::Forgotten, "{i}, with room: {room}"); }
+                Ok(())
+            };
+            old(&s)?;
+            let after = currents_core::now_millis() + 1;
+            std::thread::sleep(Duration::from_millis(5));
+            if !room { fill(&s, after, 20_000)?; }
+            assert_eq!(used(&s, 7000, after, true)?, Token::New, "reading waits for nothing");
+            assert_eq!(used(&s, 7000, after, true)?, Token::Used);
+            old(&s)?;
+            if !room { room_again(&s)?; }
+            drop(s);
+            // Nothing was forgotten this time, and still what was before.
+            let s = Store::open(&path)?;
+            old(&s)?;
+            assert_eq!((used(&s, 7000, after, true)?, used(&s, 7001, after, true)?), (Token::Used, Token::New));
+            drop(s);
+            std::fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
+    }
+
+    /// Only so many tokens are kept in memory. Beyond that nobody gets in, and none that may still count is let go of; one that has expired is.
+    #[test]
+    fn no_token_is_forgotten_for_want_of_memory() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("currents-many-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (s, now) = (Store::open(&dir.join("store"))?, currents_core::now_millis());
+        fill(&s, now, 0)?;
+        let mut i = 1000;
+        while s.room.tokens.lock().unwrap().len() < TOKENS_IN_MEMORY {
+            assert_eq!(used(&s, i, now, true)?, Token::New);
+            i += 1;
+        }
+        for _ in 0..2 { assert!(no_room(&used(&s, i, now, true).unwrap_err()), "one too many"); }
+        for n in 1000..i { assert_eq!(used(&s, n, now, true)?, Token::Used, "{n}"); }
+        *s.room.tokens.lock().unwrap().values_mut().next().unwrap() = now - 1;
+        assert_eq!(used(&s, i, now, true)?, Token::New, "in the place of one that has expired");
         drop(s);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -5168,20 +5285,20 @@ mod tests {
     fn a_stuck_wal_holds_up_one_call_not_each() -> Result<()> {
         let s = derived_store()?;
         let path = std::path::PathBuf::from(s.conn().path().unwrap());
-        assert!(s.use_token("a", "once", 0, 0)?);
+        assert_eq!(s.use_token("a", "once", (1, 0), 0, true)?, Token::New);
         let reader = s.read();
         reader.execute_batch("BEGIN; SELECT count(*) FROM messages")?;
         s.put_blob("large", &vec![7u8; 65 << 20], 0)?;
-        assert!(!s.use_token("a", "once", 0, 0)?);
+        assert_eq!(s.use_token("a", "once", (1, 0), 0, true)?, Token::Used);
         let start = std::time::Instant::now();
-        for _ in 0..3 { assert!(!s.use_token("a", "once", 0, 0)?); }
+        for _ in 0..3 { assert_eq!(s.use_token("a", "once", (1, 0), 0, true)?, Token::Used); }
         for i in 0..3 { s.put_blob(&format!("small{i}"), b"x", 0)?; }
         for i in 0..3 { s.put_blob(&format!("larger{i}"), &vec![7u8; 2 << 20], 0)?; }
         assert!(start.elapsed().as_secs() < 15, "waited {:?}", start.elapsed());
         // Once the read is over, the next call empties it, though nothing more was written.
         reader.execute_batch("COMMIT")?;
         drop(reader);
-        assert!(!s.use_token("a", "once", 0, 0)?);
+        assert_eq!(s.use_token("a", "once", (1, 0), 0, true)?, Token::Used);
         let left = std::fs::metadata(format!("{}-wal", path.display()))?.len();
         assert!(left < 1 << 20, "{} MiB left in the WAL", left >> 20);
         drop(s);

@@ -274,6 +274,9 @@ def no_room_for_the_node(net):
         check("a letter isn't sent, and it says why and what then", rc == 1 and "disk is full" in out and "was not sent" in out and "server error" not in out, out[-600:])
         rc, out = net.client("a", "check")
         check("check names it, though the disk has room", rc == 1 and "can write nothing" in out and "D3" in out, out[-1500:])
+        write = net.token("a")
+        st, r = req("POST", net.api["a"], "/api/messages", write, {"to": "fern", "text": "with one token"})
+        check("what writes is refused before its token counts", st == 507 and "was not sent" in str(r), (st, r))
         check("the node runs", node.proc.poll() is None)
     finally:
         resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE, (hard, hard))
@@ -281,6 +284,8 @@ def no_room_for_the_node(net):
     check("with room again a letter goes out, without a restart", rc == 0, out)
     check("and arrives", wait_for(lambda: "with room again" in net.client("b", "read", "--peek", "--latest", "5")[1], timeout=60, every=1)[0])
     check("check has nothing to say of it any more", wait_for(lambda: "can write nothing" not in net.client("a", "check")[1], timeout=30, every=3)[0])
+    st, r = req("POST", net.api["a"], "/api/messages", write, {"to": "fern", "text": "with one token"})
+    check("so the very same request goes through now", st == 201, (st, r))
     check("the used token stays used", req("GET", net.api["a"], "/api/messages?latest=1", token=once)[0] == 401)
     check("the log says it once, not for each try", said("nothing more can be written") <= 1 and said("there is room again") == 1 and said("disk I/O error") + said("is full") <= 2,
           (said("nothing more can be written"), said("there is room again"), said("disk I/O error"), said("is full")))

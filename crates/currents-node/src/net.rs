@@ -5005,8 +5005,8 @@ mod tests {
             for (_, id) in &waiting { node.note_listed(&home, id)?; }
             Ok([small, nobody, steps(&home)?])
         };
-        let (few, many) = (work(9)?, work(36)?);
-        for (a, b) in few.iter().zip(&many) { assert!(*a > 0 && *b <= a + 5 * POSTS && *b <= 150 * POSTS, "steps with 9 readers {few:?}, with 36 {many:?}"); }
+        let (few, many) = (work(9)?, work(32)?); // as many as one `to` takes, which has 120 characters at most
+        for (a, b) in few.iter().zip(&many) { assert!(*a > 0 && *b <= a + 5 * POSTS && *b <= 150 * POSTS, "steps with 9 readers {few:?}, with 32 {many:?}"); }
         Ok(())
     }
 

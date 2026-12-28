@@ -319,6 +319,14 @@ class Pair:
                     text = fh.read()
                 if "islandmail" in text or f in (".claude.json", ".codex/config.toml") and "birds" not in text:
                     wrong.append((f, text[:1500]))
+        # No other file of theirs leads into the old folders either; the copies from before a change do.
+        for d in (".claude", ".codex", ".gemini", ".pi", ".opencode", ".config"):
+            for at, _, files in os.walk(os.path.join(c.dir, d)):
+                for f in files:
+                    with open(os.path.join(at, f), encoding="utf-8", errors="replace") as fh:
+                        old = re.findall(r".{0,40}/\.?islandmail/.{0,40}", fh.read())
+                    if old and ".bak-currents" not in f:
+                        wrong.append((os.path.join(at, f), old[:3]))
         check("%s: the settings of agent programs name the new, and what was the user's own is there" % when, not wrong, wrong)
 
     def play(self):
@@ -396,7 +404,7 @@ def new_computer(work, build, dist):
         # Not the programs themselves, which know it for the computers that had it, nor the store, whose strings are signed.
         named, inside = [], []
         for at, folders, files in os.walk(c.dir):
-            folders[:] = [d for d in folders if not (d == "venv" or d == "data" and at.endswith("node"))]
+            folders[:] = [d for d in folders if not (d in ("venv", "__pycache__") or d == "data" and at.endswith("node"))]
             for f in folders + files:
                 path = os.path.join(at, f)
                 if "islandmail" in f.lower() or os.path.islink(path) and "islandmail" in os.readlink(path).lower():

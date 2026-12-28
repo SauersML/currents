@@ -321,7 +321,8 @@ class Home:
         self.put(".gemini/config/hooks.json", json.dumps({"mine": {"Stop": []}, "currents-moss": {"enabled": True, "Stop": [{"type": "command", "command": hook + " --harness antigravity"}]}}))
         tools = {"mcpServers": {"birds": {"command": "birds"}, "currents": {"command": py, "args": ["-I", me, "--as", "moss", "mcp"]}}}
         self.put(".gemini/config/mcp_config.json", json.dumps(tools))
-        self.put(".gemini/settings.json", json.dumps(dict(tools, theme="moss")))
+        mine = [{"hooks": [{"name": "currents", "type": "command", "command": hook + " --harness gemini", "timeout": 9000}]}]
+        self.put(".gemini/settings.json", json.dumps(dict(tools, theme="moss", hooks={"BeforeAgent": [{"hooks": [{"type": "command", "command": "say hi"}]}] + mine})))
         self.put(".pi/agent/extensions/pi-currents.ts", "// currents: written by currents.py notify install pi, and rewritten or removed by notify install/off.\n")
         self.put(".pi/agent/extensions/pi-currents.config.json", json.dumps({"preview": False, "identities": [{"name": "moss", "python": py, "client": me,
                  "start": ["-I", "-c", "import runpy"], "url": "http://127.0.0.1:%d" % self.api, "dir": self.old}]}))
@@ -466,6 +467,10 @@ class Home:
             g = json.loads(self.get(f))
             must(sorted(g["mcpServers"]) == ["birds", "currents"] and g["mcpServers"]["currents"]["args"][:4 + len(ISOLATED)] == [*ISOLATED, self.a.currents, "--as", "moss", "mcp"]
                  and g.get("theme") == ("moss" if "settings" in f else None), f)
+            if self.late and "hooks" in g:  # one of Gemini's events had been taken out: it stays out
+                h = g["hooks"]
+                must(list(h) == ["BeforeAgent"] and h["BeforeAgent"][0]["hooks"][0]["command"] == "say hi" and len(h["BeforeAgent"]) == 2
+                     and "islandmail" not in json.dumps(h) and "notify hook --harness gemini" in json.dumps(h), "gemini hooks %s" % h)
         there = sorted(os.listdir(os.path.join(self.dir, ".pi", "agent", "extensions")))
         must([f for f in there if not f.endswith(".changed")] == ["pi-currents.config.json", "pi-currents.ts"], "pi")  # ours there is no release's
         p = json.loads(self.get(".pi/agent/extensions/pi-currents.config.json"))

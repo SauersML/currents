@@ -6279,6 +6279,17 @@ def renewals():
         look("Antigravity's mail tools", lambda: mail_tools(path, antigravity_tools_in))
     look("Gemini CLI's mail tools", lambda: mail_tools(gemini_settings(), gemini_tools_in))
 
+    def gemini():
+        # What somebody took out of its hooks stays out.
+        path = gemini_settings()
+
+        def renew(name):
+            there = {event for event, groups in read_settings(path)["hooks"].items() if json_find({"hooks": {event: groups}}, gemini_entries(name))}
+            change_settings(path, name, gemini_entries, {"hooks": {event: h for event, h in gemini_piece(name)["hooks"].items() if event in there}})
+        names = hooks("gemini", path, gemini_entries, gemini_names())
+        return names and (lambda: [renew(n) for n in names])
+    look("Gemini CLI", gemini)
+
     def old_dir(entry):
         # It names this folder by its old name: made while a move had failed, or before one.
         return from_before("%s/" % entry.get("dir")) and not from_before(DIR + "/")

@@ -2992,7 +2992,7 @@ def a_person_only_looks():
 def cut_off_while_reading():
     """The node ends in the middle of an answer: what only reads is asked again, what writes isn't, and says so."""
     im = load()
-    asked, cuts = [], [0]
+    asked, cuts, reset = [], [0], [False]
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -3011,6 +3011,11 @@ def cut_off_while_reading():
                 cuts[0] -= 1
                 body, self.close_connection = body[:5], True
             self.wfile.write(body)
+            if self.close_connection and reset[0]:  # not a short answer, but "Connection reset by peer" while it is read
+                time.sleep(0.2)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                self.rfile.close()
+                self.connection.close()
         do_POST = do_GET
     s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
@@ -3020,16 +3025,19 @@ def cut_off_while_reading():
         im.guard_is_asked = im.prove = lambda *a, **k: None
         im.node_info = lambda: {"envelope_version": 1, "auth": ["agent-token"]}
         ident = {"name": "moss"}
-        cuts[0] = 2
-        assert im.api(ident, "GET", "/api/names") == {"ok": True} and asked == ["GET"] * 3, asked
-        for path, words in (("/api/current-ops", "It may have been done all the same: look before you try it again"), ("/api/messages", "broke off in the middle")):
+        again = "It may have been done all the same: look before you try it again"
+        for reset[0] in (False, True):
             asked.clear()
-            cuts[0] = 1
-            try:
-                im.api(ident, "POST", path, {})
-                raise AssertionError("no failure")
-            except im.Unreached as e:
-                assert words in str(e) and asked == ["POST"], (str(e), asked)
+            cuts[0] = 2
+            assert im.api(ident, "GET", "/api/names") == {"ok": True} and asked == ["GET"] * 3, asked
+            for method, path, words in (("POST", "/api/current-ops", again), ("POST", "/api/messages", "broke off in the middle"), ("GET", "/api/live/read?of=plan", again)):
+                asked.clear()
+                cuts[0] = 1
+                try:
+                    im.api(ident, method, path, {} if method == "POST" else None)
+                    raise AssertionError("no failure")
+                except im.Unreached as e:
+                    assert words in str(e) and asked == [method], (str(e), asked)
         asked.clear()
         cuts[0], im.REFUSED_WAIT = 1, 0  # a hook doesn't wait
         try:
@@ -3118,12 +3126,27 @@ def stopped_until_it_comes_back():
             assert "crontab -e" in im.comes_back(config, False) and im.is_stopped(config)
             cron[0] = line.replace("config.json", "other.json")
             assert im.comes_back(config, False) is None
-        assert im.comes_back(config, True) == "at your next login"
-        if os.path.exists("/proc/stat"):  # from before the computer started
-            os.utime(im.stopped_file(config), (1, 1))
+        assert im.comes_back(config, True).startswith("at your next login")
+        if os.name != "nt":
+            im.open = lambda p, *a, **k: io.StringIO("cpu 1 2\nbtime 1000\n") if p == "/proc/stat" else open(p, *a, **k)
+            os.utime(im.stopped_file(config), (1, 1))  # from before the computer started
+            cron[0] = ""
             assert im.is_stopped(config)
             cron[0] = line
             assert not im.is_stopped(config)
+            # Stopped once more, after cron started it: that counts. If it didn't stop, it is as before.
+            im.node_config, im.use_node = lambda c: (None, {}), lambda *a: None
+
+            def runs_on(c):
+                raise im.Fail("this computer's node did not stop")
+            for im.stop_for_good, off in ((runs_on, False), (lambda c: False, True)):
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()) as said:
+                        im.cmd_stop(im.argparse.Namespace(config=config))
+                    assert off and "when this computer starts again" in said.getvalue(), said.getvalue()
+                except im.Fail:
+                    assert not off
+                assert im.is_stopped(config) == off, off
     print("ok: a node that is stopped: when it comes back, and until when the mark counts")
 
 

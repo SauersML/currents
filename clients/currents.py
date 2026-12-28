@@ -2240,7 +2240,8 @@ def when_back(ask, reads=False):
     # What ASK gets from the node. A node this computer has had before may be restarting: while its address refuses, ASK
     # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice. A node that is off,
     # as far as can be told at the first refusal, is not waited for; one that ends after that is restarting. In a handover
-    # (after-join, whose requests do no harm twice) a connection that breaks off counts as a refusal, and so it does for one that only READS.
+    # (after-join, whose requests do no harm twice) a connection that breaks off counts as a refusal, and so it does for one that only READS,
+    # if it does so within that time.
     until, may = time.monotonic() + REFUSED_WAIT, _handover or None
     while True:
         try:
@@ -2668,6 +2669,11 @@ def guard_is_asked(ident, path):
     _guard_asked.add(name)
 
 
+def only_reads(method, path):
+    # Whether a request that broke off may be sent again by itself. What /api/live/read hands out counts as read from then on.
+    return method == "GET" and not path.startswith("/api/live/read")
+
+
 def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
     if method == "POST":
         guard_is_asked(ident, path)
@@ -2679,10 +2685,10 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
     for attempt in (0, 1):
         try:
-            return when_back(ask, reads=method == "GET")
+            return when_back(ask, reads=only_reads(method, path))
         except Unreached as e:
-            # What writes is never sent twice by itself. put_letter has words of its own for a letter.
-            if method == "GET" or isinstance(e, (Refused, Barred)) or path == "/api/messages":
+            # What changes something is never sent twice by itself. put_letter has words of its own for a letter.
+            if only_reads(method, path) or isinstance(e, (Refused, Barred)) or path == "/api/messages":
                 raise
             raise Unreached("%s. It may have been done all the same: look before you try it again" % e) from None
         except Fail as e:
@@ -5122,7 +5128,7 @@ def cmd_restart(a):
 def comes_back(config, service):
     # When the node of CONFIG starts by itself after `currents stop`, and what keeps it off then; None: it doesn't.
     if service:
-        return "at your next login"
+        return "at your next login" + (" or when this computer starts again" if sys.platform.startswith("linux") else "")  # the latter with lingering
     if os.name == "nt":
         try:
             _run_key(lambda w, k: w.QueryValueEx(k, at_login(config)[0]))
@@ -5139,14 +5145,17 @@ def cmd_stop(a):
     with setting_up(config):
         try:
             write_private(stopped_file(config), "", create=True)
-            made = True
-        except FileExistsError:
-            made = False  # somebody has stopped it before, and that counts whatever becomes of this
+            old = None
+        except FileExistsError:  # stopped before; cron may have started it since (is_stopped), so the mark is of now
+            old = os.path.getmtime(stopped_file(config))
+            os.utime(stopped_file(config))
         try:
             service = stop_for_good(config)
         except BaseException:
-            if made:
+            if old is None:
                 os.unlink(stopped_file(config))
+            else:
+                os.utime(stopped_file(config), (old, old))
             raise
     print("the node is stopped. No mail comes or goes until it runs again%s: currents restart\nTo have mail that wakes no agent: currents notify off"
           % (", %s or with" % comes_back(config, service) if comes_back(config, service) else ""))

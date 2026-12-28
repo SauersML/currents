@@ -421,7 +421,8 @@ struct Conn {
     /// How many letters the host was last told wait unread (`more_waiting`).
     said_waiting: i64,
     /// Rows behind one that waits for a read of the list of currents, which are done with; and whether `pending` is behind
-    /// one, so that the cursor stays where it is.
+    /// one, so that the cursor stays where it is. Those that were not brought have no mark in the store: the next connection
+    /// looks at them anew, and brings what is in a channel that is open there.
     ahead: std::collections::HashSet<i64>,
     past_held: bool,
 }
@@ -1431,6 +1432,7 @@ impl Conn {
                 if deliver || tell {
                     if !self.pass(passed) { return; }
                     self.past_held = !held.is_empty();
+                    if held.is_empty() { self.ahead.clear(); }
                 }
                 if deliver {
                     return self.push_incoming(row, wakes || !to_me, wakes);
@@ -1446,8 +1448,8 @@ impl Conn {
                     self.ahead.insert(row.id);
                 }
             }
+            if held.is_empty() { self.ahead.clear(); }
             if !self.pass(passed) || !more || !held.is_empty() { return; }
-            self.ahead.clear();
         }
     }
 
@@ -2003,6 +2005,32 @@ mod tests {
         let rest = accept(&mut c);
         assert!(rest.ends_with(&[new1, new2]) && !rest.contains(&plan1) && !rest.contains(&plan2), "{rest:?}");
         assert_eq!(node.store.cursor(&c.who.key).unwrap(), plan2, "and the cursor is past them all");
+    }
+
+    /// What went ahead and can't be marked as brought ends the connection, and the next one brings it again.
+    #[test]
+    fn what_went_ahead_unmarked_comes_again() {
+        let (node, who, mut c) = registered_conn();
+        node.new_current(&who, "plan", &[], "", false).unwrap();
+        c.sync_channels();
+        node.store.advance_cursor(&c.who.key, node.store.last_id().unwrap()).unwrap();
+        c.rescan_due = true;
+        node.new_current(&who, "new", &[], "", false).unwrap();
+        let post = node.current_send(&who, "a.alice/plan", json!({ "text": "tea" }), None).unwrap().row.id;
+        let accept = |c: &mut Conn| {
+            let (rpc, id, _) = c.pending.clone().expect("it goes ahead");
+            assert_eq!(id, post);
+            c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+        };
+        c.flush_backlog();
+        node.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON receipts_sent BEGIN SELECT RAISE(ABORT, 'full'); END").unwrap();
+        accept(&mut c);
+        assert!(c.closed && c.out.iter().any(|m| matches!(m, Message::Close(Some(f)) if f.code == 1011)), "the connection ends");
+        node.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        (c.closed, c.pending, c.ahead) = (false, None, Default::default()); // as a new connection has them
+        c.flush_backlog();
+        accept(&mut c);
+        assert!(!c.closed && c.pending.is_none(), "once more, and then it is marked");
     }
 
     /// The owed read comes as soon as RESCAN_EVERY is over, not at a tick after it.

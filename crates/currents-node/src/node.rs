@@ -2609,7 +2609,8 @@ impl Node {
         }
         let ev = Event::Add { members: to_add.clone() };
         let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
-        self.leave_places(current, &to_add, &agents)?;
+        // Who joins with an invite is from another computer.
+        if !joins { self.leave_places(current, &to_add, &agents)?; }
         // Which of the current's letters somebody who joined has already, with each key that counts for the name. A computer that was set
         // up anew under its old node key gives out another one, and here the earlier still counts beside it.
         let had = |n: &str| -> Result<HashSet<String>, ApiError> {
@@ -8787,9 +8788,22 @@ pub(crate) mod tests {
         node.store.held_read("a.alice", &[first]).unwrap();
         let next = look(&["fig", "olive", "moss"]).unwrap().text.unwrap();
         assert!(next.contains("moss") && !next.contains("fig") && texts()[1].contains("- olive"), "{next}");
+        // Another current has a notice of its own, and each goes on being one, whichever of the two has news.
+        let two = |elm: &[&str], oak: &[&str]| {
+            let items: Vec<_> = [("elm", elm), ("oak", oak)].iter().flat_map(|(c, names)| names.iter().map(move |n| (format!("room:{c}:{n}"), format!("{n} reads {c}"), c.to_string()))).collect();
+            node.store.audience_notice("a.alice", &key, &fmt_key(&node.me()), &items, "all of them").unwrap();
+        };
+        let elm = ["fig", "olive", "moss"];
+        for _ in 0..3 {
+            two(&elm, &["heron"]);
+            two(&elm, &[]);
+            two(&[&elm[..], &["bun"]].concat(), &["heron", "fig"]);
+        }
+        let now = texts();
+        assert!(now.len() == 4 && now[2].contains("bun reads elm") && now[2].contains("moss reads") && now[3].contains("heron reads oak\n- fig reads oak"), "{now:?}");
         // News of the agent itself is a notice of its own, which wakes.
         assert!(look(&["fig", "olive", "moss", "cert"]).is_some());
-        assert_eq!(texts().len(), 4);
+        assert_eq!(texts().len(), 5);
     }
 
     /// dana blocks the writer of a letter that a grant opens: its words are kept for nobody, until somebody here may read them.

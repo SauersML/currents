@@ -1241,8 +1241,10 @@ impl Store {
         crate::invite::init(&db)?;
         crate::people::init(&db)?;
         crate::wake::init(&db)?;
-        // The notice that tells of the item (`audience_notice`). Adding it again fails harmlessly.
-        let _ = db.execute("ALTER TABLE audience ADD COLUMN notice INTEGER NOT NULL DEFAULT 0", []);
+        // The notice that tells of the item (`audience_notice`); those from before that was written down are never changed.
+        if db.execute("ALTER TABLE audience ADD COLUMN notice INTEGER NOT NULL DEFAULT 0", []).is_ok() {
+            db.execute("INSERT OR IGNORE INTO settings (k, v) SELECT 'audience_noted_from', COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0)", [])?;
+        }
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
         db.execute_batch(crate::held::TABLE)?;
@@ -4331,20 +4333,33 @@ impl Store {
             tx.commit()?; // what is gone is forgotten
             return Ok(None);
         } else {
-            // The last one, if it is about currents alone and unread: this takes its place, with what is still so of it. Else each round of
-            // joining and leaving would leave one more.
-            let last: Option<i64> = tx.query_row("SELECT CAST(s.v AS INTEGER) FROM settings s WHERE s.k = 'audience_last:' || ?1 AND EXISTS (SELECT 1 FROM notice_about a
-                WHERE a.id = CAST(s.v AS INTEGER)) AND NOT EXISTS (SELECT 1 FROM notice_about a WHERE a.id = CAST(s.v AS INTEGER) AND a.told != 0)", [&name], |r| r.get(0)).optional()?;
-            if let Some(last) = last.filter(|_| !about.contains(&"")) {
-                let mut of = tx.prepare("SELECT 1 FROM audience WHERE agent = ? AND item = ? AND notice = ?")?;
-                let mut lines = Vec::new();
-                for (id, line, _) in items { if news.contains(&id.as_str()) || of.exists(params![name, id, last])? { lines.push(format!("- {line}")); } }
-                drop(of);
-                tx.execute("UPDATE messages SET text = ? WHERE id = ?", params![grew(&lines), last])?;
-                crate::wake::note_about(&tx, last, &about)?;
-                note_in(&tx, &name, last, &news)?;
-                tx.commit()?;
-                return Ok(None);
+            // Of each current one unread notice at most: what is new there goes into it, beside what is still so of it. Else each round of
+            // joining and leaving would leave one more. News of the agent itself is a notice of its own, with all that is new.
+            if !about.contains(&"") {
+                let mut into: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+                {
+                    let mut last = tx.prepare("SELECT max(a.id) FROM notice_about a JOIN messages m ON m.id = a.id WHERE a.thread = ?1 AND a.told = 0 AND m.thread = 'readers'
+                        AND m.sender_sub = ?2 AND m.readers = ',' || ?3 || ',' AND m.meta IS NOT NULL
+                        AND a.id > (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'audience_noted_from')")?;
+                    for (i, current) in about.iter().enumerate() {
+                        let id: Option<i64> = last.query_row(params![current, currents_core::wire::NOTICE_SUB, name], |r| r.get(0)).optional()?.flatten();
+                        if let Some(id) = id { into.entry(id).or_default().push(i); }
+                    }
+                }
+                for (id, some) in &into {
+                    note_in(&tx, &name, *id, &some.iter().map(|i| news[*i]).collect::<Vec<_>>())?;
+                    let mut of = tx.prepare("SELECT 1 FROM audience WHERE agent = ? AND item = ? AND notice = ?")?;
+                    let mut lines = Vec::new();
+                    for (item, line, _) in items { if of.exists(params![name, item, id])? { lines.push(format!("- {line}")); } }
+                    tx.execute("UPDATE messages SET text = ? WHERE id = ?", params![grew(&lines), id])?;
+                }
+                let told: std::collections::HashSet<usize> = into.into_values().flatten().collect();
+                let rest = |i: &usize| !told.contains(i);
+                (new, news, about) = (0..new.len()).filter(rest).map(|i| (std::mem::take(&mut new[i]), news[i], about[i])).collect();
+                if new.is_empty() {
+                    tx.commit()?;
+                    return Ok(None);
+                }
             }
             grew(&new)
         };
@@ -4354,7 +4369,6 @@ impl Store {
         if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) {
             crate::wake::note_about(&tx, row.id, &about)?;
             tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
-            tx.execute("INSERT INTO settings (k, v) VALUES ('audience_last:' || ?, ?) ON CONFLICT DO UPDATE SET v = excluded.v", params![name, row.id.to_string()])?;
             note_in(&tx, &name, row.id, &news)?;
         }
         tx.commit()?;

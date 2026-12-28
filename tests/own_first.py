@@ -375,15 +375,21 @@ def main():
             {"method": "notifications/initialized"}, {"id": 2, "method": "tools/call", "params": {"name": "who", "arguments": {}}}))
         rc, out = go("new", "mcp", said=call)
         check("a mail tool starts it, too", '"id": 2' in out.replace('"id":2', '"id": 2') and "moss" in out and im.proc_start(pid("new")), out)
-        # Commands that only read, while the node is started again under them: none fails.
-        said, on = [], [True]
+        # Commands that only read, while the node is started again under them: none fails. A letter written meanwhile is there
+        # once if it was said to be sent, at most once if it may have gone out, and not at all if neither was said.
+        said, on, letters = [], [True], []
+
+        def writes():
+            while on[0]:
+                text = "over a restart, %d" % time.monotonic_ns()
+                letters.append(go("new", "send", "--to", "moss", text) + (text,))
 
         def reads():
             while on[0]:
                 said.append(go("new", "read", "--to-me", "--peek") + ("read",))
                 said.append(go("new", "who") + ("who",))
         with concurrent.futures.ThreadPoolExecutor(4) as many:
-            loops = [many.submit(reads) for _ in range(3)]
+            loops = [many.submit(reads) for _ in range(3)] + [many.submit(writes)]
             try:
                 again = [go("new", "restart") for _ in range(4)]
             finally:
@@ -391,6 +397,13 @@ def main():
             [f.result() for f in loops]
         wrong = [x for x in said if x[0]]
         check("%d commands that read, over four restarts: none fails" % len(said), not wrong and len(said) >= 6 and all(rc == 0 for rc, _ in again), wrong[:3] or again)
+        p = subprocess.run([a.bin, "query", at("new", ".currents", "node", "config.json"), "SELECT text FROM messages WHERE text LIKE 'over a restart, %'"],
+                           capture_output=True, text=True, timeout=60)
+        there = [json.loads(line)[0] for line in p.stdout.splitlines() if line]
+        maybe = [x for x in letters if x[0] and "may have gone out" in x[1]]
+        wrong = [(there.count(t), rc, out) for rc, out, t in letters if there.count(t) not in ((1,) if rc == 0 else (0, 1) if "may have gone out" in out else (0,))]
+        check("  %d letters written meanwhile, %d of them told as sent, %d as perhaps gone out: each is there once, or as it was told" % (
+            len(letters), sum(rc == 0 for rc, _, _ in letters), len(maybe)), p.returncode == 0 and letters and not wrong, wrong[:3] or p.stderr)
         rc, out = go("new", "stop")
         check("currents stop: it is off, and says how to start it", rc == 0 and "currents restart" in out and not im.proc_start(pid("new")), out)
         rc, out = go("new", "read")

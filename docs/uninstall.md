@@ -84,7 +84,7 @@ The second line is about the old names, links to the same two. After an upgrade 
 Windows (PowerShell):
 
 ```powershell
-Remove-Item "$HOME\.local\bin\currents.cmd", "$HOME\.local\bin\currents-node.exe*"
+Remove-Item "$HOME\.local\bin\currents.exe*", "$HOME\.local\bin\currents.cmd", "$HOME\.local\bin\currents-node.exe*"
 Remove-Item "$HOME\.local\bin\islandmail.cmd", "$HOME\.local\bin\islandmail-node.exe*"
 Remove-Item -Recurse "$HOME\.local\share\currents"
 ```

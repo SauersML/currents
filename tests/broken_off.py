@@ -80,7 +80,10 @@ def main():
             f.write(t)
     venv = os.path.join(home, ".local", "share", "currents", "venv")
     python = os.path.join(venv, *(("Scripts", "python.exe") if WINDOWS else ("bin", "python")))
-    client = os.path.join(home, ".local", "bin", "currents.cmd" if WINDOWS else "currents")
+    bins = os.path.join(home, ".local", "bin")
+
+    def client():   # as the shells find it; releases before 0.5.13 have only the .cmd
+        return os.path.join(bins, "currents" if not WINDOWS else "currents.exe" if os.path.exists(os.path.join(bins, "currents.exe")) else "currents.cmd")
 
     def run(argv, **more):
         p = subprocess.run(argv, env=dict(env, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600, cwd=work)
@@ -100,7 +103,7 @@ def main():
                 g.write(f.read())
         if not os.path.exists(python):   # ended between the two renames
             return False
-        return (not packages or run([python, "-I", "-B", there, "there"])[0] == 0) and run([client, "--help"])[0] == 0
+        return (not packages or run([python, "-I", "-B", there, "there"])[0] == 0) and run([client(), "--help"])[0] == 0
 
     def make_older():
         """One package seems to be of an older version, so that they are all exchanged."""

@@ -448,7 +448,10 @@ def strange(right, now):
 
     share, bins = os.path.join(h, ".local", "share", "currents"), os.path.join(h, ".local", "bin")
     python = os.path.join(share, "venv", "Scripts" if WINDOWS else "bin", "python" + (".exe" if WINDOWS else ""))
-    for what, folder, argv in (("the command", one, [os.path.join(bins, "currents" + (".cmd" if WINDOWS else ""))]),
+    command = os.path.join(bins, "currents")
+    if WINDOWS:   # a release before 0.5.13 has only the .cmd, also when today's installer installs it
+        command += ".exe" if os.path.exists(command + ".exe") else ".cmd"
+    for what, folder, argv in (("the command", one, [command]),
                                ("the client by its path", three, [python, os.path.join(share, "currents.py")])):
         p = subprocess.run(argv + ["--help"], cwd=folder, env=dict(env_of(h, ""), PYTHONPATH=empty), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         found = left()

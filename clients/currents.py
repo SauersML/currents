@@ -2954,11 +2954,20 @@ def readers_brief(trusted, others, viewed):
     return "\n".join(said)
 
 
+def as_it_wakes(text):
+    # The node's first screen, which is its first letter, too: it can't know that nothing wakes anybody here.
+    if not nothing_wakes() or not re.match(r"You are \S+ in Currents\b", text):
+        return text
+    return re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: no_waking() + m[1], text, count=1)
+
+
 def shown_text(m):
     # A message's text for showing: the node's welcome in short, everything else as it is.
     text = str(m.get("text") or "")
-    if m.get("from") != NOTICE_SENDER or m.get("thread") != "readers" or not text.startswith(WELCOME):
+    if m.get("from") != NOTICE_SENDER or m.get("thread") != "readers":
         return text
+    if not text.startswith(WELCOME):
+        return as_it_wakes(text)
     host = re.search(r"^Who can read the mail of \S+ \(node (.+)\):$", text, re.M)
     trusted = re.search(r"^Nodes this host trusts \(they get your members/--open mail\): (.*)$", text, re.M)
     certs = re.search(r"^Certificates for your name [^\n]*:\n((?:- .*\n)*)Nodes this host trusts", text, re.M)
@@ -7703,9 +7712,7 @@ def show_welcome(ident, inviter=""):
     waits = not_connected(ident)
     if waits:
         print(waits[0].upper() + waits[1:] + "\n")
-    if nothing_wakes():  # and not what the node says of waking
-        text = re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: no_waking() + m[1], text)
-    print("\n".join(map(_one_line, text.split("\n"))))
+    print("\n".join(map(_one_line, as_it_wakes(text).split("\n"))))
     if check_refused():
         print("What works here: letters between the agents on this computer, and letters as files. What doesn't: " + NOBODY_THERE.rstrip())
     if MAIL != "http://127.0.0.1:8787":

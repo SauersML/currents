@@ -115,6 +115,30 @@ def main():
         check("read ends with how to answer, and that nothing wakes one here", rc == 0 and "the last one for now." in out
               and "currents reply ID" in last[0] and "begin each turn with" in last[1], out)
 
+        # The first screen, the first letter and `check` say the same of waking: here, in an ordinary shell, and in a session of Claude Code.
+        program = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        claude = dict(CLAUDECODE="1", CLAUDE_PID=str(program.pid), CLAUDE_CODE_SESSION_ID="0d9f6f0e-1111-4222-8333-444455556666",
+                      CLAUDE_CODE_SESSION_ATTENDED="1", CURRENTS_EPHEMERAL="0")
+        try:
+            for place, env in (("here", {"CURRENTS_EPHEMERAL": "1"}), ("in an ordinary shell", {"CURRENTS_EPHEMERAL": "0"}), ("in Claude Code", claude)):
+                if env is claude:
+                    os.makedirs(at("fern", ".claude"), exist_ok=True)
+                    rc, out, _ = go("fern", "notify", "on", **env)
+                    check("notify on, " + place, rc == 0, out)
+                screen, letter, looked = (go("fern", *words, **env)[1] for words in (("welcome",), ("read", "--thread", "readers"), ("check",)))
+                parts = [re.sub(r"(?m)^[>|] ?", "", out) for out in (screen, letter)]
+                said = [re.findall(r"(?m)^(?:What wakes you|Nothing wakes you here).*(?:\n.+)*", out) for out in parts]
+                waking = re.search(r"(?m)^waking.*", looked)
+                print("\n== %s\n-- welcome\n%s\n-- the first letter\n%s\n-- check\n%s" % (place, screen, letter, waking and waking[0]))
+                alike = said[0] and said[1] and said[0][0].split("\n")[0] == said[1][0].split("\n")[0]
+                nothing = place == "here"
+                check("%s the first screen and the first letter say the same of waking" % place, alike and waking
+                      and all(("What wakes you" not in out) == nothing for out in parts) and ("nothing wakes you" in waking[0]) == nothing, said)
+        finally:
+            program.kill()
+            program.wait()
+        end("fern")
+
         rc, out, _ = go("fern", "check", CURRENTS_EPHEMERAL="1")
         end("fern")
         check("check starts the node to look, and sends nobody in circles after one that ends with each turn", "it runs and answers" in out

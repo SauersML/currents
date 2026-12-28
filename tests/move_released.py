@@ -40,6 +40,18 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+# `currents update` of an older client, to this build: what it would fetch lies in the folder AT, and the check of the signature, which a build
+# of one's own can't pass, is a stand-in (tests/signed_install.py has the real one). All the rest is the older client's own.
+UPDATE = r'''
+import importlib.util, os, sys
+s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
+im.ask_github = lambda *a, **k: ((9, 9, 9, 10 ** 6), None, True)
+im.RELEASES = "file://" + sys.argv[2] + "/latest"
+sys.argv[1:] = ["update"]
+im.main()
+'''
+
+
 class Release:
     def __init__(self, tag, a, work):
         self.tag, self.dir = tag, os.path.join(a.releases or "", tag[1:])
@@ -192,16 +204,17 @@ class Computer:
                     out[rel] = sha(os.path.join(at, f))
         return out
 
-    def set_aside(self):
-        os.rename(self.dir, self.kept)
-        shutil.copytree(self.state, self.state + "-kept")
+    def set_aside(self, name="-kept"):
+        self.stop()
+        shutil.copytree(self.dir, self.dir + name, symlinks=True)
+        shutil.copytree(self.state, self.state + name)
 
-    def fresh(self):
+    def fresh(self, name="-kept"):
         self.stop()
         shutil.rmtree(self.dir, ignore_errors=True)
-        shutil.copytree(self.kept, self.dir, symlinks=True)
+        shutil.copytree(self.dir + name, self.dir, symlinks=True)
         shutil.rmtree(self.state)
-        shutil.copytree(self.state + "-kept", self.state)
+        shutil.copytree(self.state + name, self.state)
 
 
 class Pair:
@@ -333,12 +346,14 @@ class Pair:
         A, B, tag = self.a, self.b, self.tag
         before, unit = A.files(), {}
         check("%s: keys and trust are found" % tag, any("seed" in k for k in before) and any("members" in k for k in before) and any("identities" in k for k in before), sorted(before))
+        first = list(self.sent)
+        A.set_aside("-first")
+        check("%s: a goes on" % tag, A.start())
         out = A.install(self.build, "%s to this build" % tag)
         check("%s: the installer names currents restart" % tag, "currents restart" in out, out[-500:])
         self.exchange("%s, installed and not restarted" % tag)
         self.old_hooks(A, "%s, before the restart" % tag)
         # At this point the computer is set aside, for the kills.
-        A.stop()
         A.set_aside()
         n, sent = self.n, list(self.sent)
         A.fresh()
@@ -376,6 +391,7 @@ class Pair:
         check("%s: b moves too" % tag, rc == 0 and "under Currents" in out, out[-600:])
         self.moved(B, theirs, "%s, b moved" % tag)
         self.exchange("%s, both moved" % tag)
+        self.updated(first, before)
         # Killed at every step: in the home as it was after the installer. What b has got since then may come again to a, and nothing twice.
         for step in STEPS + (["enabled"] if sys.platform != "darwin" else []):
             when = "%s, killed when %s" % (tag, step)
@@ -388,6 +404,35 @@ class Pair:
             check("%s: the next restart does it" % when, rc == 0, out[-600:])
             self.moved(A, before, when)
             self.all_there(when)
+
+
+def _updated(self, first, before):
+    # `currents update`, as its person types it: the old client goes on running while the installer changes the folder that it runs from.
+    A, when = self.a, "%s, by currents update" % self.tag
+    A.fresh("-first")
+    client = os.path.join(A.share, "islandmail", "currents.py")
+    with open(client, encoding="utf-8") as f:
+        if "def cmd_update" not in f.read():
+            return  # it came with 0.5.10
+    self.sent = first
+    check("%s: a starts again" % when, A.start())
+    there = os.path.join(A.state, "releases", "download", "v9.9.9")
+    os.makedirs(there)
+    with open(os.path.join(there, "install.sh"), "w") as f:
+        f.write("exec bash %s --from %s\n" % (self.build[1], self.build[-1]))
+    for name in ("SHA256SUMS", "release.sigstore.json"):
+        with open(os.path.join(there, name), "w") as f:
+            f.write("{}\n")
+    with open(os.path.join(A.share, "islandmail", "check_release.py"), "w") as f:
+        f.write("print('a stand-in for the check')\n")
+    rc, out = A.run(os.path.join(A.share, "islandmail", "venv", "bin", "python"), "-c", UPDATE, client, os.path.join(A.state, "releases"))
+    check("%s: done, the folder too" % when, rc == 0 and "updated from %s to 9.9.9" % self.tag[1:] in out and "under Currents" in out, out[-900:])
+    self.moved(A, before, when)
+    self.all_there(when)
+    self.old_hooks(A, when)
+
+
+Pair.updated = _updated
 
 
 def new_computer(work, build, dist):

@@ -1089,7 +1089,7 @@ def one_rule(h):
 def join_line(h):
     # join.sh run again, with and without an invite, while a cut-off move lies there: it starts nothing and changes nothing.
     script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "join.sh")
-    for step in ("stopped", "moved"):
+    for step in ("stopped", "renamed", "moved"):
         for args in ((), ("im1abc",), ("--start", "fern")):
             what = "join.sh %s after a cut when %s" % (args[0] if args else "without an invite", step)
             h.fresh()

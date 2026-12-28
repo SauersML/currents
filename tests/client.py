@@ -3657,6 +3657,11 @@ def still_starting():
             raise im.Fail("asked the node to join")
         im.DIR, im.owner_step = d, reached
         im.node_exe = lambda a: "currents-node"
+
+        def no_second(exe, c):
+            raise AssertionError("a second node, while the first %s: %r, %r" % (
+                "runs" if p.poll() is None else "has ended with %s" % p.poll(), im.proc_start(p.pid), im.command_lines([p.pid])))
+        im.start_node = no_second
         im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
         im.node_config = lambda c: (None, {"api_listen": at}, None, trust)
 

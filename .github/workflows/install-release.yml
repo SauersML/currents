@@ -92,9 +92,7 @@ jobs:
           irm https://github.com/SauersML/islandmail/releases/latest/download/install.ps1 | iex
           $version = currents-node --version
           if ($version -ne "currents-node $($env:TAG.TrimStart('v'))") { throw "the old address installed: $version" }
-          # Whoever is invited from a version before 0.5 is told to type this next.
-          islandmail join --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "islandmail join does not run" }
+          if (Get-ChildItem "$HOME\.local\bin\islandmail*") { throw "a new computer got the old name" }
           # What the README says for Windows after installing.
           currents start alice
           if ($LASTEXITCODE -ne 0) { exit 1 }

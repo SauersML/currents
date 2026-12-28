@@ -239,7 +239,6 @@ jobs:
           cp "$NODE_DIR/currents-node" "dist/currents-node-${{ inputs.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
           cp clients/opencode-currents/index.js dist/opencode-currents.js
-          bash .github/old-names.sh dist
           python3 -c 'import glob, lzma; [lzma.open(f + ".xz", "wb", preset=1).write(open(f, "rb").read()) for f in glob.glob("dist/currents-node-*")]'
           (cd dist && shasum -a 256 -- * > SHA256SUMS)
           bash install.sh --from dist
@@ -252,6 +251,14 @@ jobs:
         name: Upgrade an install under the old name (install.sh)
         if: runner.os != 'Windows'
         run: bash tests/old_install.sh dist
+      # Homes that real releases made, with a peer, moved, killed at every step, taken back and moved again; and a new computer.
+      - name: Homes of real releases get this build
+        if: inputs.asset == 'x86_64-linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/moved" && "$RUNNER_TEMP/moved/bin/python" -m pip install -q -r clients/requirements.txt
+          for v in new 0.5.4 0.5.9; do
+            "$RUNNER_TEMP/moved/bin/python" -u tests/move_released.py --half $v --bin "$NODE_DIR/currents-node" --currents clients/currents.py
+          done
       # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.
       - name: Bring an old installation over with the system's own start at login
         if: runner.os != 'Windows'
@@ -272,8 +279,6 @@ jobs:
           Copy-Item "$env:NODE_DIR\currents-node.exe" "dist\currents-node-${{ inputs.asset }}"
           Copy-Item clients\currents.py, clients\pi-currents.ts, clients\requirements.txt dist\
           Copy-Item clients\opencode-currents\index.js dist\opencode-currents.js
-          & "C:\Program Files\Git\bin\bash.exe" .github/old-names.sh dist
-          if ($LASTEXITCODE -ne 0) { exit 1 }
           python -c "import glob, lzma; [lzma.open(f + '.xz', 'wb', preset=1).write(open(f, 'rb').read()) for f in glob.glob('dist/currents-node-*')]"
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $sums = foreach ($f in Get-ChildItem dist -File) { (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLower() + "  " + $f.Name }
@@ -291,11 +296,9 @@ jobs:
         shell: powershell
         run: |
           Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
-          # A computer that never had the old name gets only the word that an old inviter tells people to type.
+          # A computer that never had the old name doesn't get it.
           .\install.ps1 -From dist
-          if (Test-Path "$HOME\.local\bin\islandmail-node.exe") { throw "a new computer got the old program" }
-          & "$HOME\.local\bin\islandmail.cmd" join --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "islandmail join does not run" }
+          if (Get-ChildItem "$HOME\.local\bin\islandmail*") { throw "a new computer got the old name" }
           Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
           Invoke-WebRequest -UseBasicParsing "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v0.4.4/install.ps1" -OutFile old-install.ps1
           .\old-install.ps1 -Tag v0.4.4
@@ -333,10 +336,6 @@ jobs:
           .\install.ps1 -From dist
           OldPath "with this one again"
           Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue | Stop-Process
-          # Its own installer still finds its files in a release of this build.
-          .\old-install.ps1 -From dist
-          & "$HOME\.local\bin\islandmail.cmd" --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "islandmail does not run" }
       # A new computer, and one set up by the last release that goes on with this build. Looked at by hand: red here stops nothing.
       - name: The files of a computer (Windows)
         if: runner.os == 'Windows'

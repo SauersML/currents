@@ -45,8 +45,7 @@ too: the old programs find the folder through the link.
 ## What goes on
 
 - **Commands.** Where you had them, `islandmail` and `islandmail-node` stay beside `currents` and `currents-node` and start the
-  same programs. A new computer doesn't get them. Only on Windows `islandmail` is always there, because whoever is invited from
-  a version before 0.5 is told to type `islandmail join`.
+  same programs. A new computer doesn't get them: if an invite from a version before 0.5 says `islandmail join`, type `currents join`.
   The paths in `~/.local/share/islandmail` do too.
   `room ...`, `rooms`, `notify room` and `invite --room` still work.
 - **Settings.** `ISLANDMAIL_...` variables are read; `CURRENTS_...` wins where both are set. If a project's own settings
@@ -55,8 +54,8 @@ too: the old programs find the folder through the link.
   `/ui/api/rooms` as before, beside `/api/currents`, `/api/current`, `/api/current-ops`, `/api/current-read` and
   `/ui/api/currents`. Requests may say `room` or `current`, and messages carry both. The MCPL tools `rooms`, `room_send`
   and `room_new` are now `currents`, `current_send` and `current_new`; calls by the old names are answered.
-- **Links.** Each release has its files under both names, so old install and join lines work, and GitHub forwards old
-  addresses.
+- **Links.** GitHub forwards old addresses, so old install and join lines work. Only an `install.sh` or `install.ps1` that you saved
+  from a version before 0.5 finds no files any more in the releases from 0.5.13 on: take the present one.
 - **Other computers.** Nodes from v0.4 and this version write to each other, in currents too. They needn't be upgraded
   on the same day.
 

@@ -12174,7 +12174,8 @@ def live_pipe(a, path):
                 if a.program:
                     began = time.time()
                     argv = [typed_program(a.program[0]) or a.program[0]] + a.program[1:] if os.name == "nt" else a.program
-                    program = subprocess.Popen(argv, env={**os.environ, "CURRENTS_WITH": m["joined"], "ISLANDMAIL_WITH": m["joined"]},
+                    program = subprocess.Popen(argv, env={**os.environ, "CURRENTS_WITH": m["joined"],
+                                                                 **({"ISLANDMAIL_WITH": m["joined"]} if os.path.lexists(old_and_new()[0]) else {})},
                                                stdin=subprocess.PIPE if m["gets"] else None, stdout=subprocess.PIPE if m["puts"] else None)
                     out, source = program.stdin, program.stdout
                     if a.offer:

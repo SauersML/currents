@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # An install from the last release under the old name, then this installer over it, as somebody who upgrades: the old
-# commands, paths and hooks go on, now with the new programs. And that release's own installer still finds its files.
+# commands, paths and hooks go on, now with the new programs. A new computer never sees the old name.
 #
 #   bash tests/old_install.sh DIST      DIST: a release's files, as the build lays them out
 set -euo pipefail
@@ -58,9 +58,4 @@ bash "$repo/install.sh" --from "$dist" >/dev/null
 "$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run on a new computer"
 [ -z "$(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')" ] || fail "a new computer has the old name: $(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')"
 
-export HOME="$W/old-installer"
-mkdir "$HOME"
-bash "$W/old-install.sh" --from "$dist"
-"$HOME/.local/bin/islandmail" --help >/dev/null || fail "the old installer's client does not run"
-"$HOME/.local/bin/islandmail-node" --version
 echo "ok: an install under the old name upgrades in place"

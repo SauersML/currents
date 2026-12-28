@@ -50,7 +50,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/currents-node${{ matrix.exe }}" "dist/currents-node-${{ matrix.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
           cp clients/opencode-currents/index.js dist/opencode-currents.js
-          bash .github/old-names.sh dist
           (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
       - name: The newest release of each program
         run: |

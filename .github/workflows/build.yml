@@ -326,7 +326,6 @@ jobs:
           mkdir dist
           cp "target/${{ matrix.target }}/release/currents-node${{ matrix.exe }}" "dist/currents-node-${{ matrix.asset }}"
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
-          bash .github/old-names.sh dist
           (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
       - name: New mail wakes Codex
         run: |
@@ -377,7 +376,6 @@ jobs:
           cp artifacts/currents-node-x86_64-pc-windows-msvc/currents-node.exe dist/currents-node-x86_64-windows.exe
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
           cp clients/opencode-currents/index.js dist/opencode-currents.js
-          bash .github/old-names.sh dist
           # What the installers download: a fifth of the size. The programs themselves stay for the installers of older releases.
           ls dist/currents-node-* | xargs -P 4 -n 1 xz -9e -k
           (cd dist && ls -l && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)

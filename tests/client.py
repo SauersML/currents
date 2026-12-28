@@ -7,6 +7,7 @@ import argparse
 import ast
 import importlib.util
 import base64
+import concurrent.futures
 import contextlib
 import errno
 import hashlib
@@ -3333,6 +3334,26 @@ def slow_start():
     print("ok: a node that answers late at its start is waited for")
 
 
+def the_old_name_is_not_said():
+    # Whoever is new meets the name from before 0.5 nowhere: not in the README, not in the docs but for the pages about it and the strings
+    # that are signed, and not in the help of any command.
+    at = os.path.dirname(os.path.dirname(os.path.abspath(load().__file__)))
+    if not os.path.isdir(os.path.join(at, "docs")):
+        return
+    about = {"old-name.md", "upgrade-before-2027-01-15.md"}
+    pages = [os.path.join(at, "README.md")] + [os.path.join(at, "docs", f) for f in os.listdir(os.path.join(at, "docs")) if f.endswith(".md") and f not in about]
+    for page in pages:
+        with open(page, encoding="utf-8") as f:
+            text = re.sub(r"islandmail(?=[ /]v4 mldsa65|/(?:day-anchor|kel|kel-receipt|kel-kill|hybrid-sig)/)", "", f.read())
+        assert "islandmail" not in text.lower(), (page, [line for line in text.splitlines() if "islandmail" in line.lower()])
+    help_of = lambda *argv: subprocess.run([sys.executable, load().__file__, *argv, "--help"], capture_output=True, text=True, encoding="utf-8").stdout  # noqa: E731
+    named = re.findall(r"(?m)^  ([a-z-]+)", help_of())
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for name, text in zip(named, pool.map(help_of, named)):
+            assert text and "islandmail" not in text.lower(), (name, text)
+    print("ok: nobody new reads the old name")
+
+
 def cut_off_by_the_move():
     # The node goes away for the move to the new name while it is asked: it closes the connection, resets it, or stops in the middle
     # of its answer. Each time the command says that the move did it, and what may be asked twice is asked again.
@@ -5503,6 +5524,7 @@ if __name__ == "__main__":
     push_that_fails()
     slow_start()
     cut_off_by_the_move()
+    the_old_name_is_not_said()
     still_starting()
     nobody_waits_for_the_inviter()
     hosted_mail()

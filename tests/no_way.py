@@ -4,8 +4,6 @@ so, and what helps; what helps is done, and the letter arrives. Real nodes on lo
 
   python3 tests/no_way.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
-import json
-import os
 
 from two_nodes import Network, check, free_port, report, suite_args, wait_for
 
@@ -16,14 +14,7 @@ def main():
     net = Network(a.bin, work, {"m": ["moss"], "o": ["fern"]}, 3, a.currents, cfg={h: {"relay": [r]} for h, r in relays.items()})
 
     def without_addresses(h, seq):
-        path = net.trust(h, "mo", seq=seq)
-        with open(path) as f:
-            body = json.load(f)
-        for n in body["nodes"]:
-            n["addrs"] = []
-        with open(path + ".tmp", "w") as f:
-            json.dump(body, f)
-        os.replace(path + ".tmp", path)
+        net.trust(h, "mo", seq=seq, change=lambda body: [n.update(addrs=[]) for n in body["nodes"]])
 
     try:
         net.start()

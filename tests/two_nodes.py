@@ -246,15 +246,17 @@ class Network:
             "members_file": self.trust(h, (trusts or {}).get(h, names)), "sync_secs": sync_secs,
             **(cfg or {}).get(h, {})}) for h in names}
 
-    def trust(self, h, trusted, seq=1, scoped=()):
-        # (Re)writes H's trust file in one step, as a node may read it at any time. SCOPED: trusted hosts H trusts for
-        # their own names only (sharing nothing).
+    def trust(self, h, trusted, seq=1, scoped=(), change=None):
+        # (Re)writes H's trust file in one step, as a node may read it at any time, and takes no second file with the same SEQ.
+        # SCOPED: trusted hosts H trusts for their own names only (sharing nothing). CHANGE gets the file's content before it is written.
         path = os.path.join(self.work, "trust-%s.json" % h)
         body = {"v": 1, "network": self.id, "seq": seq, "members": [], "nodes": [
             {"name": n, "key": self.pub[n], "addrs": ["127.0.0.1:%d" % self.udp[n]], "names": self.names[n]}
             for n in trusted]}
         if scoped:
             body["scoped"] = [{"key": self.pub[n]} for n in scoped]
+        if change:
+            change(body)
         with open(path + ".tmp", "w") as f:
             json.dump(body, f)
         os.replace(path + ".tmp", path)

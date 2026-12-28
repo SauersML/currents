@@ -4256,6 +4256,57 @@ mod tests {
         assert!(!asks_the_keeper(&p, &id));
     }
 
+    /// The node looks every five seconds for what is still to be said, so it may send the same yes beside the command. Here its
+    /// "none" comes first: the contact is gone when the command hears the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_that_was_not_taken_is_said_to_be_none_though_the_node_sent_it_too() {
+        let (_, p, b, _) = tidepool();
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+        let (b, sent) = (Arc::new(b), Arc::new(AtomicUsize::new(0)));
+        let refused = |b: &Node| told(b, "biscuit").iter().filter(|t| t.contains("did not take your yes")).count();
+        stand_in(me(&p), {
+            let (b, sent) = (b.clone(), sent.clone());
+            move |_| {
+                if sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                    for _ in 0..1000 { if refused(&b) > 0 { break } std::thread::sleep(Duration::from_millis(10)); }
+                }
+                Reply::state("none")
+            }
+        });
+        let beside = async {
+            while sent.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            let work = blocking(&b, |n| Ok(due(n, Duration::from_secs(30))?)).await.unwrap();
+            let t = work.into_iter().find_map(|w| if let Work::Tell(t) = w { Some(t) } else { None }).expect("the node sends it, too");
+            put_tell(&b, t, Duration::from_secs(20)).await
+        };
+        let (said, how) = tokio::join!(act(&b, who(&b, "biscuit"), json!({ "do": "yes", "name": "pickle" })), beside);
+        assert_eq!((how, sent.load(Ordering::SeqCst)), ("none", 2));
+        assert!(!trusts(&b, &p), "nobody is in contact");
+        let e = said.expect_err("the command says that they can write to each other");
+        assert!(e.message.contains("did not take your yes"), "{}", e.message);
+        assert_eq!(refused(&b), 1, "one letter says it, not two");
+    }
+
+    /// The answer to an earlier yes comes when biscuit has said yes to a new ask: it ends nothing of that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_none_to_an_earlier_yes_leaves_the_new_one() {
+        let (_, p, b, _) = tidepool();
+        let yes = |b: &Node| {
+            assert_eq!(state(&ask_to(b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+            answer(b, &who(b, "biscuit"), "pickle", true, "", false).unwrap()
+        };
+        let b = Arc::new(b);
+        stand_in(me(&p), |_| Reply::state("none"));
+        let earlier = yes(&b);
+        assert_eq!(put_tell(&b, earlier.clone(), Duration::from_secs(20)).await, "none");
+        assert!(!trusts(&b, &p));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        yes(&b);
+        assert_eq!(put_tell(&b, earlier, Duration::from_secs(20)).await, "none");
+        assert!(trusts(&b, &p), "the new contact is gone");
+        assert_eq!(tells(&b.store.read(), "what = 'yes'", []).unwrap().len(), 1, "the new yes is never sent");
+    }
+
     /// Yeses that nobody waits for, under made-up names.
     #[test]
     fn a_yes_nobody_asked_for_sends_nothing_back() {

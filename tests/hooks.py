@@ -6,6 +6,7 @@ sub-agent, a settings file that can't be changed, entries under the old name. No
 """
 import argparse
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -66,6 +67,22 @@ def main():
         "antigravity": ("moss.antigravity", {"hookEventName": "PreInvocation", "conversationId": PARENT, "rootConversationId": PARENT}),
         "gemini": ("moss.gemini", {"hook_event_name": "BeforeAgent", "session_id": PARENT, "prompt": "hello"})}
 
+    # One that answers at once: no mail for anybody. What a hook takes with it is what starting it takes, here and now.
+    class Answers(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            answered.append(self.path)
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(404)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+        do_POST = do_GET
+
+        def log_message(self, *_):
+            pass
+    answered, answering = [], http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+    threading.Thread(target=answering.serve_forever, daemon=True).start()
+
     def hook(program, event=None, port=None):
         name, usual = events[program]
         env = dict(os.environ, CURRENTS_URL="http://127.0.0.1:%d" % (port or silent.getsockname()[1]), CLAUDE_PID=str(os.getpid()), PYTHONUTF8="1")
@@ -85,9 +102,17 @@ def main():
         first, rc, out = hook(program)
         check("a node that doesn't answer keeps a prompt of %s waiting for less than the 10 seconds a hook may take" % program,
               rc == 0 and first < 9 and out in ("", "{}"), "%.1f s, %s %s" % (first, rc, out))
-        asked, (again, rc, out) = len(taken), hook(program)
-        check("  and the next prompt hardly at all: it isn't asked again right away", rc == 0 and again < 3 and len(taken) == asked and out in ("", "{}"),
-              "%.1f s, %s, %d connections" % (again, rc, len(taken) - asked))
+        # Beside one that is answered, because a busy Mac takes 3 s to start it. Twice over is too long.
+        asked, said = len(taken), []
+        for _ in range(2):
+            usual = hook(program, port=answering.server_port)[0]
+            again, rc, out = hook(program)
+            limit = usual + im.HOOK_TIME / 2   # to ask the silent one takes HOOK_TIME more
+            said.append("%.1f s, answered %.1f s, %s, %d connections" % (again, usual, rc, len(taken) - asked))
+            if again < limit or rc or len(taken) != asked:
+                break
+        check("  and the next prompt hardly at all: it isn't asked again right away", rc == 0 and again < limit and len(taken) == asked and out in ("", "{}"), "; ".join(said))
+        check("  one that does ask it waits the whole time, twice what is allowed here", first >= im.HOOK_TIME, "%.1f s" % first)
     with contextlib.suppress(AttributeError):
         os.utime(im.silence_path(), (time.time() - 3600,) * 2)
     asked = len(taken)
@@ -102,6 +127,8 @@ def main():
                                           "terminationReason": "NO_TOOL_CALL"})
         check("a sub-agent of agy gets nothing at %s: the mail stays for its conversation" % kind, rc == 0 and out == "{}" and len(taken) == asked, out)
     silent.close()
+    check("the one that answers was asked", len(answered) >= len(events), len(answered))
+    answering.shutdown()
 
     # --separate goes past a file that can't be read or changed, for the mail tools as for the hooks.
     im.start_cursor = lambda *_: None

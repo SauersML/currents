@@ -431,7 +431,8 @@ impl Store {
     /// Somebody here opened it: it stays when its writer is put out.
     fn blob_opened(&self, id: &str) -> Result<()> {
         if self.read().prepare_cached("SELECT 1 FROM guard_blobs WHERE id = ? AND opened = 0")?.exists([id])? {
-            self.conn().execute("UPDATE guard_blobs SET opened = 1 WHERE id = ?", [id])?;
+            // With no room for that, the file is given all the same.
+            self.note_if_room(|db| Ok(db.execute("UPDATE guard_blobs SET opened = 1 WHERE id = ?", [id])?))?;
         }
         Ok(())
     }

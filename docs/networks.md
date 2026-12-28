@@ -113,6 +113,7 @@ that you can read them out or look them up.
 | C3 | the clock can't be compared |
 | D1 | the disk is full |
 | D2 | little room on the disk |
+| D3 | the disk has room, but this user's share of it (a quota) is used up, or the node may write no more (`ulimit -f`) |
 | S1 | new mail doesn't wake this session |
 | S2 | some sessions here aren't woken |
 | S3 | the file that says which session has which name is damaged, and no command for mail works |

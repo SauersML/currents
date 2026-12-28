@@ -126,6 +126,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0  # with the tags, for tests/pi_releases.py
       - run: python3 .github/embed_check.py --check
+      - run: python3 tests/draft_release.py
       - run: python3 tests/pi_releases.py
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -426,18 +427,9 @@ jobs:
         with:
           name: release-files
           path: dist
+      # Each file with some tries; run again, the job goes on with the draft that is there.
       - name: Draft
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: |
-          # With --draft, gh does not check for an existing release, and a failed upload leaves its draft behind.
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "$TAG already has a release or a draft. Delete a leftover draft, then run this again." >&2
-            exit 1
-          fi
-          # A tag with a hyphen (v0.2.0-rc1) is a prerelease.
-          pre=()
-          case "$TAG" in *-*) pre=(--prerelease) ;; esac
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Currents $TAG" "${pre[@]}" \
-            --notes-file ".github/release-notes/$TAG.md" dist/*
+        run: python3 .github/draft_release.py "$TAG" "$(git rev-parse HEAD)" dist --notes ".github/release-notes/$TAG.md"

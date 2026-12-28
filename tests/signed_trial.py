@@ -57,7 +57,14 @@ case " $* " in *http_code*) printf 200 ;; esac
 """); os.chmod(W + "/bin/curl", 0o755)
 FAKE = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
         "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; if (($Uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $OutFile } "
-        "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+        "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; "
+        # From 0.5.10 on the installer downloads by a WebClient (as in tests/signed_install.py).
+        "function New-Object { if ($args[0] -ne 'Net.WebClient') { return Microsoft.PowerShell.Utility\\New-Object @args }; "
+        "$c = Microsoft.PowerShell.Utility\\New-Object Net.WebClient; "
+        "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -PassThru -Value { param($uri, $to) "
+        "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
+        "if (([string]$uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $to; [Threading.Tasks.Task]::FromResult($true) } "
+        "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } } }; ")
 class Computer:
     def __init__(s, name, real=False):
         s.name, s.home = name, os.path.expanduser("~") if real else os.path.join(W, name); os.makedirs(s.home, exist_ok=True); homes.append(s)
@@ -75,7 +82,8 @@ class Computer:
             r = subprocess.run(c, env=dict(s.env, **(env or {})), cwd=s.home, input=input and input.encode(), stdin=None if input else subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=timeout)
             f.seek(0); return r.returncode, f.read().decode("utf-8", "replace").replace("\r\n", "\n")
     def ps(s, text): return s.run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "$ErrorActionPreference = 'Stop'; " + text)
-    def cur(s, *a, **k): return s.run(os.path.join(s.bin, "currents.cmd" if WIN else "currents"), *a, **k)
+    def cur(s, *a, **k):   # releases before 0.5.13 have a .cmd on Windows
+        exe = os.path.join(s.bin, "currents.exe"); return s.run(exe if os.path.exists(exe) else os.path.join(s.bin, "currents.cmd" if WIN else "currents"), *a, **k)
     def me(s, *a): return s.cur("--as", s.name, *a)
     def install(s, tag=TAG, where=DIST):
         if WIN: return s.ps(FAKE + "& '%s' -Tag %s" % (os.path.join(where, "install.ps1"), tag))
@@ -162,7 +170,7 @@ def removed(a, old):
     else:
         check("gus pastes the new line: already joined", is_in(g, rc, out) and "already joined as gus" in out, out)
         check("  it names the newer version once, with the command that updates, and updates nothing", out.count("a newer version is out, %s." % TAG) == 1
-                         and re.search(r"To update: curl -fsSL \S+/install\.sh \| bash && \S+currents restart", out) and g.version().endswith(old[1:]), (out, g.version()))
+                         and re.search(r"To update: (curl -fsSL \S+/install\.sh \| bash && \S+currents restart|\S+currents update)", out) and g.version().endswith(old[1:]), (out, g.version()))
         rc, out = g.install(); check("  the installer updates", rc == 0 and g.version().endswith(NEW), out)
     note(out)
     rc, out = g.cur("restart"); check("  currents restart starts the new one", rc == 0 and until(lambda: g.running() == NEW, 60, 1), (out, g.running()))

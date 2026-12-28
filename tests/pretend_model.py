@@ -143,6 +143,10 @@ class Model(BaseHTTPRequestHandler):
         q = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
         path = self.path.split("?")[0]
         tools = tool_names(q)
+        # Noted before it is answered: an answer can take its time (agent_programs.py, HOLD), and who waits for the question sees it at once.
+        if not path.endswith(("count_tokens", ":countTokens")):
+            self.note("messages" if path.endswith("/messages") else "responses" if path.endswith("/responses") else "chat" if path.endswith("/chat/completions")
+                      else "google" if path.endswith((":generateContent", ":streamGenerateContent")) else "other", q)
         call = wanted(q)
         call = by_name(call, tools) if call else None
         say = "ok"
@@ -157,19 +161,14 @@ class Model(BaseHTTPRequestHandler):
         if path.endswith(":countTokens"):
             return self.out({"totalTokens": 10})
         if path.endswith("/messages"):
-            self.note("messages", q)
             return self.say_messages(q, call, say, new)
         if path.endswith("/responses"):
-            self.note("responses", q)
             return self.say_responses(q, wanted(q) if not own else call, say, new)
         if path.endswith("/chat/completions"):
-            self.note("chat", q)
             return self.say_chat(q, call, say, new)
         if path.endswith((":generateContent", ":streamGenerateContent")):
-            self.note("google", q)
             schema = (q.get("generationConfig") or {}).get("responseJsonSchema") or (q.get("generationConfig") or {}).get("responseSchema")
             return self.say_google(q, path, call, json.dumps(made_up(schema)) if schema else say)
-        self.note("other", q)
         self.out({})
 
     def say_messages(self, q, call, say, new):

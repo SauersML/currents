@@ -26,6 +26,16 @@ fn next(count: u32, ran: Duration) -> u32 {
     if ran >= WORKED { 1 } else { count.saturating_add(1) }
 }
 
+/// Ends the program at once, while other threads may still answer. The mail store is whole at any moment. `std::process::exit` has the
+/// libraries put away what they hold first, and OpenSSL does so under the threads that still read or write the store: "database disk
+/// image is malformed" was in the log then, and a command got a server error. So they are left out; on Windows they don't run.
+pub fn end() -> ! {
+    #[cfg(unix)]
+    unsafe { libc::_exit(0) };
+    #[cfg(not(unix))]
+    std::process::exit(0)
+}
+
 /// Starts the program anew with the same arguments, folder and log. The mail store is whole at any moment. Uses
 /// nothing that a blocked thread could hold up, and returns only if it did not work. `ran`: how long it has run.
 pub fn now(why: &'static str, ran: Duration) {
@@ -89,6 +99,75 @@ fn replace(mut c: Command) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This test starts itself again: that program reads and writes an encrypted store in eight threads and ends meanwhile. The
+    /// store then opens as it is, without a repair, with all that was said to be written, and nothing written by half.
+    #[test]
+    fn a_program_that_ends_while_others_use_the_store_says_nothing_wrong() {
+        const STORE: &str = "CURRENTS_TEST_END_STORE";
+        let open = |path: &std::path::Path| {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch("PRAGMA key = 'for this test alone'; PRAGMA cache_size = 0; PRAGMA synchronous = FULL;").unwrap();
+            db.busy_timeout(Duration::from_secs(30)).unwrap();
+            db
+        };
+        if let Some(path) = std::env::var_os(STORE) {
+            for n in 0..3 {
+                let mut db = open(path.as_ref());
+                std::thread::spawn(move || for i in 0.. {
+                    let id = format!("{}-{n}-{i}", std::process::id());
+                    let wrote = db.transaction().and_then(|tx| {
+                        tx.execute("INSERT INTO a VALUES (?, printf('%0900d', 1))", [&id])?;
+                        tx.execute("INSERT INTO b VALUES (?)", [&id])?;
+                        tx.commit()
+                    });
+                    match wrote {
+                        Ok(()) => eprintln!("wrote {id}."),
+                        Err(e) => { eprintln!("FAILED {e:?}"); return }
+                    }
+                });
+            }
+            for n in 0..5 {
+                let db = open(path.as_ref());
+                std::thread::spawn(move || for i in n.. {
+                    let got = db.query_row("SELECT length(v) FROM t WHERE k = ?", [i % 500], |r| r.get::<_, i64>(0));
+                    if !matches!(got, Ok(900)) { eprintln!("FAILED {got:?}"); return }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            end()
+        }
+        let path = std::env::temp_dir().join(format!("currents-end-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let db = open(&path);
+        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE a (id TEXT PRIMARY KEY, v TEXT); CREATE TABLE b (id TEXT PRIMARY KEY); CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT);
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 499) INSERT INTO t SELECT i, printf('%0900d', i) FROM n;").unwrap();
+        drop(db);
+        let mut written = 0;
+        for i in 0..20 {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["restart::tests::a_program_that_ends_while_others_use_the_store_says_nothing_wrong", "--exact", "--nocapture"])
+                .env(STORE, &path).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && !said.contains("FAILED"), "program {i}: {} {said}", out.status);
+            let db = open(&path);
+            db.execute_batch("PRAGMA cache_size = -65536;").unwrap();
+            assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok", "after program {i}");
+            let half = "SELECT count(*) FROM (SELECT id FROM a EXCEPT SELECT id FROM b UNION ALL SELECT id FROM (SELECT id FROM b EXCEPT SELECT id FROM a))";
+            assert_eq!(db.query_row(half, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "written by half, after program {i}");
+            // The last line may be cut off by the end.
+            for id in said.lines().filter_map(|l| l.strip_prefix("wrote ")?.strip_suffix('.')) {
+                let there = db.query_row("SELECT count(*) FROM a WHERE id = ?", [id], |r| r.get::<_, i64>(0)).unwrap();
+                assert_eq!(there, 1, "{id} was said to be written, program {i}");
+                written += 1;
+            }
+        }
+        assert!(written > 0, "nothing was written at all");
+        for end in ["", "-wal", "-shm"] {
+            let mut file = path.clone().into_os_string();
+            file.push(end);
+            let _ = std::fs::remove_file(file);
+        }
+    }
 
     #[test]
     fn restarts_that_do_not_help_become_seldom() {

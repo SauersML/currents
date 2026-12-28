@@ -19,6 +19,8 @@ fn main() -> Result<()> {
     // SAFETY: sets a number, before there is another thread.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe { libc::mallopt(libc::M_ARENA_MAX, 8); }
+    #[cfg(windows)]
+    if let Some(code) = currents_node::client::run() { std::process::exit(code); }
     start()
 }
 
@@ -148,6 +150,10 @@ fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
 }
 
 async fn run(path: &Path) -> Result<()> {
+    // A file that may grow no longer (`ulimit -f`) is an error like a full disk, and doesn't end the node.
+    #[cfg(unix)]
+    // SAFETY: no handler of ours runs; the signal is only ignored.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN); }
     use tracing_subscriber::{filter::dynamic_filter_fn, layer::SubscriberExt, util::SubscriberInitExt, Layer};
     // iroh logs an error when a network closes that is being closed on purpose. At any other time it is a real one.
     let real = dynamic_filter_fn(|m, _| m.target() != "iroh::socket::transports::relay" || !net::closing());
@@ -296,7 +302,7 @@ async fn run(path: &Path) -> Result<()> {
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.
     let _ = tokio::time::timeout(STOP_WAIT, net.shutdown()).await;
-    std::process::exit(0)
+    currents_node::restart::end()
 }
 
 /// The client that set this node up keeps the number of its process in node.pid beside the config. Started by hand or by a

@@ -1560,6 +1560,8 @@ pub struct Net {
     every: Duration,
     #[cfg(test)]
     sync: SyncProto,
+    #[cfg(test)]
+    dialling: Arc<std::sync::Mutex<HashMap<EndpointId, std::time::Instant>>>,
 }
 
 /// When a network was last being closed, in milliseconds since `BORN`; 0: never.
@@ -2331,6 +2333,40 @@ impl Round {
 
     fn next(&mut self) -> Vec<EndpointId> {
         self.left.drain(..self.at_once.min(self.left.len())).collect()
+    }
+}
+
+/// The peers that say they have something, by their turn. A few syncs start at a time, computers trusted in full first and then whoever
+/// waits longest: when 200 guests say so at once, or go on saying so, this node still serves its own agents, and no guest is left out.
+/// The price: the loop comes round each 350 ms while hints wait, so the last of 200 guests has its turn after about 9 s,
+/// and after about 18 s on a computer with two processors or fewer, where half as many start.
+#[derive(Default)]
+struct Hints {
+    waiting: HashMap<[u8; 32], u64>,
+    turn: u64,
+}
+
+impl Hints {
+    /// One that waits already keeps its place.
+    fn extend(&mut self, peers: impl IntoIterator<Item = [u8; 32]>) {
+        for p in peers {
+            self.turn += 1;
+            self.waiting.entry(p).or_insert(self.turn);
+        }
+    }
+
+    fn has(&self, peer: &[u8; 32]) -> bool { self.waiting.contains_key(peer) }
+
+    fn remove(&mut self, peer: &[u8; 32]) -> bool { self.waiting.remove(peer).is_some() }
+
+    /// How many start at a time on a computer with so many processors.
+    fn few(processors: usize) -> usize { if processors > 2 { Round::FEW } else { Round::FEW / 2 } }
+
+    /// The next FEW of those that MAY start now.
+    fn next(&self, few: usize, may: impl Fn(&[u8; 32]) -> bool, guest: impl Fn(&[u8; 32]) -> bool) -> std::collections::HashSet<[u8; 32]> {
+        let mut all: Vec<_> = self.waiting.iter().filter(|(k, _)| may(k)).map(|(k, turn)| (guest(k), *turn, *k)).collect();
+        all.sort_unstable();
+        all.into_iter().take(few).map(|(.., k)| k).collect()
     }
 }
 
@@ -3386,9 +3422,10 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         let mut left = BTreeMap::<EndpointId, Kept>::new();
         let mut periodic = true;
         let mut next = tokio::time::Instant::now();
-        let mut hints = std::collections::HashSet::<[u8; 32]>::new();
+        let mut hints = Hints::default();
         let mut sessions = Sessions::<Kept>::new();
-        let (mut round, mut step) = (Round::default(), next);
+        let few = Hints::few(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let (mut round, mut step, mut hint_step) = (Round::default(), next, next);
         loop {
             turn.fetch_add(1, Relaxed);
             while let Some((peer, kept)) = sessions.ended() {
@@ -3413,7 +3450,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             hints.extend(due);
             // A peer that says it has something is there. A dial from before that may wait half a minute for one that was off.
             for (peer, since) in c.dialling.lock().unwrap().iter() {
-                if hints.contains(peer.as_bytes()) && since.elapsed() > Duration::from_secs(1) { sessions.give_up(peer); }
+                if hints.has(peer.as_bytes()) && since.elapsed() > Duration::from_secs(1) { sessions.give_up(peer); }
             }
             let relays = c.relays.read().unwrap().urls::<Vec<_>>();
             let peers = peers(&c.node, &c.lookup, &relays);
@@ -3426,10 +3463,15 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             if periodic { round.begin(&peers, every); }
             let now = tokio::time::Instant::now();
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
+            let known: std::collections::HashSet<[u8; 32]> = peers.iter().map(|p| *p.as_bytes()).collect();
+            hints.waiting.retain(|k, _| known.contains(k));
+            let hinted = if now >= hint_step { hints.next(few, |k| !sessions.has(k), |k| c.node.members.read().unwrap().is_scoped(k)) } else { Default::default() };
+            if !hinted.is_empty() { hint_step = now + Round::STEP; }
             for &peer in &peers {
-                if !due.contains(&peer) && !hints.contains(peer.as_bytes()) { continue; }
-                if sessions.has(peer.as_bytes()) {
-                    if hints.contains(peer.as_bytes()) { c.doubt(peer, c.node.members.read().unwrap().network.clone()); }
+                let running = sessions.has(peer.as_bytes());
+                if !due.contains(&peer) && !hinted.contains(peer.as_bytes()) && !(running && hints.has(peer.as_bytes())) { continue; }
+                if running {
+                    if hints.has(peer.as_bytes()) { c.doubt(peer, c.node.members.read().unwrap().network.clone()); }
                     continue;
                 }
                 round.left.retain(|p| *p != peer);
@@ -3454,7 +3496,6 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                     kept
                 });
             }
-            hints.retain(|k| sessions.has(k));
             // Bounded: this loop is also what dials every peer again.
             if periodic && tokio::time::timeout(Duration::from_secs(10), c.sender.join_peers(gossip_peers(&c.node, &peers))).await.is_err() {
                 tracing::warn!("gossip did not take the peers to join within 10 s; syncing goes on");
@@ -3468,7 +3509,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                     tokio::time::sleep(Duration::from_millis(350)).await;
                     tokio::time::Instant::now() >= next
                 }
-                _ = tokio::time::sleep(Duration::from_millis(350)), if !hints.is_empty() => false,
+                _ = tokio::time::sleep(Duration::from_millis(350)), if !hints.waiting.is_empty() => false,
                 _ = tokio::time::sleep_until(step), if !round.left.is_empty() => false,
                 _ = tokio::time::sleep_until(late.unwrap_or_else(std::time::Instant::now).into()), if late.is_some() => false,
             };
@@ -3476,7 +3517,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     }));
 
     Ok(Net { endpoint, router, tasks, node: node.clone(), gate: ctx.gate.clone(), turns, every,
-             #[cfg(test)] sync: ctx.sync.clone() })
+             #[cfg(test)] sync: ctx.sync.clone(), #[cfg(test)] dialling: ctx.dialling.clone() })
 }
 
 #[cfg(test)]
@@ -3507,6 +3548,50 @@ mod tests {
             had.extend(round.next());
         }
         assert_eq!(had.len(), 500);
+    }
+
+    #[test]
+    fn of_many_that_hint_a_few_start_at_a_time_and_each_has_its_turn() {
+        let peers: Vec<[u8; 32]> = (0..200).map(|_| Seed::generate().public()).collect();
+        let mut hints = Hints::default();
+        for (processors, few) in [(1, 4), (2, 4), (3, 8), (64, 8)] {
+            assert_eq!(Hints::few(processors), few, "with {processors} processors");
+            let mut had = std::collections::HashSet::new();
+            for _ in 0..200 / few {
+                hints.extend(peers.iter().copied()); // all of them, over and over
+                let now = hints.next(few, |_| true, |_| true);
+                assert_eq!(now.len(), few);
+                for p in now { assert!(hints.remove(&p)); had.insert(p); }
+            }
+            assert_eq!(had.len(), 200);
+            hints.waiting.clear();
+        }
+        hints.extend(peers.iter().copied());
+        assert!(hints.next(8, |_| false, |_| true).is_empty() && hints.has(&peers[0]), "one whose sync runs waits");
+        let own = Seed::generate().public();
+        hints.extend(peers.iter().copied().chain([own]));
+        assert!(!hints.next(8, |_| true, |_| true).contains(&own), "as a guest it would be the last");
+        assert!(hints.next(8, |_| true, |k| *k != own).contains(&own), "a computer trusted in full goes before all guests");
+    }
+
+    /// 40 guests that hint at the same moment: their syncs don't all start at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_that_hint_at_once_are_not_all_asked_at_once() -> Result<()> {
+        let seeds: Vec<Seed> = (0..41).map(|_| Seed::generate()).collect();
+        let keys: Vec<PublicKey> = seeds[1..].iter().map(|s| s.public()).collect();
+        let list = currents_core::MemberList { network_bound_only: false, v: 1, network: currents_core::b64u(&currents_core::random_bytes::<32>()),
+            seq: 1, members: vec![], relays: vec![],
+            scoped: keys.iter().map(|k| currents_core::ScopedNode { key: fmt_key(k), share: vec!["n0".into()] }).collect(),
+            nodes: seeds.iter().enumerate().map(|(i, s)| NodeEntry { name: format!("n{i}-host"), key: fmt_key(&s.public()), addrs: vec![free_udp()], names: vec![format!("n{i}")] }).collect() };
+        let mut nodes = stopped(&[list], &seeds[..1], &[])?;
+        nodes[0].2.sync_secs = 600;
+        nodes[0].0.pull.lock().unwrap().extend(keys);
+        let (_node, net) = running(nodes).await?.pop().unwrap();
+        // Nobody is at those addresses, so each stays among those that are being dialled for half a minute.
+        until("all are dialled", || net.dialling.lock().unwrap().len() == 40).await;
+        let (first, last) = { let d = net.dialling.lock().unwrap(); (*d.values().min().unwrap(), *d.values().max().unwrap()) };
+        assert!(last - first >= Duration::from_millis(300), "all within {:?}", last - first);
+        net.shutdown().await
     }
 
     /// Refused while the trust file changed, perhaps by the old one: the next sync asks for it again.

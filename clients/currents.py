@@ -100,7 +100,7 @@ if __name__ == "__main__":
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.12"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.13"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -383,6 +383,23 @@ class Changed(Exception):
     pass
 
 
+NO_ROOM = {errno.ENOSPC, errno.EFBIG, getattr(errno, "EDQUOT", errno.ENOSPC)}  # a full disk, a limit on this program, this user's share
+_unnoted = []
+
+
+def noted_if_room(write):
+    # A small note of the client's own, as what was read up to where: a full disk keeps nobody from their mail for it. Said once.
+    try:
+        write()
+    except OSError as e:
+        if e.errno not in NO_ROOM:
+            raise
+        if not _unnoted:
+            _unnoted.append(e)
+            sys.stderr.write("currents: this computer's disk is full, so it couldn't be noted which session this is, or what you have read. "
+                             "Nothing is lost; the same letters may be shown again\n")
+
+
 def write_private(path, data, *, create=False, create_dirs=True, still=None):
     # STILL is asked right before each try to replace the file at PATH, which can take a while on Windows; if it says no, the file
     # stays as it is (Changed).
@@ -413,6 +430,10 @@ def write_private(path, data, *, create=False, create_dirs=True, still=None):
                 _while_open_elsewhere(os.replace, tmp, path)
         else:
             _while_open_elsewhere(replace)
+    except OSError as e:
+        if e.errno in NO_ROOM and not e.filename:
+            raise OSError(e.errno, e.strerror, path) from None  # so that it can be said what wasn't written
+        raise
     finally:
         try:
             _while_open_elsewhere(os.unlink, tmp)
@@ -548,7 +569,7 @@ def _load_identity(name, create=True):
             prefix = own_prefix()
             if not prefix or not _covers(prefix, name):
                 raise Fail(name_refusal(name))
-            with Book() as book:
+            with Book(note=True) as book:
                 cover_name(name, book)
         try:
             ident = new_identity(name, network=node_info().get("network"))
@@ -844,7 +865,11 @@ def read_book():
 
 
 class Book:
-    # The book under its lock, written back when it changed and nothing failed.
+    # The book under its lock, written back when it changed and nothing failed. NOTE: what is written is only what
+    # is noted on the way of a command, and a full disk doesn't end that command.
+    def __init__(self, note=False):
+        self.note = note
+
     def __enter__(self):
         if not os.path.isdir(DIR):
             write_private(book_path(), "{}")  # makes the folder, owner-only
@@ -861,7 +886,9 @@ class Book:
     def __exit__(self, kind, *rest):
         try:
             if kind is None and json.dumps(self.book) != self.was:
-                write_private(book_path(), json.dumps(self.book, indent=1))
+                def write():
+                    write_private(book_path(), json.dumps(self.book, indent=1))
+                noted_if_room(write) if self.note else write()
         finally:
             self.lock.__exit__()
 
@@ -1257,7 +1284,7 @@ def named_identity(key, name, own):
     # NAME's identity for session KEY, which the caller has just booked or is about to use: a first use makes the key.
     # A name the node refuses leaves nothing in the book either.
     try:
-        with Book() as book:
+        with Book(note=True) as book:
             if name not in identities_here():
                 if book["main"] is None and main_name(book):
                     book["main"] = main_name(book)  # its only name so far: written down before there are two
@@ -1270,7 +1297,7 @@ def named_identity(key, name, own):
             pass
         return ident
     except Fail:
-        with Book() as book:
+        with Book(note=True) as book:
             if name not in identities_here() and (book["names"].get(name) or {}).get("session") == key:
                 del book["names"][name]
         raise
@@ -1287,7 +1314,7 @@ def session_identity(key, pid=None, prefer=None, alone=None):
     # The identity session KEY writes as when it names none: the name it has; else the one it had, PREFER or the
     # computer's own if no running session holds it; else one made from its ID. ALONE (None: look): nobody is at the
     # session, so it doesn't get the computer's own name, which a window somebody has open would then miss.
-    with Book() as book:
+    with Book(note=True) as book:
         seen_session(book, key, pid)
         name = own_name(book, key)
         if not name and not prefer and key.startswith("antigravity:"):
@@ -1318,14 +1345,14 @@ def session_notes(key):
     # What session KEY has to be told, once.
     if not (read_book()["sessions"].get(key) or {}).get("notes"):
         return ""
-    with Book() as book:
+    with Book(note=True) as book:
         return "\n".join(map(_one_line, book["sessions"].get(key, {}).pop("notes", None) or []))
 
 
 def use_at_terminal(name, using):
     # Outside of any session: a name that a running session holds is that session's, unless --take says otherwise; then
     # the session hears of it. A host's own agent (MCPL) runs its commands without saying which session they are from.
-    with Book() as book:
+    with Book(note=True) as book:
         other = held_by_other(book, name, None)
         if not other or other.startswith("mcpl:"):
             return
@@ -1349,7 +1376,7 @@ def old_tools_identity(name, key, pid):
     ident = session_identity(key, pid, name)
     if _addr(ident["name"]) != _addr(name):
         _old_tools_seen["was"] = name
-        with Book() as book:
+        with Book(note=True) as book:
             s = book["sessions"].setdefault(key, {})
             if s.get("old_tools") != ident["name"]:
                 s["old_tools"] = ident["name"]
@@ -1380,7 +1407,7 @@ def take_from(book, other, name, key):
 
 def use_name(name, key, pid=None):
     # `--as NAME` inside session KEY: fine unless another running session holds it, and --take doesn't say otherwise.
-    with Book() as book:
+    with Book(note=True) as book:
         seen_session(book, key, pid)
         other = held_by_other(book, name, key)
         if other and _take:
@@ -2162,7 +2189,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=Fals
             if len(out) > limit:
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
-                raise Unreached("incomplete response")
+                raise Unreached(BROKE_OFF)
             if not raw:
                 try:
                     said = json.loads(out or b"{}")
@@ -2176,8 +2203,9 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=Fals
             return (out, r) if proof else out
     except urllib.error.HTTPError as e:
         raise http_error(e)
-    except HTTPException as e:
-        raise Unreached("incomplete HTTP response") from e
+    except (HTTPException, ConnectionError) as e:
+        _node_info.clear()  # as below
+        raise Unreached(BROKE_OFF) from e
     except urllib.error.URLError as e:
         # The node may be restarting, and another process may take its port meanwhile: prove it again next time.
         _node_info.clear()
@@ -2185,6 +2213,8 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=Fals
         refused = isinstance(e.reason, ConnectionRefusedError)
         if isinstance(e.reason, PermissionError):
             raise Barred("cannot reach %s (%s). %s" % (at, e.reason, IN_A_SANDBOX)) from e
+        if isinstance(e.reason, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):  # while the request went out
+            raise Unreached(BROKE_OFF) from e
         raise (Refused if refused else Unreached)("cannot reach %s (%s)%s" % (at, e.reason, not_running(at) if refused else ""))
     except (TimeoutError, socket.timeout) as e:
         # No Fail: what was asked may still be done, so nobody asks for it a second time by itself.
@@ -2232,23 +2262,31 @@ REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: s
 _handover = False  # the node is just going over to launchd or systemd: it ends in the middle of an answer, and comes back
 
 
-def when_back(ask):
+BROKE_OFF = "the connection to the node broke off in the middle, as when it restarts"
+
+
+def when_back(ask, reads=False):
     # What ASK gets from the node. A node this computer has had before may be restarting: while its address refuses, ASK
     # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice. A node that is off,
     # as far as can be told at the first refusal, is not waited for; one that ends after that is restarting. In a handover
-    # (after-join, whose requests do no harm twice) a connection that breaks off counts as a refusal.
+    # (after-join, whose requests do no harm twice) a connection that breaks off counts as a refusal, and so it does for one that only READS,
+    # if it does so within that time.
     until, may = time.monotonic() + REFUSED_WAIT, _handover or None
     while True:
         try:
             return ask()
         except (Unreached, ConnectionError) as e:
-            if not isinstance(e, Refused) and not _handover:
+            if not isinstance(e, Refused) and not _handover and (not reads or isinstance(e, Barred)):
                 raise
             if isinstance(e, Refused) and not _handover and wake_own_node():
                 continue
+            waits = may
             if may is None:
-                may = REFUSED_WAIT > 0 and MAIL in known_nodes() and own_may_return()
-            if not may or time.monotonic() >= until:
+                known = REFUSED_WAIT > 0 and MAIL in known_nodes()
+                waits = known and own_being_set_up()  # looked at first: once that is over, its program is noted
+                if not waits:
+                    waits = may = known and own_may_return()
+            if not waits or time.monotonic() >= until:
                 raise
         time.sleep(0.25)
 
@@ -2265,7 +2303,7 @@ def wake_own_node():
     global _woke, _tried
     config = default_config()
     if not STARTS_NODE or _tried is not None and time.monotonic() - _tried < 30 or not has_config(config) or not started_pid(config) \
-            or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or os.path.exists(stopped_file(config)):
+            or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or is_stopped(config):
         return False
     if runs_node(config) or service_file(config):
         return False
@@ -2279,7 +2317,7 @@ def wake_own_node():
         return False
     with setting_up(config):  # two commands at once start one node
         if not node_up(5):
-            if os.path.exists(stopped_file(config)) or not store_free(config, 5):
+            if is_stopped(config) or not store_free(config, 5):
                 return False
             try:
                 pid = start_node(exe, config)
@@ -2299,7 +2337,7 @@ def start_for_later(exe, config):
         return
     with contextlib.suppress(Fail, OSError):
         with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time() + 0.2):  # held: somebody is starting it
-            if not os.path.exists(stopped_file(config)) and not runs_node(config) and store_free(config, 0):
+            if not is_stopped(config) and not runs_node(config) and store_free(config, 0):
                 write_private(woken_file(config), "%d\n" % spawn_node(exe, config).pid)
 
 
@@ -2313,8 +2351,33 @@ def at_own_address(config):
 
 
 def stopped_file(config):
-    # There as long as the node is off because somebody wanted that.
+    # There as long as the node is off because somebody wanted that (is_stopped).
     return os.path.join(os.path.dirname(config), "stopped")
+
+
+def by_cron(config):
+    # Whether cron starts the node of CONFIG when the computer starts, by the line of join.sh.
+    if os.name == "nt" or not shutil.which("crontab"):
+        return False
+    try:
+        lines = _quiet("crontab", "-l").stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(x.startswith("@reboot ") and " run %s " % config in re.sub(r"\\(.)", r"\1", x) for x in lines)
+
+
+def is_stopped(config):
+    # Whether the node of CONFIG is off by `currents stop`. Not any more once cron has started it with the computer, which takes no mark away.
+    try:
+        since = os.path.getmtime(stopped_file(config))
+    except OSError:
+        return False
+    try:
+        with open("/proc/stat") as f:
+            began = next(int(x.split()[1]) for x in f if x.startswith("btime "))
+    except (OSError, ValueError, StopIteration):
+        return True
+    return since >= began or not by_cron(config)
 
 
 def woken_file(config):
@@ -2385,6 +2448,21 @@ def settle(ident):
             _behind = "none has answered yet. What is in the way: currents check"
     except (Fail, OSError, ValueError, KeyError, TypeError):
         pass
+
+
+def own_being_set_up():
+    # Whether another command is starting, restarting or stopping this computer's node just now. In a restart the old program
+    # has ended for a moment and the new one isn't noted yet, which looks like a node that is off.
+    config = default_config()
+    if _SettingUp.mine or not has_config(config) or not at_own_address(config):
+        return False
+    try:
+        with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time()):
+            return False
+    except TimeoutError:
+        return True
+    except OSError:
+        return False
 
 
 def own_may_return():
@@ -2477,7 +2555,7 @@ def start_line(config, exe="currents-node"):
 
 
 def start_again(config):
-    if os.path.exists(stopped_file(config)):
+    if is_stopped(config):
         return "It was stopped with currents stop. To start it: " + start_line(config)
     return "It may be restarting; if it stays away, start it with: " + start_line(config)
 
@@ -2563,7 +2641,7 @@ def node_info():
         plain = url.scheme == "http"  # an HTTPS server is known by its certificate, and may be at another address than its node
         nonce = proof_nonce(("127.0.0.1" if url.hostname == "localhost" else url.hostname, url.port or 80) if plain else None)
         try:
-            info, came = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce, proof=True))
+            info, came = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce, proof=True), reads=True)
         except Fail as e:
             if plain and str(e).startswith("403 "):
                 raise not_its_address() from None
@@ -2639,6 +2717,11 @@ def guard_is_asked(ident, path):
     _guard_asked.add(name)
 
 
+def only_reads(method, path):
+    # Whether a request that broke off may be sent again by itself. What /api/live/read hands out counts as read from then on.
+    return method == "GET" and not path.startswith("/api/live/read")
+
+
 def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
     if method == "POST":
         guard_is_asked(ident, path)
@@ -2650,14 +2733,20 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
     for attempt in (0, 1):
         try:
-            return when_back(ask)
-        except Unreached:
-            raise
+            return when_back(ask, reads=only_reads(method, path))
+        except Unreached as e:
+            # What changes something is never sent twice by itself. put_letter has words of its own for a letter.
+            if only_reads(method, path) or isinstance(e, (Refused, Barred)) or path == "/api/messages":
+                raise
+            raise Unreached("%s. It may have been done all the same: look before you try it again" % e) from None
         except Fail as e:
             try:
                 again = not attempt and certify_missing(ident, e)
             except Fail as e2:
                 e, again = e2, False
+            # The node met an error of its own, at times only after it had done what was asked.
+            if not again and str(e).startswith("500 ") and not only_reads(method, path) and path != "/api/messages":
+                raise Fail("%s. It may have been done all the same: look before you try it again" % e) from None
             if not again:
                 raise Fail("%s%s" % (e, key_left_log(ident, e))) from None
 
@@ -2865,11 +2954,20 @@ def readers_brief(trusted, others, viewed):
     return "\n".join(said)
 
 
+def as_it_wakes(text):
+    # The node's first screen, which is its first letter, too: it can't know that nothing wakes anybody here.
+    if not nothing_wakes() or not re.match(r"You are \S+ in Currents\b", text):
+        return text
+    return re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: no_waking() + m[1], text, count=1)
+
+
 def shown_text(m):
     # A message's text for showing: the node's welcome in short, everything else as it is.
     text = str(m.get("text") or "")
-    if m.get("from") != NOTICE_SENDER or m.get("thread") != "readers" or not text.startswith(WELCOME):
+    if m.get("from") != NOTICE_SENDER or m.get("thread") != "readers":
         return text
+    if not text.startswith(WELCOME):
+        return as_it_wakes(text)
     host = re.search(r"^Who can read the mail of \S+ \(node (.+)\):$", text, re.M)
     trusted = re.search(r"^Nodes this host trusts \(they get your members/--open mail\): (.*)$", text, re.M)
     certs = re.search(r"^Certificates for your name [^\n]*:\n((?:- .*\n)*)Nodes this host trusts", text, re.M)
@@ -3105,15 +3203,18 @@ def sealing_time(files):
     return 60 + 4 * sum(f.get("size", 0) for f in files) // (1024 * 1024)
 
 
-def put_letter(ident, body, files):
-    # A letter that got no answer may have gone out: whoever wrote it has to hear that before they send it again.
+def put_letter(ident, body, files, anew=False):
+    # A letter that got no answer, or an error of the node's own, may have gone out: whoever wrote it has to hear that before they send
+    # it again. ANEW: each try is signed anew, so the same words again would be a second letter.
     try:
         return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
     except (Refused, Barred):
         raise
-    except (Unreached, TimeoutError, ConnectionError) as e:
+    except (Fail, TimeoutError, ConnectionError) as e:
+        if isinstance(e, Fail) and not isinstance(e, Unreached) and not str(e).startswith("500 "):
+            raise
         raise Fail("%s. The letter may have gone out all the same. %s" % (
-            e, "Before you send it again, look with: currents sent" if files else "You can send the very same again: within 10 minutes it is one letter")) from None
+            e, "Before you send it again, look with: currents sent" if files or anew else "You can send the very same again: within 10 minutes it is one letter")) from None
 
 
 def post(ident, to, thread, text, files, mode, reply_to=None):
@@ -3442,7 +3543,7 @@ def legacy_post(ident, to, thread, text, files, mode, current=None, reply_to=Non
         to, thread = norm_field(to), norm_field(thread)
         body = {"to": to, "thread": thread, "text": text, "files": [f["id"] for f in files], "mode": mode,
                 "signed": signed_block(ident, to, thread, text, files, mode)}
-    return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+    return put_letter(ident, body, files, anew=True)
 
 
 def ago(ts):
@@ -3908,8 +4009,14 @@ def runs_node(config):
         return False
     if os.name == "nt":
         return bool(node_processes(config))
-    said = command_lines([pid]).get(pid, "")
-    return not said.strip() or config in said
+    until = time.monotonic() + 0.5
+    while True:
+        said = command_lines([pid]).get(pid, "")
+        if not said.strip() or config in said:
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.05)  # started this moment, it can still show the command line of what started it
 
 
 def command_lines(pids=None):
@@ -4016,7 +4123,7 @@ def setting_up(config):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     if os.name == "nt":
         restrict(folder, folder=True)
-    return _CursorLock(os.path.join(folder, "setup"), time.time() + 150)
+    return _SettingUp(os.path.join(folder, "setup"), time.time() + 150)
 
 
 def network_files(folder):
@@ -5019,6 +5126,8 @@ def cmd_run_node(a):
             raise
     with open(os.path.join(folder, "node.pid"), "w") as f:
         f.write("%d\n" % p.pid)
+    with contextlib.suppress(OSError):
+        os.unlink(stopped_file(config))  # it was off until this login, as `currents stop` said
 
 
 def autostart_after(a, config):
@@ -5101,24 +5210,40 @@ def cmd_restart(a):
         restart_node(a, config)
 
 
+def comes_back(config, service):
+    # When the node of CONFIG starts by itself after `currents stop`, and what keeps it off then; None: it doesn't.
+    if service:
+        return "at your next login" + (" or when this computer starts again" if sys.platform.startswith("linux") else "")  # the latter with lingering
+    if os.name == "nt":
+        try:
+            _run_key(lambda w, k: w.QueryValueEx(k, at_login(config)[0]))
+        except OSError:
+            return None
+        return "at your next login (currents autostart off prevents that)"
+    return "when this computer starts again (without its line in crontab -e it doesn't)" if by_cron(config) else None
+
+
 def cmd_stop(a):
-    # Off until somebody starts it: no command, mail tool or hook does that by itself.
+    # Off until somebody starts it, or the system does: no command, mail tool or hook does that by itself.
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
     with setting_up(config):
         try:
             write_private(stopped_file(config), "", create=True)
-            made = True
-        except FileExistsError:
-            made = False  # somebody has stopped it before, and that counts whatever becomes of this
+            old = None
+        except FileExistsError:  # stopped before; cron may have started it since (is_stopped), so the mark is of now
+            old = os.path.getmtime(stopped_file(config))
+            os.utime(stopped_file(config))
         try:
             service = stop_for_good(config)
         except BaseException:
-            if made:
+            if old is None:
                 os.unlink(stopped_file(config))
+            else:
+                os.utime(stopped_file(config), (old, old))
             raise
     print("the node is stopped. No mail comes or goes until it runs again%s: currents restart\nTo have mail that wakes no agent: currents notify off"
-          % (", at your next login or with" if service else ""))
+          % (", %s or with" % comes_back(config, service) if comes_back(config, service) else ""))
 
 
 def restart_node(a, config):
@@ -5709,6 +5834,14 @@ def check_disk():
     while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
         folder = os.path.dirname(folder)
     free = shutil.disk_usage(folder).free
+    try:  # asked now: it can have found out only through this command. It knows of a quota and of a limit, too
+        since = http("GET", MAIL + "/api/node", timeout=5).get("no_room_since")
+    except (Fail, OSError):
+        since = None
+    if since and free >= 200 << 20:
+        return "wrong", ("the node can write nothing since %s, although the disk has %s free: this user's share of the disk is used up, or the node "
+                         "was started with a limit on the size of files (ulimit -f). What is here can be read, and nothing is lost. Once there is "
+                         "room it goes on by itself. What the mail takes up" % (_one_line(since), size_text(free))), "currents storage"
     if free < 200 << 20:
         return "wrong", "%s free: too little, so all mail waits. What the mail takes up" % size_text(free), "currents storage"
     if free < 5 << 30:
@@ -5826,7 +5959,7 @@ CODES = {
                ("O5", "but no relay"), ("O9", "refuses the relays"), ("O6", "your network is fine"), ("O7", "blocks the way"),
                ("O8", "the settings name no relay")),
     "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
-    "disk": (("D1", "too little"), ("D2", "With less than")),
+    "disk": (("D1", "too little"), ("D2", "With less than"), ("D3", "can write nothing")),
     "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken"), ("S3", "which session has which name")),
 }
 
@@ -6521,7 +6654,7 @@ def ephemeral():
 def ensure_local(a):
     # Only a node this client launched. No stop, no replacement, no starting a service or a remote URL.
     config = os.path.abspath(getattr(a, "config", None) or default_config())
-    if not has_config(config) or not started_pid(config) or os.path.exists(stopped_file(config)):
+    if not has_config(config) or not started_pid(config) or is_stopped(config):
         return
     _, cfg, _, _ = node_config(config)
     at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
@@ -7412,7 +7545,7 @@ def own_watcher(ident, name):
     path = watch_cursor(ident, "main-session")
     if not os.path.exists(path):
         try:
-            write_private(path, str(read_cursor(watch_cursor(ident, "main"))), create=True)
+            noted_if_room(lambda: write_private(path, str(read_cursor(watch_cursor(ident, "main"))), create=True))
         except (FileExistsError, FileNotFoundError):
             pass  # no watch here yet: it starts at the newest letter
     return "main-session"
@@ -7440,7 +7573,7 @@ def advance_watch_cursor(ident, a, msgs):
     ids = [m["seq"] for m in msgs]
     start, newest = (a.after if a.after is not None else min(ids)), max(ids)
     if start <= cursor < newest:
-        write_private(path, str(newest))
+        noted_if_room(lambda: write_private(path, str(newest)))
 
 
 def pass_watch(ident, newest):
@@ -7448,7 +7581,7 @@ def pass_watch(ident, newest):
     path = watch_cursor(ident, own_watcher(ident, "main"))
     try:
         if read_cursor(path) < newest:
-            write_private(path, str(newest))
+            noted_if_room(lambda: write_private(path, str(newest)))
     except FileNotFoundError:
         pass
 
@@ -7595,9 +7728,7 @@ def show_welcome(ident, inviter=""):
     waits = not_connected(ident)
     if waits:
         print(waits[0].upper() + waits[1:] + "\n")
-    if nothing_wakes():  # and not what the node says of waking
-        text = re.sub(r"(?s)What wakes you:.*?(\n\n|$)", lambda m: no_waking() + m[1], text)
-    print("\n".join(map(_one_line, text.split("\n"))))
+    print("\n".join(map(_one_line, as_it_wakes(text).split("\n"))))
     if check_refused():
         print("What works here: letters between the agents on this computer, and letters as files. What doesn't: " + NOBODY_THERE.rstrip())
     if MAIL != "http://127.0.0.1:8787":
@@ -9813,6 +9944,19 @@ class _CursorLock:
 
     def __exit__(self, *exc):
         self.f.close()
+
+
+class _SettingUp(_CursorLock):
+    mine = 0  # how many this program holds itself (own_being_set_up)
+
+    def __enter__(self):
+        super().__enter__()
+        _SettingUp.mine += 1
+        return self
+
+    def __exit__(self, *exc):
+        _SettingUp.mine -= 1
+        super().__exit__(*exc)
 
 
 def start_cursor(ident, name):
@@ -13621,7 +13765,7 @@ def cmd_notify_hook(a):
             return  # Claude Code ended before this hook began (`claude -p`): nobody is left to wake
         # Looked up once, here: a window closed while this hook is still starting would else count as open for good.
         key, pid = "claude-code:" + (sid if _SESSION_ID.fullmatch(sid) else "unknown-session"), int(named) if started else claude_pid()
-        with Book() as book:
+        with Book(note=True) as book:
             seen_session(book, key, pid, goes_on=event.get("source") == "clear", now=started)
         if kind in ("SessionStart", "Stop"):
             began = time.time()
@@ -13705,7 +13849,7 @@ def hook_name(key, given, look=False):
     if held_by_other(book, given, key) or nobody_there(key):
         return None
     if not look:
-        with Book() as book:
+        with Book(note=True) as book:
             if held_by_other(book, given, key):
                 return None
             take_name(book, given, key, not own_name(book, key))
@@ -15306,7 +15450,8 @@ def for_the_person(e):
         return text + ". What is in the way: currents check"
     if isinstance(e, OSError) and e.errno and isinstance(e.filename, str):
         why = {errno.ENOENT: "there is no file %s", errno.EISDIR: "%s is a folder, and a file is needed",
-               errno.EACCES: "%s can't be opened: this user may not", errno.ENOSPC: "the disk is full, so %s couldn't be written"}.get(e.errno)
+               errno.EACCES: "%s can't be opened: this user may not",
+               **dict.fromkeys(NO_ROOM, "the disk is full, or this user has no room left on it, so %s couldn't be written")}.get(e.errno)
         return why % e.filename if why else "%s: %s" % (e.filename, e.strerror)
     m = re.match(r"[45]\d\d /api/\S*: (?=\S)", text)
     said = text[m.end():] if m else text

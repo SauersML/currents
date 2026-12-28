@@ -7,10 +7,11 @@ says what it lets through. Every command is a turn: 120 seconds at most, and whe
 invites, lives in another namespace, whose proxy allows the relays. The relays are four of our own that have the names of the public ones, so
 nothing reaches those.
 
-Nothing in it starts programs by itself: no systemd, no cron. The installer is this branch's, stamped with the newest published release, and it installs that release with its real signature. Then this
-branch's client and node (--bin) are laid over it. Last, the one line for everything, with a folder of this branch's own files, and ten turns.
-With --free those also in the network of this computer itself, without a proxy; that uses the public relays. With --before nothing is
-laid over: the same commands with what is published, only shown.
+Nothing in it starts programs by itself: no systemd, no cron. The installer is this branch's, stamped with the newest published release,
+and it installs that release with its real signature. Then this branch's client and node (--bin) are laid over it. Last, the one line for
+everything, with a folder of this branch's own files, and ten turns; where this branch has the version that is published, the same with the
+published, signed files. With --free the first of these also in the network of this computer itself, without a proxy; that uses the public
+relays. With --before nothing is laid over: the same commands with what is published, only shown.
 
   sudo python3 tests/sandbox.py --bin NODE --relay IROH-RELAY [--free | --before]
 """
@@ -324,8 +325,8 @@ def main():
             with open(os.path.join(dist, name), "wb") as f:
                 f.write(data)
 
-        def one_go(where, home_of, inviter, inviter_runs, name):
-            """The one line, and ten turns each way."""
+        def one_go(where, home_of, inviter, inviter_runs, name, signed=False):
+            """The one line, and ten turns each way. SIGNED: with the release as GitHub has it, by the line of docs/join.md."""
             def go(line):
                 rc, said, took = where.run(home_of, line)
                 print("\n$ %s\n%s[exit code %d, %.0f s]" % (re.sub("im1[A-Za-z0-9]{20,}", "im1...", line), said, rc, took), flush=True)
@@ -333,7 +334,9 @@ def main():
             rc, said, _ = inviter_runs(me + "invite --name " + name)
             assert rc == 0, said
             line = re.search("im1[A-Za-z0-9]{20,}", said)[0]
-            got = go("cat %s/join.sh | bash -s -- '%s' --from %s" % (dist, line, dist))
+            got = go(get + "join.sh | bash -s -- '%s'" % line if signed else "cat %s/join.sh | bash -s -- '%s' --from %s" % (dist, line, dist))
+            if signed:
+                check("the published files, by their signature", "signature is right: built by SauersML/currents from " + tag in got[1], got[1])
             check("one line installs and joins", got[0] == 0 and in_time(got) and got[1].rstrip().endswith("done: you are " + name), got[1])
             check("  it says that nothing wakes one here, and how each turn begins", "begin each turn with ~/.local/bin/currents read" in got[1]
                   and "What wakes you" not in got[1], got[1])
@@ -351,12 +354,21 @@ def main():
             there_now = inviter_runs(me + "read --to-me --peek --latest 60")[1]
             check("ten turns: each letter is there in its own turn, both ways", not wrong and all(there_now.count("to %s, number %d." % (inviter, n)) == 1
                   for n in range(10)), "\n".join(wrong)[-3000:] + there_now[-1500:])
-            check("  whoever invited was told, once", there_now.count("joined with your invite") == 1, there_now[-3000:])
+            told = re.findall(r"mail from (\S+) \[agent:[^\n]*\n> joined with your invite", there_now)   # others may have joined just before
+            check("  whoever invited was told, once", told.count(name) == 1, there_now[-3000:])
             got = go(me + "check")
             check("  check finds all well", got[0] == 0 and in_time(got) and "it runs and answers" in got[1] and "currents restart" not in got[1], got[1])
 
         print("\n==== the one line, and ten turns", flush=True)
         one_go(box, home("onego"), "moss", lambda line: out.run(moss, line), "wood")
+        with open(os.path.join(TREE, "Cargo.toml"), encoding="utf-8") as f:
+            here = "v" + re.search(r'^version = "(.+)"', f.read(), re.M)[1]
+        if here == tag:   # an older release says less in such a place than this branch
+            print("\n==== the same line with %s as it is published" % tag, flush=True)
+            box.proxy.served = {}
+            one_go(box, home("signed"), "moss", lambda line: out.run(moss, line), "linden", signed=True)
+        else:
+            print("\n(%s is published, and this is %s: the published line isn't played)" % (tag, here), flush=True)
         if a.free:
             print("\n==== the same without a proxy, in this computer's own network", flush=True)
             free, reed = Free(), home("reed")

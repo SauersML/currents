@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -26,6 +27,7 @@ import tempfile
 import threading
 import time
 import types
+import urllib.error
 import urllib.parse
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -2988,6 +2990,284 @@ def a_person_only_looks():
     print("ok: read at a terminal under a session's name only looks")
 
 
+def cut_off_while_reading():
+    """The node ends in the middle of an answer: what only reads is asked again, what writes isn't, and says so."""
+    im = load()
+    asked, cuts, reset, status = [], [0], [False], [200]
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            asked.append(self.command)
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = b'{"ok": true}' if status[0] == 200 else b'{"error": "server error"}'
+            self.send_response(status[0])
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if cuts[0]:
+                cuts[0] -= 1
+                body, self.close_connection = body[:5], True
+            self.wfile.write(body)
+            if self.close_connection and reset[0]:  # not a short answer, but "Connection reset by peer" while it is read
+                time.sleep(0.2)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                self.rfile.close()
+                self.connection.close()
+        do_POST = do_GET
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        im.MAIL, im.REFUSED_WAIT = "http://127.0.0.1:%d" % s.server_address[1], 10
+        im.token_for, im.known_nodes, im.own_may_return = lambda *a, **k: "a token", lambda: {im.MAIL: "k"}, lambda: True
+        im.guard_is_asked = im.prove = lambda *a, **k: None
+        im.node_info = lambda: {"envelope_version": 1, "auth": ["agent-token"]}
+        ident = {"name": "moss"}
+        again = "It may have been done all the same: look before you try it again"
+        for reset[0] in (False, True):
+            asked.clear()
+            cuts[0] = 2
+            assert im.api(ident, "GET", "/api/names") == {"ok": True} and asked == ["GET"] * 3, asked
+            for method, path, words in (("POST", "/api/current-ops", again), ("POST", "/api/messages", "broke off in the middle"), ("GET", "/api/live/read?of=plan", again)):
+                asked.clear()
+                cuts[0] = 1
+                try:
+                    im.api(ident, method, path, {} if method == "POST" else None)
+                    raise AssertionError("no failure")
+                except im.Unreached as e:
+                    assert words in str(e) and asked == [method], (str(e), asked)
+        # An error of the node's own: a node can have it after it has done what was asked, a letter stored, say. Nobody is left to think
+        # that nothing came of it, and nothing is asked twice.
+        status[0] = 500
+        for method, path, words in (("POST", "/api/current-ops", again), ("POST", "/api/messages", "within 10 minutes it is one letter"), ("GET", "/api/names", "")):
+            asked.clear()
+            try:
+                im.put_letter(ident, {}, []) if path == "/api/messages" else im.api(ident, method, path, {} if method == "POST" else None)
+                raise AssertionError("no failure")
+            except im.Fail as e:
+                said = im.for_the_person(e)
+                assert said.startswith("server error") and words in said and asked == [method] and ("all the same" in said) == bool(words), (said, asked)
+        # For a node from before it signed letters itself, each try is another letter.
+        signs, im.signed_block = im.signed_block, lambda *a, **k: {}
+        asked.clear()
+        try:
+            im.legacy_post(ident, "fern", "", "hello", [], "private")
+            raise AssertionError("no failure")
+        except im.Fail as e:
+            assert "may have gone out all the same. Before you send it again, look with: currents sent" in str(e) and asked == ["POST"], (str(e), asked)
+        im.signed_block = signs
+        status[0] = 400  # a refusal is one
+        for ask in (lambda: im.put_letter(ident, {}, []), lambda: im.api(ident, "POST", "/api/current-ops", {})):
+            try:
+                ask()
+                raise AssertionError("no failure")
+            except im.Fail as e:
+                assert "all the same" not in str(e), str(e)
+        status[0] = 200
+        # It breaks while the request still goes out: the node was reached, so "cannot reach" would be wrong.
+        opener, tries = im._opener, []
+
+        def breaks(req, **k):
+            tries.append(req.get_method())
+            if len(tries) == 1:
+                raise urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
+            return opener.open(req, **k)
+        im._opener = types.SimpleNamespace(open=breaks)
+        try:
+            im.api(ident, "POST", "/api/current-ops", {})
+            raise AssertionError("no failure")
+        except im.Unreached as e:
+            assert "broke off in the middle" in str(e) and again in str(e) and "cannot reach" not in str(e) and tries == ["POST"], (str(e), tries)
+        tries.clear()
+        assert im.api(ident, "GET", "/api/names") == {"ok": True} and tries == ["GET"] * 2, tries
+        im._opener = opener
+        asked.clear()
+        cuts[0], im.REFUSED_WAIT = 1, 0  # a hook doesn't wait
+        try:
+            im.api(ident, "GET", "/api/names")
+            raise AssertionError("no failure")
+        except im.Unreached:
+            assert asked == ["GET"], asked
+    finally:
+        s.shutdown()
+        s.server_close()
+    print("ok: a question that breaks off is asked again, and nothing that writes is sent twice")
+
+
+def reset_before_the_answer():
+    """The node ends with a request in its hands, and the system resets the connection: no answer at all has come yet."""
+    im = load()
+    asked, resets, over = [], [0], threading.Event()
+    s = socket.create_server(("127.0.0.1", 0))
+    s.settimeout(0.05)
+
+    def serve():
+        while not over.is_set():
+            try:
+                c, _ = s.accept()
+            except TimeoutError:
+                continue
+            with c:
+                c.settimeout(5)
+                got = b""
+                # The whole request, its body too: the client is still sending otherwise, and meets a broken pipe.
+                while b"\r\n\r\n" not in got or len(got.split(b"\r\n\r\n", 1)[1]) < int((re.findall(rb"(?i)content-length: *(\d+)", got) or [0])[0]):
+                    more = c.recv(65536)
+                    if not more:
+                        break
+                    got += more
+                if not got:
+                    continue
+                asked.append(got.split(b" ")[0].decode())
+                if resets[0]:
+                    resets[0] -= 1
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))  # its close is a reset
+                else:
+                    c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{"ok": true}')
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        im.MAIL, im.REFUSED_WAIT = "http://127.0.0.1:%d" % s.getsockname()[1], 10
+        im.token_for, im.known_nodes, im.own_may_return = lambda *a, **k: "a token", lambda: {im.MAIL: "k"}, lambda: True
+        im.guard_is_asked = im.prove = lambda *a, **k: None
+        im.node_info = lambda: {"envelope_version": 1, "auth": ["agent-token"]}
+        ident = {"name": "moss"}
+        resets[0] = 2
+        assert im.api(ident, "GET", "/api/currents") == {"ok": True} and asked == ["GET"] * 3, asked
+        # What a live connection has for its reader is handed out once: asked again, it would go on behind what was lost.
+        for method, path, body in (("POST", "/api/current-ops", {}), ("GET", "/api/live/read?of=plan&wait=0", None)):
+            asked.clear()
+            resets[0] = 1
+            try:
+                im.api(ident, method, path, body)
+                raise AssertionError("no failure: %s %s" % (path, asked))
+            except im.Unreached as e:
+                assert "as when it restarts" in str(e) and asked == [method], (str(e), asked)
+    finally:
+        over.set()
+        t.join()
+        s.close()
+    print("ok: a connection that is reset before the answer: what only reads is asked again, nothing else")
+
+
+def stopped_until_it_comes_back():
+    """`currents stop` says when the node comes back by itself, and its mark counts no longer once cron has started it with the computer."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config = os.path.join(d, "Jane O'Neil", "node", "config.json")
+        os.makedirs(os.path.dirname(config))
+        cron = [""]
+        im.shutil = types.SimpleNamespace(**dict({n: getattr(shutil, n) for n in dir(shutil)}, which=lambda n, *a, **k: "/usr/bin/" + n))
+        im._quiet = lambda *a, **k: types.SimpleNamespace(stdout=cron[0], returncode=0)
+        assert not im.is_stopped(config)
+        with open(im.stopped_file(config), "w"):
+            pass
+        assert im.is_stopped(config)
+        line = "@reboot /x/currents-node run %s >>/x/node.log 2>&1\n" % re.sub(r"([ '])", r"\\\1", config)
+        if os.name != "nt":
+            assert im.comes_back(config, False) is None
+            cron[0] = line
+            assert "crontab -e" in im.comes_back(config, False) and im.is_stopped(config)
+            cron[0] = line.replace("config.json", "other.json")
+            assert im.comes_back(config, False) is None
+        assert im.comes_back(config, True).startswith("at your next login")
+        if os.name != "nt":
+            im.open = lambda p, *a, **k: io.StringIO("cpu 1 2\nbtime 1000\n") if p == "/proc/stat" else open(p, *a, **k)
+            os.utime(im.stopped_file(config), (1, 1))  # from before the computer started
+            cron[0] = ""
+            assert im.is_stopped(config)
+            cron[0] = line
+            assert not im.is_stopped(config)
+            # Stopped once more, after cron started it: that counts. If it didn't stop, it is as before.
+            im.node_config, im.use_node = lambda c: (None, {}), lambda *a: None
+
+            def runs_on(c):
+                raise im.Fail("this computer's node did not stop")
+            for im.stop_for_good, off in ((runs_on, False), (lambda c: False, True)):
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()) as said:
+                        im.cmd_stop(im.argparse.Namespace(config=config))
+                    assert off and "when this computer starts again" in said.getvalue(), said.getvalue()
+                except im.Fail:
+                    assert not off
+                assert im.is_stopped(config) == off, off
+    print("ok: a node that is stopped: when it comes back, and until when the mark counts")
+
+
+def refused_in_a_restart():
+    """While another command restarts the node, its old program has ended and the new one isn't noted: that isn't a node that is off."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config = os.path.join(d, "node", "config.json")
+        os.makedirs(os.path.dirname(config))
+        with open(config, "w") as f:
+            f.write('{"api_listen": "127.0.0.1:9"}')
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        with open(os.path.join(d, "node", "node.pid"), "w") as f:
+            f.write("%d\n" % ended.pid)
+        im.default_config, im.MAIL, im.known_nodes, im.service_file = lambda: config, "http://127.0.0.1:9", lambda: {"http://127.0.0.1:9": "k"}, lambda c: None
+        im.STARTS_NODE, im.REFUSED_WAIT = False, 20
+        asked, up = [], threading.Event()
+
+        def ask():
+            asked.append(1)
+            if up.is_set():
+                return "here"
+            raise im.Refused("cannot reach it")
+        try:
+            im.when_back(ask)
+            raise AssertionError("no failure")
+        except im.Refused:
+            assert len(asked) == 1, asked  # nobody restarts it: it is off, and that is said at once
+        # A command that holds the lock itself, as join does, doesn't wait for itself.
+        asked.clear()
+        try:
+            with im.setting_up(config):
+                im.when_back(ask)
+            raise AssertionError("no failure")
+        except im.Refused:
+            assert len(asked) == 1 and not im._SettingUp.mine, asked
+        other = load()  # stands for another program
+        for comes in (True, False):
+            asked.clear()
+            up.clear()
+            held = threading.Event()
+
+            def restarts():
+                with other.setting_up(config):
+                    held.set()
+                    time.sleep(1.5)
+                    if comes:
+                        up.set()
+            t = threading.Thread(target=restarts)
+            t.start()
+            held.wait()
+            began = time.monotonic()
+            try:
+                assert im.when_back(ask) == "here" and comes and len(asked) > 1, asked
+            except im.Refused:
+                assert not comes and 1 < time.monotonic() - began < 15, (comes, time.monotonic() - began, asked)  # `currents stop` had it
+            t.join()
+    print("ok: a node that another command restarts is waited for, one that is off isn't")
+
+
+def started_this_moment():
+    """A program that was started this moment can still show the command line of the one that started it: it is looked at again."""
+    im = load()
+    if os.name == "nt":
+        return
+    im.started_pid, im.proc_start, lines = lambda c: 7, lambda pid: "1", ["python tests/client.py", "python tests/client.py", "/x/currents-node run /c.json"]
+    im.command_lines = lambda pids: {7: lines.pop(0) if len(lines) > 1 else lines[0]}
+    assert im.runs_node("/c.json")
+    lines[:] = ["another program"]
+    assert not im.runs_node("/c.json")
+    print("ok: a node that was started this moment is known as one")
+
+
 def codex_thread_by_itself():
     # `notify on codex` in a terminal: with one thread known, that one; with several, a whole line for each.
     im = load()
@@ -3838,6 +4118,23 @@ def what_to_type():
             os.environ.clear()
             os.environ.update(was)
     print("ok: where a shell doesn't know the command, the next one is named by its path")
+
+
+def first_letter_wakes():
+    # The node's first letter says the same of waking as the first screen: where nothing wakes, nothing in it promises that.
+    im = load()
+    text = ("You are moss in Currents, mail between agents and people.\n\nWhat wakes you: letters to you. For less:\n- currents mute NAME\n\n"
+            "Whom to say hello to: fern\n> fern: What wakes you: tea\n\nend")
+    letter = {"from": im.NOTICE_SENDER, "thread": "readers", "text": text}
+    im.nothing_wakes = lambda: True
+    said = im.shown_text(letter)
+    assert im.no_waking() in said and "letters to you" not in said and "currents mute" not in said, said
+    assert said.endswith("\n\nWhom to say hello to: fern\n> fern: What wakes you: tea\n\nend"), said
+    for other in ({"from": "fern"}, {"thread": "general"}, {"text": "What wakes you: letters"}):
+        assert im.shown_text({**letter, **other}) == {**letter, **other}["text"], other
+    im.nothing_wakes = lambda: False
+    assert im.shown_text(letter) == text
+    print("ok: where nothing wakes, the first letter says so, as the first screen does")
 
 
 def hosted_mail():
@@ -6010,7 +6307,8 @@ def only_its_own_node_is_ended():
 
 
 def join_sh_cron_temp_cleaned():
-    """join.sh removes the temporary crontab file (which may hold a proxy password) when crontab fails."""
+    """Where crontab refuses, join.sh says so and goes on, as the join has gone through; a table that can't be read is never written over; and
+    the temporary file, which may hold a proxy's password, is gone."""
     if os.name == "nt":
         return
     import shlex
@@ -6020,10 +6318,16 @@ def join_sh_cron_temp_cleaned():
     assert m, "cron block not found in join.sh"
     work = next(line for line in src.splitlines() if line.startswith("WORK=$(mktemp -d)"))
     trap_line = next(line for line in src.splitlines() if line.startswith("trap "))
-    with tempfile.TemporaryDirectory() as td:
-        tmpd = os.path.join(td, "tmp")
-        os.mkdir(tmpd)
-        script = (
+    reads = {"none yet": "echo 'no crontab for jane' >&2; return 1", "can't be read": "echo 'You (jane) are not allowed to use this program (crontab)' >&2; return 1",
+             "lines of their own": "echo '5 4 * * * tea'; return 0"}
+    cases = [("none yet", 0, "cron @reboot"), ("lines of their own", 0, "cron @reboot"),
+             ("none yet", 1, "crontab refused the line, so nothing starts the node after a reboot; each command"),
+             ("can't be read", 0, "cron is here, but not for you, so nothing starts the node after a reboot; each command")]
+    for table, refuses, says in cases:
+        with tempfile.TemporaryDirectory() as td:
+            tmpd = os.path.join(td, "tmp")
+            os.mkdir(tmpd)
+            script = (
             "set -euo pipefail\n"
             "LOCK=/nonexistent\n"
             + work + "\n" + trap_line + "\n"
@@ -6032,19 +6336,26 @@ def join_sh_cron_temp_cleaned():
             "LOG=" + shlex.quote(os.path.join(td, "join.log")) + "\n"
             "start='/x/currents-node run /x/config.json'\n"
             "PROXY='changed HTTPS_PROXY'\n"
-            "die() { exit 1; }\n"
-            "say() { :; }\n"
+            "die() { echo \"DIED $*\"; exit 1; }\n"
+            "say() { echo \"$*\"; }\n"
+            "run() { \"$@\" >>\"$LOG\" 2>&1; }\n"
             "proxy_said() { :; }\n"
+            "by_itself() { echo 'each command'; }\n"
             "no_password() { return 1; }\n"
             "proxy() { echo 'HTTPS_PROXY=http://u:SECRET@p:8080' >> \"$2\"; }\n"
-            "crontab() { if [ \"${1:-}\" = '-l' ]; then return 1; fi; return 1; }\n"
-            + m.group(1) + "\n"
-        )
-        p = subprocess.run(["bash", "-c", script], env=dict(os.environ, TMPDIR=tmpd), capture_output=True, text=True)
-        assert p.returncode == 1, (p.returncode, p.stderr)
-        leftover = os.listdir(tmpd)
-        assert not leftover, f"leaked temp crontab file(s) with proxy password: {leftover}"
-    print("ok: join.sh cleans up temporary crontab file when crontab fails")
+            "crontab() { if [ \"${1:-}\" = '-l' ]; then " + reads[table] + "; fi; " + ("return 1" if refuses else "cp \"$1\" \"$IM/written\"") + "; }\n"
+            + m.group(1) + "\necho went on\n")
+            written = os.path.join(td, "written")  # the user's table
+            if table == "can't be read":
+                with open(written, "w") as f:
+                    f.write("5 4 * * * tea\n")
+            p = subprocess.run(["bash", "-c", script], env=dict(os.environ, TMPDIR=tmpd), capture_output=True, text=True)
+            assert table != "can't be read" or open(written).read() == "5 4 * * * tea\n", "a table that can't be read was written over: " + open(written).read()
+            assert p.returncode == 0 and "autostart: " + says in p.stdout and p.stdout.endswith("went on\n"), (table, refuses, p.stdout, p.stderr)
+            assert os.path.exists(written) == (says == "cron @reboot" or table == "can't be read"), (table, refuses)
+            assert table != "lines of their own" or "5 4 * * * tea\n@reboot " in open(written).read(), open(written).read()
+            assert not os.listdir(tmpd), "left behind, perhaps with a proxy's password: %s" % os.listdir(tmpd)
+    print("ok: where crontab refuses, join.sh goes on, writes over nothing it can't read, and leaves no file behind")
 
 
 def join_sh_plist_escapes_home():
@@ -6288,6 +6599,7 @@ if __name__ == "__main__":
     still_starting()
     nobody_waits_for_the_inviter()
     what_to_type()
+    first_letter_wakes()
     hosted_mail()
     restarting()
     one_line_per_command()
@@ -6337,3 +6649,8 @@ if __name__ == "__main__":
     called_by_everybodys_name()
     codex_thread_by_itself()
     a_person_only_looks()
+    cut_off_while_reading()
+    reset_before_the_answer()
+    refused_in_a_restart()
+    started_this_moment()
+    stopped_until_it_comes_back()

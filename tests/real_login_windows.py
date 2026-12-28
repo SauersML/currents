@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""`currents restart` on Windows brings over an installation that v0.4.4's and then v0.5.8's own installers have made in this user's
+"""`currents restart` on Windows brings over an installation that v0.4.4's and then a later release's own installers have made in this user's
 own home: with its two entries in the Run key (the node, and the job that keeps waiters running) and an attached session that a letter
 wakes. Killed at every step, and then finished by the next restart, or by what Windows starts at the next login. After each all mail is
 there, one node runs, a letter still wakes the session, the old commands and paths work, and both entries start what they should.
 
-  python tests/real_login_windows.py DIST [--all]     DIST: a release's files, as the build lays them out; --all: both ways after each step
+  python tests/real_login_windows.py DIST [--after v0.5.9] [--all]
+DIST: a release's files, as the build lays them out; --after: the later release (default: v0.5.8); --all: both ways after each step
 
 It sets up the real home of whoever runs it, so it runs only on GitHub's computers.
 """
@@ -33,6 +34,7 @@ BACK = ["back", "back-stopped", "back-login", "back-config", "back-unlinked", "b
 THREAD = "0199a0b1-0000-7000-8000-0000000000a1"
 NODE, JOB = "org.currents.node", "org.currents.notify"
 FAILED = []
+AFTER = sys.argv[sys.argv.index("--after") + 1] if "--after" in sys.argv else "v0.5.8"  # one from v0.5.6 on, which has `restart`
 ENV = {k: v for k, v in os.environ.items() if not re.match(r"CURRENTS_(?!REPO)|ISLANDMAIL_|CLAUDE|CODEX|AI_AGENT", k)}
 
 
@@ -205,7 +207,7 @@ def main():
         f.write("@echo %%*>>\"%s\"\r\n" % WOKEN)
 
     release = "https://github.com/SauersML/currents/releases/download/%s/install.ps1"
-    for v in ("v0.4.4", "v0.5.8"):
+    for v in ("v0.4.4", AFTER):
         rc, said = powershell("$ProgressPreference = 'SilentlyContinue'; Invoke-WebRequest -UseBasicParsing '%s' -OutFile '%s'; & '%s' -Tag %s" % (
             release % v, os.path.join(KEPT, v + ".ps1"), os.path.join(KEPT, v + ".ps1"), v))
         if not check("%s's own installer" % v, rc == 0, said[-1500:]):
@@ -221,7 +223,7 @@ def main():
         f.write('{"model": "opus"}')
     for args in (("restart",), ("autostart",), ("--as", "moss", "notify", "install"), ("--as", "moss", "notify", "attach", "--queue", "--codex", codex, "codex", THREAD)):
         rc, said = cl(*args)
-        check("v0.5.8: currents %s" % " ".join(args[:4]), rc == 0, said[-1500:])
+        check("%s: currents %s" % (AFTER, " ".join(args[:4])), rc == 0, said[-1500:])
     rc, said = cl("--as", "moss.tea", "whoami")
     check("a second session has a name", rc == 0, said)
     waited(lambda: os.path.isdir(os.path.join(OLD, "notify")), 20)
@@ -229,7 +231,7 @@ def main():
     copy(OLD, os.path.join(KEPT, "folder"))
     copy(CLAUDE, os.path.join(KEPT, "claude"))
     run = entries()
-    if not check("an installation as v0.4.4 and v0.5.8 leave it", sorted(run) == [NODE, JOB] and all("islandmail" in v for v in run.values()) and not os.path.lexists(NEW), run):
+    if not check("an installation as v0.4.4 and %s leave it" % AFTER, sorted(run) == [NODE, JOB] and all("islandmail" in v for v in run.values()) and not os.path.lexists(NEW), run):
         sys.exit(1)
     with open(os.path.join(KEPT, "entries.json"), "w") as f:
         json.dump(run, f)

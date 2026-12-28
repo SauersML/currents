@@ -362,7 +362,9 @@ jobs:
       - name: Bring an old installation over with what Windows starts at login
         if: runner.os == 'Windows'
         shell: bash
-        run: python -u tests/real_login_windows.py dist
+        run: |
+          for v in v0.5.8 v0.5.9; do python -u tests/real_login_windows.py dist --after $v || bad=1; done
+          exit ${bad:-0}
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed
         name: Install only what is rightly signed

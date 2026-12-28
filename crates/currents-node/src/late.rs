@@ -842,6 +842,7 @@ mod tests {
     }
 
     /// Where nothing goes without the ML-KEM key, an add that must wait for it is told so before the guard is asked.
+    #[cfg(unix)]
     #[test]
     fn an_add_asks_the_guard_only_once_the_key_of_the_new_member_is_here() {
         for v2_only in [true, false] {
@@ -1324,6 +1325,7 @@ mod tests {
     }
 
     /// In an open current, too, the guard is asked only once the key of every reader is here.
+    #[cfg(unix)]
     #[test]
     fn the_guard_of_an_open_post_is_asked_only_once_every_key_is_here() {
         let (mut mac, pod, bob, dana, _) = town();

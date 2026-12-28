@@ -5854,7 +5854,7 @@ CODES = {
                ("O5", "but no relay"), ("O9", "refuses the relays"), ("O6", "your network is fine"), ("O7", "blocks the way"),
                ("O8", "the settings name no relay")),
     "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
-    "disk": (("D1", "too little"), ("D1", "can write nothing"), ("D2", "With less than")),
+    "disk": (("D1", "too little"), ("D2", "With less than"), ("D3", "can write nothing")),
     "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken"), ("S3", "which session has which name")),
 }
 

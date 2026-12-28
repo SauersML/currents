@@ -273,7 +273,7 @@ def no_room_for_the_node(net):
             rc, out = net.client("a", "send", "--to", "fern", "while it is full %d" % i)
         check("a letter isn't sent, and it says why and what then", rc == 1 and "disk is full" in out and "was not sent" in out and "server error" not in out, out[-600:])
         rc, out = net.client("a", "check")
-        check("check names it, though the disk has room", rc == 1 and "can write nothing" in out and "D1" in out, out[-1500:])
+        check("check names it, though the disk has room", rc == 1 and "can write nothing" in out and "D3" in out, out[-1500:])
         check("the node runs", node.proc.poll() is None)
     finally:
         resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE, (hard, hard))

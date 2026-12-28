@@ -4,6 +4,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// install.ps1 looks for the first words in a program's file: one without them, of an older release, can't be currents.exe.
+const AGAIN: &str = "currents.exe starts the client, and something of it is missing. Install again: https://github.com/SauersML/currents#install";
+
 /// The installer's folder beside `bin`, when `exe` is called currents. An install from before the new name has it as islandmail.
 fn share(exe: &Path) -> Option<PathBuf> {
     if !exe.file_stem()?.eq_ignore_ascii_case("currents") {
@@ -30,7 +33,7 @@ pub fn run() -> Option<i32> {
     clear(&exe);
     let (python, script) = (share.join("venv").join("Scripts").join("python.exe"), share.join("currents.py"));
     let missing = |what: &Path, why: &str| {
-        eprintln!("currents: {} {why}. Install again: https://github.com/SauersML/currents#install", what.display());
+        eprintln!("currents: {} {why}. {AGAIN}", what.display());
         Some(1)
     };
     if !script.is_file() {

@@ -1012,16 +1012,13 @@ try {
     # of that name that isn't ours stays as it is.
     $exe = Join-Path $BinDir "currents.exe"
     $cmd = Join-Path $BinDir "currents.cmd"
-    $try = Join-Path $tmp "currents.exe"
-    Copy-Item -LiteralPath (Join-Path $tmp $NodeAsset) -Destination $try
-    $starts = (Quiet $try @("whoami")) -ne 0 -and $LastLine -like "*Install again: *"   # there is no client beside this one
-    $is = Test-Path -LiteralPath $exe
-    $ours = -not $is
-    if ($is) {
-        Again { $script:Bytes = [IO.File]::ReadAllBytes($exe) }
-        $ours = [Text.Encoding]::GetEncoding(28591).GetString($script:Bytes).Contains("currents-node keygen SEED_FILE")
-        $script:Bytes = $null
-    }
+    # What is written in the program's file says which it is. It isn't started for that: v0.5.2, given a word it doesn't know, was seen to hang.
+    $has = { param($file, $words) [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($words) }
+    $program = Join-Path $tmp $NodeAsset
+    $starts = & $has $program "currents.exe starts the client"
+    $script:Ours = $true
+    if (Test-Path -LiteralPath $exe) { Again { $script:Ours = & $has $exe "currents-node keygen SEED_FILE" } }
+    $ours = $script:Ours
     if (-not $ours) {
         Write-Host "note: $exe is not the installer's, so it stays as it is, and ``currents`` starts that program, not Currents. To have Currents there, move it away and install again. Until then the command is $cmd"
     }
@@ -1036,7 +1033,7 @@ try {
     }
     $gone = { Get-ChildItem -LiteralPath $BinDir -Filter "currents.exe.replaced*" | Remove-Item -Force -ErrorAction SilentlyContinue }
     if ($starts -and $ours) {
-        Again { Copy-Item -LiteralPath $try -Destination "$exe.new" -Force }
+        Again { Copy-Item -LiteralPath $program -Destination "$exe.new" -Force }
         . $away
         Again { Move-Item -LiteralPath "$exe.new" -Destination $exe }
         & $gone

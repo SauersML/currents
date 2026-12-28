@@ -156,8 +156,9 @@ def main():
         # A node that is off stays off.
         installed()
         p = pid()
+        began = im.proc_start(p)  # Windows soon gives the number to another program
         os.kill(p, signal.SIGTERM)
-        wait_for(lambda: not im.proc_start(p), timeout=30)
+        wait_for(lambda: im.proc_start(p) != began, timeout=30)
         rc, out = cl("update")
         check("a node that is off isn't started", rc == 0 and "The node wasn't running" in out and not im.proc_start(p), out)
 

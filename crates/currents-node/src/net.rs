@@ -1,7 +1,7 @@
 //! Authenticated direct-peer replication. Gossip announces envelopes and periodic sync reconciles
 //! envelope IDs and referenced attachment blobs between locally trusted peers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -83,12 +83,17 @@ const COMPARED_IDS: usize = 100_000;
 const MAX_SYNC_DAYS: usize = 4000;
 /// Most `Ids` pages fetched from a peer in one sync session (512 * 200 = 102,400 ids; the next one goes on there, `Look`).
 const MAX_ID_PAGES: usize = 512;
-/// Most `Req::Pull` hints accepted from one peer per `PULL_WINDOW`: bursts wake at once, floods fall back to periodic sync.
+/// Most `Req::Pull` hints from one peer that are followed at once per `PULL_WINDOW`. Of those beyond that, one is followed each
+/// `PULL_LATE`: a flood costs no more than this, and a letter needn't wait for the next periodic sync.
 const MAX_PULL_HINTS: usize = 12;
 const PULL_WINDOW: Duration = Duration::from_secs(60);
+const PULL_LATE: Duration = Duration::from_secs(5);
+/// How long after a peer took a hint of this node it gets another one for the same, in `sync_now`.
+const PULL_AGAIN: Duration = Duration::from_secs(6);
 
+/// By peer: when hints were followed at once, and when the one that waits is due.
 #[derive(Debug, Default)]
-pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>);
+pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>, HashMap<[u8; 32], std::time::Instant>);
 
 impl PullBudget {
     pub(crate) fn allow(&mut self, peer: [u8; 32], now: std::time::Instant) -> bool {
@@ -96,11 +101,27 @@ impl PullBudget {
         seen.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW);
         if seen.len() >= MAX_PULL_HINTS { return false; }
         seen.push(now);
+        self.1.remove(&peer);
         true
+    }
+
+    /// A hint that came too soon waits. False: one waits already, and this one with it.
+    fn wait(&mut self, peer: [u8; 32], now: std::time::Instant) -> bool {
+        if self.1.contains_key(&peer) { return false; }
+        self.1.insert(peer, now + PULL_LATE);
+        true
+    }
+
+    /// Those whose hint has waited long enough; and when the next one has.
+    fn due(&mut self, now: std::time::Instant) -> (Vec<[u8; 32]>, Option<std::time::Instant>) {
+        let due: Vec<_> = self.1.iter().filter(|(_, at)| **at <= now).map(|(k, _)| *k).collect();
+        self.1.retain(|_, at| *at > now);
+        (due, self.1.values().min().copied())
     }
 
     pub(crate) fn retain(&mut self, keep: impl Fn(&[u8; 32]) -> bool) {
         self.0.retain(|k, _| keep(k));
+        self.1.retain(|k, _| keep(k));
     }
 }
 /// Most KEL pages fetched in one sync session; larger logs resume from the saved rowid watermark on the next sync.
@@ -793,6 +814,49 @@ pub async fn check(node: &Node) -> serde_json::Value {
     out
 }
 
+/// POST /api/sync: fetches now what waits at other computers, and has them fetch what waits here. Answers when that is done, or after
+/// WAIT; where one was reached and others are off, soon after the first. Numbers only. TELL: the others hear at once that something
+/// waits here; else only if none of them has heard so lately, as after a letter was written, which says it by itself.
+pub async fn sync_now(node: &Node, wait: Duration, mut tell: bool) -> serde_json::Value {
+    let (began, until) = (currents_core::now_millis(), std::time::Instant::now() + wait);
+    // Whoever invited this computer, if somebody did; else those it has invited.
+    let all: Vec<PublicKey> = {
+        let (m, me) = (node.members.read().unwrap(), node.seed.public());
+        let (guests, others): (Vec<_>, Vec<_>) = m.node_keys().into_iter().filter(|k| *k != me).partition(|k| m.is_scoped(k));
+        let of = if others.is_empty() { guests } else { others };
+        of.into_iter().take(CHECK_PEERS).collect()
+    };
+    let since = |of: &std::sync::Mutex<HashMap<PublicKey, i64>>| all.iter().filter(|k| of.lock().unwrap().get(*k).is_some_and(|t| *t >= began)).count();
+    let (mut first, mut asked) = (None, None::<std::time::Instant>);
+    loop {
+        let (got, gave) = (since(&node.synced), since(&node.fetched));
+        // Those that fetch by themselves when told. The others get letters as they are written.
+        let told = { let accepts = node.accepts_pull.lock().unwrap(); all.iter().filter(|k| accepts.contains(*k)).count() };
+        if got > 0 && first.is_none() { (first, asked) = (Some(std::time::Instant::now()), None); }
+        let done = got == all.len() && gave >= told;
+        if done || std::time::Instant::now() >= until || first.is_some_and(|t: std::time::Instant| t.elapsed() > Duration::from_secs(4)) {
+            let relay = match node.dialer.lock().unwrap().as_ref() {
+                _ if relay_entries(&node.members.read().unwrap(), &node.opts.relay).is_empty() => "none",
+                Some(d) if iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().any(|r| r.is_connected()) => "connected",
+                _ => "unreachable",
+            };
+            return serde_json::json!({ "peers": all.len(), "fetched": got, "gave": gave, "relay": relay });
+        }
+        if asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            asked = Some(std::time::Instant::now());
+            if got < all.len() {
+                node.pull.lock().unwrap().extend(all.iter().filter(|k| node.synced.lock().unwrap().get(*k).is_none_or(|t| *t < began)));
+                node.pull_due.notify_one();
+            }
+            let lately = currents_core::now_millis() - PULL_AGAIN.as_millis() as i64;
+            let heard = || { let (accepts, heard) = (node.accepts_pull.lock().unwrap(), node.pull_heard.lock().unwrap());
+                             all.iter().filter(|k| accepts.contains(*k)).all(|k| heard.get(k).is_some_and(|t| *t > lately)) };
+            if gave < told && (std::mem::take(&mut tell) || !heard()) { node.nudge.notify_one(); }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// What `join` needs to dial an inviting node directly.
 #[derive(Debug, Clone)]
 pub struct Dialer {
@@ -952,6 +1016,8 @@ struct SyncProto {
     /// How long a peer may read nothing of an answer.
     patience: Duration,
     lines: Lines,
+    /// Whose kept connection may be of no use, so that a question on it waits only `DOUBTED_WAIT`.
+    doubted: Arc<std::sync::Mutex<HashSet<EndpointId>>>,
     /// Who asked what, by the first word of the question.
     #[cfg(test)]
     asked: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
@@ -1005,7 +1071,7 @@ const SYNCS_EACH: usize = 16;
 impl SyncProto {
     fn new(node: Arc<Node>) -> Self {
         SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)), each: Default::default(),
-                    open: Default::default(), patience: IDLE_TIMEOUT, lines: Lines::default(),
+                    open: Default::default(), patience: IDLE_TIMEOUT, lines: Lines::default(), doubted: Default::default(),
                     #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
     }
 
@@ -1066,6 +1132,11 @@ impl SyncProto {
                 let word = format!("{req:?}").split(|c: char| !c.is_alphanumeric()).next().unwrap().to_string();
                 self.asked.lock().unwrap().push((conn.stable_id(), word));
             }
+            // A peer that has something says so on the connection that is kept. On another one: it may have lost that, for instance because
+            // its program was ended, and then nobody answers there.
+            if matches!(serde_json::from_slice::<(String, Req)>(&req), Ok((_, Req::Pull))) && self.lines.get(&conn.remote_id()).is_some_and(|l| l.stable_id() != conn.stable_id()) {
+                self.doubted.lock().unwrap().insert(conn.remote_id());
+            }
             // Only from a guest's node: that one keeps the connection.
             if !self.lines.is(conn) && node.members.read().unwrap().is_scoped(&peer)
                 && matches!(serde_json::from_slice::<(String, Req)>(&req), Ok((_, Req::Receipts { since: Some(_), .. }))) {
@@ -1103,11 +1174,12 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
     let since = if let Req::CertsSince { mark } = &req { Some(mark.clone()) } else { None };
     match req {
         Req::Pull => {
-            let mut pull = node.pull.lock().unwrap();
-            if !pull.contains(peer) && node.pull_budget.lock().unwrap().allow(*peer, std::time::Instant::now()) {
-                pull.insert(*peer);
-                drop(pull);
-                node.pull_due.notify_one();
+            let (mut pull, now) = (node.pull.lock().unwrap(), std::time::Instant::now());
+            if !pull.contains(peer) {
+                let mut budget = node.pull_budget.lock().unwrap();
+                let news = if budget.allow(*peer, now) { pull.insert(*peer) } else { budget.wait(*peer, now) };
+                drop((budget, pull));
+                if news { node.pull_due.notify_one(); }
             }
         }
         Req::Days => r.days = newest_days(node.store.served_day_hashes(&served)?, currents_core::now_millis()).0,
@@ -1167,6 +1239,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             node.receipt_node(&key);
             ack.truncate(IDS_PER_GET);
             r.held = node.store.fetch_receipts(&key, &ack, IDS_PER_GET)?;
+            // A sync ends with this question, and a quiet one is this question alone.
+            if r.same != Some(false) { node.fetched.lock().unwrap().insert(*peer, currents_core::now_millis()); }
             pad_receipts(&mut r)?;
         }
         Req::CertsFor { issuer } => {
@@ -2081,6 +2155,8 @@ const WHOLE_EVERY: Duration = Duration::from_secs(600);
 /// A connection that stayed open and has no answer for this long is given up for a new one: after a sleep, or in another
 /// network, the other end may be gone without a word.
 const LINE_WAIT: Duration = Duration::from_secs(10);
+/// The same where the peer has just spoken on another connection. One that is only slow gets another connection, and loses nothing.
+const DOUBTED_WAIT: Duration = Duration::from_secs(2);
 
 /// Attachments a peer did not have, or had damaged: when it was asked last, and how long it is not asked again: 30 s,
 /// then each time twice as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for
@@ -2196,12 +2272,13 @@ fn note_sync(node: &Node, peer: EndpointId, dialable: bool, began: std::time::In
 /// not be dialled again until the node restarts.
 struct Sessions<T> {
     running: tokio::task::JoinSet<T>,
+    ends: HashMap<EndpointId, tokio::task::AbortHandle>,
     peers: HashMap<tokio::task::Id, EndpointId>,
 }
 
 impl<T: Send + 'static> Sessions<T> {
     fn new() -> Self {
-        Sessions { running: tokio::task::JoinSet::new(), peers: HashMap::new() }
+        Sessions { running: tokio::task::JoinSet::new(), ends: HashMap::new(), peers: HashMap::new() }
     }
 
     fn has(&self, peer: &[u8; 32]) -> bool {
@@ -2209,8 +2286,13 @@ impl<T: Send + 'static> Sessions<T> {
     }
 
     fn start(&mut self, peer: EndpointId, session: impl std::future::Future<Output = T> + Send + 'static) {
-        let id = self.running.spawn(session).id();
-        self.peers.insert(id, peer);
+        let task = self.running.spawn(session);
+        self.peers.insert(task.id(), peer);
+        self.ends.insert(peer, task);
+    }
+
+    fn give_up(&self, peer: &EndpointId) {
+        if let Some(task) = self.ends.get(peer) { task.abort(); }
     }
 
     /// The next session that has ended, if any.
@@ -2219,7 +2301,9 @@ impl<T: Send + 'static> Sessions<T> {
             Ok((id, out)) => (id, Ok(out)),
             Err(e) => (e.id(), Err(e)),
         };
-        Some((self.peers.remove(&id)?, out))
+        let peer = self.peers.remove(&id)?;
+        self.ends.remove(&peer);
+        Some((peer, out))
     }
 }
 
@@ -2262,6 +2346,31 @@ struct Ctx {
     sender: GossipSender,
     gate: MemberGate,
     sync: SyncProto,
+    /// The peers that are being dialled for a sync, and since when.
+    dialling: Arc<std::sync::Mutex<HashMap<EndpointId, std::time::Instant>>>,
+    /// The connection that the running sync with each peer asks on.
+    asking: Asking,
+}
+
+/// By peer: the connection, and whether `Ctx::doubt` is looking whether anybody is there.
+type Asking = Arc<std::sync::Mutex<HashMap<EndpointId, (Connection, bool)>>>;
+
+/// Takes a peer off `Ctx::asking` when its sync ends.
+struct Asks(Asking, EndpointId);
+
+impl Asks {
+    fn on(&self, conn: &Connection) { self.0.lock().unwrap().insert(self.1, (conn.clone(), false)); }
+}
+
+impl Drop for Asks {
+    fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); }
+}
+
+/// Takes a peer off `Ctx::dialling`, also when the sync is given up.
+struct Dialling(Arc<std::sync::Mutex<HashMap<EndpointId, std::time::Instant>>>, EndpointId);
+
+impl Drop for Dialling {
+    fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); }
 }
 
 /// What `Node::note_refused` calls a sync with `peer`.
@@ -2269,7 +2378,44 @@ fn source(peer: &EndpointId) -> String {
     format!("sync from {}", peer.fmt_short())
 }
 
+/// A second that took this long by the clock: the program stood still. The other side has given up its connections by then.
+pub(crate) const STOOD_STILL: Duration = Duration::from_secs(30);
+
+/// Fewer bytes than this within `DOUBTED_WAIT` are no attachment that is still coming.
+const NOTHING_COMES: u64 = 2048;
+
 impl Ctx {
+    /// `peer` has just said that it has something, while a sync with it runs. If its program was ended in the middle of that one and runs
+    /// again, as in a sandbox after each command, nobody answers on that connection any more, and what it has would wait until the
+    /// connection times out. So a small question goes there; where neither an answer nor anything else comes back, the connection is
+    /// closed, and with it that sync ends.
+    fn doubt(&self, peer: EndpointId, network: String) {
+        let conn = match self.asking.lock().unwrap().get_mut(&peer) {
+            Some((conn, looking)) if !*looking => { *looking = true; conn.clone() }
+            _ => return,
+        };
+        let (lines, asking) = (self.sync.lines.clone(), self.asking.clone());
+        tokio::spawn(async move {
+            let before = conn.stats().udp_rx.bytes;
+            let answered = matches!(tokio::time::timeout(DOUBTED_WAIT, call(&conn, &network, &Req::Get { ids: vec![] })).await, Ok(Ok(_)));
+            if !answered && conn.stats().udp_rx.bytes - before < NOTHING_COMES {
+                tracing::debug!("nobody is there any more on the connection of the sync with {}", peer.fmt_short());
+                lines.end(&conn);
+            }
+            if let Some((c, looking)) = asking.lock().unwrap().get_mut(&peer) {
+                if c.stable_id() == conn.stable_id() { *looking = false; }
+            }
+        });
+    }
+
+    fn thawed(&self) {
+        tracing::info!("this program stood still for a while; connecting anew");
+        let lines: Vec<Connection> = self.sync.lines.0.lock().unwrap().values().cloned().collect();
+        for line in lines { self.sync.lines.end(&line); }
+        *self.node.thawed.lock().unwrap() = Some(std::time::Instant::now());
+        self.node.resync.notify_one();
+    }
+
     /// Follow the trust file's relays: the endpoint gains relays newly listed and drops ones no longer listed.
     async fn refresh_relays(&self) {
         let entries = relay_entries(&self.node.members.read().unwrap(), &self.local_relay);
@@ -2312,6 +2458,9 @@ impl Ctx {
         let (quiet, prompted) = (kept.quiet.take(), std::mem::take(&mut kept.prompted));
         let trust_before = *node.trust.borrow();
         let mut open = lines.get(&peer);
+        let asks = Asks(self.asking.clone(), peer);
+        if let Some(conn) = &open { asks.on(conn); }
+        let wait = if self.sync.doubted.lock().unwrap().remove(&peer) { DOUBTED_WAIT } else { LINE_WAIT };
         // First whether anything is new there; that also shows whether the other end is still there. A peer that has just
         // said that there is something is asked for it at once.
         if let Some(conn) = open.clone().filter(|_| !prompted && !node.opts.no_receipts) {
@@ -2323,7 +2472,7 @@ impl Ctx {
             });
             let began = currents_core::now_millis();
             let since = quiet.as_ref().map_or_else(String::new, |q| q.seen.clone());
-            match tokio::time::timeout(LINE_WAIT, self.take_receipts(&conn, &network, &peer, Some(since))).await {
+            match tokio::time::timeout(wait, self.take_receipts(&conn, &network, &peer, Some(since))).await {
                 Ok(Ok(true)) if quiet.is_some() && !block_in_place(|| self.still_wants(&peer, kept))? => {
                     kept.quiet = quiet;
                     note_synced(node, &peer, began);
@@ -2346,7 +2495,7 @@ impl Ctx {
         let mut first = None;
         if let Some(conn) = open {
             let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
-            match tokio::time::timeout(LINE_WAIT, call(&conn, &network, &ask)).await {
+            match tokio::time::timeout(wait, call(&conn, &network, &ask)).await {
                 Ok(Ok(trust)) => first = Some((conn, trust, had)),
                 _ => {
                     tracing::debug!("the open connection to {} is of no use", peer.fmt_short());
@@ -2358,9 +2507,13 @@ impl Ctx {
         let (conn, mut trust, had) = match first {
             Some(first) => first,
             None => {
+                self.dialling.lock().unwrap().insert(peer, std::time::Instant::now());
+                let dialling = Dialling(self.dialling.clone(), peer);
                 let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN))
                     .await.context("connect timed out")??;
+                drop(dialling);
                 opened = Opened(conn, lines.clone());
+                asks.on(&opened.0);
                 let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
                 (opened.0.clone(), call(&opened.0, &network, &ask).await?, had)
             }
@@ -3081,7 +3234,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     let first = gossip_peers(&node, &peers(&node, &lookup, &relays));
     let (sender, mut receiver) = gossip.subscribe(topic, first).await?.split();
     let ctx = Ctx { endpoint: endpoint.clone(), node: node.clone(), lookup, relays: in_use,
-                    local_relay: cfg.relay.clone(), sender, gate, sync };
+                    local_relay: cfg.relay.clone(), sender, gate, sync, dialling: Default::default(), asking: Default::default() };
 
     // Background tasks (`chores` has those that go on without a network); Net::shutdown stops them so none keeps the node (and its open store) alive.
     let mut tasks = Vec::new();
@@ -3121,6 +3274,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         loop {
             tokio::select! {
                 _ = sends.join_next(), if !sends.is_empty() => {}
+                _ = c.node.nudge.notified() => again.extend(c.node.accepts_pull.lock().unwrap().iter().copied()),
                 event = rows.recv() => {
                     let mut ids = match event {
                         Ok(id) => vec![id],
@@ -3153,18 +3307,19 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 let Ok(peer) = EndpointId::from_bytes(&key) else { return false };
                 if !c.node.members.read().unwrap().is_node(&key) { return false; }
                 let (endpoint, line) = (c.endpoint.clone(), c.sync.lines.get(&peer));
-                let network = c.node.members.read().unwrap().network.clone();
+                let (network, node) = (c.node.members.read().unwrap().network.clone(), c.node.clone());
+                let heard = move || { node.pull_heard.lock().unwrap().insert(key, currents_core::now_millis()); };
                 active.insert(key);
                 drop(active);
                 let guard = BusyGuard(busy.clone(), key);
                 sends.spawn(async move {
                     let _guard = guard;
                     if let Some(conn) = line {
-                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return; }
+                        if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(1), call(&conn, &network, &Req::Pull)).await { return heard(); }
                     }
                     let _ = tokio::time::timeout(Duration::from_secs(3), async {
                         let conn = endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN).await?;
-                        let _ = call(&conn, &network, &Req::Pull).await;
+                        if call(&conn, &network, &Req::Pull).await.is_ok() { heard(); }
                         conn.close(0u32.into(), b"done");
                         anyhow::Ok(())
                     }).await;
@@ -3198,6 +3353,17 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         }
     }));
 
+    // A laptop that slept, a sandbox that stood still between two answers: the connections from before are of no use.
+    let c = ctx.clone();
+    tasks.push(tokio::spawn(async move {
+        c.node.ticked.store(currents_core::now_millis(), Relaxed);
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let now = currents_core::now_millis();
+            if now - c.node.ticked.swap(now, Relaxed) > STOOD_STILL.as_millis() as i64 { c.thawed(); }
+        }
+    }));
+
     // Sessions and connections of a node that is taken off the trust file end as soon as that is adopted.
     let gate = ctx.gate.clone();
     let mut changed = node.trust.subscribe();
@@ -3228,6 +3394,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             while let Some((peer, kept)) = sessions.ended() {
                 match kept {
                     Ok(kept) => { left.insert(peer, kept); }
+                    Err(e) if e.is_cancelled() => {} // given up below
                     Err(e) => {
                         tracing::error!("the sync with {} broke off: {e}", peer.fmt_short());
                         let now = std::time::Instant::now();
@@ -3242,6 +3409,12 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 next = tokio::time::Instant::now() + every;
             }
             hints.extend(c.node.pull.lock().unwrap().drain());
+            let (due, late) = c.node.pull_budget.lock().unwrap().due(std::time::Instant::now());
+            hints.extend(due);
+            // A peer that says it has something is there. A dial from before that may wait half a minute for one that was off.
+            for (peer, since) in c.dialling.lock().unwrap().iter() {
+                if hints.contains(peer.as_bytes()) && since.elapsed() > Duration::from_secs(1) { sessions.give_up(peer); }
+            }
             let relays = c.relays.read().unwrap().urls::<Vec<_>>();
             let peers = peers(&c.node, &c.lookup, &relays);
             left.retain(|p, _| peers.contains(p));
@@ -3249,12 +3422,16 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             c.node.lost.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
             c.node.accepts_pull.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
             c.node.pull_budget.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
+            c.node.pull_heard.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
             if periodic { round.begin(&peers, every); }
             let now = tokio::time::Instant::now();
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
             for &peer in &peers {
                 if !due.contains(&peer) && !hints.contains(peer.as_bytes()) { continue; }
-                if sessions.has(peer.as_bytes()) { continue; }
+                if sessions.has(peer.as_bytes()) {
+                    if hints.contains(peer.as_bytes()) { c.doubt(peer, c.node.members.read().unwrap().network.clone()); }
+                    continue;
+                }
                 round.left.retain(|p| *p != peer);
                 let prompted = hints.remove(peer.as_bytes());
                 let relayed = !relays.is_empty();
@@ -3293,6 +3470,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                 }
                 _ = tokio::time::sleep(Duration::from_millis(350)), if !hints.is_empty() => false,
                 _ = tokio::time::sleep_until(step), if !round.left.is_empty() => false,
+                _ = tokio::time::sleep_until(late.unwrap_or_else(std::time::Instant::now).into()), if late.is_some() => false,
             };
         }
     }));
@@ -4010,6 +4188,12 @@ mod tests {
     fn relay_selection_is_opt_in() {
         assert_eq!(relay_mode(&[]).unwrap(), RelayMode::Disabled);
         assert_eq!(relay_mode(&["n0".into()]).unwrap(), RelayMode::Default);
+        // The client names their hosts, for whoever has to allow them in a web proxy: PUBLIC_RELAYS.
+        let client = include_str!("../../../clients/currents.py");
+        let ours: Vec<&str> = client.split("PUBLIC_RELAYS = ").nth(1).unwrap().lines().next().unwrap().split('"').filter(|w| w.len() == 4).collect();
+        let public: Vec<String> = RelayMode::Default.relay_map().urls::<Vec<RelayUrl>>().iter().map(|u| u.host_str().unwrap().trim_end_matches('.').to_string()).collect();
+        assert_eq!(public.len(), ours.len());
+        for n in ours { assert!(public.contains(&format!("{n}-1.relay.n0.iroh.link")), "{n} {public:?}"); }
         let custom = "https://relay.example.org";
         let url = custom.parse::<RelayUrl>().unwrap();
         let only = relay_mode(&[custom.into()]).unwrap().relay_map();
@@ -5654,6 +5838,93 @@ mod tests {
         net_c.shutdown().await
     }
 
+    /// A guest's program that was ended without a word and runs again, as in a sandbox after each command: the inviting node still has the old
+    /// connection, on which nobody answers. The guest's letter arrives soon all the same, and the guest hears of it at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_was_ended_is_heard_soon() -> Result<()> {
+        let (_, mut nodes) = inviter_and_guest()?;
+        let ([_dana], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
+        for n in &mut nodes { n.2.sync_secs = 600; } // the next round of its own would come too late to help
+        let mut nodes = running(nodes).await?;
+        let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        // A connection is kept at both ends after two ordinary rounds: the second one asks on it whether there is anything new. A round
+        // that somebody asked for leaves that question out. ENDED: those that are none any more, held so that no other one gets their numbers.
+        let kept = async |ended: &[Connection]| {
+            let new = |l: &Connection| !ended.iter().any(|e| e.stable_id() == l.stable_id());
+            loop {
+                nc.resync.notify_one();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let (there, here) = (net_a.sync.lines.get(&net_c.endpoint.id()), net_c.sync.lines.get(&net_a.endpoint.id()));
+                if let (Some(there), Some(here)) = (there.filter(new), here.filter(new)) { break [there, here]; }
+            }
+        };
+        let within = Duration::from_secs(60);
+        let done = sync_now(&nc, Duration::from_secs(60), true).await;
+        assert_eq!((&done["peers"], &done["fetched"], &done["gave"]), (&1.into(), &1.into(), &1.into()), "{done}");
+        let mut ended = Vec::new();
+        for n in 0..3 {
+            let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
+            net_c.sync.lines.0.lock().unwrap().remove(&net_a.endpoint.id());
+            net_c.sync.silent.store(old.stable_id() as u64, Relaxed);
+            ended.extend([there, old]);
+            let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
+            let began = std::time::Instant::now();
+            let done = sync_now(&nc, Duration::from_secs(60), true).await;
+            assert!(na.store.has(&letter).unwrap(), "{n}: {done}");
+            assert!(began.elapsed() < Duration::from_secs(8), "{n}: {:?}, {done}", began.elapsed());
+        }
+        // The same while the inviting node is in the middle of a sync on the old connection.
+        let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
+        net_c.sync.lines.0.lock().unwrap().remove(&net_a.endpoint.id());
+        net_c.sync.silent.store(old.stable_id() as u64, Relaxed);
+        ended.extend([there, old]);
+        na.resync.notify_one();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": "in between" })).unwrap().row.env_id.clone();
+        let began = std::time::Instant::now();
+        let done = sync_now(&nc, Duration::from_secs(60), true).await;
+        until("the letter is there", || na.store.has(&letter).unwrap()).await;
+        assert!(began.elapsed() < Duration::from_secs(8), "{:?}, {done}", began.elapsed());
+        // The computer stood still: the node says so to the next command, and connects anew.
+        assert!(!nc.stood_still());
+        let [there, before] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
+        nc.ticked.store(currents_core::now_millis() - 3_600_000, Relaxed);
+        until("it has noticed", || nc.thawed.lock().unwrap().is_some()).await;
+        assert!(nc.stood_still());
+        until("the old connection is closed", || before.close_reason().is_some()).await;
+        ended.extend([there, before]);
+        tokio::time::timeout(within, kept(&ended)).await.expect("there is another one");
+        net_c.shutdown().await?;
+        net_a.shutdown().await
+    }
+
+    /// More letters in a minute than hints that are followed at once: each is there soon all the same, not with the next periodic sync.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_letters_of_a_guest_in_a_minute_arrive_soon() -> Result<()> {
+        let (_, mut nodes) = inviter_and_guest()?;
+        let ([_dana], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
+        for n in &mut nodes { n.2.sync_secs = 600; }
+        let mut nodes = running(nodes).await?;
+        let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        let done = sync_now(&nc, Duration::from_secs(60), true).await;
+        assert_eq!(done["gave"], 1, "{done}");
+        for n in 0..MAX_PULL_HINTS + 3 {
+            let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
+            let began = std::time::Instant::now();
+            while !na.store.has(&letter).unwrap() {
+                assert!(began.elapsed() < PULL_LATE * 3, "number {n} is not there after {:?}", began.elapsed());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        // Whoever only waits for a letter to arrive, asking every second, doesn't use up the hints.
+        net_a.sync.asked.lock().unwrap().clear();
+        for _ in 0..4 { sync_now(&nc, Duration::from_secs(1), false).await; }
+        let hints = net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
+        assert!(hints <= 1, "{hints} hints in about 4 s");
+        net_c.shutdown().await?;
+        net_a.shutdown().await
+    }
+
     /// In a quiet sync the guest hears of a newer list of people, and has it soon, though nothing else is new.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_guest_in_a_quiet_sync_hears_of_a_newer_list_of_people() -> Result<()> {
@@ -6444,6 +6715,11 @@ mod tests {
         }
         answer(&node, &peer.public(), &req).unwrap();
         assert!(!node.pull.lock().unwrap().contains(&peer.public()), "excess pull hint should be rate-limited");
+        answer(&node, &peer.public(), &req).unwrap();
+        let soon = std::time::Instant::now();
+        assert_eq!(node.pull_budget.lock().unwrap().due(soon).0, Vec::<[u8; 32]>::new(), "it waits");
+        assert_eq!(node.pull_budget.lock().unwrap().due(soon + PULL_LATE), (vec![peer.public()], None), "and both are followed once");
+        assert_eq!(node.pull_budget.lock().unwrap().due(soon + PULL_WINDOW), (vec![], None));
 
         // Another peer's budget is independent, and advancing past PULL_WINDOW refills the first peer's budget.
         let mut budget = PullBudget::default();

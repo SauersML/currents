@@ -373,6 +373,16 @@ pub struct Node {
     pub(crate) pull_budget: Mutex<crate::net::PullBudget>,
     pub pull_due: tokio::sync::Notify,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
+    pub nudge: tokio::sync::Notify,
+    /// When each of them last took such a hint.
+    pub(crate) pull_heard: Mutex<HashMap<PublicKey, i64>>,
+    /// When each peer last had everything that this node has for it, letters and receipts.
+    pub(crate) fetched: Mutex<HashMap<PublicKey, i64>>,
+    /// When this program went on after it had stood still, with the computer or the sandbox it is in.
+    pub(crate) thawed: Mutex<Option<std::time::Instant>>,
+    /// Milliseconds since 1970 at the last look whether it stood still, once a second; 0 before the first.
+    pub(crate) ticked: std::sync::atomic::AtomicI64,
     /// Whether each peer sends this node its receipts of key events, as heard in the last sync with it.
     pub gives_receipts: Mutex<HashMap<PublicKey, bool>>,
     /// The peers whose vouches for recoveries come with a sync.
@@ -552,6 +562,14 @@ impl Drop for Charged<'_> {
 }
 
 impl Node {
+    /// Whether this program has stood still, with the computer or the sandbox it is in, and goes on only since a moment ago: what came
+    /// meanwhile isn't here yet.
+    pub fn stood_still(&self) -> bool {
+        let last = self.ticked.load(std::sync::atomic::Ordering::Relaxed);
+        last > 0 && currents_core::now_millis() - last > crate::net::STOOD_STILL.as_millis() as i64
+            || self.thawed.lock().unwrap().is_some_and(|t| t.elapsed() < crate::net::STOOD_STILL)
+    }
+
     pub fn new(
         store: Store,
         members: MemberList,
@@ -603,6 +621,11 @@ impl Node {
             pull_budget: Mutex::default(),
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
+            nudge: tokio::sync::Notify::new(),
+            pull_heard: Mutex::new(HashMap::new()),
+            fetched: Mutex::new(HashMap::new()),
+            thawed: Mutex::new(None),
+            ticked: Default::default(),
             gives_receipts: Mutex::new(HashMap::new()),
             tells_vouches: Mutex::new(HashSet::new()),
             known_as: Mutex::default(),
@@ -2831,7 +2854,7 @@ impl Node {
             if currents_core::addr::items(to).any(|n| currents_core::addr::same(&n, currents_core::wire::NOTICE_SENDER)) {
                 return Err(ApiError::new(400, "nothing was sent: this letter is from your own node, and nobody reads an answer to it"));
             }
-            return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));
+            return Err(ApiError::new(400, "nobody by that name is known here yet. Somebody who was let in is known as soon as their computer has been reached"));
         }
         Ok(members::private_keys(agents, to, from))
     }

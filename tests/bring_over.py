@@ -179,6 +179,14 @@ im.move_step = slow
 if fails == "fails": im.start_moved = fail
 im.main()
 '''
+# Holds the lock under which a node is set up.
+HOLD = r'''
+import importlib.util, sys, time
+s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
+with im.setting_up(sys.argv[2]):
+    print("held", flush=True)
+    time.sleep(int(sys.argv[3]))
+'''
 HURRIED = r'''
 import importlib.util, sys
 s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
@@ -848,6 +856,43 @@ def tools_by_hand(h):
     check("a settings file that can't be read stays, and the rest is done", rc == 0 and h.get(path) == "{ not json", out)
 
 
+def nobody_starts_it(h):
+    # A command, a mail tool or a hook starts a node whose program is gone. Not one in the middle of a move that was cut off: only
+    # `restart` knows where its folder is. H is a home whose node nothing else starts again.
+    for step in ("stopped", "renamed", "moved"):
+        what = "killed when %s" % step
+        h.fresh()
+        rc, out = h.cl("restart", CURRENTS_TEST_KILL_AT=step)
+        check("%s: no node runs" % what, rc == 9 and not h.running(), (rc, h.running(), out[-300:]))
+        rc, out = h.cl("--as", "moss", "whoami", CURRENTS_TOOLS="1")
+        real = [d for d in (h.old, h.new) if os.path.isdir(d) and os.path.realpath(d) == d]
+        check("%s: a mail tool starts none, and makes no second folder" % what, rc != 0 and not h.running() and len(real) == 1, (rc, h.running(), real, out[-300:]))
+        rc, out = h.cl("restart")
+        check("%s: restart does" % what, rc == 0, out[-500:])
+        h.whole("%s: all of it is there" % what)
+    # Where nothing moves they do, also in the new folder.
+    for p in h.running():
+        os.kill(p, signal.SIGTERM)
+    wait_for(lambda: not h.running(), timeout=30)
+    rc, out = h.cl("--as", "moss", "whoami", CURRENTS_TOOLS="1")
+    check("after the move a mail tool starts a node that is gone", rc == 0 and len(h.running()) == 1, out[-500:])
+    # Somebody who has stopped it and restarts it has it on again, and later it isn't taken for stopped.
+    h.fresh()
+    rc, out = h.cl("stop")
+    check("stopped by its person", rc == 0 and not h.running(), out[-300:])
+    rc, out = h.cl("restart")
+    check("then restart brings it over", rc == 0 and "under Currents" in out and not os.path.exists(os.path.join(h.new, "node", "stopped")), out[-400:])
+    # Another command is just setting the node up: the move waits for it.
+    h.fresh()
+    hold = subprocess.Popen([sys.executable, "-c", HOLD, h.a.currents, os.path.join(h.old, "node", "config.json"), "6"], env=h.env, stdout=subprocess.PIPE, text=True)
+    hold.stdout.readline()
+    began = time.monotonic()
+    rc, out = h.cl("restart")
+    check("another command sets the node up: the move waits for it, and is done", rc == 0 and "under Currents" in out and time.monotonic() - began > 5, (time.monotonic() - began, out[-500:]))
+    hold.wait(30)
+    h.whole("another command set the node up: all of it is there")
+
+
 def two_at_once(h):
     h.fresh()
     ps = [subprocess.Popen([sys.executable, h.a.currents, "restart"], env=h.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True) for _ in range(3)]
@@ -875,6 +920,8 @@ def main():
             homes.append(Home(a, os.path.join(work, "cron"), "v0.4.4", "cron"))
             ordinary(homes[-1], "v0.4.4, by cron")
             homes[-1].stop_all()
+        nobody_starts_it(homes[1])
+        homes[1].stop_all()
         h = homes[0]
         login = h.by in ("launchd", "systemd")
         killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked")) and (login or s not in ("put", "preparing start"))] + ["renamed"]

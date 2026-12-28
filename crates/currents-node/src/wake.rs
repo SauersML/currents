@@ -282,6 +282,19 @@ impl Node {
         Ok(out)
     }
 
+    /// (`choices` as JSON, the local id of the newest post that the caller may see in each current set to all; 0: none).
+    pub fn chosen_json(&self, who: &Caller) -> Result<(Value, Value), ApiError> {
+        let (mut currents, mut newest) = (json!({}), json!({}));
+        for (current, choice) in self.choices(&who.name)? {
+            currents[&current] = json!(choice.word());
+            if choice == Choice::All {
+                let q = crate::store::Query { thread: Some(current.clone()), latest: Some(1), ..Default::default() };
+                newest[&current] = json!(self.store.query_upto(&q, who, 0)?.0.last().map_or(0, |r| r.id));
+            }
+        }
+        Ok((currents, newest))
+    }
+
     /// The same for one current.
     pub fn choice(&self, name: &str, current: &str) -> Result<Choice> {
         let set: Option<(String, String)> = self.store.read().prepare_cached("SELECT choice, at FROM wake_choice WHERE agent = ? AND thread = ?")?

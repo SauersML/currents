@@ -566,6 +566,9 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
     // the caller polling again.
     let wait = Duration::from_secs(int_param(&p, "wait")?.unwrap_or(0).clamp(0, MAX_LIST_WAIT_S) as u64);
     let causal = p.get("order").map(|s| s.as_str()) == Some("causal");
+    // rules=1: with them which currents wake the caller, as GET /api/rules says it, and the newest post of each that wakes with
+    // every post. So a hook that a prompt waits for learns from one answer that there is nothing.
+    let rules = p.get("rules").map(String::as_str) == Some("1");
     let deadline = tokio::time::Instant::now() + wait;
     // Subscribed before the first read, so a row stored between that read and the wait still wakes it.
     let mut events = s.node.events.subscribe();
@@ -595,15 +598,21 @@ async fn list(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery) -
         q.after = Some(upto);
         if !matches!(tokio::time::timeout_at(deadline, new_rows(&mut events)).await, Ok(true)) { break (rows, more, upto) }
     };
-    let (msgs, last) = blocking(&s.node, move |n| {
+    let (msgs, last, chosen) = blocking(&s.node, move |n| {
         if seen {
             n.owe_receipts(&rows, "read", Some(&who));
         }
-        Ok((messages_json(n, &rows, &who), n.store.last_id()?))
+        let chosen = if rules { Some(n.chosen_json(&who)?) } else { None };
+        Ok((messages_json(n, &rows, &who), n.store.last_id()?, chosen))
     }).await?;
     // upto: every row up to this local id was considered. A poller resumes after it (not after its last message), so
     // it does not read again the rows it may not see.
-    Ok(json_resp(json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last }), 200))
+    let mut out = json!({ "messages": msgs, "more": more, "upto": upto, "last_seq": last });
+    if let Some((currents, newest)) = chosen {
+        out["currents"] = currents;
+        out["newest"] = newest;
+    }
+    Ok(json_resp(out, 200))
 }
 
 /// Waits for new rows in the store; false when there will be none. One read of the store finds all that came until then,

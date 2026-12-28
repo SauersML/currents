@@ -117,7 +117,7 @@ mod tests {
                 std::thread::spawn(move || for i in 0.. {
                     let id = format!("{}-{n}-{i}", std::process::id());
                     let wrote = db.transaction().and_then(|tx| {
-                        tx.execute("INSERT INTO a VALUES (?, printf('%05000d', 1))", [&id])?;
+                        tx.execute("INSERT INTO a VALUES (?, printf('%0900d', 1))", [&id])?;
                         tx.execute("INSERT INTO b VALUES (?)", [&id])?;
                         tx.commit()
                     });
@@ -139,7 +139,7 @@ mod tests {
         }
         let path = std::env::temp_dir().join(format!("currents-end-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
         let db = open(&path);
-        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE a (id TEXT, v TEXT); CREATE TABLE b (id TEXT); CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT);
+        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE a (id TEXT PRIMARY KEY, v TEXT); CREATE TABLE b (id TEXT PRIMARY KEY); CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT);
             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 499) INSERT INTO t SELECT i, printf('%0900d', i) FROM n;").unwrap();
         drop(db);
         let mut written = 0;
@@ -150,6 +150,7 @@ mod tests {
             let said = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success() && !said.contains("FAILED"), "program {i}: {} {said}", out.status);
             let db = open(&path);
+            db.execute_batch("PRAGMA cache_size = -65536;").unwrap();
             assert_eq!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok", "after program {i}");
             let half = "SELECT count(*) FROM (SELECT id FROM a EXCEPT SELECT id FROM b UNION ALL SELECT id FROM (SELECT id FROM b EXCEPT SELECT id FROM a))";
             assert_eq!(db.query_row(half, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "written by half, after program {i}");

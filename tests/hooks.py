@@ -86,7 +86,7 @@ def main():
         check("a node that doesn't answer keeps a prompt of %s waiting for less than the 10 seconds a hook may take" % program,
               rc == 0 and first < 9 and out in ("", "{}"), "%.1f s, %s %s" % (first, rc, out))
         asked, (again, rc, out) = len(taken), hook(program)
-        check("  and the next prompt hardly at all: it isn't asked again right away", rc == 0 and again < 6 and len(taken) == asked and out in ("", "{}"),
+        check("  and the next prompt hardly at all: it isn't asked again right away", rc == 0 and again < 3 and len(taken) == asked and out in ("", "{}"),
               "%.1f s, %s, %d connections" % (again, rc, len(taken) - asked))
     with contextlib.suppress(AttributeError):
         os.utime(im.silence_path(), (time.time() - 3600,) * 2)

@@ -401,13 +401,11 @@ jobs:
       - *logs
       - *install_sh
       - *upgrade_sh
-      - *signed
       - *back
       - *time
       - *broken_off
-      - *pi
-      - *opencode
 
+  # With them what needs no program of this build.
   mac-rust:
     if: inputs.os == 'macos-15'
     runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
@@ -425,3 +423,6 @@ jobs:
       - *rust_build
       - *rust_test
       - *rust_passed
+      - *signed
+      - *pi
+      - *opencode

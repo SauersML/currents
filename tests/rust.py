@@ -23,12 +23,81 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Letters of names in one command: Windows takes 32,767 for a whole command line.
 LINE = 30_000 if os.name == "nt" else 500_000
 
-# Tests that take long, in seconds on GitHub's Windows machines: the parts take about equally long. Any other counts 2.
-SECONDS = {}
+# Tests that take long, in seconds on GitHub's Windows machines (v0.5.10): the parts take about equally long. Any other counts 1.
+SECONDS = {
+    "net::tests::old_dates_of_a_third_node_come_between_no_two_others": 129,
+    "stores_opened_at_once_in_a_new_process_all_open": 111,
+    "node::tests::the_keys_of_a_history_cost_the_same_however_many_have_them": 79,
+    "net::tests::a_guest_and_its_inviting_node_ask_only_whether_there_is_anything_new": 64,
+    "guest::vouched_tests::a_guest_is_in_a_current_of_ours_only_if_one_that_is_in_it_or_ours_says_so": 52,
+    "ui::tests::a_slow_sender_holds_a_place_only_with_a_live_view": 49,
+    "reactions::tests::what_does_not_count_replaces_nothing_in_whatever_order_all_comes": 37,
+    "net::tests::a_peer_that_is_off_is_lost_until_it_is_back": 33,
+    "net::tests::relays_that_are_not_taken_over_do_not_stop_the_sync": 33,
+    "net::tests::a_guest_in_a_quiet_sync_hears_of_a_newer_list_of_people": 32,
+    "net::tests::a_relay_that_has_just_gone_does_not_close_the_network": 32,
+    "a_node_that_is_alone_opens_nothing_to_the_outside": 31,
+    "guest::vouched_tests::who_has_gone_changes_nothing_whatever_the_date_and_the_order": 31,
+    "net::tests::a_node_that_reaches_nobody_opens_its_network_anew": 31,
+    "net::tests::a_node_whose_threads_are_blocked_is_started_anew": 29,
+    "guest::vouched_tests::many_adds_that_come_after_removals_without_a_list_are_read_in_time": 27,
+    "net::tests::a_fetch_that_is_cut_off_is_not_charged_to_the_writer": 27,
+    "node::tests::many_joins_at_once_are_one_add": 25,
+    "net::tests::a_day_that_stays_different_is_compared_once": 22,
+    "net::tests::a_join_says_which_port_of_this_computer_is_taken": 18,
+    "net::tests::a_node_whose_sync_loop_is_blocked_is_started_anew": 18,
+    "net::tests::where_no_relay_is_reached_the_proxy_is_tried": 18,
+    "guest::vouched_tests::a_yes_is_not_for_a_later_guest_whose_names_overlap_the_first_ones": 17,
+    "node::tests::many_waiting_adds_of_the_removed_one_stop_no_removal": 17,
+    "api::tests::a_lent_key_is_for_the_page_alone": 16,
+    "guest::vouched_tests::each_add_goes_by_the_next_removal_with_a_list_and_without": 16,
+    "net::tests::a_peer_that_reads_nothing_has_two_answers_made_for_it_at_a_time": 16,
+    "guard::tests::all_guests_together_wake_sixty_times_an_hour_and_whom_one_knows_never_waits": 15,
+    "net::tests::fifty_joins_while_other_programs_have_the_trust_file_open": 15,
+    "reactions::tests::it_counts_from_who_was_a_member_then_in_whatever_order_all_comes": 15,
+    "guest::vouched_tests::what_was_known_is_the_same_for_all_at_once": 13,
+    "net::tests::a_fetch_that_breaks_off_is_not_charged_to_the_writer": 13,
+    "store::tests::a_search_reads_only_letters_that_may_have_the_words": 13,
+    "an_invite_brings_two_lone_nodes_together_and_the_last_peer_gone_puts_one_to_rest": 12,
+    "net::tests::a_join_is_tried_again_when_the_inviter_is_busy_or_the_connection_is_cut": 12,
+    "node::tests::junk_slots_are_charged_by_the_slot_and_strangers_refused_unopened": 12,
+    "people::tests::a_grant_that_came_first_brings_in_no_letter_of_somebody_else": 12,
+    "guest::tests::key_records_of_those_only_vouched_for_leave_room_for_the_others": 11,
+    "late::tests::a_new_post_costs_little_in_a_large_current": 11,
+    "late::tests::nothing_is_sealed_for_a_late_one_once_it_is_not_who_was_added": 11,
+    "net::tests::a_port_that_is_taken_for_a_while_is_tried_again": 11,
+    "invite::tests::an_inviter_with_a_name_like_one_here_is_taken_only_by_name": 10,
+    "invite::tests::the_join_handshake_spends_the_nonce_once_for_exactly_the_name": 10,
+    "net::tests::a_post_to_many_says_how_many_have_not_got_it": 10,
+    "people::tests::a_contact_on_an_invited_computer_ends_like_any_other": 10,
+    "people::tests::a_name_like_one_known_here_waits_for_a_yes_that_means_it": 10,
+    "current::tests::nobody_is_in_whom_the_last_release_keeps_out": 9,
+    "net::tests::a_task_that_ended_or_stands_still_is_noticed": 9,
+    "net::tests::fifty_joins_at_once_all_succeed_at_the_first_try": 9,
+    "node::tests::a_batch_that_needs_more_than_an_hour_gets_everything_in_the_end": 9,
+    "people::tests::whoever_turned_somebody_away_is_offered_nothing_by_them": 9,
+    "reactions::tests::no_number_of_reactions_that_do_not_count_replaces_one_that_does": 9,
+    "guest::vouched_tests::a_reaction_of_one_vouched_for_stands_beside_the_currents_posts_alone": 8,
+    "guest::vouched_tests::one_that_is_only_vouched_for_reaches_the_currents_members_alone": 8,
+    "net::tests::a_peer_with_too_many_days_ends_no_sync": 8,
+    "net::tests::mail_missed_while_away_is_stored_in_the_order_it_was_written": 8,
+    "people::tests::a_few_members_do_not_use_up_what_is_held_for_somebody": 8,
+    "guest::vouched_tests::a_block_holds_for_membership_events_too": 7,
+    "guest::vouched_tests::an_add_that_comes_late_is_for_whom_it_was_written": 7,
+    "guest::vouched_tests::the_topic_stays_when_the_last_release_removes_who_set_it": 7,
+    "held::tests::the_name_that_a_guest_gave_to_a_readers_key_decides_nothing": 7,
+    "late::tests::many_without_a_key_hold_up_nobody": 7,
+    "net::tests::who_wrote_a_refused_letter_reads_that_it_was_refused": 7,
+    "node::tests::who_is_added_after_a_post_is_no_missing_receipt": 7,
+    "people::tests::a_holder_that_takes_its_time_keeps_nobody_else_waiting": 7,
+    "people::tests::what_is_held_for_others_has_limits": 7,
+    "store::tests::a_stuck_wal_holds_up_one_call_not_each": 7,
+    "people::tests::a_name_that_is_still_in_a_current_is_free_for_no_contact": 6,
+}
 
 
 def seconds(test):
-    return SECONDS.get(test.split(" ", 1)[1], 2)
+    return SECONDS.get(test.split(" ", 1)[1], 1)
 
 
 def programs(target):

@@ -233,6 +233,8 @@ class Pair:
             texts = {f: open(os.path.join(c.dir, *f.split("/"))).read() for f in (".claude/settings.json", ".claude.json", ".codex/config.toml")}
             check("%s's agent programs have it, by paths into the old folder" % c.agent if c is A else "%s's agent programs have it" % c.agent,
                   all(("/share/islandmail/" if c is A else "/share/currents/") in t for t in texts.values()), texts)
+        with open(os.path.join(A.dir, ".claude", "settings.json")) as f:
+            self.hook = json.load(f)["hooks"]["UserPromptSubmit"][-1]["hooks"][-1]["command"]
         self.current = "moss/tea"
         rc, out = A.cl("--as", "moss", "current", "new", "tea", "@fern", "--topic", "leaves")
         check("a current of the two", rc == 0, out[-400:])
@@ -273,6 +275,18 @@ class Pair:
             for more in ([], ["-I"]):
                 rc, out = c.run(os.path.join(old, "venv", "bin", "python"), *more, os.path.join(old, script), "--as", c.agent, "read", "--latest", "200")
                 check("%s: the path .../islandmail/%s goes on%s" % (when, script, " with -I" if more else ""), rc == 0 and self.sent[-3][1] in out + self.sent[-3][1], out[-300:])
+        # An open session of Claude Code has the hooks as they were when it began.
+        # Its parent has gone when it runs: else this test would be a session that has the name.
+        said, rc = os.path.join(c.dir, "hook.said"), os.path.join(c.dir, "hook.rc")
+        for f in (said, rc):
+            if os.path.exists(f):
+                os.unlink(f)
+        with open(os.path.join(c.dir, "hook.in"), "w") as f:
+            json.dump({"session_id": "tea", "hook_event_name": "UserPromptSubmit", "cwd": c.dir, "prompt": "hi"}, f)
+        subprocess.run(["sh", "-c", "( sleep 1; ( %s ) <hook.in >hook.said 2>&1; echo $? >hook.new; mv hook.new hook.rc ) >/dev/null 2>&1 &" % self.hook], env=c.env, cwd=c.dir)
+        wait_for(lambda: os.path.exists(rc), timeout=120, every=0.5)
+        code, out = [open(f, errors="replace").read().strip() if os.path.exists(f) else "none" for f in (rc, said)]
+        check("%s: the hook of an open session goes on" % when, code == "0" and "Traceback" not in out and "rror" not in out, (self.hook, code, out[-400:]))
         for name in ("islandmail", "currents"):
             rc, out = c.run(os.path.join(c.bin, name), "--as", c.agent, "whoami")
             check("%s: the command %s goes on" % (when, name), rc == 0, out[-300:])

@@ -5988,10 +5988,14 @@ def join_sh_cron_temp_cleaned():
             "proxy() { echo 'HTTPS_PROXY=http://u:SECRET@p:8080' >> \"$2\"; }\n"
             "crontab() { if [ \"${1:-}\" = '-l' ]; then " + reads[table] + "; fi; " + ("return 1" if refuses else "cp \"$1\" \"$IM/written\"") + "; }\n"
             + m.group(1) + "\necho went on\n")
+            written = os.path.join(td, "written")  # the user's table
+            if table == "can't be read":
+                with open(written, "w") as f:
+                    f.write("5 4 * * * tea\n")
             p = subprocess.run(["bash", "-c", script], env=dict(os.environ, TMPDIR=tmpd), capture_output=True, text=True)
+            assert table != "can't be read" or open(written).read() == "5 4 * * * tea\n", "a table that can't be read was written over: " + open(written).read()
             assert p.returncode == 0 and "autostart: " + says in p.stdout and p.stdout.endswith("went on\n"), (table, refuses, p.stdout, p.stderr)
-            written = os.path.join(td, "written")
-            assert os.path.exists(written) == (says == "cron @reboot"), (table, refuses)
+            assert os.path.exists(written) == (says == "cron @reboot" or table == "can't be read"), (table, refuses)
             assert table != "lines of their own" or "5 4 * * * tea\n@reboot " in open(written).read(), open(written).read()
             assert not os.listdir(tmpd), "left behind, perhaps with a proxy's password: %s" % os.listdir(tmpd)
     print("ok: where crontab refuses, join.sh goes on, writes over nothing it can't read, and leaves no file behind")

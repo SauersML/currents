@@ -100,6 +100,23 @@ def main():
             rc, out = cl("forget", "moss")
             closing.join()
         check("a port that is still closing is waited for", rc == 0 and out.startswith("this would go: "), out)
+        if os.name == "nt":  # elsewhere a node is known by its config, not by its number
+            # Its number now belongs to the node of another folder, which began later.
+            other, at = os.path.join(work, "other"), free_port()
+            env = client_env(other, at, HOME=home, USERPROFILE=home, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"))
+            rc, out = run_client(a.currents, env, "start", "fern", "--no-relay", "--bin", a.bin, "--api", "127.0.0.1:%d" % at,
+                                 "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM), timeout=150)
+            check("another folder has a node", rc == 0, out)
+            note, theirs = os.path.join(node, "node.pid"), pid(os.path.join(other, "node"))
+            was, noted = pid(), os.stat(note).st_mtime
+            for number in (theirs, was):
+                with open(note, "w") as f:
+                    f.write("%d\n" % number)
+                os.utime(note, (noted, noted))
+                if number == theirs:
+                    rc, out = cl("forget", "moss")
+            check("a node that got its number isn't taken for it", rc == 0 and out.startswith("this would go: ") and theirs > 1 and im.proc_start(theirs), out)
+            stop(os.path.join(other, "node"))
         part, apart = os.path.join(work, "part"), os.path.join(work, "part-aside")
         real, left = os.replace, {}
 

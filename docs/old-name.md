@@ -9,6 +9,7 @@ old name for good.
 - **Your folder.** `~/.islandmail` is used where it is, as long as there is no `~/.currents`. It isn't moved or copied,
   and the keys and mail in it are the same.
 - **Commands.** `islandmail` and `islandmail-node` stay beside `currents` and `currents-node` and start the same programs.
+  A Windows computer that never had the old name doesn't get `islandmail-node`.
   `room ...`, `rooms`, `notify room` and `invite --room` still work.
 - **Settings.** `ISLANDMAIL_...` variables are read; `CURRENTS_...` wins where both are set. A start at login, hooks, a
   skill or an MCP entry made under the old name go on. Setting one up again replaces it, so nothing is there twice.

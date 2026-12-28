@@ -3394,6 +3394,17 @@ def nobody_waits_for_the_inviter():
         im.time = type("Clock", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(lambda s: None)})
         try:
             assert im.tell_inviter({"name": "moss"}, "fern") is None and clock[0] <= 40, clock
+            # What the node refuses for good is asked once; what may still come, until it is there.
+            for says, tries in (("400", 1), ("403", 1), ("404", 1), ("409", 3), ("503", 3), ("429", 3)):
+                asked = []
+
+                def refused(*a, **k):
+                    asked.append(1)
+                    if len(asked) < 3:
+                        raise im.Fail(says + " /api/messages: no")
+                    return "sent"
+                im.current_post = refused
+                assert im.tell_inviter({"name": "moss"}, "fern") == (None if tries == 1 else "sent") and len(asked) == tries, (says, asked)
         finally:
             im.time = real
     print("ok: nobody who joins waits for the line to whoever invited")
@@ -3491,10 +3502,15 @@ def restarting():
     b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
     pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
-    posts, stolen, state = [], [], {"impostor": False, "cut": False, "hang_up": False, "proofs": 0}
+    posts, stolen, state = [], [], {"impostor": False, "cut": False, "hang_up": False, "proofs": 0, "refuse": 0}
+    lines = []  # the connections made to it
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
+
+        def setup(self):
+            super().setup()
+            lines.append(self.connection)
 
         def log_message(self, *a):
             pass
@@ -3513,11 +3529,13 @@ def restarting():
             if state["cut"]:
                 self.close_connection = True
                 return
+            if state["refuse"]:
+                return self.reply({"error": "no"}, state["refuse"])
             self.reply({"ok": True})
 
-        def reply(self, obj):
+        def reply(self, obj, status=200):
             body = json.dumps(obj).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -3544,6 +3562,14 @@ def restarting():
             s = servers.pop()
             s.shutdown()
             s.server_close()
+        end_lines()
+
+    def end_lines():  # as when its process ends, or it closes one that lies idle
+        for c in lines:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def fails(kind=im.Fail):
         t = time.monotonic()
@@ -3590,6 +3616,7 @@ def restarting():
             socket.create_connection, im.REFUSED_WAIT = silence, 30
             assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == n + 1, posts
             assert in_time(time.monotonic() - opens, 3, wrong=20)
+            end_lines()
             im.REFUSED_WAIT, opens, t = 0, time.monotonic() + 60, time.monotonic()
             for _ in range(5):
                 assert "no answer to a connection" in fails()[0]
@@ -3630,6 +3657,7 @@ def restarting():
         up(impostor=False, cut=False)
         im._node_info.clear()
         im.node_info()
+        im._kept.__dict__.clear()
         state.update(hang_up=True, proofs=0)
         fails((im.Fail, OSError))
         assert len(posts) == 4 and state["proofs"] == 1, (posts, state)
@@ -3697,6 +3725,163 @@ def restarting():
         finally:
             im.os.path.expanduser = home
     print("ok: a command waits for a node that restarts, not for one that is off, and sends nothing twice")
+
+
+
+def one_line_per_command():
+    """All requests of a command go over one connection, whose other end proved the node's key once (#261). As soon as anything is wrong
+    with that connection, the next one is new and proves the key before a token goes out on it: another program may have the port."""
+    im = load()
+    key = Ed25519PrivateKey.generate()
+    b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
+    lines, proofs, got, stolen, how = [], [], [], [], {"status": 200, "impostor": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            lines.append(self.connection)
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/api/node?nonce="):
+                nonce, ts = self.path.partition("nonce=")[2], "2026-01-01T00:00:00.000Z"
+                sig = b"\0" * 64 if how["impostor"] else key.sign(("islandmail-node-proof|v1|%s|%s" % (nonce, ts)).encode())
+                proofs.append(self.connection)
+                return self.reply({"node": pub, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": b64u(sig)}})
+            self.do_POST()
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            (stolen if how["impostor"] else got).append((self.connection, body))
+            if how["status"] != 200:
+                return self.reply({"error": "no"}, how["status"])
+            self.reply({"ok": True})
+
+        def reply(self, obj, status=200):
+            out = json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    def end(c):
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        time.sleep(0.2)
+
+    def counts():
+        return len(lines), len(proofs), len(got)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    letter = lambda: im.api(ident, "POST", "/api/messages", {"text": "hi"})
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR, im.MAIL = os.path.join(d, "keys"), "http://127.0.0.1:%d" % srv.server_address[1]
+        for _ in range(3):
+            letter()
+            im.api(ident, "GET", "/api/me")
+        assert counts() == (1, 1, 6), counts()
+        # The node closes it, as one that is idle or ends: the next letter goes out once, over a new one with its own proof.
+        end(lines[-1])
+        letter()
+        assert counts() == (2, 2, 7), counts()
+        # The node ends and another program takes its port, whatever this process still knows of the node.
+        end(lines[-1])
+        how.update(impostor=True)
+        for ask in (letter, letter, lambda: im.open_stream(ident, 0, 5)):
+            info = {im.MAIL: {"node": pub, "envelope_version": 1, "auth": ["agent-token"]}}
+            im._node_info.update(info)
+            try:
+                ask()
+                raise AssertionError("sent to another program")
+            except im.Fail as e:
+                assert "does not prove" in str(e), e
+        assert not stolen and len(got) == 7, (stolen, got)
+        # Nor is a connection kept whose proof is wrong, or of which only the node's answer without a proof is known.
+        assert not hasattr(im._kept, "line")
+        im.http("GET", im.MAIL + "/api/node?nonce=x")
+        assert not hasattr(im._kept, "line"), "kept without a look at the proof"
+        how.update(impostor=False)
+        letter()
+        before = counts()
+        # After a refusal the node proves its key again; so it does after a while, and for another address.
+        how.update(status=403)
+        try:
+            letter()
+            raise AssertionError("no failure")
+        except im.Fail as e:
+            assert "403" in str(e), e
+        how.update(status=200)
+        letter()
+        assert counts()[1] > before[1], (before, counts())
+        before, keep, im.KEEP = counts(), im.KEEP, 0
+        letter()
+        im.KEEP = keep
+        assert counts()[1] == before[1] + 1, (before, counts())
+        letter()
+        before = counts()
+        im._kept.line = im._kept.line[:2] + ("http://127.0.0.1:1",)
+        letter()
+        assert counts()[1] == before[1] + 1, (before, counts())
+        # Each thread has its own, and an attachment and a large answer go over it as anything else.
+        before = counts()
+        other = threading.Thread(target=letter)
+        other.start()
+        other.join()
+        assert counts()[0] == before[0] + 1, (before, counts())
+        im.api(ident, "POST", "/api/messages", im.Upload("a", b"x" * (3 << 20)), {"Content-Type": "application/octet-stream"})
+        letter()
+        assert counts()[0] == before[0] + 1 and got[-2][1] == b"x" * (3 << 20), (before, counts())
+    srv.shutdown()
+    print("ok: one connection for all of a command's requests, proven once, and a new one is proven before a token goes out on it")
+
+
+def joins_only_when_there_are_any():
+    # Whether somebody has joined with this agent's invite comes with its key log, which every command asks for: the joins
+    # themselves are asked for only then (#261). A node before 0.5.11 doesn't say: it is asked each time.
+    im = load()
+    ident = {"name": "moss", "kel": {"aid": "x"}}
+    asked = []
+    im.this_session, im.old_tools, im.use_at_terminal = lambda: (None, None), lambda name=None: None, lambda *a: None
+    im._load_identity = lambda name, create=True: ident
+    im.check_log = lambda *a: None
+    im.complete_joins = lambda ident: asked.append(1)
+    im.MAIL = "http://127.0.0.1:9"
+    for state, times in (({"joins": False}, 0), ({"joins": True}, 1), ({}, 1), (None, 1)):
+        im.kel_state = lambda name: state and dict(state, status="live") if state is None or state else {"status": "live"}
+        del asked[:]
+        im._joins_checked = False
+        assert im.load_identity(None) is ident and len(asked) == times, (state, asked)
+    print("ok: joins are asked for only when there are any")
+
+
+def ps_only_for_old_tools():
+    # The mail tools of up to 0.5.2 are looked for only where they were installed once (#261).
+    if os.name == "nt":
+        return
+    im = load()
+    asked, run, home = [], subprocess.run, os.environ.get("HOME")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.environ["HOME"] = d
+            subprocess.run = lambda argv, *a, **k: asked.append(argv[0]) or run(argv, *a, **k)
+            assert im.old_tools() is None and not asked, asked
+            os.makedirs(os.path.join(d, ".local", "share", "currents"))
+            open(os.path.join(d, ".local", "share", "currents", "currents_mcp.py"), "w").close()
+            im.old_tools()
+            assert asked == ["ps"], asked
+        finally:
+            subprocess.run = run
+            os.environ.update(HOME=home) if home else os.environ.pop("HOME")
+    print("ok: a command runs no ps for the old mail tools where there never were any")
 
 
 def settings_files():
@@ -4484,6 +4669,30 @@ def remove_with_config_port():
         now = json.load(open(members))
         assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 4, now
     print("ok: remove --config uses the configured node address on a non-default port")
+
+
+def number_goes_to_another_node():
+    """Windows gives the number of a node that has ended to another program, which may be the node of another folder: that one isn't taken
+    for the one that ended, so nobody waits for it, and `currents restart` doesn't stop it."""
+    from types import SimpleNamespace
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config, note = os.path.join(d, "config.json"), os.path.join(d, "node.pid")
+        with open(note, "w") as f:
+            f.write("7804\n")
+        noted = int(time.time()) - 60
+        os.utime(note, (noted, noted))
+        im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, name="nt"))
+        im.subprocess = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout=b'"currents-node.exe","7804","Console","1","20,000 K"\r\n'),
+                                        SubprocessError=subprocess.SubprocessError)
+
+        def found(began):
+            im.proc_start = lambda pid: began if isinstance(began, str) else str(int((began + 11644473600) * 1e7))
+            return im.node_processes(config)
+        assert found(noted - 0.2) == [7804] and found(noted + 1) == [7804], "the node itself"
+        assert found("?") == [7804], "one of which the system doesn't say since when it runs"
+        assert found(noted + 20) == [], "another node has the number now"
+    print("ok: a node that got the number of another one that has ended isn't taken for it")
 
 
 def forget_ipv6_loopback():
@@ -5409,6 +5618,9 @@ if __name__ == "__main__":
     nobody_waits_for_the_inviter()
     hosted_mail()
     restarting()
+    one_line_per_command()
+    ps_only_for_old_tools()
+    joins_only_when_there_are_any()
     queue_batches()
     remove_computer()
     wake_currents()
@@ -5428,6 +5640,7 @@ if __name__ == "__main__":
     claude_waiter_stops_when_gone()
     wake_short_pages()
     remove_with_config_port()
+    number_goes_to_another_node()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()

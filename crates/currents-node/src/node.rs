@@ -373,6 +373,8 @@ pub struct Node {
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
     pub nudge: tokio::sync::Notify,
+    /// When each of them last took such a hint.
+    pub(crate) pull_heard: Mutex<HashMap<PublicKey, i64>>,
     /// When each peer last had everything that this node has for it, letters and receipts.
     pub(crate) fetched: Mutex<HashMap<PublicKey, i64>>,
     /// When this program went on after it had stood still, with the computer or the sandbox it is in.
@@ -617,6 +619,7 @@ impl Node {
             pull_due: tokio::sync::Notify::new(),
             accepts_pull: Mutex::new(HashSet::new()),
             nudge: tokio::sync::Notify::new(),
+            pull_heard: Mutex::new(HashMap::new()),
             fetched: Mutex::new(HashMap::new()),
             thawed: Mutex::new(None),
             ticked: Default::default(),

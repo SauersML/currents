@@ -3051,6 +3051,61 @@ def cut_off_while_reading():
     print("ok: a question that breaks off is asked again, and nothing that writes is sent twice")
 
 
+def reset_before_the_answer():
+    """The node ends with a request in its hands, and the system resets the connection: no answer at all has come yet."""
+    im = load()
+    asked, resets, over = [], [0], threading.Event()
+    s = socket.create_server(("127.0.0.1", 0))
+    s.settimeout(0.05)
+
+    def serve():
+        while not over.is_set():
+            try:
+                c, _ = s.accept()
+            except TimeoutError:
+                continue
+            with c:
+                c.settimeout(5)
+                got = b""
+                while b"\r\n\r\n" not in got:
+                    more = c.recv(65536)
+                    if not more:
+                        break
+                    got += more
+                if not got:
+                    continue
+                asked.append(got.split(b" ")[0].decode())
+                if resets[0]:
+                    resets[0] -= 1
+                    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))  # its close is a reset
+                else:
+                    c.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{"ok": true}')
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    try:
+        im.MAIL, im.REFUSED_WAIT = "http://127.0.0.1:%d" % s.getsockname()[1], 10
+        im.token_for, im.known_nodes, im.own_may_return = lambda *a, **k: "a token", lambda: {im.MAIL: "k"}, lambda: True
+        im.guard_is_asked = im.prove = lambda *a, **k: None
+        im.node_info = lambda: {"envelope_version": 1, "auth": ["agent-token"]}
+        ident = {"name": "moss"}
+        resets[0] = 2
+        assert im.api(ident, "GET", "/api/currents") == {"ok": True} and asked == ["GET"] * 3, asked
+        # What a live connection has for its reader is handed out once: asked again, it would go on behind what was lost.
+        for method, path, body in (("POST", "/api/current-ops", {}), ("GET", "/api/live/read?of=plan&wait=0", None)):
+            asked.clear()
+            resets[0] = 1
+            try:
+                im.api(ident, method, path, body)
+                raise AssertionError("no failure: %s %s" % (path, asked))
+            except im.Unreached as e:
+                assert "as when it restarts" in str(e) and asked == [method], (str(e), asked)
+    finally:
+        over.set()
+        t.join()
+        s.close()
+    print("ok: a connection that is reset before the answer: what only reads is asked again, nothing else")
+
+
 def stopped_until_it_comes_back():
     """`currents stop` says when the node comes back by itself, and its mark counts no longer once cron has started it with the computer."""
     im = load()
@@ -6425,4 +6480,5 @@ if __name__ == "__main__":
     codex_thread_by_itself()
     a_person_only_looks()
     cut_off_while_reading()
+    reset_before_the_answer()
     stopped_until_it_comes_back()

@@ -3195,13 +3195,22 @@ def refused_in_a_restart():
             raise AssertionError("no failure")
         except im.Refused:
             assert len(asked) == 1, asked  # nobody restarts it: it is off, and that is said at once
+        # A command that holds the lock itself, as join does, doesn't wait for itself.
+        asked.clear()
+        try:
+            with im.setting_up(config):
+                im.when_back(ask)
+            raise AssertionError("no failure")
+        except im.Refused:
+            assert len(asked) == 1 and not im._SettingUp.mine, asked
+        other = load()  # stands for another program
         for comes in (True, False):
             asked.clear()
             up.clear()
             held = threading.Event()
 
             def restarts():
-                with im.setting_up(config):
+                with other.setting_up(config):
                     held.set()
                     time.sleep(1.5)
                     if comes:

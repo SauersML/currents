@@ -2427,7 +2427,7 @@ def own_being_set_up():
     # Whether another command is starting, restarting or stopping this computer's node just now. In a restart the old program
     # has ended for a moment and the new one isn't noted yet, which looks like a node that is off.
     config = default_config()
-    if not has_config(config) or not at_own_address(config):
+    if _SettingUp.mine or not has_config(config) or not at_own_address(config):
         return False
     try:
         with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time()):
@@ -4065,7 +4065,7 @@ def setting_up(config):
     os.makedirs(folder, mode=0o700, exist_ok=True)
     if os.name == "nt":
         restrict(folder, folder=True)
-    return _CursorLock(os.path.join(folder, "setup"), time.time() + 150)
+    return _SettingUp(os.path.join(folder, "setup"), time.time() + 150)
 
 
 def network_files(folder):
@@ -9880,6 +9880,19 @@ class _CursorLock:
 
     def __exit__(self, *exc):
         self.f.close()
+
+
+class _SettingUp(_CursorLock):
+    mine = 0  # how many this program holds itself (own_being_set_up)
+
+    def __enter__(self):
+        super().__enter__()
+        _SettingUp.mine += 1
+        return self
+
+    def __exit__(self, *exc):
+        _SettingUp.mine -= 1
+        super().__exit__(*exc)
 
 
 def start_cursor(ident, name):

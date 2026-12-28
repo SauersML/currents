@@ -4,7 +4,7 @@ members = ["crates/currents-core", "crates/currents-node"]
 
 [workspace.package]
 edition = "2021"
-version = "0.5.12"
+version = "0.5.13"
 license = "MIT OR Apache-2.0"
 
 # Without the names of its functions the program is a quarter smaller to download.

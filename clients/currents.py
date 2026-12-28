@@ -43,8 +43,10 @@ import contextlib
 import csv
 import datetime
 import errno
+import gc
 import hashlib
 import html
+import importlib.machinery
 import io
 from http.client import HTTPConnection, HTTPException, HTTPResponse
 import ipaddress
@@ -61,6 +63,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
+import types
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -10052,6 +10056,8 @@ def tool_args(tool, a):
 
 def tool_command(tool, a):
     # The client's own command for a tool, and what goes to its stdin. No argument can pass for an option.
+    # Such a command runs in a process that others run in after it (run_calls): it must not end that with os._exit, and may change nothing of it
+    # but the environment, sys.path, sys.argv, the three streams and what Ctrl-C does, which run_calls puts back.
     a = given(tool, a)
     if tool == "send":
         return ["send", "--to=" + a["to"]] + (["--thread=" + a["thread"]] if a.get("thread") else []) + ["-"], a["text"]
@@ -10657,6 +10663,239 @@ def codex_turn(meta):
     return turn if isinstance(turn, dict) else {}
 
 
+# ---- commands one after another in a Python that stays: for the mail tools, which would start one for each call else. The tools' own
+# process keeps a helper, `currents calls`, and hands it one command at a time. The helper has Python's modules loaded, and runs each
+# command in a new module of this file, so nothing that a command keeps in memory is there for the next one. (Memory that was freed is not
+# written over: what a command read, a key too, can stay in the helper's memory until it ends.) Two at once have two
+# helpers. One that doesn't answer in time is killed, and one that loaded an older file than the one that is there now is not used again.
+
+
+def file_mark(path):
+    # What changes when the file at PATH is replaced or written.
+    s = os.stat(path)
+    return [s.st_mtime_ns, s.st_size, s.st_ino]
+
+
+def run_calls():
+    # `currents calls`: a line of JSON for each command on stdin, {"argv", "stdin", "env"}; on stdout first {"ready": the file's mark}, then
+    # for each command {"began"} and {"code", "out", "err"}. It ends with its stdin.
+    path = os.path.abspath(__file__)
+    mark = file_mark(path)  # before it is read: a file that is replaced right now counts as an older one
+    code = importlib.machinery.SourceFileLoader("__main__", path).get_code("__main__")
+    asked, said = os.fdopen(os.dup(0), encoding="utf-8"), os.fdopen(os.dup(1), "w", encoding="utf-8")
+    errors, nothing = os.dup(2), os.open(os.devnull, os.O_RDWR)
+    os.dup2(nothing, 0)  # what a command and the programs it starts read and write are pipes of its own, or nothing
+    os.dup2(nothing, 1)
+    env, folders, main_module, on_ctrl_c = dict(os.environ), list(sys.path), sys.modules["__main__"], signal.getsignal(signal.SIGINT)
+
+    def say(what):
+        said.write(json.dumps(what) + "\n")
+        said.flush()
+
+    try:
+        say({"ready": mark})
+        for line in asked:
+            req = json.loads(line)
+            say({"began": True})
+            for k in set(os.environ) - set(env):
+                del os.environ[k]
+            os.environ.update(env, **req.get("env") or {})
+            sys.path[:] = folders
+            done = run_call(code, path, req["argv"], req.get("stdin") or "")
+            for fd in (0, 1):
+                os.dup2(nothing, fd)
+            os.dup2(errors, 2)
+            sys.stdin, sys.stdout, sys.stderr = sys.__stdin__, sys.__stdout__, sys.__stderr__
+            sys.modules["__main__"] = main_module
+            signal.signal(signal.SIGINT, on_ctrl_c)
+            say(done())
+            if any(t is not threading.main_thread() for t in threading.enumerate()):
+                break  # something of that command still runs: none after it here
+            gc.collect()  # its keys and connections go now, and not in the middle of the next one
+    except (KeyboardInterrupt, OSError):  # whoever asks is gone
+        pass
+    os._exit(0)
+
+
+def run_call(code, path, argv, stdin):
+    # One command as a process of its own would run it. Returns what gives its exit code and output once descriptors 0 to 2 are put back.
+    (r0, w0), (r1, w1), (r2, w2) = os.pipe(), os.pipe(), os.pipe()
+    got = {}
+
+    def give():
+        try:
+            with os.fdopen(w0, "wb") as f:
+                f.write(stdin.encode("utf-8", "replace"))
+        except OSError:
+            pass  # it doesn't read all of it
+
+    def take(name, fd):
+        with os.fdopen(fd, "rb") as f:
+            got[name] = f.read().decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    threads = [threading.Thread(target=give), threading.Thread(target=take, args=("out", r1)), threading.Thread(target=take, args=("err", r2))]
+    for fd, at in ((r0, 0), (w1, 1), (w2, 2)):
+        os.dup2(fd, at)
+        os.close(fd)
+    for t in threads:
+        t.start()
+    ours = [open(0, encoding="utf-8", closefd=False)] + [open(fd, "w", encoding="utf-8", errors="backslashreplace", closefd=False) for fd in (1, 2)]
+    sys.stdin, sys.stdout, sys.stderr = ours
+    sys.argv = [path] + argv
+    module = types.ModuleType("__main__")
+    module.__file__ = path
+    sys.modules["__main__"] = module
+    rc = 0
+    try:
+        exec(code, module.__dict__)
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 0 if e.code is None else 1
+        if rc and not isinstance(e.code, int):
+            sys.stderr.write("%s\n" % e.code)
+    except BaseException:  # noqa: BLE001 - Python would print it and end with 1
+        traceback.print_exc()
+        rc = 1
+    for t in threading.enumerate():
+        if t is not threading.main_thread() and t not in threads and not t.daemon:
+            t.join()
+    for f in ours[1:]:
+        try:
+            f.flush()
+        except (OSError, ValueError):
+            pass
+
+    def done():
+        for t in threads:
+            t.join()
+        return dict(got, code=rc)
+    return done
+
+
+class CallEnded(Exception):
+    """A helper ended without an answer. BEGAN: in the middle of the command."""
+    def __init__(self, began, why):
+        super().__init__(why or "it ended without a word")
+        self.began = began
+
+
+class Caller:
+    # One helper, as its owner sees it.
+    def __init__(self, env):
+        self.p = subprocess.Popen([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__), "calls"], env=env,
+                                  encoding="utf-8", errors="replace", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.said, self.errors, self.mark = queue.Queue(), [], None
+        self.threads = [threading.Thread(target=self.listen, daemon=True), threading.Thread(target=self.complaints, daemon=True)]
+        for t in self.threads:
+            t.start()
+
+    def listen(self):
+        for line in self.p.stdout:
+            self.said.put(line)
+        self.said.put(None)
+
+    def complaints(self):
+        for line in self.p.stderr:
+            self.errors = self.errors[-20:] + [line]
+
+    def run(self, req, until):
+        began = False
+        try:
+            self.p.stdin.write(json.dumps(req) + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            pass  # it has ended: what it said before comes now
+        while True:
+            line = self.said.get(timeout=max(0, until - time.monotonic()))
+            if line is None:
+                self.threads[1].join(2)
+                raise CallEnded(began, "".join(self.errors).strip())
+            said = json.loads(line)
+            if "code" in said:
+                return said
+            self.mark, began = said.get("ready", self.mark), began or "began" in said
+
+    def end(self, kill=False):
+        # It ends with its stdin.
+        try:
+            if kill:
+                self.p.kill()
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(None if kill else 5)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        for t in self.threads:
+            t.join(2)
+
+
+def run_alone(argv, stdin, env, until):
+    # A command in a process of its own.
+    try:
+        p = subprocess.run([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__)] + argv, input=stdin, env=env,
+                           capture_output=True, encoding="utf-8", errors="replace", timeout=max(0, until - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise queue.Empty from None
+    return {"code": p.returncode, "out": p.stdout, "err": p.stderr}
+
+
+class Calls:
+    # The helpers of one process. KEEP of them wait for the next command, for IDLE seconds: each takes some 40 MB.
+    KEEP, IDLE = 2, 60
+
+    def __init__(self, env):
+        self.env, self.free, self.lock, self.timer = env, [], threading.Lock(), None
+
+    def run(self, argv, stdin, env, seconds):
+        # The answer of command ARGV; queue.Empty if there is none after SECONDS.
+        until, req = time.monotonic() + seconds, {"argv": argv, "stdin": stdin, "env": env}
+        while True:
+            with self.lock:
+                now, waiting, self.free = file_mark(os.path.abspath(__file__)), self.free, []
+                old = [c for c in waiting if c.mark != now or c.p.poll() is not None]
+                self.free = [c for c in waiting if c not in old]
+                caller = self.free.pop() if self.free else None
+            for c in old:
+                c.end()
+            used, caller = caller is not None, caller or Caller(self.env)
+            try:
+                said = caller.run(req, until)
+            except CallEnded as e:
+                caller.end(kill=True)
+                if used and not e.began:
+                    continue  # it ended while nobody asked it anything, and nothing of this command was done
+                if caller.mark is None:  # not even ready: somebody went back to a client from before 0.5.11, which has no `calls`
+                    return run_alone(argv, stdin, dict(self.env, **env), until)
+                raise
+            except BaseException:
+                caller.end(kill=True)
+                raise
+            self.give_back(caller)
+            return said
+
+    def give_back(self, caller):
+        with self.lock:
+            keep = len(self.free) < self.KEEP
+            if keep:
+                self.free.append(caller)
+            if self.timer:
+                self.timer.cancel()
+            self.timer = threading.Timer(self.IDLE, self.end)
+            self.timer.daemon = True
+            self.timer.start()
+        if not keep:
+            caller.end()
+
+    def end(self):
+        with self.lock:
+            free, self.free = self.free, []
+            if self.timer:
+                self.timer.cancel()
+        for c in free:
+            c.end()
+
+
 def cmd_mcp(a):
     if a.add:
         if not set_up_tools():
@@ -10680,6 +10919,7 @@ def cmd_mcp(a):
     prefer = a.as_ or env_var("AS")
     shared = "%s:%s" % (a.for_, safe_name(prefer)) if a.for_ and prefer else None  # one name for all sessions, as its hooks have one
     client, alone, lock, told, calls = {}, "mcp:" + os.urandom(8).hex(), threading.Lock(), set(), []
+    helpers = Calls(dict(os.environ, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2"))
 
     def answer(rid, result=None, error=None):
         msg = dict({"jsonrpc": "2.0", "id": rid}, **({"error": error} if error else {"result": result}))
@@ -10743,20 +10983,20 @@ def cmd_mcp(a):
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
         try:
-            p = subprocess.run([sys.executable, *isolation(), "-X", "utf8", "-c", START, os.path.abspath(__file__), "--as", name] + command, input=stdin,
-                               capture_output=True, encoding="utf-8", errors="replace", timeout=TOOL_TIME,
-                               env=dict(os.environ, CURRENTS_SESSION=key, CURRENTS_DIR=DIR, CURRENTS_URL=MAIL, CURRENTS_TOOLS="2"))
-        except subprocess.TimeoutExpired:
-            raise Fail("this computer's node did not answer within %d seconds%s" % (TOOL_TIME, ". The letter may have gone out all the same. You can "
-                       "send the very same again: within 10 minutes it is one letter" if tool in ("send", "reply") else "")) from None
-        text = (p.stdout + ("\n" + p.stderr if p.stderr.strip() else "")).strip() or "(nothing)"
-        if tool in ("send", "reply", "current_send") and not p.returncode and key not in told:
+            said = helpers.run(["--as", name] + command, stdin, {"CURRENTS_SESSION": key}, TOOL_TIME)
+        except (queue.Empty, CallEnded) as e:
+            again = ". The letter may have gone out all the same. You can send the very same again: within 10 minutes it is one letter"
+            raise Fail(("the mail program ended without an answer: %s" % e if isinstance(e, CallEnded) else
+                        "this computer's node did not answer within %d seconds" % TOOL_TIME) +
+                       (again if tool in ("send", "reply") and getattr(e, "began", True) else "")) from None
+        text = (said["out"] + ("\n" + said["err"] if said["err"].strip() else "")).strip() or "(nothing)"
+        if tool in ("send", "reply", "current_send") and not said["code"] and key not in told:
             told.add(key)
             text += "\nYou wrote as %s.%s" % (name, " That name was made from your session's ID; set_name picks a better one."
                                               if re.search(r"\.(claude|codex|opencode|antigravity|agent)-[a-z0-9]+$", name) else "")
         if waking:
             text += "\n" + wake_note(key, name)
-        return text, p.returncode != 0
+        return text, said["code"] != 0
 
     def call(rid, params):
         try:
@@ -10798,6 +11038,7 @@ def cmd_mcp(a):
             answer(rid, error={"code": -32601, "message": "no method or tool %s" % (params.get("name") or method)})
     for t in calls:
         t.join()  # here, not at Python's exit: this file's own name is gone by then
+    helpers.end()
 
 
 def cmd_live_open(a):
@@ -13229,6 +13470,8 @@ def help_text():
 
 def main():
     global MAIL, _take, REFUSED_WAIT
+    if sys.argv[1:] == ["calls"]:
+        run_calls()
     # Pipes are UTF-8 everywhere (the views of currents use · and ↳; Pi's tools pipe text in); a Windows pipe would
     # otherwise be cp1252 and fail.
     for stream in (sys.stdin, sys.stdout, sys.stderr):

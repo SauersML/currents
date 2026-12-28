@@ -41,10 +41,6 @@ SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names
 ALONE = {"page"} if sys.platform == "darwin" else set()
 
 
-# What measures how long a browser takes gets the machine for itself on a Mac: GitHub's have 4 processors, and four suites at once keep them busy.
-ALONE = {"page"} if sys.platform == "darwin" else set()
-
-
 def longest_first(names):
     return sorted(names, key=lambda n: -SECONDS.get(n, 60))
 

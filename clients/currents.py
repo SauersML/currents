@@ -10883,6 +10883,7 @@ def live_pipe(a, path):
     out, source, sys.stdout = sys.stdout.buffer, sys.stdin.buffer, sys.stderr
     send, receive = node_socket(load_identity(a.as_), path, REQUEST_TTL)
     program, over, began, a.failed = None, threading.Event(), 0, 0
+    dry = threading.Event()  # what the program writes has come to its end
     writing = 0  # since when the program is given what arrived; 0: it has taken all
     say = lambda text: sys.stderr.write("%s%s\n" % (a.tag, text))  # noqa: E731
 
@@ -10895,6 +10896,7 @@ def live_pipe(a, path):
             while puts:
                 data = source.read1(65536)
                 if not data:
+                    dry.set()  # before the other side can answer it by leaving
                     send(b'{"eof":true}')
                     break
                 send(data, 2)
@@ -10987,7 +10989,15 @@ def live_pipe(a, path):
     over.set()
     sys.stderr.flush()
     if program:
-        a.failed = time.time() - began < 10 and program.poll() or 0  # it was gone before its input ended
+        soon = time.time() - began < 10
+        if soon and dry.is_set():
+            # A program that fails closes its output a moment before its exit code is there, on Windows above all, and by then the
+            # guest may have left.
+            try:
+                program.wait(2)
+            except subprocess.TimeoutExpired:
+                pass
+        a.failed = soon and program.poll() or 0  # it was gone before its input ended
         live_shut(out)
         code = (live_leave(program) if a.offer else program.wait()) or code
     return code, why

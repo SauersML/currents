@@ -4296,6 +4296,38 @@ def guard():
     print("ok: with a guard nothing is sent through a node that wouldn't ask it")
 
 
+def offered_program_fails():
+    # An offered program that fails closes its output a moment before its exit code is there, most of all on Windows. Its guest leaves
+    # at that end of the output, and still the program counts as failed, so that it starts again less and less often.
+    shuts = "import os, time; os.close(1); time.sleep(0.5); os._exit(%d)"
+    im = load()
+    for code in (3, 0):
+        gone = threading.Event()
+        said = iter([{"joined": "bob", "puts": True, "gets": True, "until": 0}])
+
+        def send(data, kind=1):
+            if b"eof" in data:
+                gone.set()
+
+        def receive(_binary):
+            m = next(said, None)
+            if m is None:
+                assert gone.wait(20), "the end of the program's output was not passed on"
+                m = {"end": "bob ended it", "reason": "closed"}
+            return False, json.dumps(m).encode()
+
+        a = argparse.Namespace(as_=None, tag="bob: ", until=None, offer=True, again=True, name="broken", program=[sys.executable, "-c", shuts % code])
+        out = sys.stdout, sys.stderr
+        im.node_socket, im.load_identity = lambda *_: (send, receive), lambda *_: None
+        try:
+            sys.stderr = io.StringIO()
+            im.live_pipe(a, "/api/live/open?name=broken")
+        finally:
+            sys.stdout, sys.stderr = out
+        assert a.failed == code, "exit code %d was taken for %r" % (code, a.failed)
+    print("ok: an offered program that fails as its guest leaves counts as failed")
+
+
 def cursor_lock_windows():
     # On Windows, _CursorLock waits only for a held lock (PermissionError / EACCES) until free or until its deadline,
     # and lets any other OSError (e.g. a drive with no locks) pass immediately instead of hanging.
@@ -5391,6 +5423,7 @@ if __name__ == "__main__":
     config_changed_meanwhile()
     networks()
     guard()
+    offered_program_fails()
     cursor_lock_windows()
     claude_waiter_stops_when_gone()
     wake_short_pages()

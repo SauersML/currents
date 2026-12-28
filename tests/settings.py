@@ -674,7 +674,8 @@ def earlier_entries(a, work, programs):
         return earlier[tag]["codex, Windows"].replace("C:\\PYTHON.exe", sys.executable).replace("C:\\SHARE\\", share + os.sep)
 
     def with_i(text):  # what is right afterwards: "-I" in front of our script, apart from it like the next one is, and no other change
-        return re.sub(r"""\[(\s*)(["'][^"'\n]*%s[^"'\n]*\.py["'])(,\s*)""" % re.escape(json.dumps(share)[1:-1] if '"mcpServers"' in text else share),
+        ours = "(?:%s)" % "|".join({re.escape(json.dumps(share)[1:-1]), re.escape(share)})  # in "" a Windows path has its backslashes twice
+        return re.sub(r"""\[(\s*)(["'][^"'\n]*%s[^"'\n]*\.py["'])(,\s*)""" % ours,
                       lambda m: '[%s"-I"%s%s%s' % (m.group(1), m.group(3), m.group(2), m.group(3)), text)
     settings = {"numStartups": 7, "projects": {"/x": {"mcpServers": {"other": {"command": "x", "args": ["currents.py", "mcp"]}}}}}
 

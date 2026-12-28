@@ -5950,7 +5950,8 @@ def only_its_own_node_is_ended():
 
 
 def join_sh_cron_temp_cleaned():
-    """join.sh removes the temporary crontab file (which may hold a proxy password) when crontab fails."""
+    """Where crontab refuses, join.sh says so and goes on, as the join has gone through; a table that can't be read is never written over; and
+    the temporary file, which may hold a proxy's password, is gone."""
     if os.name == "nt":
         return
     import shlex
@@ -5960,10 +5961,15 @@ def join_sh_cron_temp_cleaned():
     assert m, "cron block not found in join.sh"
     work = next(line for line in src.splitlines() if line.startswith("WORK=$(mktemp -d)"))
     trap_line = next(line for line in src.splitlines() if line.startswith("trap "))
-    with tempfile.TemporaryDirectory() as td:
-        tmpd = os.path.join(td, "tmp")
-        os.mkdir(tmpd)
-        script = (
+    reads = {"none yet": "echo 'no crontab for jane' >&2; return 1", "can't be read": "echo 'You (jane) are not allowed to use this program (crontab)' >&2; return 1",
+             "lines of their own": "echo '5 4 * * * tea'; return 0"}
+    cases = [("none yet", 0, "cron @reboot"), ("lines of their own", 0, "cron @reboot"), ("none yet", 1, "crontab refused the line; each command"),
+             ("can't be read", 0, "cron is here, but not for you; each command")]
+    for table, refuses, says in cases:
+        with tempfile.TemporaryDirectory() as td:
+            tmpd = os.path.join(td, "tmp")
+            os.mkdir(tmpd)
+            script = (
             "set -euo pipefail\n"
             "LOCK=/nonexistent\n"
             + work + "\n" + trap_line + "\n"
@@ -5972,19 +5978,22 @@ def join_sh_cron_temp_cleaned():
             "LOG=" + shlex.quote(os.path.join(td, "join.log")) + "\n"
             "start='/x/currents-node run /x/config.json'\n"
             "PROXY='changed HTTPS_PROXY'\n"
-            "die() { exit 1; }\n"
-            "say() { :; }\n"
+            "die() { echo \"DIED $*\"; exit 1; }\n"
+            "say() { echo \"$*\"; }\n"
+            "run() { \"$@\" >>\"$LOG\" 2>&1; }\n"
             "proxy_said() { :; }\n"
+            "by_itself() { echo 'each command'; }\n"
             "no_password() { return 1; }\n"
             "proxy() { echo 'HTTPS_PROXY=http://u:SECRET@p:8080' >> \"$2\"; }\n"
-            "crontab() { if [ \"${1:-}\" = '-l' ]; then return 1; fi; return 1; }\n"
-            + m.group(1) + "\n"
-        )
-        p = subprocess.run(["bash", "-c", script], env=dict(os.environ, TMPDIR=tmpd), capture_output=True, text=True)
-        assert p.returncode == 1, (p.returncode, p.stderr)
-        leftover = os.listdir(tmpd)
-        assert not leftover, f"leaked temp crontab file(s) with proxy password: {leftover}"
-    print("ok: join.sh cleans up temporary crontab file when crontab fails")
+            "crontab() { if [ \"${1:-}\" = '-l' ]; then " + reads[table] + "; fi; " + ("return 1" if refuses else "cp \"$1\" \"$IM/written\"") + "; }\n"
+            + m.group(1) + "\necho went on\n")
+            p = subprocess.run(["bash", "-c", script], env=dict(os.environ, TMPDIR=tmpd), capture_output=True, text=True)
+            assert p.returncode == 0 and "autostart: " + says in p.stdout and p.stdout.endswith("went on\n"), (table, refuses, p.stdout, p.stderr)
+            written = os.path.join(td, "written")
+            assert os.path.exists(written) == (says == "cron @reboot"), (table, refuses)
+            assert table != "lines of their own" or "5 4 * * * tea\n@reboot " in open(written).read(), open(written).read()
+            assert not os.listdir(tmpd), "left behind, perhaps with a proxy's password: %s" % os.listdir(tmpd)
+    print("ok: where crontab refuses, join.sh goes on, writes over nothing it can't read, and leaves no file behind")
 
 
 def join_sh_plist_escapes_home():

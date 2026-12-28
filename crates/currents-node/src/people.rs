@@ -2336,15 +2336,21 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
     let how = if said.as_ref().is_ok_and(|r| r.state.is_some()) { "told" } else if held { "left" } else { "off" };
     let done = blocking(node, move |n| {
         let heard = said.as_ref().is_ok_and(|r| r.state.is_some());
+        // The command and this node's own look (`due`) may both send it. Whoever takes it off the list does what follows from the
+        // answer. By its time, too: the number of a row that is gone is given again.
+        let mut mine = false;
         if heard || now_millis() - t.made > TRIED_FOR_MS {
-            n.store.conn().execute("DELETE FROM people_tell WHERE id = ? AND what = ?", params![t.id, t.what])?;
+            mine = n.store.conn().execute("DELETE FROM people_tell WHERE id = ? AND what = ? AND made = ?", params![t.id, t.what, t.made])? > 0;
         } else {
-            n.store.conn().execute("UPDATE people_tell SET tries = tries + 1, next = ? WHERE id = ?", params![if held { now_millis() + 1_800_000 } else { again_at(t.tries) }, t.id])?;
+            n.store.conn().execute("UPDATE people_tell SET tries = tries + 1, next = ? WHERE id = ? AND made = ?",
+                                   params![if held { now_millis() + 1_800_000 } else { again_at(t.tries) }, t.id, t.made])?;
         }
         // The other side takes no yes (it withdrew, or the name looks like another's there): then nobody is in contact.
-        if t.what == "yes" && said.is_ok_and(|r| r.state.as_deref() == Some("none")) && is_contact(&n.store.read(), &t.node, &t.them, &t.me)? {
-            drop_contacts(n, &[(t.node.clone(), t.them.clone(), t.me.clone())])?;
-            notice(n, &t.me, &not_taken(&t.them));
+        if t.what == "yes" && said.is_ok_and(|r| r.state.as_deref() == Some("none")) {
+            if mine && is_contact(&n.store.read(), &t.node, &t.them, &t.me)? {
+                drop_contacts(n, &[(t.node.clone(), t.them.clone(), t.me.clone())])?;
+                notice(n, &t.me, &not_taken(&t.them));
+            }
             return Ok("none");
         }
         Ok(how)

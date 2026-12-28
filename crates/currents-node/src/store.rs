@@ -1311,7 +1311,13 @@ impl Store {
         let from: Option<i64> = self.conn().query_row("SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'tokens_from'", [], |r| r.get(0)).optional()?;
         let there = self.room.all_written.exists();
         // None: a store of a version that kept no token in memory alone.
-        self.room.tokens_from = match from { Some(_) if !there => self.opened, from => from.unwrap_or(0) };
+        self.room.tokens_from = from.unwrap_or(0);
+        if from.is_some() && !there {
+            self.room.tokens_from = self.opened;
+            // Clients date a token by the whole second: before anybody is answered, the next one begins, or a command given right now
+            // would look as if it was from before.
+            while currents_core::now_millis() / 1000 <= self.opened / 1000 { std::thread::sleep(Duration::from_millis(20)); }
+        }
         if from.is_some() && there { return Ok(()); }
         match self.write_tokens_down() {
             Err(e) if no_room(&e) => { self.note_no_room(&e); Ok(()) }
@@ -5132,7 +5138,7 @@ mod tests {
     fn room_again(s: &Store) -> Result<()> {
         s.conn().query_row("PRAGMA max_page_count = 1000000", [], |_| Ok(()))?;
         *s.room.looked.lock().unwrap() = None;
-        assert_eq!((s.look_for_room(), s.no_room_since()), (None, None));
+        assert_eq!(s.look_for_room(), None);
         Ok(())
     }
 
@@ -5184,13 +5190,13 @@ mod tests {
                 Ok(())
             };
             old(&s)?;
-            let after = currents_core::now_millis() + 1;
-            std::thread::sleep(Duration::from_millis(5));
+            let after = currents_core::now_millis() / 1000 * 1000; // as the client dates one that it makes at once
             if !room { fill(&s, after, 20_000)?; }
             assert_eq!(used(&s, 7000, after, true)?, Token::New, "reading waits for nothing");
             assert_eq!(used(&s, 7000, after, true)?, Token::Used);
             old(&s)?;
             if !room { room_again(&s)?; }
+            assert_eq!(s.no_room_since(), None);
             drop(s);
             // Nothing was forgotten this time, and still what was before.
             let s = Store::open(&path)?;
@@ -5199,6 +5205,30 @@ mod tests {
             drop(s);
             std::fs::remove_dir_all(&dir)?;
         }
+        Ok(())
+    }
+
+    /// The same token over several connections at once counts for one of them: with no room, and while room comes back.
+    #[test]
+    fn a_token_counts_once_for_many_at_the_same_time() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("currents-at-once-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let (s, now) = (Store::open(&dir.join("store"))?, currents_core::now_millis());
+        for round in 0..3 {
+            let first = 50_000 * (round + 1);
+            fill(&s, now, first)?;
+            let mut new = 0;
+            std::thread::scope(|on| {
+                let asks: Vec<_> = (0..6).map(|_| on.spawn(|| (0..30).filter(|i| used(&s, first + 10_000 + i, now, true).unwrap() == Token::New).count())).collect();
+                std::thread::sleep(Duration::from_millis(5 * round as u64));
+                room_again(&s).unwrap();
+                new = asks.into_iter().map(|a| a.join().unwrap()).sum();
+            });
+            assert_eq!(new, 30, "round {round}");
+            for i in 0..30 { assert_eq!(used(&s, first + 10_000 + i, now, true)?, Token::Used); }
+        }
+        drop(s);
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 

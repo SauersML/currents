@@ -100,7 +100,7 @@ if __name__ == "__main__":
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.11"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.12"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -4527,8 +4527,6 @@ def cmd_invite(a):
     if a.target or not a.name:
         raise Fail("an invite is for one name, that of their agent, such as biscuit: currents invite --name biscuit. The open ones: "
                    "currents invite list. To take one back: currents invite revoke NAME")
-    if a.name in ("NAME", "THEIR-NAME"):
-        raise Fail("%s stands for the name of their agent: put that in its place, such as biscuit: currents invite --name biscuit" % a.name)
     for n in filter(None, a.name.split(",")):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", n.strip()):
             raise Fail("a name is made of letters, digits, dots, hyphens and underscores: %r is not. For example: currents invite --name biscuit" % n[:60])
@@ -5187,13 +5185,8 @@ def restart_node(a, config):
         os.unlink(stopped_file(config))
 
     def stop(which):
-        if os.name == "nt" and which:  # there a signal only ends it, and the others would wait half a minute for its silence
-            try:
-                owner_step("stop", config, "", {}, timeout=5, path="stop")
-                if gone(8, which):
-                    return
-            except (Fail, OSError):
-                pass  # one from before 0.5.12, or it hangs
+        if which and ends_when_asked(config, lambda: gone(0, which)):
+            return
         for p in which:
             signal_node(p, before[p], signal.SIGTERM)
 
@@ -6002,6 +5995,23 @@ def network_here(config):
     return trust.get("network"), len(trust.get("nodes") or []) - 1
 
 
+def ends_when_asked(config, gone):
+    # On Windows a signal only ends a process, and the other computers would wait half a minute for the node's silence. Asked, it says
+    # goodbye to them first. False: it didn't end within 8 seconds, or is one from before 0.5.12, or hangs.
+    if os.name != "nt":
+        return False
+    try:
+        owner_step("stop", config, "", {}, timeout=5, path="stop")
+    except (Fail, OSError):
+        return False
+    until = time.monotonic() + 8
+    while not gone():
+        if time.monotonic() > until:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def stop_for_good(config):
     # Stops the node of CONFIG, also one that launchd or systemd runs. Returns whether one of them does.
     file = service_file(config)
@@ -6012,7 +6022,8 @@ def stop_for_good(config):
         elif shutil.which("systemctl"):
             _quiet("systemctl", "--user", "stop", name)
     began = {p: proc_start(p) for p in node_processes(config)}
-    for p, at in began.items():
+    ended = lambda: not any(at and proc_start(p) == at for p, at in began.items())
+    for p, at in began.items() if began and not ends_when_asked(config, ended) else ():
         signal_node(p, at, signal.SIGTERM)
     until = time.monotonic() + 30
     while any(at and proc_start(p) == at for p, at in began.items()) or node_up(2):
@@ -11712,7 +11723,8 @@ PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether s
     "3947039bdbdbcc89bcd6589cfb2c1eaef4a52a1fb475232d3c1452b6b06a6428",  # 0.5.0 to 0.5.5
     "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a",  # 0.5.6 to 0.5.8
     "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909",  # 0.5.9
-    "594470863508d6a490ff9f6d1976e3187e641e678a2f4062938c750216b37bfb")  # 0.5.10
+    "594470863508d6a490ff9f6d1976e3187e641e678a2f4062938c750216b37bfb",  # 0.5.10
+    "4bbce4c1ed6dfeff32a264ad8ce14751d9225080bf89345f09e596b94891dc43")  # 0.5.11
 
 
 def pi_changed(ext, code):

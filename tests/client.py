@@ -3463,8 +3463,9 @@ def queue_batches():
 
     def program(path, version):
         with open(path + ".new", "w") as f:
-            f.write("#!%s\nimport json, os, sys\nopen(%r, 'a').write(json.dumps([%r] + sys.argv[1:]) + '\\n')\n"
-                    "sys.exit(3 if os.path.exists(%r) else 0)\n" % (sys.executable, log, version, down))
+            f.write("#!%s\nimport json, os, sys\nfails = os.path.exists(%r)  # before the line, which the test waits for\n"
+                    "with open(%r, 'a') as f:\n    f.write(json.dumps([%r] + sys.argv[1:]) + '\\n')\n"
+                    "sys.exit(3 if fails else 0)\n" % (sys.executable, down, log, version))
         os.chmod(path + ".new", 0o755)
         os.replace(path + ".new", path)
 
@@ -3747,6 +3748,31 @@ def nobody_waits_for_the_inviter():
         finally:
             im.time = real
     print("ok: nobody who joins waits for the line to whoever invited")
+
+
+def what_to_type():
+    # Where nothing goes on between turns the next command is named, and as the shell knows it. The installed command puts its folder in front
+    # of the client's own PATH, and join.sh does so once more: neither says that the shell knows it.
+    if os.name == "nt":
+        return
+    with tempfile.TemporaryDirectory() as home:
+        bins = os.path.join(home, ".local", "bin")
+        os.makedirs(bins)
+        with open(os.path.join(bins, "currents"), "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(os.path.join(bins, "currents"), 0o755)
+        was, im = dict(os.environ), load()
+        try:
+            os.environ.update(HOME=home)
+            for folders, more, typed in (([bins], {}, "~/.local/bin/currents"), ([bins, bins], {}, "currents"), ([bins, bins], {"CURRENTS_JOIN_SH": "2"}, "~/.local/bin/currents"),
+                                         ([bins, bins, bins], {"CURRENTS_JOIN_SH": "2"}, "currents")):
+                os.environ.pop("CURRENTS_JOIN_SH", None)
+                os.environ.update(more, PATH=os.pathsep.join([*folders, os.path.join(home, "nothing")]))
+                assert im.no_waking().endswith("begin each turn with %s read" % typed), (folders, more, im.no_waking())
+        finally:
+            os.environ.clear()
+            os.environ.update(was)
+    print("ok: where a shell doesn't know the command, the next one is named by its path")
 
 
 def hosted_mail():
@@ -6196,6 +6222,7 @@ if __name__ == "__main__":
     slow_start()
     still_starting()
     nobody_waits_for_the_inviter()
+    what_to_type()
     hosted_mail()
     restarting()
     one_line_per_command()

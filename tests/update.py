@@ -5,6 +5,7 @@ tested in signed_install.py). Loopback only.
 
   python3 tests/update.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
+import contextlib
 import http.server
 import os
 import re
@@ -174,7 +175,8 @@ def main():
     finally:
         p = pid()
         if p > 1 and im.proc_start(p):
-            os.kill(p, signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):  # it was off already, and Windows gave its number to somebody else (one_process)
+                os.kill(p, signal.SIGTERM)
     report(work)
 
 

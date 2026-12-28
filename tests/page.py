@@ -603,8 +603,8 @@ def stays_put(d):
         d.click("V.more")
         d.until("S.msgs.length > %d" % n)
     past = "V.scroll.scrollTop += document.querySelector('#main .pic').getBoundingClientRect().top - V.scroll.getBoundingClientRect().top + %d; 1"
-    # Again until it is asked for: the letters that came last may still move what one reads into its place after this.
-    check("a picture that comes into sight is asked for", d.until("(() => { %s; return !!window.go; })()" % (past % 200)))
+    # First into sight, or it isn't asked for; again until it is, as the letters that came last may still move what one reads into its place.
+    check("a picture that comes into sight is asked for", d.until("(() => { %s; return !!window.go; })()" % (past % -20)))
     d.js(past % 60)
     time.sleep(0.3)
     first = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 0').getBoundingClientRect().top"

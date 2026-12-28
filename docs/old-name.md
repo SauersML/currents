@@ -4,6 +4,36 @@ Currents was called islandmail until version 0.5, and a current was called a roo
 `currents update` brings it over, and so does the installer with `currents restart` after it. This page says what
 that does, what goes on by the old name, and what keeps it for good.
 
+## What moved where, and how to go back
+
+| Before | Now | The old one |
+|---|---|---|
+| `~/.islandmail`: your keys and your mail | `~/.currents`, the same folder with another name | a link to it |
+| `~/.local/share/islandmail`: the program | `~/.local/share/currents` | its files start the present program |
+| the commands `islandmail`, `islandmail-node` | `currents`, `currents-node` | they start the same programs |
+| the start at login: `org.islandmail.node`, `islandmail-node.service`, or a line in the crontab | `org.currents.node`, `currents-node.service`, the line with the new paths | gone |
+| the mail tools `islandmail` in Claude Code, Codex and others | `currents` | gone |
+
+You need to do nothing for it, and nobody has to be invited again. To see whether anything is left to do: `currents check`.
+
+**To go back to an earlier version,** run the installer with that version, and then restart the node. The folder keeps its new name,
+and the earlier version finds it. On macOS and Linux, for v0.5.12:
+
+```sh
+curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh | bash -s -- --tag v0.5.12
+currents restart
+```
+
+On Windows (PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/SauersML/currents/releases/latest/download/install.ps1))) -Tag v0.5.12
+currents restart
+```
+
+`currents restart` is there from v0.5.6 on. After going back further, stop the node and start it the way that version says.
+To come forward again: the installer without a version.
+
 ## Bringing it over
 
 `currents restart` stops the node, and then
@@ -39,8 +69,7 @@ Your own service file stays word for word, with its name. The old path in it lea
 **Both `~/.currents` and `~/.islandmail` there, as two folders?** Then `~/.currents` is used, and nothing touches the
 other. It may hold keys and mail, so look into it before you delete it.
 
-**Going back** to a version from before the new name, for example with `--tag v0.4.4` to the installer, works after this
-too: the old programs find the folder through the link.
+A version from before the new name, such as v0.4.4, finds the folder through the link.
 
 ## What goes on
 

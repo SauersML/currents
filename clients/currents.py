@@ -5707,6 +5707,18 @@ def renamed_config(raw, old, new):
     return out.encode() if out != text and json.loads(out) == there(json.loads(text)) else None
 
 
+def names_to_disk(m):
+    # The names in the folders that the move changes are on the disk, not only the files' contents: what comes after this never gets
+    # there before it, also where the power goes. Windows has no such call.
+    for folder in {os.path.dirname(moving_path()), os.path.dirname(moving_config(m))} | {os.path.dirname(p) for s in m["starts"] for p in (s["from"], s["to"]) if p}:
+        with contextlib.suppress(OSError):
+            fd = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
 def prepare_move(m):
     # Everything that needs room on the disk. Until here nothing has changed.
     write_private(moving_path(), json.dumps(m))
@@ -5725,11 +5737,13 @@ def prepare_move(m):
         write_private(to + ".currents-new", now)
         for f in (was + ".currents-old", to + ".currents-new"):
             shutil.copymode(was, f)
+    names_to_disk(m)
     move_step("prepared")
 
 
 def clean_move(m):
     # The journal's new name says that all is done, forward or back: a kill from here on leaves only files to delete.
+    names_to_disk(m)
     with contextlib.suppress(FileNotFoundError):
         _while_open_elsewhere(os.replace, moving_path(), moving_path() + "-done")
     move_step("cleaning")
@@ -5932,6 +5946,7 @@ def go_forward(m, exe):
         with store_held(moving_config(m)):
             move_step("held")
             swap_folders(m, m["old"], m["new"])
+    names_to_disk(m)
     move_step("moved")
     with contextlib.suppress(OSError):  # `restart` starts a node that somebody had stopped
         os.unlink(stopped_file(moving_config(m)))

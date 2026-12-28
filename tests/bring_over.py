@@ -200,14 +200,22 @@ im.main()
 '''
 
 
+def plain(path):
+    # Whether PATH itself is a folder, and no link or junction; the way to it may have one.
+    return os.path.realpath(path) == os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+
+
 class Home:
     """A pretend home, HOME, as an old version left it, and one like it for each case."""
 
-    def __init__(self, a, work, version, by):
+    def __init__(self, a, work, version, by, by_link=False):
         self.a, self.by, self.version = a, by, version
         self.late = version == "v0.5.10"  # everything has the new name but the folders
         self.named = [] if self.late else ["--as", "moss"]
         self.work = os.path.realpath(work)
+        if by_link:  # the way to the home has a link in it, as where homes are on another disk
+            os.symlink(self.work, self.work + "-link")
+            self.work += "-link"
         self.dir = os.path.join(self.work, "Jane O'Neil" if by == "hand" and not WINDOWS else "jane")
         self.kept, self.state = self.dir + "-kept", os.path.join(self.work, "state")
         self.old, self.new = os.path.join(self.dir, ".islandmail"), os.path.join(self.dir, ".currents")
@@ -411,7 +419,7 @@ class Home:
         except ValueError:
             texts = []
         mail = all(texts.count(t) == 1 for t in LETTERS)
-        real = [d for d in (self.old, self.new) if os.path.isdir(d) and os.path.realpath(d) == d]
+        real = [d for d in (self.old, self.new) if os.path.isdir(d) and plain(d)]
         want = folder or self.new
         with open(os.path.join(self.kept, ".islandmail", "node", "node.seed"), "rb") as f:
             seed = f.read()
@@ -421,7 +429,7 @@ class Home:
         same = same and keys == sorted(os.listdir(os.path.join(self.kept, ".islandmail", "identities")))
         litter = [f for f in os.listdir(self.dir) if f.startswith(".currents-moving")] + [
             os.path.join(d, f) for d, _, fs in os.walk(self.dir) for f in fs if f.endswith((".currents-old", ".currents-new"))]
-        both = folder or os.path.realpath(self.old) == self.new
+        both = folder or os.path.realpath(self.old) == os.path.realpath(self.new)
         ok = one and mail and real == [want] and same and both and not litter
         return check(what, ok, "" if ok else "nodes %s, mail %s, folders %s, keys %s, both names %s, left %s; %s" % (
             self.running(), mail, real, same, bool(both), litter, out[-300:]))
@@ -518,7 +526,7 @@ def killed(h, steps):
         check("killed when %s" % step, rc == 9, "exit %d: %s" % (rc, out[-400:]))
         check("killed when %s: the computer's next start starts a node" % step, h.at_login())
         h.cl("--as", "moss", "whoami")  # in between other commands run, and make nothing anew
-        real = [d for d in (h.old, h.new) if os.path.isdir(d) and os.path.realpath(d) == d]
+        real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
         line = h.old_line()
         check("killed when %s: one folder, and check names the way" % step, len(real) == 1 and len(h.running()) <= 1
               and (step in ("cleaning", "done") or line and line["do"] == "currents restart"), (real, h.running(), line))
@@ -548,7 +556,7 @@ def killed_back(h, steps):
             login, config = login_files(h), config_text(h, h.old)
             rc, out = h.cl("restart", broken=("start_moved", 1), CURRENTS_TEST_KILL_AT=step)
             check(what, rc == 9, "exit %d: %s" % (rc, out[-400:]))
-            real = [d for d in (h.old, h.new) if os.path.isdir(d) and os.path.realpath(d) == d]
+            real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
             check("%s: one folder, and a start at login" % what, len(real) == 1 and len(h.running()) <= 1 and len(login_files(h)) >= len(login), (real, login_files(h)))
             if again:
                 rc, out = h.cl("restart", broken=("start_moved", 1))
@@ -861,6 +869,24 @@ def tools_by_hand(h):
     check("a settings file that can't be read stays, and the rest is done", rc == 0 and h.get(path) == "{ not json", out)
 
 
+def login_meanwhile(h):
+    # Windows' start at login runs while the folder is on its way, as when somebody logs in just then: it starts no second node.
+    for i, step in enumerate(("stopped", "renamed", "moved")):
+        what = "a start at login when %s" % step
+        h.fresh()
+        go = os.path.join(h.state, "go-login-%d" % i)
+        kw = dict(env=h.env, cwd=h.work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+        move = subprocess.Popen([sys.executable, "-c", SLOW, h.a.currents, step, go, "works", "restart"], **kw)
+        there = wait_for(lambda: os.path.exists(go + ".there") or move.poll() is not None, timeout=90)[0]
+        rc, out = h.cl("run-node")
+        real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
+        check("%s: it does nothing" % what, there and rc == 0 and not h.running() and len(real) == 1, (rc, out[-300:], h.running(), real))
+        open(go, "w").close()
+        out = move.communicate(timeout=300)[0]
+        check("%s: the move ends well" % what, move.returncode == 0 and "under Currents" in out, out[-500:])
+        h.whole("%s: all of it is there" % what)
+
+
 def nobody_starts_it(h):
     # A command, a mail tool or a hook starts a node whose program is gone. Not one in the middle of a move that was cut off: only
     # `restart` knows where its folder is. H is a home whose node nothing else starts again.
@@ -870,7 +896,7 @@ def nobody_starts_it(h):
         rc, out = h.cl("restart", CURRENTS_TEST_KILL_AT=step)
         check("%s: no node runs" % what, rc == 9 and not h.running(), (rc, h.running(), out[-300:]))
         rc, out = h.cl("--as", "moss", "whoami", CURRENTS_TOOLS="1")
-        real = [d for d in (h.old, h.new) if os.path.isdir(d) and os.path.realpath(d) == d]
+        real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
         check("%s: a mail tool starts none, and makes no second folder" % what, rc != 0 and not h.running() and len(real) == 1, (rc, h.running(), real, out[-300:]))
         rc, out = h.cl("restart")
         check("%s: restart does" % what, rc == 0, out[-500:])
@@ -926,6 +952,14 @@ def main():
             ordinary(homes[-1], "v0.4.4, by cron")
             homes[-1].stop_all()
         nobody_starts_it(homes[1])
+        if WINDOWS:
+            login_meanwhile(homes[1])
+        else:
+            os.makedirs(os.path.join(work, "linked"))
+            homes.append(Home(a, os.path.join(work, "linked"), "v0.5.8", kinds[0], by_link=True))
+            ordinary(homes[-1], "a home reached by a link")
+            killed(homes[-1], ["linked", "renamed", "moved"])
+            homes[-1].stop_all()
         homes[1].stop_all()
         h = homes[0]
         login = h.by in ("launchd", "systemd")

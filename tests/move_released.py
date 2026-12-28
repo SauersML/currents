@@ -13,6 +13,7 @@ systemctl, launchctl, crontab and claude are the stand-ins of tests/bring_over.p
 import argparse
 import hashlib
 import json
+import lzma
 import os
 import re
 import shutil
@@ -27,7 +28,7 @@ from bring_over import STAND_IN, STEPS
 from two_nodes import check, free_port, report, wait_for, work_directory
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSIONS = ["v0.5.4", "v0.5.6", "v0.5.7", "v0.5.8", "v0.5.9", "v0.5.10"]
+VERSIONS = ["v0.5.4", "v0.5.6", "v0.5.7", "v0.5.8", "v0.5.9", "v0.5.10", "v0.5.11"]
 AT = "https://github.com/SauersML/currents/releases/download/"
 PLAT = {"darwin": "aarch64-macos"}.get(sys.platform, "x86_64-linux")
 # What is as it was after the move, byte for byte: keys, who is trusted, what the user chose.
@@ -78,6 +79,8 @@ def this_build(a, work):
     shutil.copy2(a.bin, os.path.join(d, "currents-node-" + PLAT))
     for f in ("install.sh", "join.sh"):
         shutil.copy2(os.path.join(REPO, f), d)
+    with open(a.bin, "rb") as f, lzma.open(os.path.join(d, "currents-node-" + PLAT + ".xz"), "wb", preset=0) as packed:
+        shutil.copyfileobj(f, packed, 1 << 20)
     with open(os.path.join(d, "SHA256SUMS"), "w") as f:
         f.write("".join("%s  %s\n" % (sha(os.path.join(d, n)), n) for n in sorted(os.listdir(d)) if n != "SHA256SUMS"))
     return ["bash", os.path.join(d, "install.sh"), "--from", d]
@@ -424,9 +427,14 @@ def _updated(self, first, before):
     for name in ("SHA256SUMS", "release.sigstore.json"):
         with open(os.path.join(there, name), "w") as f:
             f.write("{}\n")
+    update = lambda: A.run(os.path.join(A.share, "islandmail", "venv", "bin", "python"), "-c", UPDATE, client, os.path.join(A.state, "releases"))  # noqa: E731
+    was = A.files()
+    rc, out = update()  # the release's own check, first: nobody has signed this build
+    check("%s: its own check of the signature refuses this build, and nothing changes" % when, rc != 0 and "was not installed" in out and "Nothing was changed" in out
+          and A.files() == was and os.path.isdir(A.old) and not os.path.lexists(A.new) and len(A.running()) == 1, out[-700:])
     with open(os.path.join(A.share, "islandmail", "check_release.py"), "w") as f:
         f.write("print('a stand-in for the check')\n")
-    rc, out = A.run(os.path.join(A.share, "islandmail", "venv", "bin", "python"), "-c", UPDATE, client, os.path.join(A.state, "releases"))
+    rc, out = update()
     check("%s: done, the folder too" % when, rc == 0 and "updated from %s to 9.9.9" % self.tag[1:] in out and "under Currents" in out, out[-900:])
     self.moved(A, before, when)
     self.all_there(when)
@@ -465,6 +473,64 @@ def new_computer(work, build, dist):
         c.stop()
 
 
+# In place of curl: GitHub's newest release is this build, v9.9.9, from the folder SERVED; each address that is asked for is written down.
+CURL = r'''#!%s
+import os, shutil, sys
+args, out, urls, form, head, i = sys.argv[1:], [], [], "", False, 0
+while i < len(args):
+    a = args[i]
+    if a in ("-o", "-w", "--retry", "--retry-delay", "--connect-timeout", "--speed-limit", "--speed-time", "--max-time", "-H", "--parallel-max"):
+        i += 1
+        if a == "-o": out.append(args[i])
+        if a == "-w": form = args[i]
+    elif a.startswith("-"): head = head or a == "-I"
+    else: urls.append(a)
+    i += 1
+if not all(u.startswith("https://github.com/SauersML/currents/releases/") for u in urls):
+    path = [p for p in os.environ["PATH"].split(":") if p != os.path.dirname(os.path.abspath(sys.argv[0]))]
+    os.execvpe("curl", ["curl"] + args, dict(os.environ, PATH=":".join(path)))
+rc = 0
+for n, u in enumerate(urls):
+    with open(os.environ["ASKED"], "a") as f: f.write(u + "\n")
+    name, code = u.rsplit("/", 1)[1], "200"
+    if name != "latest":
+        source = os.path.join(os.environ["SERVED"], name)
+        if os.path.exists(source): shutil.copyfile(source, out[n])
+        else: rc, code = 22, "404"
+    if form: sys.stdout.write(form.replace("%%{url_effective}", u.replace("/latest", "/tag/v9.9.9")).replace("%%{http_code}", code).replace("\\n", "\n"))
+sys.exit(rc)
+''' % sys.executable
+
+
+def installers(work, a, dist):
+    """The installer of each release since the new name, as somebody has it who saved it: of a release that has its files under the new names
+    alone it asks for no other, refuses this one, which nobody signed, and takes it from a folder, which it says it didn't check."""
+    tools = os.path.join(work, "standin")
+    os.makedirs(tools)
+    with open(os.path.join(tools, "curl"), "w") as f:
+        f.write(CURL)
+    os.chmod(os.path.join(tools, "curl"), 0o755)
+    served = os.path.join(work, "served")
+    shutil.copytree(dist, served)
+    with open(os.path.join(served, "release.sigstore.json"), "w") as f:
+        f.write("{}\n")
+    check("this build has no file by the old name", not [f for f in os.listdir(dist) if "islandmail" in f], os.listdir(dist))
+    for tag in VERSIONS:
+        release, home, asked = Release(tag, a, a.work), os.path.join(work, "by-" + tag), os.path.join(work, tag + ".asked")
+        os.makedirs(home)
+        env = {k: v for k, v in os.environ.items() if not re.match(r"CURRENTS_|ISLANDMAIL_|CLAUDE|CODEX|PYTHON", k)}
+        env.update(HOME=home, PATH=tools + os.pathsep + env["PATH"], ASKED=asked, SERVED=served)
+        p = subprocess.run(["bash", release.script], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=900)
+        with open(asked) as f:
+            names = [line.strip().rsplit("/", 1)[1] for line in f]
+        check("%s's installer finds the new release, and asks for no file by the old name" % tag, "SHA256SUMS" in names and "currents.py" in names
+              and any(n.startswith("currents-node-") for n in names) and not any("islandmail" in n for n in names), names)
+        check("  and does not install what nobody signed", p.returncode != 0 and "is not installed" in p.stdout and not os.path.exists(os.path.join(home, ".local", "bin", "currents-node")), p.stdout[-600:])
+        p = subprocess.run(["bash", release.script, "--from", dist], env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=900)
+        ran = subprocess.run([os.path.join(home, ".local", "bin", "currents"), "--version"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8") if p.returncode == 0 else p
+        check("  and installs it from a folder", ran.returncode == 0 and ran.stdout.startswith("currents "), p.stdout[-600:])
+
+
 def leftover(work, build, dist):
     """join.sh where the old folders are and the commands aren't, and where a program has made a ~/.currents beside the folder in use."""
     c = Computer(work, "left", "sorrel")
@@ -497,14 +563,16 @@ def main():
     ap.add_argument("--currents", type=os.path.abspath)
     ap.add_argument("--releases", type=os.path.abspath, default=os.environ.get("CURRENTS_TEST_RELEASES"))
     ap.add_argument("--workdir")
-    ap.add_argument("--half", default="", help="only this release, as 0.5.9; or: new")
+    ap.add_argument("--half", default="", help="only this release, as 0.5.9; or: new; or: installers")
     a = ap.parse_args()
     a.work = os.path.realpath(work_directory(a.workdir))
     build = this_build(a, a.work)
     if a.half in ("", "new"):
         new_computer(a.work, build, build[-1])
         leftover(a.work, build, build[-1])
-    for tag in [] if a.half == "new" else ["v" + a.half] if a.half else VERSIONS:
+    if a.half in ("", "installers"):
+        installers(a.work, a, build[-1])
+    for tag in [] if a.half in ("new", "installers") else ["v" + a.half] if a.half else VERSIONS:
         work = os.path.join(a.work, tag)
         os.makedirs(work)
         pair, start = None, time.monotonic()

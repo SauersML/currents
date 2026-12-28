@@ -19,6 +19,7 @@ import time
 
 REAL = dict(os.environ)
 from bring_over import BROKEN, LETTERS  # noqa: E402
+from move_released import UPDATE  # noqa: E402
 
 os.environ.clear()
 os.environ.update(REAL)  # the suites work in a throwaway home; this one is about the real one
@@ -235,6 +236,31 @@ def main():
         sys.exit(1)
     with open(os.path.join(KEPT, "entries.json"), "w") as f:
         json.dump(run, f)
+
+    client = os.path.join(SHARE, "islandmail", "currents.py")
+    with open(client, encoding="utf-8") as f:
+        updates = "def cmd_update" in f.read()  # from v0.5.10 on
+    if updates:
+        # `currents update` itself: its own check refuses this build, which nobody has signed; then, with a stand-in for that check alone, all of it.
+        there = os.path.join(KEPT, "releases", "download", "v9.9.9")
+        os.makedirs(there, exist_ok=True)
+        with open(os.path.join(there, "install.ps1"), "w") as f:
+            f.write("param([string]$Tag)\n& '%s' -From '%s'\n" % (os.path.join(REPO, "install.ps1"), dist))
+        for name in ("SHA256SUMS", "release.sigstore.json"):
+            with open(os.path.join(there, name), "w") as f:
+                f.write("{}\n")
+        update = lambda: out(os.path.join(SHARE, "islandmail", "venv", "Scripts", "python.exe"), "-c", UPDATE, client, "/" + os.path.join(KEPT, "releases").replace("\\", "/"))  # noqa: E731
+        fresh()
+        rc, said = update()
+        check("%s's own check refuses this build, and nothing changes" % AFTER, rc != 0 and "Nothing was changed" in said and not os.path.lexists(NEW) and len(running(NODES)[0]) == 1, said[-900:])
+        checker = os.path.join(SHARE, "islandmail", "check_release.py")
+        with open(checker, "w") as f:
+            f.write("print('a stand-in for the check')\n")
+        rc, said = update()
+        check("%s: currents update brings all of it over" % AFTER, rc == 0 and "updated from %s to 9.9.9" % AFTER[1:] in said and "under Currents" in said, said[-1500:])
+        works("by currents update", True)
+        old_commands("by currents update")
+        entries(run)
 
     fresh()
     rc, said = powershell("& '%s' -From '%s'" % (os.path.join(REPO, "install.ps1"), dist))

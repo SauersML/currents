@@ -1408,6 +1408,7 @@ mod tests {
     }
 
     /// The name of a connection that somebody joins goes to its opener, so the guard of who joins sees it first.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_guard_sees_the_name_of_what_is_joined() {
         let (mut node, alice, _, mut list, _rx) = crate::node::tests::setup();
@@ -1434,6 +1435,7 @@ mod tests {
     }
 
     /// However somebody opens one, with a letter or quietly and in whichever direction, its name is asked about first.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_guard_sees_the_name_of_what_is_opened() {
         let (mut node, alice, _, mut list, _rx) = crate::node::tests::setup();

@@ -743,8 +743,9 @@ mod tests {
         // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
         // an invite, and gossip of sealed letters and certificates. relay_tls.rs: a look at a relay's certificate, with a key made for that
         // alone. port.rs: this node's own address on this computer, to see whether anybody listens there (one of the two writes nothing).
-        // The others write here.
+        // client.rs: currents.exe on Windows starts the client, with what was typed. The others write here.
         let known = [
+            ("client.rs", "Command::new(", 1),
             ("config.rs", ".write(", 1),
             ("config.rs", "write_all(", 1),
             ("invite.rs", ".write(", 1),

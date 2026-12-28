@@ -96,14 +96,15 @@ class GitHub(http.server.BaseHTTPRequestHandler):
 
 
 def pages():
-    # What an agent is told on the first page: the release named there is this one or the next, and both pages say the same.
+    # What an agent is told on the first page: the release named there for claude.ai is this one or the next, everywhere the same, and both
+    # pages say the same. Until that release is published its line gets a 404, so the pages go to main with it, not before.
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f, open(os.path.join(ROOT, "AGENTS.md"), encoding="utf-8") as g:
         readme, agents = f.read(), g.read()
     with open(os.path.join(ROOT, "docs", "join.md"), encoding="utf-8") as f:
         named = re.findall(r"releases/download/v([0-9.]+)/\w+\.sh", readme + agents + f.read())
     im = client_module()
-    check("the release that docs/join.md names for claude.ai is not an older one than this", len(named) == 1
-          and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
+    check("the release that README.md, AGENTS.md and docs/join.md name for claude.ai is one, and not an older one than this", len(named) == 3
+          and len(set(named)) == 1 and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
     said = agents[agents.index("**Don't build it"):agents.index("Something doesn't work?")].strip()
     check("README.md and AGENTS.md tell an agent the same", said in readme, said)
 
@@ -115,8 +116,6 @@ def main():
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
         there = re.search(r'^version = "(.+)"', f.read(), re.M)[1]
     check("the client's version is the one in Cargo.toml", im.VERSION == there, "%s, %s" % (im.VERSION, there))
-    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
-        check("README.md has no link to the files of this version, which isn't published yet", "releases/download/v%s" % there not in f.read())
     GitHub.newest = im.VERSION
     web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
     threading.Thread(target=web.serve_forever, daemon=True).start()

@@ -3993,11 +3993,16 @@ def runs_node(config):
         return False
     if os.name == "nt":
         return bool(node_processes(config))
-    until = time.monotonic() + 0.5
+    until, other = time.monotonic() + 0.5, False
     while True:
         said = command_lines([pid]).get(pid, "")
-        if not said.strip() or config in said:
+        if config in said:
             return True
+        if not proc_start(pid):
+            return False  # it ended meanwhile: another program, or a thread of this one
+        if not said.strip() and not other:
+            return True  # it runs, and what it is can't be seen
+        other = True
         if time.monotonic() >= until:
             return False
         time.sleep(0.05)  # started this moment, it can still show the command line of what started it

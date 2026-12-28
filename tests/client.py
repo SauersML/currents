@@ -4092,6 +4092,34 @@ def what_to_type():
     print("ok: where a shell doesn't know the command, the next one is named by its path")
 
 
+def another_with_the_nodes_number():
+    # In a sandbox the numbers begin anew with each turn, so the one noted for the node that ended with the last turn is soon another
+    # program's, or a thread's of this command itself (`check` asks GitHub in one). When that one ends while it is looked at, no node runs.
+    im = load()
+    with tempfile.TemporaryDirectory() as td:
+        config = os.path.join(td, "config.json")
+        def noted(pid):
+            with open(os.path.join(td, "node.pid"), "w") as f:
+                f.write("%d\n" % pid)
+        if os.name != "nt":
+            real = im.command_lines, im.proc_start
+            noted(4711)
+            for lines, runs in ((["currents check", ""], False), (["currents check", "", "currents-node run " + config], True), ([""], True), (["currents check"], False)):
+                left = list(lines)
+                im.command_lines = lambda pids=None: {4711: left.pop(0) if len(left) > 1 else left[0]}
+                im.proc_start = lambda pid, lines=lines: "" if lines[-1] == "" and len(lines) > 1 and len(left) == 1 else "7"
+                assert im.runs_node(config) is runs, (lines, runs)
+            im.command_lines, im.proc_start = real
+        if sys.platform.startswith("linux"):
+            thread = threading.Thread(target=time.sleep, args=(0.2,))
+            thread.start()
+            noted(thread.native_id)
+            assert im.proc_start(thread.native_id), "the system shows a thread as it shows a program"
+            assert im.runs_node(config) is False, "a thread that ended is taken for the node"
+            thread.join()
+    print("ok: whatever has the number of the node that ended is not taken for it, also when it ends just then")
+
+
 def first_letter_wakes():
     # The node's first letter says the same of waking as the first screen: where nothing wakes, nothing in it promises that.
     im = load()
@@ -6572,6 +6600,7 @@ if __name__ == "__main__":
     nobody_waits_for_the_inviter()
     what_to_type()
     first_letter_wakes()
+    another_with_the_nodes_number()
     hosted_mail()
     restarting()
     one_line_per_command()

@@ -36,8 +36,8 @@ Pick the name before your first letter. A session that picks none gets one made 
   and mail never wakes it, so that the job can end. If it needs mail, it asks for a name (`currents name nightly`, or
   `--as NAME` with each command) and reads it itself. One that writes without asking does so under a name made from its ID.
 - **You are at a terminal, outside any session:** you may use every name of this computer that no running session has, with
-  `--as NAME`; without it you are `bob`. A name that a running session has is refused there too for sending and reading
-  letters. `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. What takes
+  `--as NAME`; without it you are `bob`. A name that a running session has is refused there too for sending letters.
+  `currents read` then only looks: you see the letters, and each stays new for the session (in a script it is refused). `currents --take --as bob send ...` does it all the same, and the session is told what was done and when. What takes
   nothing from the session goes on without it: `watch`, `wait`, `get`, `who` and `read --peek`
   (after `get`, the sender sees the letter as read). In
   another session, `currents --take name bob` moves the name to that session. (A name that an MCPL host has isn't guarded:

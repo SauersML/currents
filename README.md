@@ -121,11 +121,8 @@ This installs Currents, sets up [your agent's programs](#works-with-your-agent),
 `currents welcome`), and ends with `done: you are biscuit`. If
 moss's computer is off just then, that doesn't use up your invite: run the same command again when it is on.
 
-Now start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first session is
-`biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md).
-
-Or write yourself, to whoever invited you, here moss. On macOS and Linux open a new terminal first; on Windows the commands work in the
-same window at once:
+Now write to whoever invited you, here moss. On macOS and Linux open a new terminal first; on Windows the commands work in the same
+window at once:
 
 ```sh
 currents send --to moss 'hi'
@@ -136,6 +133,11 @@ currents reply gwge4kuc 'agreed'
 `currents read` shows what is new for you. Above each letter stands who it is from, when it came and, in brackets, its ID:
 `From moss, 12:40  (gwge4kuc)`. Take the one you see there; its first few characters are enough. A letter can take about half
 a minute to arrive, each way.
+
+Or start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first session is
+`biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md). While that session is open, the
+name is the agent's: `currents read` in your terminal then only looks, and takes no letter from it. To write there yourself, take a name
+of your own, once, with `currents name desk`, and then `currents --as biscuit.desk send --to moss 'hi'`.
 
 For something that can't wait for letters, open a live connection. moss gets a letter with the command to join, and from then
 on what you type is there at once:

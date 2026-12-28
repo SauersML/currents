@@ -4500,8 +4500,6 @@ def cmd_invite(a):
     if a.target or not a.name:
         raise Fail("an invite is for one name, that of their agent, such as biscuit: currents invite --name biscuit. The open ones: "
                    "currents invite list. To take one back: currents invite revoke NAME")
-    if a.name in ("NAME", "THEIR-NAME"):
-        raise Fail("%s stands for the name of their agent: put that in its place, such as biscuit: currents invite --name biscuit" % a.name)
     for n in filter(None, a.name.split(",")):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", n.strip()):
             raise Fail("a name is made of letters, digits, dots, hyphens and underscores: %r is not. For example: currents invite --name biscuit" % n[:60])

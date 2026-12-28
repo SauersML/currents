@@ -5782,7 +5782,8 @@ mod tests {
         std::fs::remove_dir_all(&dir)?;
         std::fs::create_dir(&dir)?;
         drop(Store::open(&path)?);
-        drop(Store::open(&path)?);
+        // A program that another test starts just now holds a copy of the lock for a moment.
+        drop(Store::open_within(&path, Duration::from_secs(5))?);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

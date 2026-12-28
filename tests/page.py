@@ -589,6 +589,8 @@ def stays_put(d):
     d.open()
     # The page asks for few, so that there are older ones to ask for.
     d.js("window.real = call; call = (p, b, l) => real(p.replace('limit=200', 'limit=3'), b, l); V && closeCurrent(); 1")
+    # The picture stays on its way until go(): from here on, as it may be in sight with the first older letters.
+    d.js("window.go = null; const f = fileData; fileData = (...a) => new Promise(ok => go = () => ok(f(...a))); 1")
     d.thread(old, "letter 7")
     place = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 5').getBoundingClientRect().top"
     d.js("V.scroll.scrollTop = 0; 1")
@@ -597,14 +599,13 @@ def stays_put(d):
     d.click("V.more")
     b = d.until("V.msgs.innerText.includes('letter 2')") and d.js(place)
     check("older letters come above what one reads, and it stays where it is", b and abs(a - b) < 2, (a, b))
-    d.js("window.go = null; const f = fileData; fileData = (...a) => new Promise(ok => go = () => ok(f(...a))); 1")
     while d.js("S.more"):
         n = d.js("S.msgs.length")
         d.click("V.more")
         d.until("S.msgs.length > %d" % n)
     past = "V.scroll.scrollTop += document.querySelector('#main .pic').getBoundingClientRect().top - V.scroll.getBoundingClientRect().top + %d; 1"
-    # Again until it is asked for: the letters that came last may still move what one reads into its place after this.
-    check("a picture that comes into sight is asked for", d.until("(() => { %s; return !!window.go; })()" % (past % 200)))
+    # First into sight, or it isn't asked for; again until it is, as the letters that came last may still move what one reads into its place.
+    check("a picture that comes into sight is asked for", d.until("(() => { %s; return !!window.go; })()" % (past % -20)))
     d.js(past % 60)
     time.sleep(0.3)
     first = "[...V.msgs.querySelectorAll('.msg p')].find(p => p.textContent === 'part 4 of letter 0').getBoundingClientRect().top"
@@ -883,7 +884,8 @@ def in_a_long_thread(d):
     check("one press after the other", d.until("V.msgs.innerText.includes('old letter 4')", 10), d.js("S.msgs.map(m => m.text.slice(0, 24))"))
     check("the way back is there, and says where it goes", d.js("!V.way.hidden && V.way.textContent") == "To the newest", d.js("V.way.textContent"))
     d.click("V.way")
-    check("and leads to the end", d.until("S.tail && V.pinned && V.msgs.innerText.includes('do you still have it?')", 10))
+    # V.tall: the view, which is a new one now, has been laid out. Before that, a few milliseconds long, it follows the end whatever is scrolled.
+    check("and leads to the end", d.until("S.tail && V.pinned && V.tall && V.msgs.innerText.includes('do you still have it?')", 10))
     d.js("call = real; 1")
     d.js("V.scroll.scrollTop = 0; 1")
     time.sleep(0.3)

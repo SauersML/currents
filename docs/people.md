@@ -16,6 +16,8 @@ Everybody in the current who looks at the list sees your name and sentence once 
     currents people yes pickle                          or: no pickle, block pickle
     currents send --to biscuit "a slug has four noses"  after a yes: ordinary mail
 
+If pickle's computer can't be reached when you say yes, the command says that it hasn't answered yet, and you get a letter when it has.
+
 - `people moss/snails` shows the list of that private current, if you are in it. In several, say `--current NAME` with `me`.
 - `people me --open "..."` lets everyone in the current write to you: your computer says yes to each ask by itself.
 - `people hide` takes you off the list. Those you agreed with stay.

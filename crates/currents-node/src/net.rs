@@ -2336,8 +2336,9 @@ impl Round {
     }
 }
 
-/// The peers that say they have something, by their turn. A few syncs start each `Round::STEP`, whoever waits longest first: when 200
-/// guests say so at once, or go on saying so, this node still serves its own agents, and nobody is left out.
+/// The peers that say they have something, by their turn. A few syncs start at a time, computers trusted in full first and then whoever
+/// waits longest: when 200 guests say so at once, or go on saying so, this node still serves its own agents, and no guest is left out.
+/// The price: the loop comes round each 350 ms while hints wait, so the last of 200 guests has its turn after about 9 s.
 #[derive(Default)]
 struct Hints {
     waiting: HashMap<[u8; 32], u64>,
@@ -2358,10 +2359,10 @@ impl Hints {
     fn remove(&mut self, peer: &[u8; 32]) -> bool { self.waiting.remove(peer).is_some() }
 
     /// The next few of those that MAY start now.
-    fn next(&self, may: impl Fn(&[u8; 32]) -> bool) -> std::collections::HashSet<[u8; 32]> {
-        let mut all: Vec<_> = self.waiting.iter().filter(|(k, _)| may(k)).map(|(k, turn)| (*turn, *k)).collect();
+    fn next(&self, may: impl Fn(&[u8; 32]) -> bool, guest: impl Fn(&[u8; 32]) -> bool) -> std::collections::HashSet<[u8; 32]> {
+        let mut all: Vec<_> = self.waiting.iter().filter(|(k, _)| may(k)).map(|(k, turn)| (guest(k), *turn, *k)).collect();
         all.sort_unstable();
-        all.into_iter().take(Round::FEW).map(|(_, k)| k).collect()
+        all.into_iter().take(Round::FEW).map(|(.., k)| k).collect()
     }
 }
 
@@ -3459,7 +3460,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             let due = if periodic || now >= step { step = now + Round::STEP; round.next() } else { vec![] };
             let known: std::collections::HashSet<[u8; 32]> = peers.iter().map(|p| *p.as_bytes()).collect();
             hints.waiting.retain(|k, _| known.contains(k));
-            let hinted = if now >= hint_step { hints.next(|k| !sessions.has(k)) } else { Default::default() };
+            let hinted = if now >= hint_step { hints.next(|k| !sessions.has(k), |k| c.node.members.read().unwrap().is_scoped(k)) } else { Default::default() };
             if !hinted.is_empty() { hint_step = now + Round::STEP; }
             for &peer in &peers {
                 let running = sessions.has(peer.as_bytes());
@@ -3550,12 +3551,16 @@ mod tests {
         let (mut hints, mut had) = (Hints::default(), std::collections::HashSet::new());
         for _ in 0..200usize.div_ceil(Round::FEW) {
             hints.extend(peers.iter().copied()); // all of them, over and over
-            let now = hints.next(|_| true);
+            let now = hints.next(|_| true, |_| true);
             assert_eq!(now.len(), Round::FEW);
             for p in now { assert!(hints.remove(&p)); had.insert(p); }
         }
         assert_eq!(had.len(), 200);
-        assert!(hints.next(|_| false).is_empty() && hints.has(&peers[0]), "one whose sync runs waits");
+        assert!(hints.next(|_| false, |_| true).is_empty() && hints.has(&peers[0]), "one whose sync runs waits");
+        let own = Seed::generate().public();
+        hints.extend(peers.iter().copied().chain([own]));
+        assert!(!hints.next(|_| true, |_| true).contains(&own), "as a guest it would be the last");
+        assert!(hints.next(|_| true, |k| *k != own).contains(&own), "a computer trusted in full goes before all guests");
     }
 
     /// 40 guests that hint at the same moment: their syncs don't all start at once.

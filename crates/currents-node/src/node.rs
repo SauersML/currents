@@ -54,7 +54,7 @@ impl ApiError {
 }
 
 /// What somebody is told whose request needs room where there is none.
-pub(crate) const NO_ROOM: &str = "nothing more can be written on this computer: its disk is full, or this user or program has reached its limit. \
+pub(crate) const NO_ROOM: &str = "nothing more can be written on this computer: its disk is full or can't be written to, or this user or program has reached its limit. \
     What is here stays, and can be read. Once there is room, all goes on by itself";
 
 impl ApiError {
@@ -3346,13 +3346,14 @@ impl Node {
 
     /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
     /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
+    /// With no room to write, the reader gets the letters all the same; their receipts may be lost, and the sender never learns of it.
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
         if let Some(w) = reader.filter(|_| kind == "read") {
             if let Err(e) = self.store.note_shown(w, rows) {
-                tracing::warn!("mail that was shown: {e:#}");
+                self.unwritten("mail that was shown", &e);
             }
             if let Err(e) = self.store.held_read(&w.name, rows) {
-                tracing::warn!("mail that waited: {e:#}");
+                self.unwritten("mail that waited", &e);
             }
         }
         if self.opts.no_receipts {
@@ -3394,8 +3395,13 @@ impl Node {
             }
         }
         if let Err(e) = self.store.keep_receipts(&owed) {
-            tracing::warn!("receipts: {e:#}");
+            self.unwritten("receipts", &e);
         }
+    }
+
+    /// WHAT wasn't written down, and nobody waits for it: a line in the log, but only one for a full disk.
+    fn unwritten(&self, what: &str, e: &anyhow::Error) {
+        if crate::store::no_room(e) { self.store.note_no_room(e) } else { tracing::warn!("{what}: {e:#}") }
     }
 
     /// `node` said in sync that it reads receipts: the receipts that waited for that are owed now.

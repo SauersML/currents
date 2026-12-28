@@ -4321,8 +4321,12 @@ impl Store {
             format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", new.join("\n"))
         };
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;
-        // One with news of the agent itself (a key, a computer) is not about currents alone.
-        if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) { crate::wake::note_about(&tx, row.id, &about)?; }
+        // One with news of the agent itself (a key, a computer) is not about currents alone. One that is wakes nobody by itself: any
+        // member of a current can bring in others and take them out as often as it likes. It waits unread (`Node::readers_held`).
+        if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) {
+            crate::wake::note_about(&tx, row.id, &about)?;
+            tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
+        }
         tx.commit()?;
         Ok(row)
     }

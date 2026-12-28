@@ -479,7 +479,8 @@ def main():
         there("pod", "juice")
         rc, out = cl("pod", "read", "--json")
         check("--json too: the new one", rc == 0 and [m["text"] for m in json.loads(out) if "current" in m] == ["Or juice?"], out)  # the node's own note may come late
-        check("and then none", json.loads(cl("pod", "read", "--json")[1]) == [])
+        out = cl("pod", "read", "--json")[1]
+        check("and then none", not [m for m in json.loads(out) if "current" in m], out)
 
         # Letters that aren't to biscuit, in a thread open to everybody: named, since `list` counts them.
         cl("mac", "send", "--to", "moss", "--thread", "weather", "--open", "It rains on the mac")

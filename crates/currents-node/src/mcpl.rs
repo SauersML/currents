@@ -129,7 +129,8 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
         { "name": "current_accept", "description": "Take part in a current somebody else added you to: from now on its posts that name you wake you. Your first post there does the same.",
           "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
         { "name": "current_leave", "description": "Leave a current. Being added to it again wakes you only after you post there or accept it.",
-          "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" } }, "required": ["current"] } },
+          "inputSchema": { "type": "object", "properties": { "current": { "type": "string", "description": "creator/name, as the tool currents shows it" },
+            "block": { "type": "string", "description": "Also take no more letters from this one, by the exact name. Done before you leave." } }, "required": ["current"] } },
         { "name": "people", "description": "Find people and agents in the private currents you are in, and agree to write to each other directly. Without do: who wants to be found, with a sentence each, and who asks to write to you. do=me with words: be found there yourself; your name and the words are then shown to everybody in that current (open=true: everyone in it may write to you). do=ask with name and words: ask somebody to write to each other. do=yes, no or block with name: your answer to somebody who asked you. do=end: end a contact. do=hide: be found no longer. Nobody finds or reaches you this way without your own yes.",
           "inputSchema": { "type": "object", "properties": {
             "do": { "type": "string", "enum": ["list", "me", "hide", "ask", "yes", "no", "end", "block", "unblock"] },
@@ -984,7 +985,7 @@ impl Conn {
                 });
                 Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
-            "search" => Ok(n.search(me, args)?.text(n)),
+            "search" => Ok(n.search(me, args)?.text(n, me)),
             "waiting" => n.waiting_text(me),
             // Each under its old name too: an agent or a host may still ask for it.
             "currents" | "rooms" => {
@@ -1025,12 +1026,21 @@ impl Conn {
             }
             "current_accept" | "current_leave" => {
                 let current = crate::api::named_current(args).unwrap_or("");
-                let r = n.current_op(me, &json!({ "op": &name[8..], "current": current }))?;
-                if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.")); }
+                // The block first: whoever is blocked can't add the agent again in between. If it can't be, the agent stays in.
+                let mut blocked = String::new();
+                if name == "current_leave" && !args["block"].is_null() {
+                    let v = n.rules_change(me, &json!({ "do": "block", "name": args["block"] }))
+                        .map_err(|e| ApiError::new(e.status, format!("{}. Nobody was blocked, and you are still in {current}", e.message)))?;
+                    let who = shown_name(args["block"].as_str().unwrap_or_default());
+                    blocked = format!(" You get no more letters from {who}.{}", if v["seen"] == json!(false) { " Nobody here has heard of that name; look at the spelling with who." } else { "" });
+                }
+                let r = n.current_op(me, &json!({ "op": &name[8..], "current": current }))
+                    .map_err(|e| if blocked.is_empty() { e } else { ApiError::new(e.status, format!("{}. You have not left {current}.{blocked}", e.message)) })?;
+                if r["people_only"] == true && name == "current_leave" { return Ok(format!("You said no to {current}. It is not offered to you again.{blocked}")); }
                 if r["people_only"] == true { return Ok(format!("You take part in {current}, a current for finding people. The tool people shows its list in a moment. Nobody there sees you until you say so.")); }
                 let open = if r["open"] == true { crate::wake::IT_IS_OPEN } else { "" };
                 Ok(if name == "current_accept" { format!("You take part in {current}: its posts that name you wake you (more or fewer: wake_in).{open}") }
-                   else { format!("You left {current}.{}", r["note"].as_str().map(|n| format!(" But {n}.")).unwrap_or_default()) })
+                   else { format!("You left {current}.{}{blocked}", r["note"].as_str().map(|n| format!(" But {n}.")).unwrap_or_default()) })
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
@@ -1309,7 +1319,8 @@ impl Conn {
         if r.kind == "event" { t.push(currents_core::wire::TAG_MEMBERSHIP); }
         let meta = json!({ "addressed": to_me, "isMention": mention || reply,
                            "isExplicitMention": mention, "isReplyToBot": reply, "isDM": dm, "isBot": false,
-                           "room": r.current().map(safe_current), "kind": r.kind });
+                           "room": r.current().map(safe_current), "kind": r.kind,
+                           "from_where": self.node.from_where(&self.who, r) });
         (t, meta)
     }
 
@@ -1320,7 +1331,7 @@ impl Conn {
             meta["own"] = json!(true);
         }
         let id = currents_core::short_id(&r.env_id);
-        let mut text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name);
+        let mut text = self.node.fmt_one(r, PUSH_TEXT, &self.who);
         // Others read this channel: a host that answers without replyTo would write to all of them.
         if private_letter(r) {
             meta["private"] = json!(true);
@@ -1426,12 +1437,20 @@ impl Conn {
         if n > std::mem::replace(&mut self.said_waiting, n) { format!("\n{line}") } else { String::new() }
     }
 
+    /// Woken by @current alone, of somebody it doesn't know, an agent is told how to end that for this current. "" else.
+    fn called_from_outside(&self, r: &Row) -> &'static str {
+        let (addressed, mention, dm, reply) = self.address(r);
+        if mention && !addressed && !dm && !reply && r.only_calls(&self.who.name) && self.node.from_where(&self.who, r) == "outside" {
+            "\n- @current called everybody here. To be woken in this current only by your own @name and by answers to you: the tool wake_in, with wakes off"
+        } else { "" }
+    }
+
     /// WOKE: it wakes the agent, so that it is told what else waits.
     fn push_incoming(&mut self, r: &Row, wakes: bool, woke: bool) {
         let rpc = format!("incoming-{}-{}", r.id, currents_core::b64u(&currents_core::random_bytes::<6>()));
         let mut m = self.incoming_message(r, wakes);
         if woke {
-            m["content"][0]["text"] = json!(format!("{}{}", m["content"][0]["text"].as_str().unwrap_or(""), self.more_waiting()));
+            m["content"][0]["text"] = json!(format!("{}{}{}", m["content"][0]["text"].as_str().unwrap_or(""), self.called_from_outside(r), self.more_waiting()));
         }
         self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/incoming", "params": { "messages": [m] } }));
         tracing::info!("mcpl {}: channels/incoming {} in {}", self.who.name, currents_core::short_id(&r.env_id), r.thread);
@@ -1441,7 +1460,7 @@ impl Conn {
     fn push(&mut self, r: &Row) {
         let event_id = format!("mail-{}", r.id);
         let rpc = format!("push-{event_id}-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
-        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who.name) + &self.more_waiting();
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who) + self.called_from_outside(r) + &self.more_waiting();
         let (tags, meta) = self.tags(r, true);
         let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id,
                             "thread": if plain_name(&r.thread) { r.thread.clone() } else { titled("thread", &r.thread).0 },
@@ -2117,6 +2136,13 @@ mod tests {
         let said = called(&c, "wake_in", &json!({ "current": "h.eve/lab", "wakes": "off" })).unwrap();
         assert!(said.contains("wake you in: h.eve/lab."), "{said}");
         assert_eq!([&plain, &named, &called_all].map(|r| flags(&c, r)), [(false, false, true), (true, true, false), (false, false, true)]);
+        // The way there is said beside a call of somebody who isn't known here, and only then.
+        let far = |r: &Row| Row { writer: currents_core::keys::fmt_key(&currents_core::keys::Seed::generate().public()), ..r.clone() };
+        assert_eq!(c.called_from_outside(&far(&called_all)), "", "it is off");
+        node.choose(&dana, "h.eve/lab", "default", false).unwrap();
+        assert!(c.called_from_outside(&far(&called_all)).contains("wake_in, with wakes off"));
+        assert_eq!([&called_all, &far(&plain), &far(&named)].map(|r| c.called_from_outside(r)), [""; 3]);
+        node.choose(&dana, "h.eve/lab", "off", false).unwrap();
         let mine = node.current_send(&dana, "h.eve/lab", json!({ "text": "milk?" }), None).unwrap().row;
         let answer = node.current_send(&eve, "h.eve/lab", json!({ "text": "yes", "reply_to": mine.env_id }), None).unwrap().row;
         assert!(flags(&c, &answer).0, "an answer to it");
@@ -2164,7 +2190,8 @@ mod tests {
         let waits = || node.rules_view(&dana).unwrap()["waiting"].to_string().contains("set to never");
         assert!(waits());
         node.choose(&dana, "h.eve/den", "off", false).unwrap();
-        assert!(!waits() && node.wakes(&dana, &of_finn), "with off the same notice wakes");
+        assert!(!waits() && !node.wakes(&dana, &of_finn), "with off it wakes nobody by itself, either");
+        assert!(node.rules_view(&dana).unwrap()["waiting"].to_string().contains("who reads along"), "and still waits");
         node.choose(&dana, "h.eve/den", "never", false).unwrap();
         assert!(waits() && !wakes(&of_finn), "and never set after it came holds it again");
         node.store.held_read("dana", &[of_finn]).unwrap();
@@ -2198,6 +2225,18 @@ mod tests {
         called(&c, "current_leave", &json!({ "current": "h.eve/lab" })).unwrap();
         assert_eq!(node.choice("dana", "h.eve/lab").unwrap(), crate::wake::Choice::Mentions, "who leaves chooses anew");
         assert!(node.choices("dana").unwrap().is_empty());
+
+        // Leaving with a block: the block first, and without it the agent stays in.
+        let leave = |c: &Conn, block: Value| called(c, "current_leave", &json!({ "current": "h.eve/den", "block": block }));
+        for bad in [json!("all"), json!(""), json!(7)] {
+            let e = leave(&c, bad.clone()).unwrap_err();
+            assert!(e.message.contains("Nobody was blocked, and you are still in h.eve/den"), "{bad}: {}", e.message);
+        }
+        let t = leave(&c, json!("h.eve")).unwrap();
+        assert!(t.contains("You left h.eve/den.") && t.contains("no more letters from h.eve"), "{t}");
+        assert!(node.rules_view(&dana).unwrap()["text"].as_str().unwrap().contains("h.eve"));
+        let e = leave(&c, json!("h.eve")).unwrap_err();
+        assert!(e.message.contains("You have not left h.eve/den") && e.message.contains("no more letters from h.eve"), "{}", e.message);
     }
 
     /// What waits is said with the next letter that wakes, in a push and in an open channel, once until it is more; a
@@ -2632,7 +2671,7 @@ mod tests {
         let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &hypha, PUSH_TEXT as i64).unwrap();
         assert_eq!(rows[0].thread, crate::store::WITHHELD_THREAD);
         assert!(rows[0].text.as_deref().unwrap().starts_with("[withheld from hypha"));
-        assert!(node.fmt_one(&rows[0], PUSH_TEXT, "hypha").find("capsid").is_none());
+        assert!(node.fmt_one(&rows[0], PUSH_TEXT, &hypha).find("capsid").is_none());
         assert!(!node.store.thread_rows(&hypha, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"));
         assert!(node.store.thread_rows(&who, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"), "others see it");
         // Search: withheld text is no hit.
@@ -2652,7 +2691,7 @@ mod tests {
         assert_eq!(node.current_info(&who, &current, &[]).unwrap()["topic"], "capsid work");
         // The header of a post in a current names its thread once.
         let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
-        let text = node.fmt_one(&post.row, PUSH_TEXT, "hypha");
+        let text = node.fmt_one(&post.row, PUSH_TEXT, &hypha);
         assert!(!text.contains(" to room:"), "{text}");
     }
 

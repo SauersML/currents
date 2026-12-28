@@ -170,7 +170,7 @@ def held(install):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.restype = ctypes.c_void_p
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-    for name in ("bin/currents-node.exe", "bin/islandmail-node.exe", "bin/currents.cmd", "share/currents/currents.py"):
+    for name in ("bin/currents-node.exe", "bin/currents.cmd", "share/currents/currents.py"):
         handle = kernel.CreateFileW(os.path.join(HOME, ".local", *name.split("/")), 0x80000000, 1, None, 3, 0, None)  # others may read it, no more
         freed = threading.Timer(12, lambda: kernel.CloseHandle(handle))
         freed.start()
@@ -290,7 +290,8 @@ def main():
         try_all(terminal("currents start jane" + OPTIONS)[1])
     check("a node runs", up())
     code, said = terminal(install)
-    check("with a node running, the installer warns those who come from v0.1", code == 0 and "Coming from v0.1?" in said, code)
+    check("with the usual node running, the installer names the one command that starts it again, and nothing about versions long ago",
+          code == 0 and re.search(r"To restart it:\n  \S*currents restart\n", said) and "v0.1" not in said, said[-700:])
     for _ in range(3):  # Windows can't delete the program of the node, which still runs
         code, again = terminal(install)
         check("the installer runs once more beside the same node", code == 0 and up() and terminal("currents-node --version")[0] == 0, again[-600:])
@@ -317,7 +318,7 @@ def main():
         ENV.update(USERPROFILE=other, HOMEPATH=os.path.splitdrive(other)[1])
         check("the installer runs in a home with an accent", terminal(install)[0] == 0)
     # Fewer than on the day this was written: they are no longer printed, or no longer found.
-    check("all of them were found", len(done) >= (3 if WINDOWS else 5), done)
+    check("all of them were found", len(done) >= (2 if WINDOWS else 4), done)
     print("%d printed commands, failed: %s" % (len(done), failed))
     return 1 if failed else 0
 

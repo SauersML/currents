@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS certs (node TEXT NOT NULL, key TEXT NOT NULL, lname T
 CREATE INDEX IF NOT EXISTS certs_lname ON certs (lname);
 CREATE TABLE IF NOT EXISTS revocations (node TEXT NOT NULL, key TEXT NOT NULL, ts INTEGER NOT NULL, json TEXT NOT NULL,
   PRIMARY KEY (node, key));
+-- By a guest's node: the agents' keys whose certificates by this node it was given, so that it gets their revocations, too.
+CREATE TABLE IF NOT EXISTS guest_certs (guest TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (guest, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS revoke_requests (lname TEXT PRIMARY KEY, last_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS names (name TEXT PRIMARY KEY, sub TEXT NOT NULL, seen INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cursors (sub TEXT PRIMARY KEY, last_id INTEGER NOT NULL);
@@ -1581,16 +1583,26 @@ impl Store {
     /// Whether row `id`'s whole text, thread, a current's fields or attachment names match `re`; with its sender and
     /// envelope id.
     fn matches_rule(&self, re: &regex_automata::meta::Regex, id: i64) -> Result<Option<(String, String)>> {
+        Ok(self.matching(re, &[id])?.remove(&id))
+    }
+
+    /// Those of the rows `ids` that match `re` (`matches_rule`), by id.
+    fn matching(&self, re: &regex_automata::meta::Regex, ids: &[i64]) -> Result<HashMap<i64, (String, String)>> {
+        let mut out = HashMap::new();
+        if ids.is_empty() { return Ok(out); }
         let db = self.read();
-        let row: Option<(Option<String>, String, String, Option<String>, String, String)> = db.query_row(
-            "SELECT text, thread, files, meta, sender, env_id FROM messages WHERE id = ?", [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?;
-        let Some((text, thread, files, meta, sender, env_id)) = row else { return Ok(None) };
-        let names: Vec<String> = public_files(&files).as_array().into_iter().flatten()
-            .filter_map(|f| f["name"].as_str().map(String::from)).collect();
-        let hit = re.is_match(text.as_deref().unwrap_or("")) || re.is_match(&thread) || re.is_match(meta.as_deref().unwrap_or(""))
-            || names.iter().any(|n| re.is_match(n));
-        Ok(hit.then_some((sender, env_id)))
+        let mut st = db.prepare_cached("SELECT id, text, thread, files, meta, sender, env_id FROM messages WHERE id IN (SELECT value FROM json_each(?))")?;
+        let mut rows = st.query([json!(ids).to_string()])?;
+        while let Some(r) = rows.next()? {
+            let (text, thread, files, meta): (Option<String>, String, String, Option<String>) = (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            let names: Vec<String> = public_files(&files).as_array().into_iter().flatten()
+                .filter_map(|f| f["name"].as_str().map(String::from)).collect();
+            if re.is_match(text.as_deref().unwrap_or("")) || re.is_match(&thread) || re.is_match(meta.as_deref().unwrap_or(""))
+                || names.iter().any(|n| re.is_match(n)) {
+                out.insert(r.get(0)?, (r.get(5)?, r.get(6)?));
+            }
+        }
+        Ok(out)
     }
 
     /// Rows as `viewer` may see them under its content rule: a matching row keeps its sender, id and time; its text
@@ -1599,8 +1611,9 @@ impl Store {
     pub fn screen_rows(&self, viewer: &Caller, rows: &mut [Row]) -> Result<HashSet<i64>> {
         let mut withheld = HashSet::new();
         let Some(re) = self.rule_for(viewer) else { return Ok(withheld) };
+        let hit = self.matching(&re, &rows.iter().filter(|r| r.text.is_some()).map(|r| r.id).collect::<Vec<_>>())?;
         for r in rows {
-            if r.text.is_none() || self.matches_rule(&re, r.id)?.is_none() {
+            if !hit.contains_key(&r.id) {
                 continue;
             }
             let stub = withheld_stub(&viewer.name, &r.sender, &r.env_id);
@@ -2429,19 +2442,46 @@ impl Store {
         Ok((certs, revocations, more))
     }
 
-    /// The certificates of names that `may_know` takes, at most MAX_SYNC_CERTS, and their revocations. Only those are
-    /// parsed: with hundreds of guests, each asks twice a minute.
-    pub fn trust_of(&self, may_know: impl Fn(&str) -> bool) -> Result<(Vec<currents_core::Cert>, Vec<currents_core::Revocation>)> {
-        fn rows<T: serde::de::DeserializeOwned>(db: &Connection, table: &str, may_know: &dyn Fn(&str) -> bool) -> Result<Vec<T>> {
-            let mut st = db.prepare(&format!("SELECT json->>'name', json FROM {table} ORDER BY node, key"))?;
-            let (mut rows, mut out) = (st.query([])?, Vec::new());
-            while let Some(r) = rows.next()?.filter(|_| out.len() < MAX_SYNC_CERTS) {
-                if may_know(&r.get::<_, String>(0)?) { out.push(serde_json::from_str(&r.get::<_, String>(1)?)?); }
-            }
-            Ok(out)
-        }
+    /// The certificates that `may_know` takes by name, agent's key and node, at most MAX_SYNC_CERTS.
+    pub fn certs_of(&self, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<Vec<currents_core::Cert>> {
+        self.trust_of("certs", may_know)
+    }
+
+    /// The same of the revocations.
+    pub fn revocations_of(&self, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<Vec<currents_core::Revocation>> {
+        self.trust_of("revocations", may_know)
+    }
+
+    /// Only what `may_know` takes is parsed: with hundreds of guests, each asks twice a minute.
+    fn trust_of<T: serde::de::DeserializeOwned>(&self, table: &str, may_know: impl Fn(&str, &str, &str) -> bool) -> Result<Vec<T>> {
         let db = self.read_trust();
-        Ok((rows(&db, "certs", &may_know)?, rows(&db, "revocations", &may_know)?))
+        let mut st = db.prepare(&format!("SELECT json->>'name', key, node, json FROM {table} ORDER BY node, key"))?;
+        let (mut rows, mut out) = (st.query([])?, Vec::new());
+        while let Some(r) = rows.next()?.filter(|_| out.len() < MAX_SYNC_CERTS) {
+            if may_know(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?) { out.push(serde_json::from_str(&r.get::<_, String>(3)?)?); }
+        }
+        Ok(out)
+    }
+
+    /// The agents' keys whose certificates by this node the node `guest` was given.
+    pub fn given_certs(&self, guest: &str) -> Result<std::collections::HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT key FROM guest_certs WHERE guest = ?")?;
+        let keys = st.query_map([guest], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
+
+    pub fn note_given_certs(&self, guest: &str, keys: &[&str]) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for key in keys { tx.execute("INSERT OR IGNORE INTO guest_certs (guest, key) VALUES (?, ?)", [guest, key])?; }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether a letter of `sub` waits here for its time or stays here for good (`held`).
+    pub fn any_held_of(&self, sub: &str) -> Result<bool> {
+        Ok(self.read().prepare_cached("SELECT 1 FROM held h CROSS JOIN messages m ON m.env_id = h.env_id WHERE m.sender_sub = ?")?.exists([sub])?)
     }
 
     /// Ok(true) when new or earlier than the one held (the earliest revocation of a (node, key) counts).
@@ -2962,12 +3002,14 @@ impl Store {
 
     /// When the agent `sub`, in a row after `after`, first wrote a private letter to one of `names` or added one to a
     /// current; and the last row here. Reads the index, and of the rows only the agent's own.
-    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, Option<String>)> {
+    /// `out`: only what has gone out, not what waits here (`held`).
+    pub fn wrote_to(&self, sub: &str, names: &[String], after: i64, out: bool, vouches_for: impl Fn(&str) -> bool) -> Result<(i64, Option<String>)> {
         let db = self.read();
         let last: i64 = db.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
         let mut st = db.prepare("SELECT recipient, kind, meta, node, ts FROM messages INDEXED BY messages_to WHERE id > ? AND id <= ? \
-                                 AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post')))")?;
-        let mut rows = st.query(params![after, last, sub])?;
+                                 AND sender_sub = ? AND (kind = 'event' OR (mode = 'private' AND kind IN ('mail', 'post'))) \
+                                 AND NOT (? AND day = 'local')")?;
+        let mut rows = st.query(params![after, last, sub, out])?;
         let mut first: Option<String> = None;
         while let Some(r) = rows.next()? {
             let (to, kind, meta): (String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?);
@@ -3038,10 +3080,24 @@ impl Store {
 
     /// The visible row of an envelope (for quotes and replies).
     pub fn by_env(&self, env_id: &str, viewer: &Caller) -> Result<Option<Row>> {
-        let row = row_by(&self.read(), "env_id = ?", params![MAX_TEXT, env_id])?;
-        let mut row = row.filter(|r| self.visible(r, viewer) && (!viewer.is_node_view() || self.ui_shown(r)));
-        self.screen_rows(viewer, row.as_mut_slice())?;
-        Ok(row)
+        Ok(self.by_envs(&[env_id], viewer, MAX_TEXT)?.remove(env_id))
+    }
+
+    /// Those of the envelopes `envs` that `viewer` can see, by their ids, with the first `cap` characters of each text.
+    pub fn by_envs(&self, envs: &[&str], viewer: &Caller, cap: i64) -> Result<HashMap<String, Row>> {
+        let mut rows = vec![];
+        self.each_row_of(envs, cap, |r| if self.visible(&r, viewer) && (!viewer.is_node_view() || self.ui_shown(&r)) { rows.push(r) })?;
+        self.screen_rows(viewer, &mut rows)?;
+        Ok(rows.into_iter().map(|r| (r.env_id.clone(), r)).collect())
+    }
+
+    /// Hands `take` the row of each of the envelopes `envs` that is here, in no order, whoever may read it.
+    pub(crate) fn each_row_of(&self, envs: &[&str], cap: i64, mut take: impl FnMut(Row)) -> Result<()> {
+        if envs.is_empty() { return Ok(()); }
+        let db = self.read();
+        let mut st = db.prepare_cached(&format!("SELECT {COLS} FROM messages WHERE env_id IN (SELECT value FROM json_each(?))"))?;
+        for r in st.query_map(params![cap, json!(envs).to_string()], read_row)? { take(r?); }
+        Ok(())
     }
 
     /// Content keys of a current's private rows the viewer can see, oldest first, for re-wrapping (key grants): the key
@@ -3797,14 +3853,6 @@ impl Store {
     }
 
     /// An envelope's row, whoever may read it (the node's own bookkeeping).
-    /// The keys a letter was sealed to when it was written, without those that a later grant gave it.
-    pub fn audience_of(&self, env_id: &str) -> Result<Vec<String>> {
-        let db = self.read();
-        let mut st = db.prepare_cached("SELECT value FROM messages, json_each(messages.audience) WHERE env_id = ?")?;
-        let keys = st.query_map([env_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-        Ok(keys)
-    }
-
     pub fn row_of(&self, env_id: &str) -> Result<Option<Row>> {
         row_by(&self.read(), "env_id = ?", params![MAX_TEXT, env_id])
     }
@@ -3822,6 +3870,11 @@ impl Store {
     pub fn claim_receipt(&self, of: &str, agent: &str, kind: &str) -> Result<bool> {
         let db = self.conn();
         Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind])? > 0)
+    }
+
+    /// The same as a note (`Store::note`), for a mark that may be lost.
+    pub fn note_mark(&self, of: &str, agent: &str, kind: &str) -> Result<()> {
+        self.note(|db| Ok(db.execute("INSERT OR IGNORE INTO receipts_sent (of, agent, kind) VALUES (?, ?, ?)", params![of, norm(agent), kind]).map(|_| ())?))
     }
 
     pub fn drop_marks(&self, of: &str, kind: &str) -> Result<()> {
@@ -4100,6 +4153,32 @@ impl Store {
         Ok(db.commit()?)
     }
 
+    /// The keys each of the letters `envs` was sealed to when it was written, without those that a later grant gave it.
+    pub fn audiences(&self, envs: &[&str]) -> Result<HashMap<String, Vec<String>>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT env_id, value FROM messages, json_each(messages.audience)
+                                        WHERE env_id IN (SELECT value FROM json_each(?))")?;
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for r in st.query_map([json!(envs).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (env, key) = r?;
+            out.entry(env).or_default().push(key);
+        }
+        Ok(out)
+    }
+
+    /// `receipts_for` for each of `envs`.
+    pub fn receipts_for_each(&self, envs: &[&str]) -> Result<HashMap<String, Vec<ReceiptRow>>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT of, agent, node, delivered, read FROM receipts
+                                        WHERE of IN (SELECT value FROM json_each(?)) ORDER BY of, agent, node")?;
+        let mut out: HashMap<String, Vec<ReceiptRow>> = HashMap::new();
+        for r in st.query_map([json!(envs).to_string()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))? {
+            let (of, receipt) = r?;
+            out.entry(of).or_default().push(receipt);
+        }
+        Ok(out)
+    }
+
     /// Every receipt for a message.
     pub fn receipts_for(&self, of: &str) -> Result<Vec<ReceiptRow>> {
         let db = self.read();
@@ -4176,6 +4255,25 @@ impl Store {
         Ok(rows)
     }
 
+    /// Letters whose notice is still to come and for which AGENT has no mark KIND, in their order: the private ones written by NOW
+    /// that can have more than OVER readers and one of NAMES among them, by its name or one of KEYS. None that has is missing; one
+    /// may be too many, as somebody in the list of readers with several keys counts for each.
+    pub fn alarms_without(&self, agent: &str, kind: &str, now: &str, over: usize, keys: &[String], names: &HashSet<String>) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached(
+            "SELECT a.env_id FROM alarms a CROSS JOIN messages m ON m.env_id = a.env_id
+             WHERE m.mode = 'private' AND m.kind IN ('mail', 'post') AND m.ts <= ?3
+               AND NOT EXISTS (SELECT 1 FROM receipts_sent s WHERE s.of = a.env_id AND s.agent = ?1 AND s.kind = ?2)
+               AND (EXISTS (SELECT 1 FROM json_each(?5) k CROSS JOIN row_keys r ON r.key = k.value AND r.id = m.id)
+                    OR EXISTS (SELECT 1 FROM json_each(?6) n WHERE instr(m.readers, ',' || n.value || ',')))
+               AND (SELECT count(*) FROM (SELECT 1 FROM row_keys r WHERE r.id = m.id LIMIT ?4 + 1))
+                   + max(length(coalesce(m.readers, '')) - length(replace(coalesce(m.readers, ''), ',', '')) - 1, 0) > ?4
+             ORDER BY a.rowid")?;
+        let rows = st.query_map(params![norm(agent), kind, now, over as i64, serde_json::to_string(keys)?, serde_json::to_string(names)?], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// One that was looked at: each is told once.
     pub fn drop_alarm(&self, env_id: &str) -> Result<()> {
         self.conn().execute("DELETE FROM alarms WHERE env_id = ?", [env_id])?;
@@ -4223,8 +4321,12 @@ impl Store {
             format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", new.join("\n"))
         };
         let row = Self::notice_in(&tx, node_key, agent, to_key, "readers", &text)?;
-        // One with news of the agent itself (a key, a computer) is not about currents alone.
-        if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) { crate::wake::note_about(&tx, row.id, &about)?; }
+        // One with news of the agent itself (a key, a computer) is not about currents alone. One that is wakes nobody by itself: any
+        // member of a current can bring in others and take them out as often as it likes. It waits unread (`Node::readers_held`).
+        if let Some(row) = row.as_ref().filter(|_| !first && !about.contains(&"")) {
+            crate::wake::note_about(&tx, row.id, &about)?;
+            tx.execute("UPDATE messages SET meta = ? WHERE id = ?", params![r#"{"ext":{"quiet":true}}"#, row.id])?;
+        }
         tx.commit()?;
         Ok(row)
     }

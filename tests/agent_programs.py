@@ -130,10 +130,12 @@ class Window:
         """What stands there now, line by line."""
         import pyte
         s = pyte.Screen(160, 50)
-        try:
-            pyte.ByteStream(s).feed(re.sub(rb"\x1b\[[<>=?][0-9;]*[a-zA-Z]", b"", self.raw))
-        except TypeError:  # it doesn't know every sequence
-            return self.shown()[-5000:]
+        stream = pyte.ByteStream(s)
+        for piece in re.split(rb"(\x1b\[[0-9;?]*[ -/]*[@-~])", re.sub(rb"\x1b\[[<>=?][0-9;]*[a-zA-Z]", b"", self.raw)):
+            try:
+                stream.feed(piece)
+            except (TypeError, UnboundLocalError):  # it doesn't know every sequence: that one is left out
+                stream = pyte.ByteStream(s)
         return "\n".join(line.rstrip() for line in s.display if line.strip())
 
     def still(self, secs=4, most=60):

@@ -128,6 +128,15 @@ function No-Python {
 }
 # A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
+# The environment made for the check goes on as the client's: its python finds what is beside it, wherever it is. Not over one that is there,
+# which `currents update` runs in. $false: nothing was moved, as when the temporary folder is on another drive.
+function Move-Venv([string]$from, [string]$to) {
+    if (Test-Path -LiteralPath $to) { return $false }
+    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop } catch { return $false }
+    try { if ((Quiet (Join-Path $to "Scripts\python.exe") @("-I", "-B", "-c", "pass")) -eq 0) { return $true } } catch { }  # it isn't there, or is no program
+    Remove-Item -Recurse -Force -LiteralPath $to -ErrorAction SilentlyContinue
+    $false
+}
 function New-Venv([string]$venv, [string[]]$what) {
     $vpy = Join-Path $venv "Scripts\python.exe"
     $uv = Find-Program "uv"
@@ -976,10 +985,12 @@ try {
     # A running exe cannot be overwritten but can be renamed: move the old one aside first. One moved aside earlier may
     # still run, and then can't be deleted: this one gets another name.
     $node = Join-Path $BinDir "currents-node.exe"
-    $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command stays, as another name of this one
+    $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command: only where something from before the new name is
     $clear = { foreach ($exe in $node, $oldNode) {
         Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
     } }
+    $before = $was -eq "islandmail"
+    foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
     & $clear
     foreach ($exe in $node, $oldNode) {
         $aside = "$exe.old"
@@ -987,7 +998,7 @@ try {
         if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
     }
     Again { Copy-Item (Join-Path $tmp $NodeAsset) $node }
-    Again { Copy-Item $node $oldNode }
+    if ($before) { Again { Copy-Item $node $oldNode } }
     & $clear  # nothing stays of a program that doesn't run
     Again { Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force }
     Again { Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py") -Force }
@@ -1019,6 +1030,7 @@ try {
             if ($runs -and (Test-Path $lib)) { Put-Packages $new $lib; $done = & $there }
         }
     }
+    if ($same -and $how -eq "venv") { $done = (Move-Venv (Join-Path $tmp "venv") $venv) -and (& $there) }
     if (-not $done) { New-Venv $venv @("-r", (Join-Path $Share "requirements.txt")) }
 
     # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
@@ -1026,6 +1038,7 @@ try {
         "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\$ShareName`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
         "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
     Again { [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper) }
+    # On every computer: whoever is invited from a version before 0.5 is told to type `islandmail join im1...` after this installer.
     $oldCmd = Join-Path $BinDir "islandmail.cmd"
     if ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
@@ -1057,13 +1070,21 @@ try {
         # only node, by its process number, so that it never stops one it does not start again.
         Write-Host "Installed currents-node and currents in $BinDir. A running node keeps its old version until you restart it."
         Write-Host ""
-        Write-Host "Coming from v0.1? Don't restart yet, read this first:"
-        Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
-        Write-Host ""
         $id = $nodes[0].Id
         $line = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
             Select-Object -ExpandProperty CommandLine
-        if ($nodes.Count -gt 1) {
+        # The one of join and start: `currents restart` finds it, however it was started, and refuses one from v0.1.
+        $folder = if ($env:CURRENTS_DIR) { $env:CURRENTS_DIR } else { Join-Path $HOME ".currents" }
+        $usual = $nodes.Count -eq 1 -and "$line".TrimEnd().TrimEnd('"').EndsWith((Join-Path $folder "node\config.json"), [StringComparison]::OrdinalIgnoreCase)
+        if (-not $usual) {
+            Write-Host "Coming from v0.1? Don't restart yet, read this first:"
+            Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"
+            Write-Host ""
+        }
+        if ($usual) {
+            Write-Host "To restart it:"
+            Write-Host "  currents restart"
+        } elseif ($nodes.Count -gt 1) {
             Write-Host "You have $($nodes.Count) nodes running. Restart each one the way you started it."
         } elseif ("$line" -match ' run "?([A-Za-z]:\\[^"]+?)"?\s*$') {
             $config = $Matches[1].Replace("'", "''")

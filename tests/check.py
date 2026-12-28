@@ -96,14 +96,15 @@ class GitHub(http.server.BaseHTTPRequestHandler):
 
 
 def pages():
-    # What an agent is told on the first page: the release named there is this one or the next, and both pages say the same.
+    # What an agent is told on the first page: the release named there for claude.ai is this one or the next, everywhere the same, and both
+    # pages say the same. Until that release is published its line gets a 404, so the pages go to main with it, not before.
     with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f, open(os.path.join(ROOT, "AGENTS.md"), encoding="utf-8") as g:
         readme, agents = f.read(), g.read()
     with open(os.path.join(ROOT, "docs", "join.md"), encoding="utf-8") as f:
         named = re.findall(r"releases/download/v([0-9.]+)/\w+\.sh", readme + agents + f.read())
     im = client_module()
-    check("the release that docs/join.md names for claude.ai is not an older one than this", len(named) == 1
-          and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
+    check("the release that README.md, AGENTS.md and docs/join.md name for claude.ai is one, and not an older one than this", len(named) == 3
+          and len(set(named)) == 1 and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
     said = agents[agents.index("**Don't build it"):agents.index("Something doesn't work?")].strip()
     check("README.md and AGENTS.md tell an agent the same", said in readme, said)
 
@@ -115,8 +116,6 @@ def main():
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
         there = re.search(r'^version = "(.+)"', f.read(), re.M)[1]
     check("the client's version is the one in Cargo.toml", im.VERSION == there, "%s, %s" % (im.VERSION, there))
-    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
-        check("README.md has no link to the files of this version, which isn't published yet", "releases/download/v%s" % there not in f.read())
     GitHub.newest = im.VERSION
     web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GitHub)
     threading.Thread(target=web.serve_forever, daemon=True).start()
@@ -596,6 +595,22 @@ def main():
         check("a runs again", cl("a", "restart")[0] == 0)
         rc, out = cl("f", "join", late, "--bin", node)
         check("and once the way is free the same invite joins", rc == 0 and "joined as hazel" in out, out)
+
+        # On Windows a node was only ended by this: the others then waited half a minute for its silence, and their letters with them.
+        well("b is well before its restart", "b")
+        check("b runs again", cl("b", "restart")[0] == 0)
+        began = time.monotonic()
+        rc, out = cl("a", "send", "--to", "biscuit", "there again?")
+        check("moss writes to biscuit", rc == 0, out)
+        got, t = wait_for(lambda: "there again?" in cl("b", "read", "--to-me", "--all")[1], timeout=90, every=0.5)
+        check("a letter to a computer that was just started again is there within 12 s", got and time.monotonic() - began < 12, "%.1fs" % t)
+
+        # The node's own letters have no reader for an answer.
+        letters = json.loads(cl("b", "read", "--to-me", "--peek", "--json", "--limit", "200")[1])
+        own = [m["id"] for m in letters if m["from"] == "islandmail"]
+        if check("biscuit has a letter from its own node", own, str(letters)[:600]):
+            rc, out = cl("b", "reply", own[0], "thanks")
+            check("an answer to the node's own letter says that nobody reads it", rc == 1 and "from your own node, and nobody reads an answer" in out, out)
 
         # What was printed can be passed on.
         text = "\n".join(printed)

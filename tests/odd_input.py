@@ -356,8 +356,9 @@ def take_after_as(net):
 
 
 def what_is_so(net, im):
+    net.client("a", "current", "send", "--open", "lauch", "for everybody")
     rc, out = net.client("a", "current", "add", "lauch", "@fern")
-    check("current add with a name that is no current says that it's open", rc == 0 and "It is open: " in out, out)
+    check("current add to an open one says that it's open", rc == 0 and "It is open: " in out, out)
     was, im.owner_step = im.owner_step, lambda *_, **__: {"guests": [{"name": "fern", "state": "already"}]}
     out = io.StringIO()
     try:

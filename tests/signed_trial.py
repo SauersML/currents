@@ -57,7 +57,14 @@ case " $* " in *http_code*) printf 200 ;; esac
 """); os.chmod(W + "/bin/curl", 0o755)
 FAKE = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
         "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; if (($Uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $OutFile } "
-        "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+        "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; "
+        # From 0.5.10 on the installer downloads by a WebClient (as in tests/signed_install.py).
+        "function New-Object { if ($args[0] -ne 'Net.WebClient') { return Microsoft.PowerShell.Utility\\New-Object @args }; "
+        "$c = Microsoft.PowerShell.Utility\\New-Object Net.WebClient; "
+        "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -PassThru -Value { param($uri, $to) "
+        "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
+        "if (([string]$uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $to; [Threading.Tasks.Task]::FromResult($true) } "
+        "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } } }; ")
 class Computer:
     def __init__(s, name, real=False):
         s.name, s.home = name, os.path.expanduser("~") if real else os.path.join(W, name); os.makedirs(s.home, exist_ok=True); homes.append(s)
@@ -162,7 +169,7 @@ def removed(a, old):
     else:
         check("gus pastes the new line: already joined", is_in(g, rc, out) and "already joined as gus" in out, out)
         check("  it names the newer version once, with the command that updates, and updates nothing", out.count("a newer version is out, %s." % TAG) == 1
-                         and re.search(r"To update: curl -fsSL \S+/install\.sh \| bash && \S+currents restart", out) and g.version().endswith(old[1:]), (out, g.version()))
+                         and re.search(r"To update: (curl -fsSL \S+/install\.sh \| bash && \S+currents restart|\S+currents update)", out) and g.version().endswith(old[1:]), (out, g.version()))
         rc, out = g.install(); check("  the installer updates", rc == 0 and g.version().endswith(NEW), out)
     note(out)
     rc, out = g.cur("restart"); check("  currents restart starts the new one", rc == 0 and until(lambda: g.running() == NEW, 60, 1), (out, g.running()))
@@ -210,8 +217,8 @@ def hooks(c):
     except OSError: return {}
     return {k: sum("notify hook" in json.dumps(g) for g in v) for k, v in h.items()}
 def restart(c, line):
-    """Runs the installer's line for the restart."""
-    return c.ps(line) if WIN else c.run("bash", "-c", line)
+    """Runs the installer's line for the restart, as in the window it ran in."""
+    return c.ps("$env:Path = '%s;' + $env:Path; " % c.bin + line) if WIN else c.run("bash", "-c", line)
 def update(c, other, old):
     """Steps 1 and 3 of the notes. The other node rests, so that the installer sees one node and says how to restart it."""
     other.stop(); before = c.keys()

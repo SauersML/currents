@@ -38,6 +38,9 @@ pub const PER_SENDER: usize = 10;
 pub const PER_GUEST: usize = 30;
 /// The same from all guests' computers together, beside the first letter an hour of each that was invited here.
 pub const ALL_GUESTS: usize = 60;
+/// Notices an hour of this node itself that wake an agent. Those on who can read its mail are counted apart from all others, so
+/// that nothing else takes their place.
+pub const NOTICES: usize = 6;
 /// How long a decision is kept.
 const KEPT_MS: i64 = 30 * 24 * HOUR_MS;
 
@@ -415,6 +418,16 @@ impl Store {
         Ok(self.read().prepare_cached("SELECT 1 FROM guard_ask WHERE id = ? AND wanted = 0")?.exists([id])?)
     }
 
+    /// Those of the attachments `ids` that are not here, each with whether it is fetched only once somebody opens it (`on_demand`).
+    pub fn not_here(&self, ids: &[&str]) -> Result<HashMap<String, bool>> {
+        if ids.is_empty() { return Ok(HashMap::new()); }
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT value, EXISTS (SELECT 1 FROM guard_ask WHERE id = value AND wanted = 0) FROM json_each(?)
+                                        WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE id = value)")?;
+        let out = st.query_map([serde_json::to_string(ids)?], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
     /// Somebody here opened it: it stays when its writer is put out.
     fn blob_opened(&self, id: &str) -> Result<()> {
         if self.read().prepare_cached("SELECT 1 FROM guard_blobs WHERE id = ? AND opened = 0")?.exists([id])? {
@@ -501,10 +514,15 @@ impl Node {
         let rules = rules(&tx, &agent, now)?;
         let mut out = Vec::new();
         for ((r, may), since) in rows.iter().zip(taking_part).zip(since) {
-            // No rule and no limit holds for the node's own notices.
-            if !may || (r.writer == me && r.sender_sub == currents_core::wire::NOTICE_SUB) {
-                if may { tx.prepare_cached("UPDATE notice_about SET told = 1 WHERE id = ? AND told = 0")?.execute([r.id])?; }
-                out.push(may);
+            if !may {
+                out.push(false);
+                continue;
+            }
+            // No rule holds for the node's own notices, only a limit an hour.
+            if r.writer == me && r.sender_sub == currents_core::wire::NOTICE_SUB {
+                let wakes = Self::notice_wakes(&tx, &agent, r, now)?;
+                if wakes { tx.prepare_cached("UPDATE notice_about SET told = 1 WHERE id = ? AND told = 0")?.execute([r.id])?; }
+                out.push(wakes);
                 continue;
             }
             if is_join_test(r) {
@@ -534,6 +552,24 @@ impl Node {
         }
         tx.commit()?;
         Ok(out)
+    }
+
+    /// Whether the node's own notice `r` wakes AGENT: NOTICES an hour do. The others wait unread, and are told of together later.
+    fn notice_wakes(db: &Connection, agent: &str, r: &Row, now: i64) -> Result<bool> {
+        // What `waits_unread` wrote down is no decision.
+        let before: Option<bool> = db.prepare_cached("SELECT wakes FROM guard_wakes WHERE agent = ? AND id = ? AND (wakes = 1 OR until > 0)")?
+            .query_row(params![agent, r.id], |x| x.get(0)).optional()?;
+        if let Some(before) = before { return Ok(before); }
+        let sender = norm(&r.sender);
+        let times: Vec<i64> = db.prepare_cached("SELECT g.at FROM guard_wakes g JOIN messages m ON m.id = g.id WHERE g.agent = ? AND g.at > ? AND g.sender = ?
+                AND g.node = ? AND g.wakes = 1 AND (m.thread = 'readers') = ? ORDER BY g.at")?
+            .query_map(params![agent, now - HOUR_MS, sender, r.writer, r.thread == "readers"], |x| x.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let v = if times.len() < NOTICES { WAKES } else {
+            Verdict { wakes: false, why: "more than 6 an hour from your own computer's node", until: times[times.len() - NOTICES] + HOUR_MS, stranger: false }
+        };
+        db.execute("INSERT OR REPLACE INTO guard_wakes (agent, id, sender, node, at, wakes, why, until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                   params![agent, r.id, sender, r.writer, now, v.wakes, v.why, v.until])?;
+        Ok(v.wakes)
     }
 
     /// Whether AGENT has muted a letter's writer.
@@ -631,11 +667,13 @@ impl Node {
         Ok(out)
     }
 
-    /// `Store::waiting`, and the node's own notices about currents the agent set to never.
+    /// `Store::waiting`, and the node's own notices about currents the agent set to never and about who reads along in the others.
     fn waiting_for(&self, agent: &str) -> Result<Vec<(String, String, String, i64)>> {
         let mut all = self.store.waiting(agent)?;
         let held = self.notices_held(agent)?;
         if held > 0 { all.push((currents_core::wire::NOTICE_SENDER.into(), fmt_key(&self.me()), "about a current you set to never".into(), held)); }
+        let held = self.readers_held(agent)?;
+        if held > 0 { all.push((currents_core::wire::NOTICE_SENDER.into(), fmt_key(&self.me()), "who reads along in your currents".into(), held)); }
         Ok(all)
     }
 
@@ -1285,6 +1323,53 @@ mod tests {
         assert_eq!(woken(&node, &who, &[letter(&node, 50_000, "pickle", &at)]), 1);
         let own: Vec<Row> = (60..=90).map(|i| letter(&node, i * 1000, "moss", &node.me())).collect();
         assert_eq!(woken(&node, &who, &own), own.len(), "no limit within one computer");
+    }
+
+    /// The node's own notices wake a few times an hour, those on who can read an agent's mail apart from the others. The rest waits.
+    #[test]
+    fn the_nodes_own_notices_wake_six_times_an_hour() {
+        let (node, alice, ..) = setup();
+        let (who, me) = (caller(&alice), fmt_key(&node.me()));
+        let notice = |thread: &str| node.store.insert_notice(&me, "a.alice", &who.key, thread, "x").unwrap().unwrap();
+        let rows: Vec<Row> = (0..10).map(|_| notice("joined")).collect();
+        assert_eq!(woken(&node, &who, &rows), NOTICES);
+        assert_eq!(woken(&node, &who, &rows), NOTICES, "asked twice, counted once");
+        let waits = |n: i64| assert_eq!(node.store.waiting("a.alice").unwrap().iter().map(|w| w.3).sum::<i64>(), n);
+        waits(4);
+        // News of its own key, or of a computer, still wakes, also together with news of a current.
+        let look = |items: &[(&str, &str)]| {
+            let items: Vec<_> = items.iter().map(|(id, current)| (id.to_string(), id.to_string(), current.to_string())).collect();
+            node.store.audience_notice("a.alice", &who.key, &me, &items, "all of them").unwrap()
+        };
+        look(&[]).unwrap();
+        assert_eq!(woken(&node, &who, &[look(&[("cert:x", "")]).unwrap()]), 1);
+        assert_eq!(woken(&node, &who, &[look(&[("cert:x", ""), ("cert:y", ""), ("room:elm:pickle", "elm")]).unwrap()]), 1);
+        // Later there is room again, and what waited is told of in one notice.
+        an_hour_passes(&node);
+        assert_eq!(woken(&node, &who, &[notice("joined")]), 1);
+        node.store.held_read("a.alice", &rows).unwrap();
+        waits(0);
+    }
+
+    /// What is over the limit needs no further news to be told of: once the hour has room again, one notice does it, and that one wakes.
+    #[test]
+    fn the_nodes_own_notices_that_waited_wake_once_the_hour_is_over() {
+        let (node, alice, ..) = setup();
+        let (who, me) = (caller(&alice), fmt_key(&node.me()));
+        let rows: Vec<Row> = (0..60).map(|_| node.store.insert_notice(&me, "a.alice", &who.key, "joined", "x").unwrap().unwrap()).collect();
+        assert_eq!(woken(&node, &who, &rows), NOTICES);
+        let told = || {
+            let q = crate::store::Query { thread: Some("waiting".into()), ..Default::default() };
+            node.store.query(&q, &who, 100).unwrap().0
+        };
+        node.tell_waiting_at(now_millis()).unwrap();
+        assert!(told().is_empty(), "not yet");
+        an_hour_passes(&node);
+        for _ in 0..2 { node.tell_waiting_at(now_millis()).unwrap(); }
+        let told = told();
+        assert!(told.len() == 1 && told[0].text.as_deref().unwrap().starts_with("54 letters waited"), "{told:?}");
+        assert_eq!(woken(&node, &who, &told), 1, "it wakes");
+        assert!(node.store.waiting("a.alice").unwrap().is_empty());
     }
 
     /// Two agents that only currents vouch for have the same name: an answer to one is none to the other, and each has

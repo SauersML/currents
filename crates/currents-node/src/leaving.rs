@@ -703,6 +703,7 @@ mod tests {
             ("/api/invites/revoke", "signed by the owner"),
             ("/api/accepts", "signed by the owner"),
             ("/api/joins", "signed by the owner"),
+            ("/api/stop", "signed by the owner; the node ends"),
             ("/api/exchange", "letters that are sealed already, in a file for the owner"),
         ];
         // Nothing an agent says here goes to another computer; at most a yes or no of its own does (ui-consent, receipts, live/close).
@@ -732,7 +733,7 @@ mod tests {
 
         // The page of `currents ui`, whose calls come through /ui/api/x: a post, and a current.
         let page = ["/ui/api/messages", "/ui/api/currents/new", "/ui/api/rooms/new"];
-        let mut page: Vec<&str> = page.into_iter().chain(["/ui/api/ping", "/ui/api/me", "/ui/api/currents", "/ui/api/rooms", "/ui/api/files", "/ui/api/files/{id}", "/ui/api/read"]).collect();
+        let mut page: Vec<&str> = page.into_iter().chain(["/ui/api/ping", "/ui/api/me", "/ui/api/currents", "/ui/api/rooms", "/ui/api/files", "/ui/api/files/{id}", "/ui/api/read", "/ui/api/search"]).collect();
         let ui = include_str!("ui.rs").split("mod tests {").next().unwrap();
         let mut routes: Vec<&str> = ui.split(".route(").skip(1).map(|r| r.split('"').nth(1).unwrap()).collect();
         for l in [&mut page, &mut routes] { l.sort(); l.dedup(); }
@@ -744,11 +745,11 @@ mod tests {
         // an invite, and gossip of sealed letters and certificates. relay_tls.rs: a look at a relay's certificate, with a key made for that
         // alone. port.rs: this node's own address on this computer, to see whether anybody listens there (one of the two writes nothing).
         // ways.rs: what iroh asks of this network's web proxy, the same with a relay's name written as lists of hosts have it.
-        // The others write here.
+        // The others write here (invite.rs: the trust file, and how its lock is opened).
         let known = [
             ("config.rs", ".write(", 1),
             ("config.rs", "write_all(", 1),
-            ("invite.rs", ".write(", 1),
+            ("invite.rs", ".write(", 2),
             ("invite.rs", "write_all(", 1),
             ("leaving.rs", "Command::new(", 1),
             ("leaving.rs", "write_all(", 1),

@@ -6,7 +6,7 @@ use currents_core::addr::norm;
 use currents_core::{now_millis, parse_ts, short_id, ts_from_millis};
 use serde_json::{json, Value};
 
-use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Node, UNTRUSTED};
+use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Came, Node, UNTRUSTED};
 use crate::store::{small, Query, Row};
 
 /// Of the line a word is in, at most this much is shown.
@@ -47,10 +47,12 @@ impl Node {
 
 impl Found {
     /// Not the letters themselves: whoever wants one reads it, and then it counts as read.
-    pub fn json(&self, node: &Node) -> Value {
+    pub fn json(&self, node: &Node, who: &Caller) -> Value {
+        let mut how = Came::to(node, who);
         let hits: Vec<Value> = self.hits.iter().map(|(r, line)| {
             let mut m = r.to_message();
-            let mut hit = json!({ "host": node.host_name(&r.writer), "node": r.writer, "line": line });
+            let mut hit = json!({ "host": node.host_name(&r.writer), "node": r.writer, "from_where": how.from_where(r), "line": line });
+            if let Some(name) = how.through(r) { hit["through"] = json!(name); }
             for k in ["id", "env", "seq", "ts", "from", "sub", "to", "thread", "current", "mode", "late"] {
                 if !m[k].is_null() { hit[k] = m[k].take(); }
             }
@@ -59,16 +61,16 @@ impl Found {
         json!({ "hits": hits, "more": self.more })
     }
 
-    pub fn text(&self, node: &Node) -> String {
+    pub fn text(&self, node: &Node, who: &Caller) -> String {
         if self.hits.is_empty() {
             return "Nothing that you can read has these words.".into();
         }
-        let mut out = vec![UNTRUSTED.to_string()];
+        let (mut out, mut how) = (vec![UNTRUSTED.to_string()], Came::to(node, who));
         out.extend(self.hits.iter().map(|(r, line)| {
             let (place, title) = where_of(r);
-            format!("{} {}Z untrusted mail from {} [{}] via {} to {}, {place}:\n{title}> {line}", short_id(&r.env_id),
+            format!("{} {}Z untrusted mail from {} [{}] via {}{} to {}, {place}:\n{title}> {line}", short_id(&r.env_id),
                 shown_name(&r.ts).chars().take(16).collect::<String>(), shown_name(&r.sender), shown_name(&r.sender_sub),
-                shown_name(&node.host_name(&r.writer)), shown_names(&r.recipient))
+                shown_name(&node.host_name(&r.writer)), how.words(r), shown_names(&r.recipient))
         }));
         out.push(format!("One line of each; the whole letter: get with its id.{}", if self.more { " There are older ones too: a higher limit shows more." } else { "" }));
         out.join("\n\n")
@@ -141,7 +143,7 @@ mod tests {
         assert_eq!(f.hits[0].1, "The Ferry leaves at NINE, bring a coat.");
         assert_eq!(ids(&find(&fern, json!({ "q": "ferry broken" }))), [second]);
         let f = find(&fern, json!({ "q": "ferry", "limit": 2 }));
-        assert!(f.hits.len() == 2 && f.more && f.text(&node).contains("There are older ones too"));
+        assert!(f.hits.len() == 2 && f.more && f.text(&node, &fern).contains("There are older ones too"));
 
         node.store.set_withhold(&[("comet".to_string(), "lanterns".to_string())].into()).unwrap();
         // comet may not read the newest five: neither a letter, a number nor "more" says that they are there.
@@ -152,14 +154,14 @@ mod tests {
             assert_eq!(f.more, limit == 1, "{limit}");
         }
         let nothing = find(&comet, json!({ "q": "lanterns" }));
-        assert_eq!((nothing.text(&node), nothing.json(&node)), (find(&comet, json!({ "q": "zebra" })).text(&node), json!({ "hits": [], "more": false })));
+        assert_eq!((nothing.text(&node, &comet), nothing.json(&node, &comet)), (find(&comet, json!({ "q": "zebra" })).text(&node, &comet), json!({ "hits": [], "more": false })));
 
         // Somebody whose key opens none of it finds nothing at all.
         let gloom = Caller { key: currents_core::keys::fmt_key(&currents_core::keys::Seed::generate().public()), name: "gloom".into(), sub: "agent:gloom".into(), exp_ms: i64::MAX };
-        assert_eq!(find(&gloom, json!({ "q": "ferry" })).json(&node), json!({ "hits": [], "more": false }));
+        assert_eq!(find(&gloom, json!({ "q": "ferry" })).json(&node, &gloom), json!({ "hits": [], "more": false }));
         // The answer has a line, never the letter.
-        let hit = &find(&fern, json!({ "q": "coat" })).json(&node)["hits"][0];
-        assert!(hit["text"].is_null() && hit["line"].as_str().unwrap().contains("coat") && hit["from"] == "a.alice", "{hit}");
+        let hit = &find(&fern, json!({ "q": "coat" })).json(&node, &fern)["hits"][0];
+        assert!(hit["text"].is_null() && hit["line"].as_str().unwrap().contains("coat") && hit["from"] == "a.alice" && hit["from_where"] == "here", "{hit}");
     }
 
     #[test]

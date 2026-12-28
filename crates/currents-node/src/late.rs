@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use currents_core::addr::{norm, same};
-use currents_core::current::{creator_of, current_to, Event, GrantItem, History, Kind, Meta, State, VouchEntry};
+use currents_core::current::{creator_of, current_to, GrantItem, History, Kind, Meta, State, VouchEntry};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::Agent;
 use currents_core::{now_ts, ts_from_millis};
@@ -602,6 +602,7 @@ impl Node {
 mod tests {
     use super::*;
     use crate::node::tests::{hold, sealed_net};
+    use currents_core::current::Event;
     use currents_core::keys::Seed;
 
     const PLAN: &str = "h.bob/plan";

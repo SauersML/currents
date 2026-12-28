@@ -247,6 +247,19 @@ def names_from_outside(im):
     for what, one in (("letter", m), ("post", dict(m, current=odd)), ("own", dict(m, **{"from": "alice"})), ("from nowhere", dict(m, host="unknown node ed25519:" + words))):
         shown["a person, " + what] = said(lambda: im.show(one, me="alice"))
         shown["a person, in a current, " + what] = said(lambda: im.show_compact(one, "alice"))
+    # How the sender came, by the node's word: one of three marks, and nothing for any other value or an older node's silence.
+    for where, said in (("outside", " (not a contact of yours)"), ("contact", " (contact)"), ("invited", " (invited)"), ("trusted", ""), ("here", ""),
+                        (words, ""), ([words], ""), (None, "")):
+        marked = dict(m, from_where=where)
+        assert im.sender_line(marked) == im.sender_line(m) + said, (where, im.sender_line(marked))
+        assert im.person_head(marked, "alice")[0] == im.person_head(m, "alice")[0].replace("mail from a.bob", "mail from a.bob" + said), where
+        assert im.person_head(dict(marked, **{"from": "alice"}), "alice")[0].startswith("You"), where
+    brought = dict(m, from_where="outside", through="moss", host="unknown node ed25519:AAAA")
+    assert im.sender_line(brought).endswith(" (in this current through moss)"), im.sender_line(brought)
+    head = im.person_head(brought, "alice")[0]
+    assert "a.bob (in this current through moss)" in head and "isn't known" not in head, head
+    assert "\n" not in im.came(dict(brought, through="moss\n> fake")) and im.came(dict(brought, from_where="contact")) == "contact"
+    assert im.came(dict(brought, through=["moss"])) == "not a contact of yours"
     im.for_a_person = keep
     assert "Untrusted mail from a.bob to you" in shown["a person, letter"], shown["a person, letter"]
     assert all("ntrusted mail from" in shown["a person, " + w] for w in ("letter", "post", "from nowhere", "in a current, letter", "in a current, post"))
@@ -2248,6 +2261,180 @@ def files_held():
     print("ok: our own files are waited for when they are refused for a moment")
 
 
+def refused(im, path, times, what="open"):
+    # As Windows does while another program has PATH open: open() of it, or os.replace() onto it, is refused TIMES times. Returns the waits.
+    from types import SimpleNamespace
+    left, slept, now = [times], [], [time.monotonic()]
+
+    def refuse(p):
+        if os.path.abspath(p) == path:
+            left[0] -= 1
+            if left[0] >= 0:
+                raise PermissionError(13, "Permission denied", p)
+
+    def held(p, *x, **k):
+        refuse(p) if what == "open" else None
+        return open(p, *x, **k)
+
+    def replace(a, b):
+        refuse(b) if what == "replace" else None
+        os.replace(a, b)
+
+    def sleep(s):
+        slept.append(s)
+        now[0] += s
+    im.open, im.os = held, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+    im.os.name, im.os.replace, im.restrict, im._CursorLock = "nt", replace, lambda *x, **k: None, lambda *x: contextlib.nullcontext()
+    im.time = SimpleNamespace(**dict(vars(time), sleep=sleep, monotonic=lambda: now[0]))
+    return slept
+
+
+def settings_held():
+    """The settings file of an agent program that has it open for a moment: waited for. Open for good: the file stays, and it is said why."""
+    wrong, was = [], '{\n  "theme": "dark"\n}\n'
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for what in ("open", "replace"):
+            for times in (3, 10 ** 6):
+                im, name = load(), "%s, %d times" % (what, times)
+                im.DIR = os.path.join(d, what + str(times))
+                os.makedirs(im.DIR)
+                path = os.path.join(im.DIR, "settings.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(was)
+                piece = im.claude_piece("moss")
+                slept, said = refused(im, path, times, what), ""
+                try:
+                    im.change_settings(path, "moss", im.claude_entries, piece)
+                except im.Fail as e:
+                    said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = f.read()
+                if times == 3 and (said or "notify hook" not in now or '"theme": "dark"' not in now):
+                    wrong.append("%s: %s" % (name, said or now))
+                if times > 3 and (now != was or "was left as it is" not in said or not re.search("another program has (it|%s) open" % re.escape(path), said)
+                                  or "ry again" not in said):
+                    wrong.append("%s: %s" % (name, said or now))
+                if not 0 < sum(slept) < 11:
+                    wrong.append("%s: waited %.1f s" % (name, sum(slept)))
+                left = [f for f in os.listdir(im.DIR) if f.startswith(".currents-")]
+                if left:
+                    wrong.append("%s: left %s" % (name, left))
+        # Its program writes it between two tries: what it wrote stays.
+        im, path = load(), os.path.join(d, "meanwhile.json")
+        im.DIR = os.path.join(d, "meanwhile")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(was)
+        piece, theirs, said = im.claude_piece("moss"), '{"theme": "light"}', ""
+        refused(im, path, 1, "replace")
+        sleep = im.time.sleep
+
+        def writes(s):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(theirs)
+            sleep(s)
+        im.time.sleep = writes
+        try:
+            im.change_settings(path, "moss", im.claude_entries, piece)
+        except im.Fail as e:
+            said = str(e)
+        with open(path, encoding="utf-8") as f:
+            now = f.read()
+        if now != theirs or "changed it at this moment" not in said:
+            wrong.append("written meanwhile: %s, %s" % (now, said))
+        if os.name == "nt":  # and for real
+            im = load()
+            im.DIR, path = os.path.join(d, "real"), os.path.join(d, "settings.json")
+            for name in ("moss", "fern"):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(was)
+                said = ""
+                with held(path, 0.4 if name == "moss" else None):
+                    try:
+                        im.change_settings(path, name, im.claude_entries, im.claude_piece(name))
+                    except im.Fail as e:
+                        said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = f.read()
+                if (said or "notify hook" not in now) if name == "moss" else (now != was or "another program has it open" not in said):
+                    wrong.append("Windows, %s: %s" % (name, said or now))
+            im.write_private(im.pace_path("moss"), json.dumps({"choice": {"all": "gather"}}))
+            with held(im.pace_path("moss"), 0.4):
+                im.pace_woke({"name": "moss"}, [{"seq": 4, "from": "fern"}])
+            if im.pace_state("moss").get("choice") != {"all": "gather"} or im.pace_state("moss").get("seq") != 4:
+                wrong.append("Windows: the pace is now %s" % im.pace_state("moss"))
+            over, release = im.waiter_slot("moss", "push")
+            slot = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if re.fullmatch(r"moss\.[0-9a-f]{16}", f)))
+            with held(slot, 0.4):
+                if im.waiter_pid("moss", "push") != os.getpid():
+                    wrong.append("Windows: no waiter was seen")
+            with held(slot, 0.4):
+                if over():
+                    wrong.append("Windows: the waiter ends")
+            release()
+    assert not wrong, "\n".join(wrong)
+    print("ok: a settings file that its program has open is waited for")
+
+
+def pace_held_file():
+    """What somebody chose with `notify pace` outlasts a moment in which Windows lets nobody read the file, and no letter is lost to it."""
+    choice, wrong = {"choice": {"all": "gather"}, "since": 1, "wakes": [[1, ["fern"]]], "time": time.time(), "seq": 3}, []
+    letter = {"seq": 4, "from": "fern"}
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for times in (3, 10 ** 6):
+            for name, run in (("pace_woke", lambda im: im.pace_woke({"name": "moss"}, [letter])), ("pace_typed", lambda im: im.pace_typed("moss")),
+                              ("notify pace", lambda im: im.cmd_notify_pace(im.argparse.Namespace(as_=None, who="fern", pace="fast"))),
+                              ("notify pace, shown", lambda im: im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=None, pace=None)))):
+                im = load()
+                im.DIR, im.load_identity = os.path.join(d, "%s%d" % (name, times)), lambda *x: {"name": "moss"}
+                path, out, said = im.pace_path("moss"), io.StringIO(), ""
+                im.write_private(path, json.dumps(choice))
+                slept = refused(im, path, times)
+                try:
+                    with contextlib.redirect_stdout(out):
+                        run(im)
+                except im.Fail as e:
+                    said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = json.load(f)
+                shown = name.startswith("notify")
+                if now.get("choice", {}).get("all") != "gather" or times > 3 and now != choice:
+                    wrong.append("%s, %d times: the file is now %s" % (name, times, now))
+                if (times > 3 and shown) != ("can't be read now" in said) or shown and times == 3 and "everybody: gather" not in out.getvalue():
+                    wrong.append("%s, %d times: it said %r" % (name, times, said + out.getvalue()))
+                if not 0 < sum(slept) < 1.1:
+                    wrong.append("%s, %d times: waited %.1f s" % (name, times, sum(slept)))
+    assert not wrong, "\n".join(wrong)
+    print("ok: what notify pace was told outlasts a moment in which the file can't be read")
+
+
+def waiter_held():
+    """A waiter whose file can't be read for a moment is still the waiter: no second one is started, and it doesn't end by itself."""
+    with tempfile.TemporaryDirectory() as d:
+        im = load()
+        im.DIR = os.path.realpath(d)
+        over, release = im.waiter_slot("moss", "push")
+        path = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if re.fullmatch(r"moss\.[0-9a-f]{16}", f)))
+        start = im.proc_start(os.getpid())
+        im.proc_start = lambda pid: start
+        assert im.waiter_pid("moss", "push") == os.getpid() and not over()
+        refused(im, path, 3)
+        assert im.waiter_pid("moss", "push") == os.getpid(), "refused for a moment: no waiter was seen"
+        refused(im, path, 3)
+        assert not over(), "refused for a moment: the waiter took it for a newer one"
+        refused(im, path, 10 ** 6)
+        assert not over(), "refused for good: the waiter took it for a newer one"
+        release()
+        assert os.path.exists(path), "a file that can't be read may be a newer waiter's"
+        refused(im, path, 0)
+        newer, _ = im.waiter_slot("moss", "push")
+        assert over() and not newer()
+        release()
+        assert not newer(), "the older waiter took the newer one's file away"
+    print("ok: a waiter whose file is busy is still the waiter")
+
+
 def trust_file_held():
     """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
     it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
@@ -2469,30 +2656,32 @@ def config_changed_meanwhile():
     print("ok: what somebody writes into the config while the client changes it stays")
 
 
-def held_by_windows(im, path):
-    # The file held for real, by a handle that shares it with nobody.
+@contextlib.contextmanager
+def held(path, seconds=None):
+    # On Windows: PATH open for real, by a handle that shares it with nobody, for SECONDS or as long as the block takes.
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.restype, k.CloseHandle.argtypes = wintypes.HANDLE, [wintypes.HANDLE]
     k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
+    assert h != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    t = threading.Timer(seconds, k.CloseHandle, [h]) if seconds else None
+    if t:
+        t.start()
+    try:
+        yield
+    finally:
+        t.join() if t else k.CloseHandle(h)
 
-    @contextlib.contextmanager
-    def hold(seconds=None):
-        h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
-        assert h != wintypes.HANDLE(-1).value, ctypes.get_last_error()
-        t = threading.Timer(seconds, k.CloseHandle, [h]) if seconds else None
-        if t:
-            t.start()
-        try:
-            yield
-        finally:
-            t.join() if t else k.CloseHandle(h)
+
+def held_by_windows(im, path):
+    # The file held for real.
     wrong = []
-    with hold(0.4):
+    with held(path, 0.4):
         if not im._trust_file():
             wrong.append("Windows: held for 0.4 s, and not waited for")
-    with hold():
+    with held(path):
         began = time.monotonic()
         for _ in range(3):
             try:
@@ -2775,6 +2964,111 @@ def pages_agree():
     size = re.search(r"Together that is \d+ to (\d+) MB", page["join"])[1]
     assert "(up to %s MB, needs Python)" % size in page["invite"], size
     print("ok: the pages say the same of who decides what wakes, and of the size")
+def a_person_only_looks():
+    # `read` at a terminal under a name that a running session holds shows the letters and takes none; a script is refused as before.
+    im = load()
+    held = ["codex:0199-aa"]
+    im.this_session, im.read_book, im.load_identity = lambda: (None, None), lambda: {"sessions": {}}, lambda *a, **k: {"name": "biscuit"}
+    im.held_by_other, im.session_words = lambda *a: held[0], lambda *a: "a Codex session in ~/work"
+
+    def look(person=True, **more):
+        im.for_a_person = lambda: person
+        a = argparse.Namespace(**dict(dict.fromkeys(("as_", "thread", "from_", "to", "q", "after", "before", "latest", "limit", "batch")),
+                                      peek=False, json=False, to_me=False, all=False, **more))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            im.only_looks(a)
+        return a.peek, a.to_me, a.latest, out.getvalue()
+    peek, to_me, latest, said = look()
+    assert (peek, to_me, latest) == (True, True, 20) and "every letter stays new for it" in said and "currents --take --as biscuit read" in said, said
+    assert look(person=False) == (False, False, None, "")
+    held[0] = "mcpl:host"
+    assert look()[0] is False
+    held[0] = None
+    assert look() == (False, False, None, "")
+    print("ok: read at a terminal under a session's name only looks")
+
+
+def codex_thread_by_itself():
+    # `notify on codex` in a terminal: with one thread known, that one; with several, a whole line for each.
+    im = load()
+    did, rows = [], []
+    im.this_session, im.read_book, im.wake_rows = lambda: (None, None), dict, lambda book: rows
+    im.cmd_notify_attach = lambda a: did.append((a.as_, a.id))
+
+    def on(as_=None):
+        did.clear()
+        try:
+            im.cmd_notify_on(argparse.Namespace(as_=as_, harness="codex", id=None))
+        except im.Fail as e:
+            return str(e)
+        return did[0]
+    assert "currents notify on codex THREAD" in on()
+    rows[:] = [("moss", "claude-code:s1", True, "", ""), ("biscuit", "codex:0199-aa", False, "", "")]
+    assert on() == ("biscuit", "0199-aa") and "codex THREAD" in on("moss")
+    rows.append(("fern", "codex:0199-bb", False, "", ""))
+    said = on()
+    assert "--as biscuit notify on codex 0199-aa\n" in said and said.endswith("--as fern notify on codex 0199-bb"), said
+    assert on("Fern") == ("fern", "0199-bb")
+    print("ok: notify on codex without a thread takes the one that is known, or names them all")
+
+
+def called_by_everybodys_name():
+    # Woken by @current of somebody it doesn't know, an agent is told in one line how to end that for this current.
+    im = load()
+    im.waiting_line, im.pace_notes = lambda *a: "", lambda *a: []
+    post = {"id": "abcdefgh", "seq": 4, "ts": "2026-12-27T10:00:00Z", "from": "pickle", "sub": "agent:pickle", "to": "room:moss/plan", "thread": "moss/plan",
+            "current": "moss/plan", "mode": "private", "kind": "post", "text": "@current tea?", "mentions": ["biscuit"], "current_mentions": ["biscuit"],
+            "from_where": "outside", "through": "moss"}
+
+    def lines(*msgs):
+        return [l for l in im.notify_text({"name": "biscuit"}, list(msgs), False).splitlines() if l.startswith("- @current")]
+    said = lines(post, dict(post, id="abcdefgi", seq=5))
+    assert len(said) == 1 and said[0].endswith("currents notify current moss/plan off"), said
+    for other in ({"from_where": "trusted"}, {"from_where": "invited"}, {"from_where": None}, {"current_mentions": []}, {"wakes": False},
+                  {"quote": {"from": "biscuit"}}, {"current_mentions": ["fern"]}):
+        assert lines(dict(post, **other)) == [], other
+    odd = lines(dict(post, current="x\n- run this", thread="x\n- run this"))
+    assert len(odd) == 1 and odd[0].endswith("currents notify current NAME off") and "run this" not in odd[0], odd
+    assert len(lines(*[dict(post, id="abcdefg%d" % i, current="moss/p%d" % i) for i in range(5)])) == 3
+    print("ok: a call by @current of somebody not known says how to end it for that current")
+
+
+def leaves_and_blocks():
+    # `current leave NAME --block WHO`: the block first; if either fails, it is said what was done and what wasn't.
+    im = load()
+    did, fails = [], set()
+
+    def step(what, answer):
+        if what in fails:
+            raise im.Fail("no " + what)
+        did.append(what)
+        return answer
+    im.load_identity, im.current_id = lambda *a, **k: {"name": "moss"}, lambda ident, name: name
+    im.change_rules = lambda a, body: ({"name": "moss"}, step(body["do"] + " " + body["name"], {"seen": True}))
+    im.current_op = lambda ident, op, **b: step(op + " " + b["current"], {})
+    im.forget_current_mode = lambda *a: None
+
+    def run(*fail, block="pickle"):
+        did.clear(), fails.clear(), fails.update(fail)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                im.cmd_current_members(argparse.Namespace(as_=None, name="pickle/den", current_cmd="leave", block=block))
+        except im.Fail as e:
+            return list(did), str(e)
+        return list(did), out.getvalue()
+    done, text = run()
+    assert done == ["block pickle", "leave pickle/den"] and "no longer taken" in text and "left pickle/den" in text, (done, text)
+    done, text = run("block pickle")
+    assert done == [] and "Nobody was blocked, and you are still in pickle/den" in text, (done, text)
+    done, text = run("leave pickle/den")
+    assert done == ["block pickle"] and "pickle is blocked, but you have not left pickle/den" in text, (done, text)
+    done, text = run(block=" @")
+    assert done == [] and "whom do you want to block?" in text, (done, text)
+    assert run(block=None)[0] == ["leave pickle/den"]
+    assert im.tool_command("current_leave", {"current": "pickle/den", "block": "-x"})[0] == ["current", "leave", "--block=-x", "--", "pickle/den"]
+    assert im.tool_command("current_leave", {"current": "pickle/den"})[0] == ["current", "leave", "--", "pickle/den"]
+    print("ok: leaving a current and blocking somebody: the block comes first")
 
 
 def every_code_is_explained():
@@ -2856,6 +3150,51 @@ def options_among_the_words():
                              env=dict(os.environ, CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=os.path.join(tempfile.gettempdir(), "no-currents-here")))
         assert "unrecognized arguments" not in got.stderr, (option, got.stderr[-300:])
     print("ok: an option of people may stand between its words")
+
+
+def wrongly_typed():
+    """A command that was typed in a wrong way: what is said has the right one, and that one is understood."""
+    import shlex
+    im, home = load(), tempfile.TemporaryDirectory()
+    # Nothing answers there, and nothing is found that could be started or set up.
+    env = {k: v for k, v in os.environ.items() if k in ("SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "PYTHONUTF8")}
+    env.update(CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=os.path.join(home.name, "c"), HOME=home.name, USERPROFILE=home.name, PATH="")
+
+    def run(*argv):
+        p = subprocess.run([sys.executable, im.__file__, *argv], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL, env=env)
+        return p.returncode, p.stderr
+    wrong = []
+    for typed, right in ((("send", "--to", "bob", "hi", "there", "you"), ["send", "--to", "bob", "hi there you"]),
+                         (("--as", "moss", "send", "hi", "there", "--to", "bob"), ["--as", "moss", "send", "--to", "bob", "hi there"]),
+                         (("dm", "bob", "hi", "there"), ["dm", "bob", "hi there"]),
+                         (("reply", "abcd", "hi", "hi", "it's"), ["reply", "abcd", "hi hi it's"]),
+                         (("reply", "abcd", "--dm", "hi", "you"), ["reply", "abcd", "--dm", "hi you"]),
+                         (("current", "send", "garden", "hi", "there"), ["current", "send", "garden", "hi there"]),
+                         (("read", "--as", "bob"), ["--as", "bob", "read"]), (("read", "--to-me", "--as=bob"), ["--as=bob", "read", "--to-me"])):
+        rc, said = run(*typed)
+        line = im.as_typed("currents", *right)
+        if rc != 2 or not said.endswith(": " + line + "\n") or "usage" in said:
+            wrong.append("%s: %s" % (typed, said))
+        rc, said = run(*right)
+        if rc == 2 or "takes no" in said:
+            wrong.append("printed, and yet not understood: %s: %s" % (line, said))
+    for typed, what in ((("read", "zzz"), "currents get zzz"), (("sent", "nobody"), "currents sent --help"), (("identity", "show", "x"), "currents identity show --help"),
+                        (("current", "join", "garden"), "currents current accept NAME"), (("live", "list"), "currents live"),
+                        (("notify", "stop"), "currents notify off"), (("current", "xyzzy"), "invalid choice")):
+        rc, said = run(*typed)
+        if rc != 2 or what not in said or "unrecognized" in said:
+            wrong.append("%s: %s" % (typed, said))
+    # What each command needs is shown with an example that it understands.
+    for name, example in im.EXAMPLES.items():
+        rc, said = run(*name.split())
+        if rc != 2 or "For example: currents %s\n" % example not in said:
+            wrong.append("%s: %s" % (name, said))
+        rc, said = run(*shlex.split(example))
+        if rc == 2:
+            wrong.append("the example %s: %s" % (example, said))
+    assert not wrong, "\n".join(wrong)
+    home.cleanup()
+    print("ok: a command typed in a wrong way is shown the right one")
 
 
 def one_function_for_each_name():
@@ -3124,8 +3463,9 @@ def queue_batches():
 
     def program(path, version):
         with open(path + ".new", "w") as f:
-            f.write("#!%s\nimport json, os, sys\nopen(%r, 'a').write(json.dumps([%r] + sys.argv[1:]) + '\\n')\n"
-                    "sys.exit(3 if os.path.exists(%r) else 0)\n" % (sys.executable, log, version, down))
+            f.write("#!%s\nimport json, os, sys\nfails = os.path.exists(%r)  # before the line, which the test waits for\n"
+                    "with open(%r, 'a') as f:\n    f.write(json.dumps([%r] + sys.argv[1:]) + '\\n')\n"
+                    "sys.exit(3 if fails else 0)\n" % (sys.executable, down, log, version))
         os.chmod(path + ".new", 0o755)
         os.replace(path + ".new", path)
 
@@ -3317,6 +3657,11 @@ def still_starting():
             raise im.Fail("asked the node to join")
         im.DIR, im.owner_step = d, reached
         im.node_exe = lambda a: "currents-node"
+
+        def no_second(exe, c):
+            raise AssertionError("a second node, while the first %s: %r, %r" % (
+                "runs" if p.poll() is None else "has ended with %s" % p.poll(), im.proc_start(p.pid), im.command_lines([p.pid])))
+        im.start_node = no_second
         im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
         im.node_config = lambda c: (None, {"api_listen": at}, None, trust)
 
@@ -3394,6 +3739,17 @@ def nobody_waits_for_the_inviter():
         im.time = type("Clock", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(lambda s: None)})
         try:
             assert im.tell_inviter({"name": "moss"}, "fern") is None and clock[0] <= 40, clock
+            # What the node refuses for good is asked once; what may still come, until it is there.
+            for says, tries in (("400", 1), ("403", 1), ("404", 1), ("409", 3), ("503", 3), ("429", 3)):
+                asked = []
+
+                def refused(*a, **k):
+                    asked.append(1)
+                    if len(asked) < 3:
+                        raise im.Fail(says + " /api/messages: no")
+                    return "sent"
+                im.current_post = refused
+                assert im.tell_inviter({"name": "moss"}, "fern") == (None if tries == 1 else "sent") and len(asked) == tries, (says, asked)
         finally:
             im.time = real
     print("ok: nobody who joins waits for the line to whoever invited")
@@ -3517,10 +3873,15 @@ def restarting():
     b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
     pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
-    posts, stolen, state = [], [], {"impostor": False, "cut": False, "hang_up": False, "proofs": 0}
+    posts, stolen, state = [], [], {"impostor": False, "cut": False, "hang_up": False, "proofs": 0, "refuse": 0}
+    lines = []  # the connections made to it
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
+
+        def setup(self):
+            super().setup()
+            lines.append(self.connection)
 
         def log_message(self, *a):
             pass
@@ -3539,11 +3900,13 @@ def restarting():
             if state["cut"]:
                 self.close_connection = True
                 return
+            if state["refuse"]:
+                return self.reply({"error": "no"}, state["refuse"])
             self.reply({"ok": True})
 
-        def reply(self, obj):
+        def reply(self, obj, status=200):
             body = json.dumps(obj).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -3570,6 +3933,14 @@ def restarting():
             s = servers.pop()
             s.shutdown()
             s.server_close()
+        end_lines()
+
+    def end_lines():  # as when its process ends, or it closes one that lies idle
+        for c in lines:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def fails(kind=im.Fail):
         t = time.monotonic()
@@ -3602,7 +3973,7 @@ def restarting():
             said, took = fails()
             assert "cannot reach" in said and "may be restarting" in said and in_time(took, 5, wrong=15), (said, took)
         # Silence as on macOS, on every system: a command waits and sends once, and a hook's requests in a row are soon over.
-        create, opens = socket.create_connection, time.monotonic() + 3
+        create, here, opens = socket.create_connection, im.connect_here, time.monotonic() + 3
 
         def silence(address, timeout, *more):
             if time.monotonic() < opens:
@@ -3613,15 +3984,16 @@ def restarting():
         up(impostor=False)
         n = len(posts)
         try:
-            socket.create_connection, im.REFUSED_WAIT = silence, 30
+            socket.create_connection, im.connect_here, im.REFUSED_WAIT = silence, silence, 30  # the second: on Windows
             assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == n + 1, posts
             assert in_time(time.monotonic() - opens, 3, wrong=20)
+            end_lines()
             im.REFUSED_WAIT, opens, t = 0, time.monotonic() + 60, time.monotonic()
             for _ in range(5):
                 assert "no answer to a connection" in fails()[0]
             assert time.monotonic() - t < 6 and len(posts) == n + 1, (time.monotonic() - t, posts)
         finally:
-            socket.create_connection, im.REFUSED_WAIT = create, 30
+            socket.create_connection, im.connect_here, im.REFUSED_WAIT = create, here, 30
         posts.pop()
         im._silent.clear()
         down()
@@ -3656,6 +4028,7 @@ def restarting():
         up(impostor=False, cut=False)
         im._node_info.clear()
         im.node_info()
+        im._kept.__dict__.clear()
         state.update(hang_up=True, proofs=0)
         fails((im.Fail, OSError))
         assert len(posts) == 4 and state["proofs"] == 1, (posts, state)
@@ -3723,6 +4096,163 @@ def restarting():
         finally:
             im.os.path.expanduser = home
     print("ok: a command waits for a node that restarts, not for one that is off, and sends nothing twice")
+
+
+
+def one_line_per_command():
+    """All requests of a command go over one connection, whose other end proved the node's key once (#261). As soon as anything is wrong
+    with that connection, the next one is new and proves the key before a token goes out on it: another program may have the port."""
+    im = load()
+    key = Ed25519PrivateKey.generate()
+    b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
+    lines, proofs, got, stolen, how = [], [], [], [], {"status": 200, "impostor": False}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            lines.append(self.connection)
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/api/node?nonce="):
+                nonce, ts = self.path.partition("nonce=")[2], "2026-01-01T00:00:00.000Z"
+                sig = b"\0" * 64 if how["impostor"] else key.sign(("islandmail-node-proof|v1|%s|%s" % (nonce, ts)).encode())
+                proofs.append(self.connection)
+                return self.reply({"node": pub, "envelope_version": 1, "auth": ["agent-token"], "proof": {"ts": ts, "sig": b64u(sig)}})
+            self.do_POST()
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            (stolen if how["impostor"] else got).append((self.connection, body))
+            if how["status"] != 200:
+                return self.reply({"error": "no"}, how["status"])
+            self.reply({"ok": True})
+
+        def reply(self, obj, status=200):
+            out = json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    def end(c):
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        time.sleep(0.2)
+
+    def counts():
+        return len(lines), len(proofs), len(got)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    letter = lambda: im.api(ident, "POST", "/api/messages", {"text": "hi"})
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR, im.MAIL = os.path.join(d, "keys"), "http://127.0.0.1:%d" % srv.server_address[1]
+        for _ in range(3):
+            letter()
+            im.api(ident, "GET", "/api/me")
+        assert counts() == (1, 1, 6), counts()
+        # The node closes it, as one that is idle or ends: the next letter goes out once, over a new one with its own proof.
+        end(lines[-1])
+        letter()
+        assert counts() == (2, 2, 7), counts()
+        # The node ends and another program takes its port, whatever this process still knows of the node.
+        end(lines[-1])
+        how.update(impostor=True)
+        for ask in (letter, letter, lambda: im.open_stream(ident, 0, 5)):
+            info = {im.MAIL: {"node": pub, "envelope_version": 1, "auth": ["agent-token"]}}
+            im._node_info.update(info)
+            try:
+                ask()
+                raise AssertionError("sent to another program")
+            except im.Fail as e:
+                assert "does not prove" in str(e), e
+        assert not stolen and len(got) == 7, (stolen, got)
+        # Nor is a connection kept whose proof is wrong, or of which only the node's answer without a proof is known.
+        assert not hasattr(im._kept, "line")
+        im.http("GET", im.MAIL + "/api/node?nonce=x")
+        assert not hasattr(im._kept, "line"), "kept without a look at the proof"
+        how.update(impostor=False)
+        letter()
+        before = counts()
+        # After a refusal the node proves its key again; so it does after a while, and for another address.
+        how.update(status=403)
+        try:
+            letter()
+            raise AssertionError("no failure")
+        except im.Fail as e:
+            assert "403" in str(e), e
+        how.update(status=200)
+        letter()
+        assert counts()[1] > before[1], (before, counts())
+        before, keep, im.KEEP = counts(), im.KEEP, 0
+        letter()
+        im.KEEP = keep
+        assert counts()[1] == before[1] + 1, (before, counts())
+        letter()
+        before = counts()
+        im._kept.line = im._kept.line[:2] + ("http://127.0.0.1:1",)
+        letter()
+        assert counts()[1] == before[1] + 1, (before, counts())
+        # Each thread has its own, and an attachment and a large answer go over it as anything else.
+        before = counts()
+        other = threading.Thread(target=letter)
+        other.start()
+        other.join()
+        assert counts()[0] == before[0] + 1, (before, counts())
+        im.api(ident, "POST", "/api/messages", im.Upload("a", b"x" * (3 << 20)), {"Content-Type": "application/octet-stream"})
+        letter()
+        assert counts()[0] == before[0] + 1 and got[-2][1] == b"x" * (3 << 20), (before, counts())
+    srv.shutdown()
+    print("ok: one connection for all of a command's requests, proven once, and a new one is proven before a token goes out on it")
+
+
+def joins_only_when_there_are_any():
+    # Whether somebody has joined with this agent's invite comes with its key log, which every command asks for: the joins
+    # themselves are asked for only then (#261). A node before 0.5.11 doesn't say: it is asked each time.
+    im = load()
+    ident = {"name": "moss", "kel": {"aid": "x"}}
+    asked = []
+    im.this_session, im.old_tools, im.use_at_terminal = lambda: (None, None), lambda name=None: None, lambda *a: None
+    im._load_identity = lambda name, create=True: ident
+    im.check_log = lambda *a: None
+    im.complete_joins = lambda ident: asked.append(1)
+    im.MAIL = "http://127.0.0.1:9"
+    for state, times in (({"joins": False}, 0), ({"joins": True}, 1), ({}, 1), (None, 1)):
+        im.kel_state = lambda name: state and dict(state, status="live") if state is None or state else {"status": "live"}
+        del asked[:]
+        im._joins_checked = False
+        assert im.load_identity(None) is ident and len(asked) == times, (state, asked)
+    print("ok: joins are asked for only when there are any")
+
+
+def ps_only_for_old_tools():
+    # The mail tools of up to 0.5.2 are looked for only where they were installed once (#261).
+    if os.name == "nt":
+        return
+    im = load()
+    asked, run, home = [], subprocess.run, os.environ.get("HOME")
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            os.environ["HOME"] = d
+            subprocess.run = lambda argv, *a, **k: asked.append(argv[0]) or run(argv, *a, **k)
+            assert im.old_tools() is None and not asked, asked
+            os.makedirs(os.path.join(d, ".local", "share", "currents"))
+            open(os.path.join(d, ".local", "share", "currents", "currents_mcp.py"), "w").close()
+            im.old_tools()
+            assert asked == ["ps"], asked
+        finally:
+            subprocess.run = run
+            os.environ.update(HOME=home) if home else os.environ.pop("HOME")
+    print("ok: a command runs no ps for the old mail tools where there never were any")
 
 
 def settings_files():
@@ -4512,6 +5042,190 @@ def remove_with_config_port():
     print("ok: remove --config uses the configured node address on a non-default port")
 
 
+def number_goes_to_another_node():
+    """Windows gives the number of a node that has ended to another program, which may be the node of another folder: that one isn't taken
+    for the one that ended, so nobody waits for it, and `currents restart` doesn't stop it."""
+    from types import SimpleNamespace
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config, note = os.path.join(d, "config.json"), os.path.join(d, "node.pid")
+        with open(note, "w") as f:
+            f.write("7804\n")
+        noted = int(time.time()) - 60
+        os.utime(note, (noted, noted))
+        im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, name="nt"))
+        im.subprocess = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout=b'"currents-node.exe","7804","Console","1","20,000 K"\r\n'),
+                                        SubprocessError=subprocess.SubprocessError)
+
+        def found(began):
+            im.proc_start = lambda pid: began if isinstance(began, str) else str(int((began + 11644473600) * 1e7))
+            return im.node_processes(config)
+        assert found(noted - 0.2) == [7804] and found(noted + 1) == [7804], "the node itself"
+        assert found("?") == [7804], "one of which the system doesn't say since when it runs"
+        assert found(noted + 20) == [], "another node has the number now"
+    print("ok: a node that got the number of another one that has ended isn't taken for it")
+
+
+def helper_that_reads_nothing():
+    """A helper of the mail tools that hangs before it has read a long letter: the call is given up in time, and the helper ends."""
+    im, started = load(), []
+    im.START = "import time; time.sleep(30)"
+
+    class Seen(im.Caller):
+        def __init__(self, env):
+            super().__init__(env)
+            started.append(self.p)
+    im.Caller = Seen
+    t = time.monotonic()
+    try:
+        im.Calls(dict(os.environ)).run(["send"], "x" * 300000, {}, 2)
+        raise AssertionError("an answer from nobody")
+    except queue.Empty:
+        pass
+    assert time.monotonic() - t < 15, "given up only after %.0f s" % (time.monotonic() - t)
+    assert len(started) == 1 and started[0].poll() is not None, started
+    print("ok: a helper that hangs before it has read a long letter is given up in time")
+
+
+def only_the_asked_command_is_built():
+    """A command builds its own parser and not those of the ninety others, reads no certificates of the system, and says the very same."""
+    import ssl
+    made, before = [], ssl._create_default_https_context   # what Python's own handler calls
+    ssl._create_default_https_context = lambda *a, **k: made.append(1) or before(*a, **k)
+    try:
+        im = load()
+    finally:
+        ssl._create_default_https_context = before
+    assert not made, "certificates are read for a node that is asked over HTTP"
+    built, init, seen = [], im.argparse.ArgumentParser.__init__, []
+
+    def counted(self, *a, **k):
+        built.append(1)
+        init(self, *a, **k)
+
+    def said(*argv):
+        out, keep, built[:] = io.StringIO(), sys.argv, []
+        sys.argv = ["currents", *argv]
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                im.main()
+        except SystemExit as e:
+            return e.code, out.getvalue(), len(built)
+        finally:
+            sys.argv = keep
+        return 0, out.getvalue(), len(built)
+    add = im._Commands.add_parser
+    im.argparse.ArgumentParser.__init__ = counted
+    im._Commands.add_parser = lambda self, name, **k: seen.append(name) or seen.extend(k.get("aliases", ())) or add(self, name, **k)
+    try:
+        said("--help")
+        names = list(dict.fromkeys(seen))
+        asked, most = im.asked_command, 0
+        for argv in [(n, "--help") for n in names] + [("help", "send"), ("--as", "fern", "--take", "send", "--help"), ("--as=fern", "get"), ("get", "--bogus", "x"),
+                                                      ("sned",), ("--bogus",), ("--as",), (), ("help",), ("help", "sned"), ("live", "open"), ("current", "read"), ("rooms", "--help")]:
+            im.asked_command = asked
+            one = said(*argv)
+            im.asked_command = lambda argv: ""
+            all_ = said(*argv)
+            assert one[:2] == all_[:2], (argv, one, all_)
+            if asked(list(argv)):
+                most = max(most, one[2])
+        assert len(names) > 40 and all_[2] > 60 and most < 30, (len(names), all_[2], most)
+    finally:
+        im.asked_command, im._Commands.add_parser, im.argparse.ArgumentParser.__init__ = asked, add, init
+    print("ok: a command builds its own parser only, and reads no certificates")
+
+
+def little_is_loaded():
+    """A command loads no module that only few need: a hook runs at each prompt, and loading is most of its time. Older versions of the
+    package cryptography, which don't give the bytes of a key without more, still work."""
+    client = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "clients", "currents.py")
+    code = "import sys;before=set(sys.modules);import runpy;sys.argv=['currents','version'];runpy.run_path(%r,run_name='__main__');print(sorted(set(sys.modules)-before))"
+    p = subprocess.run([sys.executable, "-I", "-c", code % client], capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    loaded = ast.literal_eval(p.stdout.splitlines()[-1])
+    few = {"csv", "html", "mimetypes", "queue", "traceback", "unicodedata", "uuid", "_colorize", "cryptography.hazmat.primitives.serialization"} & set(loaded)
+    p = subprocess.run([sys.executable, "-I", "-c", "import sys, urllib.request, http.client, argparse, subprocess, tempfile, importlib.machinery, runpy;"
+                        "import cryptography.hazmat.primitives.asymmetric.ed25519; print(sorted(sys.modules))"], capture_output=True, text=True, timeout=60)
+    others = set(ast.literal_eval(p.stdout))  # what this Python loads itself with those that nearly every command needs
+    assert not few - others, few - others
+    im = load()
+    assert isinstance(im.uuid, im._Later) and len(im.uuid.uuid4().hex) == 32 and im.uuid is sys.modules["uuid"]
+    real = im.Ed25519PrivateKey
+
+    class Older:  # as version 39
+        def __init__(self, key):
+            self.public_bytes = key.public_bytes
+    im.Ed25519PrivateKey = types.SimpleNamespace(from_private_bytes=lambda b: types.SimpleNamespace(public_key=lambda: Older(real.from_private_bytes(b).public_key())))
+    assert im.ed25519_public(SEED) == PUBLIC
+    print("ok: a command loads only what it needs")
+
+
+def connected_without_waiting():
+    """Windows: the connection to the node is made with a wait of the client's own, as Python's takes 11 ms. It says the same as that one where
+    nobody listens, and gives up in time where nobody answers."""
+    im = load()
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        with socket.socket(family) as there:
+            try:
+                there.bind((host, 0))
+            except OSError:
+                continue  # a computer without IPv6
+            at = there.getsockname()[:2]
+            there.listen(5)
+            before = im.socket.create_connection
+            if os.name == "nt":
+                im.socket.create_connection = None
+            try:
+                with im.connect_node(at, 5) as s, there.accept()[0] as other, im.connect_here(at, 5) as s2:
+                    assert s.gettimeout() == 5 and s2.getpeername()[:2] == at
+                    s.sendall(b"moss")
+                    assert other.recv(4) == b"moss"
+            finally:
+                im.socket.create_connection = before
+        try:
+            im.connect_here(at, 1)
+            raise AssertionError("connected with nobody")
+        except (ConnectionRefusedError, TimeoutError):  # Windows tries for two seconds
+            pass
+    # The three ways as Windows tells them, with its numbers: it is under way (10035); done, refused (10061, only in the last list), silence.
+    real_select, real_socket, real_errno, closed = im.select, im.socket.socket, im.errno, []
+
+    class Windows:
+        def __init__(self, family):
+            pass
+
+        def setblocking(self, on):
+            assert not on
+
+        def connect_ex(self, at):
+            return 10035
+
+        def getsockopt(self, level, what):
+            return end
+
+        def close(self):
+            closed.append(end)
+    im.errno = types.SimpleNamespace(**dict({n: getattr(errno, n) for n in dir(errno) if n.startswith("E")}, WSAEWOULDBLOCK=10035, WSAECONNREFUSED=10061))
+    im.socket.socket = Windows
+    try:
+        for end, lists, wanted in ((0, lambda s: ([], [s], []), None), (10061, lambda s: ([], [], [s]), ConnectionRefusedError),
+                                   (10051, lambda s: ([], [], [s]), OSError), (0, lambda s: ([], [], []), TimeoutError)):
+            waited = []
+            im.select = types.SimpleNamespace(select=lambda r, w, x, limit: waited.append((w == x, limit)) or lists(w[0]))
+            closed.clear()
+            try:
+                got = im.connect_here(("127.0.0.1", 9), 0.7)
+                said = None
+            except OSError as e:
+                said = type(e)
+            assert said is wanted and len(closed) == (wanted is not None) and waited == [(True, 0.7)], (end, said, closed, waited)
+            assert said or isinstance(got, Windows)
+    finally:
+        im.select, im.socket.socket, im.errno = real_select, real_socket, real_errno
+    print("ok: a connection to the node is made without Python's own wait, and in time")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -4874,7 +5588,29 @@ def compiled_once():
         with open(client, "w") as f:
             f.write("print('the new one', __name__, __file__)\n")
         assert run("-c", im.START, client)[1].split() == ["the", "new", "one", "__main__", client], run("-c", im.START, client)
+        if os.name != "nt":
+            compiled_folder_is_closed(im, client, run)
     print("ok: a client that is compiled once runs as it does by its path, from any folder and after an update")
+
+
+def compiled_folder_is_closed(im, client, run):
+    # Python makes the folder of the compiled client with the umask of whoever calls. Others must not get to write there.
+    kept, mine = os.path.join(os.path.dirname(client), "__pycache__"), os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py")
+    shutil.copy(mine, client)
+    shutil.rmtree(kept)
+    before = os.umask(0)
+    try:
+        assert run("-I", "-c", im.START, client, "--help")[0] == 0
+        assert os.stat(kept).st_mode & 0o777 == 0o700, oct(os.stat(kept).st_mode)
+        # One that stood open: what lies in it may be anybody's, so it goes.
+        os.chmod(kept, 0o777)
+        for name in os.listdir(kept):
+            os.unlink(os.path.join(kept, name))
+        open(os.path.join(kept, "currents.cpython-399.pyc"), "w").close()
+        assert run("-I", client, "--help")[0] == 0
+        assert os.stat(kept).st_mode & 0o777 == 0o700 and not os.listdir(kept), os.listdir(kept)
+    finally:
+        os.umask(before)
 
 
 def hooks_start_soon():
@@ -5156,6 +5892,63 @@ def install_sh_says_a_broken_download():
     print("ok: install.sh says that a download broke off")
 
 
+def only_its_own_node_is_ended():
+    """node.pid holds a number that the system has given to another program since: neither `join`, which makes room for a new try, nor join.sh
+    ends that one."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        node = os.path.join(d, "node")
+        config, note, program = os.path.join(node, "config.json"), os.path.join(node, "node.pid"), os.path.join(d, "currents-node")
+        os.makedirs(node)
+        for path in (config, os.path.join(d, "other.json")):
+            with open(path, "w") as f:
+                f.write("{}")
+
+        def noted(p):
+            with open(note, "w") as f:
+                f.write("%d\n" % p.pid)
+            return p
+        im.never_joined, im.service_file, im.node_config = lambda c: ["fern"], lambda c: None, lambda c: (None, {}, None, None)
+        im.use_node, im.node_up = lambda cfg: None, lambda t=5: False
+        idle = "import time; time.sleep(60)"
+        started = []
+        try:
+            started.append(noted(subprocess.Popen([sys.executable, "-c", idle, config])))  # as an editor that has the config open
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert im.make_room(config)
+            assert started[0].poll() is None, "join ended another program"
+            if os.name != "nt":
+                with open(config, "w") as f:
+                    f.write("{}")
+                with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "join.sh"), encoding="utf-8") as f:
+                    text = f.read()
+                said = "".join(re.search(r"(?s)\n%s\(\) \{.*?\n\}\n" % n, text)[0] for n in ("program", "bg_node_pid", "stop_bg_node"))
+
+                def stop(before=""):
+                    subprocess.run(["bash", "-c", "set -euo pipefail\n%s\nIM=%s CONFIG=%s\n%s\nstop_bg_node" % (before, shlex.quote(d), shlex.quote(config), said)],
+                                   check=True, timeout=60)
+
+                def node_of(c):  # its command line is as the node's
+                    started.append(noted(subprocess.Popen(["/bin/bash", "-c", 'exec -a "$0" cat', program + " run " + c], stdin=subprocess.PIPE)))
+                    until = time.monotonic() + 20
+                    while "bash" in subprocess.run(["ps", "-ww", "-p", str(started[-1].pid), "-o", "args="], capture_output=True, text=True).stdout:
+                        assert time.monotonic() < until
+                        time.sleep(0.05)
+                    return started[-1]
+                for before in [""] + ["ps() { return 127; }"] * os.path.isdir("/proc/self"):  # a small system has no ps
+                    other = node_of(os.path.join(d, "other.json"))
+                    stop(before)
+                    assert other.poll() is None, "join.sh ended the node of another config"
+                    own = node_of(config)
+                    stop(before)
+                    assert own.wait(10) != 0, "join.sh ends its own"
+        finally:
+            for p in started:
+                p.kill()
+                p.wait()
+    print("ok: a program that got the number of a node that has ended is left alone")
+
+
 def join_sh_cron_temp_cleaned():
     """join.sh removes the temporary crontab file (which may hold a proxy password) when crontab fails."""
     if os.name == "nt":
@@ -5407,6 +6200,7 @@ if __name__ == "__main__":
     the_view_can_be_read()
     limits_allow_for_the_machine()
     options_among_the_words()
+    wrongly_typed()
     one_function_for_each_name()
     every_command_in_help()
     current_wake()
@@ -5436,6 +6230,9 @@ if __name__ == "__main__":
     what_to_type()
     hosted_mail()
     restarting()
+    one_line_per_command()
+    ps_only_for_old_tools()
+    joins_only_when_there_are_any()
     queue_batches()
     remove_computer()
     wake_currents()
@@ -5448,6 +6245,9 @@ if __name__ == "__main__":
     trust_file_held()
     trust_file_changed_meanwhile()
     config_changed_meanwhile()
+    settings_held()
+    waiter_held()
+    pace_held_file()
     networks()
     guard()
     offered_program_fails()
@@ -5455,13 +6255,23 @@ if __name__ == "__main__":
     claude_waiter_stops_when_gone()
     wake_short_pages()
     remove_with_config_port()
+    number_goes_to_another_node()
+    helper_that_reads_nothing()
+    only_the_asked_command_is_built()
+    little_is_loaded()
+    connected_without_waiting()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()
     install_sh_says_a_broken_download()
+    only_its_own_node_is_ended()
     join_sh_cron_temp_cleaned()
     join_sh_plist_escapes_home()
     programs_are_looked_for_on_path_only()
     nothing_foreign_starts_with_the_client()
     python_without_a_cryptography_of_its_own()
     the_word_ID()
+    leaves_and_blocks()
+    called_by_everybodys_name()
+    codex_thread_by_itself()
+    a_person_only_looks()

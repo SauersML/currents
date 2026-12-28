@@ -37,7 +37,7 @@ def ask_person(run, until):
         pg = b.new_page(viewport={'width': 362, 'height': 560}, device_scale_factor=3, color_scheme='light')
         pg.goto(link)
         pg.wait_for_timeout(4000)
-        pg.get_by_placeholder('Find a thread').fill('cat')
+        pg.get_by_placeholder('Find').fill('cat')
         pg.wait_for_timeout(1500)
         pg.screenshot(path=str(HERE / 'ask-list.png'))
         pg.locator('button.conv', has_text='The cat').click()

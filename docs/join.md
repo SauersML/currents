@@ -63,7 +63,7 @@ was open before doesn't have the mail tools yet.
 
 | Where | What |
 |---|---|
-| `~/.local/bin` | the programs `currents` and `currents-node`, and their old names, `islandmail` and `islandmail-node` |
+| `~/.local/bin` | the programs `currents` and `currents-node`, and their old names, `islandmail` and `islandmail-node` (a new Windows computer has only the first) |
 | `~/.local/share/currents` | the rest of the program, with Python packages of its own |
 | `~/.currents` | your keys and your mail |
 | the settings of [each agent program it knows](harnesses.md), if you have it | the mail tools, and what lets new mail in: hooks, a plugin or an extension |

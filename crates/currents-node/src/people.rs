@@ -239,6 +239,14 @@ pub(crate) fn known_by_contact(node: &Node, key: &str, from: &str) -> Result<boo
     Ok(db.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([key])? || by_contact(&db, &list, key, from)?)
 }
 
+/// Whether `who`, or the agent whose session it is, has agreed with `them` at the computer KEY.
+pub(crate) fn agreed_with(node: &Node, key: &str, them: &str, who: &Caller) -> Result<bool> {
+    let db = node.store.read();
+    let mut st = db.prepare_cached("SELECT me FROM people_contacts WHERE node = ? AND them = ?")?;
+    let mine = st.query_map([key, &norm(them)], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(mine.iter().any(|m| who.is_node_view() || under(&who.name, m)))
+}
+
 /// The computer `node` is here by an invite now, for `names`, and may write to `share`. That is wider than a contact, which no
 /// longer limits it; what only contacts gave it beside that stays between the two who agreed.
 pub(crate) fn invited(db: &Connection, list: &mut MemberList, node: &str, names: &[String], share: &[String]) -> Result<()> {
@@ -2336,15 +2344,21 @@ async fn put_tell(node: &Arc<Node>, t: Tell, wait: Duration) -> &'static str {
     let how = if said.as_ref().is_ok_and(|r| r.state.is_some()) { "told" } else if held { "left" } else { "off" };
     let done = blocking(node, move |n| {
         let heard = said.as_ref().is_ok_and(|r| r.state.is_some());
+        // The command and this node's own look (`due`) may both send it. Whoever takes it off the list does what follows from the
+        // answer. By its time, too: the number of a row that is gone is given again.
+        let mut mine = false;
         if heard || now_millis() - t.made > TRIED_FOR_MS {
-            n.store.conn().execute("DELETE FROM people_tell WHERE id = ? AND what = ?", params![t.id, t.what])?;
+            mine = n.store.conn().execute("DELETE FROM people_tell WHERE id = ? AND what = ? AND made = ?", params![t.id, t.what, t.made])? > 0;
         } else {
-            n.store.conn().execute("UPDATE people_tell SET tries = tries + 1, next = ? WHERE id = ?", params![if held { now_millis() + 1_800_000 } else { again_at(t.tries) }, t.id])?;
+            n.store.conn().execute("UPDATE people_tell SET tries = tries + 1, next = ? WHERE id = ? AND made = ?",
+                                   params![if held { now_millis() + 1_800_000 } else { again_at(t.tries) }, t.id, t.made])?;
         }
         // The other side takes no yes (it withdrew, or the name looks like another's there): then nobody is in contact.
-        if t.what == "yes" && said.is_ok_and(|r| r.state.as_deref() == Some("none")) && is_contact(&n.store.read(), &t.node, &t.them, &t.me)? {
-            drop_contacts(n, &[(t.node.clone(), t.them.clone(), t.me.clone())])?;
-            notice(n, &t.me, &not_taken(&t.them));
+        if t.what == "yes" && said.is_ok_and(|r| r.state.as_deref() == Some("none")) {
+            if mine && is_contact(&n.store.read(), &t.node, &t.them, &t.me)? {
+                drop_contacts(n, &[(t.node.clone(), t.them.clone(), t.me.clone())])?;
+                notice(n, &t.me, &not_taken(&t.them));
+            }
             return Ok("none");
         }
         Ok(how)
@@ -3706,10 +3720,15 @@ mod tests {
         assert_eq!((inbox("biscuit"), inbox("bun")), (1, 0));
         b.ingest(forged(&p, &b, "pickle", &["biscuit", "bun"], "hello", Mode::Private, "")).unwrap();
         assert_eq!((inbox("biscuit"), inbox("bun")), (2, 0), "a letter to both is for the one who agreed");
+        // The mark goes by who reads: pickle agreed with biscuit, not with bun.
+        let id: String = b.store.read().query_row("SELECT env_id FROM messages WHERE sender = 'pickle' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        let mark = |name: &str| crate::api::messages_json(&b, &[b.store.row_of(&id).unwrap().unwrap()], &who(&b, name))[0]["from_where"].clone();
+        assert_eq!((mark("biscuit"), mark("bun")), (json!("contact"), json!("outside")));
         // Over: the computer is off the trust file on both sides, and its mail is refused.
         part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
         say_to(&p, &b, None, What::End { from: "biscuit".into(), to: "pickle".into() });
         assert!(!trusts(&b, &p) && !trusts(&p, &b));
+        assert_eq!(mark("biscuit"), "outside", "the letter from before too: the mark says how it stands now");
         assert!(b.ingest(forged(&p, &b, "pickle", &["biscuit"], "hello", Mode::Private, "")).is_err());
     }
 
@@ -4254,6 +4273,57 @@ mod tests {
         super::leave(&p, &id).unwrap();
         heard(&p, &k.me(), &versions_for(&k, &p.me()).unwrap());
         assert!(!asks_the_keeper(&p, &id));
+    }
+
+    /// The node looks every five seconds for what is still to be said, so it may send the same yes beside the command. Here its
+    /// "none" comes first: the contact is gone when the command hears the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_yes_that_was_not_taken_is_said_to_be_none_though_the_node_sent_it_too() {
+        let (_, p, b, _) = tidepool();
+        assert_eq!(state(&ask_to(&b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+        let (b, sent) = (Arc::new(b), Arc::new(AtomicUsize::new(0)));
+        let refused = |b: &Node| told(b, "biscuit").iter().filter(|t| t.contains("did not take your yes")).count();
+        stand_in(me(&p), {
+            let (b, sent) = (b.clone(), sent.clone());
+            move |_| {
+                if sent.fetch_add(1, Ordering::SeqCst) == 0 {
+                    for _ in 0..1000 { if refused(&b) > 0 { break } std::thread::sleep(Duration::from_millis(10)); }
+                }
+                Reply::state("none")
+            }
+        });
+        let beside = async {
+            while sent.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            let work = blocking(&b, |n| Ok(due(n, Duration::from_secs(30))?)).await.unwrap();
+            let t = work.into_iter().find_map(|w| if let Work::Tell(t) = w { Some(t) } else { None }).expect("the node sends it, too");
+            put_tell(&b, t, Duration::from_secs(20)).await
+        };
+        let (said, how) = tokio::join!(act(&b, who(&b, "biscuit"), json!({ "do": "yes", "name": "pickle" })), beside);
+        assert_eq!((how, sent.load(Ordering::SeqCst)), ("none", 2));
+        assert!(!trusts(&b, &p), "nobody is in contact");
+        let e = said.expect_err("the command says that they can write to each other");
+        assert!(e.message.contains("did not take your yes"), "{}", e.message);
+        assert_eq!(refused(&b), 1, "one letter says it, not two");
+    }
+
+    /// The answer to an earlier yes comes when biscuit has said yes to a new ask: it ends nothing of that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_none_to_an_earlier_yes_leaves_the_new_one() {
+        let (_, p, b, _) = tidepool();
+        let yes = |b: &Node| {
+            assert_eq!(state(&ask_to(b, &p, Some(pass(&p)), "pickle", "biscuit")), "waiting");
+            answer(b, &who(b, "biscuit"), "pickle", true, "", false).unwrap()
+        };
+        let b = Arc::new(b);
+        stand_in(me(&p), |_| Reply::state("none"));
+        let earlier = yes(&b);
+        assert_eq!(put_tell(&b, earlier.clone(), Duration::from_secs(20)).await, "none");
+        assert!(!trusts(&b, &p));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        yes(&b);
+        assert_eq!(put_tell(&b, earlier, Duration::from_secs(20)).await, "none");
+        assert!(trusts(&b, &p), "the new contact is gone");
+        assert_eq!(tells(&b.store.read(), "what = 'yes'", []).unwrap().len(), 1, "the new yes is never sent");
     }
 
     /// Yeses that nobody waits for, under made-up names.

@@ -1199,7 +1199,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Certs | Req::CertsSince { .. } => {
             let at;
-            (r, at) = trust_part(node, peer, scope.as_ref())?;
+            (r, at) = trust_part(node, peer, scope.as_ref(), true)?;
             if scope.is_some() || node.accepts_pull.lock().unwrap().contains(peer) {
                 r.seen = seen_by(node, &r, &at, &served)?;
             }
@@ -1229,7 +1229,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         }
         Req::Receipts { mut ack, since } => {
             if let Some(since) = since {
-                let (trust, at) = trust_part(node, peer, scope.as_ref())?;
+                let (trust, at) = trust_part(node, peer, scope.as_ref(), false)?;
                 r.same = Some(seen_by(node, &trust, &at, &served)?.is_some_and(|now| now == since));
             }
             // A peer that fetches reads and sends them (a node with receipts off fetches none), even if this node
@@ -1271,7 +1271,8 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The answer to `certs`, and for a scoped peer, whose key records are not in it yet, a digest of which those are.
-fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::members::Scope>) -> Result<(Resp, key_records::Id)> {
+/// `give`: the peer gets it, so what it is given is written down.
+fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::members::Scope>, give: bool) -> Result<(Resp, key_records::Id)> {
     let (mut r, mut at) = (Resp::default(), Default::default());
     // A node with receipts off counts as one that sends, reads and fetches none.
     r.announce(CAPS.iter().filter(|c| !node.opts.no_receipts || !c.contains("receipts")).copied(), currents_core::now_millis());
@@ -1289,9 +1290,21 @@ fn trust_part(node: &Node, peer: &[u8; 32], scope: Option<&currents_core::member
         r.turned_away = node.turned_away(peer);
         // Of the public keys, those it has use for.
         at = node.records_at(&node.keys_for(peer, scope)?, epoch);
-        // Only the certificates of its own and its shared names, and their revocations; of key event
-        // logs only what this node said of its own.
-        (r.certs, r.revocations) = node.store.trust_of(|name| scope.may_know(name))?;
+        // Only the certificates of its own and its shared names, and of this node's agents that it knows by name anyway: without
+        // the certificate of a member that never wrote, what the guest posts in a current doesn't reach that member.
+        let (me, itself, named) = (currents_core::keys::fmt_key(&node.me()), currents_core::keys::fmt_key(peer), node.named_for(peer, scope)?);
+        r.certs = node.store.certs_of(|name, key, at| scope.may_know(name)
+            || (at == me && named.contains(&(currents_core::addr::norm(name), key.to_string()))))?;
+        // The revocations of those names, and of every certificate by this node that it was ever given: a revoked agent is in no
+        // current any more, and the guest may have left it, too. Read after the certificates, so none is missed in between.
+        let mut given = node.store.given_certs(&itself)?;
+        if give {
+            let new: Vec<&str> = r.certs.iter().filter(|c| c.node == me && !given.contains(&c.key)).map(|c| c.key.as_str()).collect();
+            if !new.is_empty() { node.store.note_given_certs(&itself, &new)?; }
+            given.extend(new.into_iter().map(String::from));
+        }
+        r.revocations = node.store.revocations_of(|name, key, at| scope.may_know(name) || (at == me && given.contains(key)))?;
+        // Of key event logs only what this node said of its own.
         r.kel = node.said_to_guest(peer, &scope.names)?;
     } else {
         r.kems = node.kem_records(None);
@@ -2082,8 +2095,11 @@ struct Kept {
     quiet: Option<Quiet>,
     /// The peer said that there is something new.
     prompted: bool,
-    /// Resume position for multi-page KEL sync (`Req::Kel { after }`), with the trust generation and time it began.
-    kel: Option<(i64, u64, std::time::Instant)>,
+    /// The way through the peer's key event logs, where they have more than one page.
+    kel: Option<KelLook>,
+    /// When the last one of these that is through began: this node was told all key events that the peer had then. One of a
+    /// name that it did not trust yet is refused, and comes with the next way.
+    kel_as_of: Option<i64>,
     look: Option<Look>,
     /// It was said that days of this peer are left out.
     days_told: bool,
@@ -2094,8 +2110,31 @@ struct Kept {
 #[derive(Clone)]
 struct Look {
     began: i64,
+    /// `Kept::kel_as_of` when it began: letters signed with keys of later events may have been refused.
+    kel_as_of: Option<i64>,
     day: String,
     after: String,
+}
+
+/// A way through a peer's key event logs. One that needs more than MAX_KEL_PAGES goes on in the next session to its end,
+/// whatever this node comes to trust meanwhile; so it has one, however long the logs are that others made. After that the
+/// next session asks from the last page on, as long as the trust is the same, for WHOLE_EVERY.
+#[derive(Clone, Copy)]
+struct KelLook {
+    /// `Req::Kel { after }` goes on here.
+    after: i64,
+    /// The trust generation and the time when it began.
+    trust: u64,
+    at: std::time::Instant,
+    began: i64,
+    through: bool,
+}
+
+/// This node has all that `peer` had at `began`. A later time stands, unless this node's clock was set back since.
+fn note_synced(node: &Node, peer: &EndpointId, began: i64) {
+    let mut synced = node.synced.lock().unwrap();
+    let at = synced.entry(*peer.as_bytes()).or_insert(began);
+    if *at < began || *at > currents_core::now_millis() { *at = began; }
 }
 
 /// After a whole sync on a connection that stays open (`Lines`): what the next one asks first.
@@ -2436,7 +2475,7 @@ impl Ctx {
             match tokio::time::timeout(wait, self.take_receipts(&conn, &network, &peer, Some(since))).await {
                 Ok(Ok(true)) if quiet.is_some() && !block_in_place(|| self.still_wants(&peer, kept))? => {
                     kept.quiet = quiet;
-                    node.synced.lock().unwrap().insert(*peer.as_bytes(), began);
+                    note_synced(node, &peer, began);
                     return Ok(0);
                 }
                 Ok(Ok(same)) => if quiet.is_some() {
@@ -2449,6 +2488,8 @@ impl Ctx {
                 }
             }
         }
+        // Before the first answer: what the peer gets from now on need not be in it.
+        let began = currents_core::now_millis();
         // The first question on the open connection, too, waits no longer than that: a peer that says over a new connection
         // that it has something may have lost this one.
         let mut first = None;
@@ -2532,13 +2573,18 @@ impl Ctx {
             self.apply_trust(trust, crate::store::MAX_SYNC_CERTS).await?;
         }
         block_in_place(|| take_early(node, &mut early, &peer));
-        let began = currents_core::now_millis();
         // Key event logs before envelopes (mail from a rotated key needs the rotation), paged.
         let mut kel_complete = true;
         let (mut kel, mut more, mut prev_after) = (kel_first, kel_more, 0i64);
-        let resume = kept.kel.filter(|&(_, trust, at)| trust == trust_before && at.elapsed() < WHOLE_EVERY);
+        let resume = kept.kel.filter(|l| !l.through || l.trust == trust_before && l.at.elapsed() < WHOLE_EVERY);
+        let way = match resume {
+            Some(l) if l.through => KelLook { began, ..l }, // all up to its last page is here
+            Some(l) => l,
+            None => KelLook { after: 0, trust: trust_before, at: std::time::Instant::now(), began, through: false },
+        };
         let mut pages = 0;
         let mut resumed = false;
+        let mut saved = resume.map_or(0, |l| l.after);
         loop {
             anyhow::ensure!(kel.len() <= crate::kel::SYNC_PAGE, "oversize key event log page");
             let n = node.clone();
@@ -2557,23 +2603,24 @@ impl Ctx {
             }).await?;
             pages += 1;
             let Some(next_after) = more else {
-                kept.kel = if pages == 1 {
-                    None
-                } else {
-                    Some((prev_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)))
-                };
+                kept.kel = (pages > 1).then_some(KelLook { after: prev_after, through: true, ..way });
+                kept.kel_as_of = Some(way.began);
                 break;
             };
             anyhow::ensure!(next_after > prev_after, "non-increasing kel_more");
+            // After each page: a session that breaks off is gone on with there.
+            if next_after > saved {
+                saved = next_after;
+                kept.kel = Some(KelLook { after: next_after, through: false, ..way });
+            }
             if pages >= MAX_KEL_PAGES {
-                kept.kel = Some((next_after, trust_before, resume.map_or_else(std::time::Instant::now, |r| r.2)));
                 kel_complete = false;
                 break;
             }
             let ask_after = if !resumed {
                 resumed = true;
                 match resume {
-                    Some((saved, ..)) if saved > next_after => saved,
+                    Some(l) if l.after > next_after => l.after,
                     _ => next_after,
                 }
             } else {
@@ -2582,7 +2629,7 @@ impl Ctx {
             let page = call(&conn, &network, &Req::Kel { after: ask_after }).await?;
             if ask_after > next_after && page.kel.is_empty() && page.kel_more.is_none() {
                 // Peer's KEL rowids shrank (e.g. recreated store): restart from page 2.
-                kept.kel = None;
+                (kept.kel, saved) = (None, 0);
                 prev_after = next_after;
                 let page = call(&conn, &network, &Req::Kel { after: next_after }).await?;
                 (kel, more) = (page.kel, page.kel_more);
@@ -2624,7 +2671,8 @@ impl Ctx {
         }
         kept.compared.retain(|d, c| theirs.get(d) == Some(&c.theirs) && mine.get(d) == c.mine.as_ref()
                                     && c.undropped == undropped && c.at.elapsed() < COMPARED_FOR);
-        let (mut added, mut remembered) = (0, kel_complete);
+        // A way that began under another trust: what was refused on it is asked for again next time.
+        let (mut added, mut remembered) = (0, kel_complete && way.trust == trust_before);
         let source = source(&peer);
         // Agents read mail in the order it was stored, and ids, the order it is fetched in, are random.
         let (mut held, mut bytes, mut since) = (Vec::new(), 0, std::time::Instant::now());
@@ -2636,7 +2684,8 @@ impl Ctx {
         // the first part, not after every older day. Within a part it comes last, so when a writer is over its share
         // (`Node::charge`), its newest mail is what waits.
         let look = kept.look.clone();
-        let mut whole = Some(look.as_ref().map_or(began, |l| l.began));
+        let (look_began, kel_as_of) = look.as_ref().map_or((began, kept.kel_as_of), |l| (l.began, l.kel_as_of));
+        let mut whole = kel_as_of.map(|at| at.min(look_began));
         let fetched: Result<()> = async {
             let mut id_pages = 0usize;
             'days: for day in differ.into_iter().rev() {
@@ -2655,7 +2704,7 @@ impl Ctx {
                             }
                             if id_pages >= MAX_ID_PAGES {
                                 remembered = false;
-                                kept.look = Some(Look { began: look.as_ref().map_or(began, |l| l.began), day, after });
+                                kept.look = Some(Look { began: look_began, kel_as_of, day, after });
                                 whole = None;
                                 return Ok(());
                             }
@@ -2782,7 +2831,7 @@ impl Ctx {
         }
         // Days left out (`newest_days`) don't count against it: only the last `anchor::DAYS` are signed, always among the
         // newest, and otherwise old dates that somebody spread would keep every node from signing and from ending its old keys.
-        if let Some(began) = whole { node.synced.lock().unwrap().insert(*peer.as_bytes(), began); }
+        if let Some(began) = whole { note_synced(node, &peer, began); }
         Ok(added)
     }
 
@@ -5111,6 +5160,180 @@ mod tests {
         Ok(())
     }
 
+    /// What a sync pays for the posts to many that wait for their notice doesn't grow with how many read each: neither when the
+    /// peer is known to have them nor when nobody at home there reads them. Small letters cost no more.
+    #[test]
+    fn a_sync_looks_at_a_post_to_many_without_its_readers() -> Result<()> {
+        const POSTS: u64 = 20;
+        let work = |readers: usize| -> Result<[u64; 3]> {
+            let there: Vec<String> = (0..readers).map(|i| format!("d{i}")).collect();
+            let there: Vec<&str> = there.iter().map(String::as_str).collect();
+            let (moss, seeds, nodes) = moss_and_others(&there, &["eve"])?;
+            let node = &nodes[0].0;
+            let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+            let (home, other) = (seeds[1].public(), seeds[2].public());
+            let steps = |peer| -> Result<u64> {
+                let (work, found) = node.store.counts.of(|| node.unlisted(peer));
+                assert_eq!(found?, vec![]);
+                Ok(work.steps)
+            };
+            // Each with a text of its own: the same one again within ten minutes is no new post.
+            let post = |to: &str, i: u64| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": format!("hello {i}") })).map(|_| ()).unwrap();
+            for i in 0..POSTS { post("eve", i); }
+            let small = steps(&other)?;
+            node.store.conn().execute("DELETE FROM alarms", [])?;
+            for i in 0..POSTS { post(&there.join(","), i); }
+            let nobody = steps(&other)?;
+            let waiting = node.unlisted(&home)?;
+            assert_eq!(waiting.len() as u64, POSTS);
+            for (_, id) in &waiting { node.note_listed(&home, id)?; }
+            Ok([small, nobody, steps(&home)?])
+        };
+        let (few, many) = (work(9)?, work(32)?); // as many as one `to` takes, which has 120 characters at most
+        for (a, b) in few.iter().zip(&many) { assert!(*a > 0 && *b <= a + 5 * POSTS && *b <= 150 * POSTS, "steps with 9 readers {few:?}, with 32 {many:?}"); }
+        Ok(())
+    }
+
+    /// That a peer lists a post is written down without waiting for the disk, and what was worked out from the letters stays.
+    #[test]
+    fn that_a_post_is_listed_is_a_note() -> Result<()> {
+        let (moss, seeds, nodes) = moss_and_others(&["dana"], &["eve"])?;
+        let node = &nodes[0].0;
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+        let id = node.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap().row.env_id.clone();
+        let (peer, home) = (seeds[1].public(), [fmt_key(&seeds[1].public())]);
+        let before = node.store.now();
+        for _ in 0..2 {
+            let (work, done) = node.store.counts.of(|| node.note_listed(&peer, &id));
+            done?;
+            assert_eq!((work.flushes, node.store.now()), (0, before));
+            assert!(node.has_listed(&id, &home));
+        }
+        node.forget_listed(&id)?;
+        assert!(!node.has_listed(&id, &home));
+        Ok(())
+    }
+
+    /// A lost mark leads to one more question, and the answer writes it again. Without an answer that lists the post it doesn't count
+    /// as listed: not at a computer that is off, and not at one that was reached and refused it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_mark_is_asked_for_again_and_no_other_post_counts_as_listed() -> Result<()> {
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        for refused in [false, true] {
+            let (moss, seeds, mut nodes) = moss_and_others(&there, &["eve"])?;
+            nodes.pop();
+            let node = nodes[0].0.clone();
+            let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+            let post = |text: &str| node.post(&who, &serde_json::json!({ "to": format!("{},eve", there.join(",")), "mode": "private", "text": text })).unwrap().row.env_id.clone();
+            let (peer, off) = (seeds[1].public(), seeds[2].public());
+            let listed = |id: &str, at: &[u8; 32]| node.has_listed(id, &[fmt_key(at)]);
+            let asked = |id: &str, at: &[u8; 32]| node.unlisted(at).unwrap().iter().any(|(_, i)| i == id);
+            let id = post("one");
+            assert!(!listed(&id, &peer) && asked(&id, &peer));
+            if refused {
+                // moss got a new key while its letter waited.
+                let network = node.bound_network(&node.members.read().unwrap());
+                node.take_revocation(&currents_core::Revocation::sign(&seeds[0], network.as_deref(), "moss", &moss.public(), &currents_core::now_ts()))?;
+                node.opts.identities.write().unwrap().clear();
+                crate::node::tests::hold(&node, "moss", &Seed::generate());
+                node.certify_identities();
+            }
+            let up = running(nodes).await?;
+            if refused {
+                until("n1 was reached and has refused it", || node.refused_by(&peer, &id).is_some() && node.synced.lock().unwrap().contains_key(&peer)).await;
+                assert!(!up[1].0.store.has(&id)?);
+                assert!(!listed(&id, &peer) && asked(&id, &peer), "refused, so not listed");
+            } else {
+                until("n1 lists it", || listed(&id, &peer)).await;
+                assert!(up[1].0.store.has(&id)? && !asked(&id, &peer));
+                node.store.conn().execute("DELETE FROM receipts_sent WHERE of = ? AND kind = 'listed'", [&id])?;
+                assert!(!listed(&id, &peer) && asked(&id, &peer), "the mark is lost");
+                let next = post("two");
+                until("n1 is asked for both", || listed(&id, &peer) && listed(&next, &peer)).await;
+                assert!(!asked(&id, &peer) && !asked(&next, &peer));
+            }
+            assert!(!listed(&id, &off) && asked(&id, &off), "eve's computer is off");
+            for (_, net) in up { net.shutdown().await?; }
+        }
+        Ok(())
+    }
+
+    /// The posts a peer is asked for are the ones that a look at each letter by itself finds, in the same order.
+    #[test]
+    fn the_posts_a_peer_is_asked_for_are_those_of_a_look_at_each() -> Result<()> {
+        use currents_core::addr::norm;
+        use currents_core::current::{Event, History};
+        let there: Vec<String> = (1..=9).map(|i| format!("d{i}")).collect();
+        let there: Vec<&str> = there.iter().map(String::as_str).collect();
+        let (moss, seeds, nodes) = moss_and_others(&there, &["e1", "e2"])?;
+        let node = &nodes[0].0;
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", node)).unwrap();
+        let each = |peer: &[u8; 32]| -> Result<Vec<(String, String)>> {
+            let (now, agents) = (currents_core::now_ts(), node.agents());
+            let at_home: Vec<String> = agents.iter().filter(|a| a.homes.contains(peer)).map(|a| norm(&a.name)).collect();
+            let mut out = Vec::new();
+            for id in node.store.due_alarms(i64::MAX)? {
+                let Some(row) = node.store.row_of(&id)?.filter(|r| r.ts <= now && r.ts.len() > 10) else { continue };
+                let readers = node.named_readers(&row);
+                if readers.len() > 8 && readers.iter().any(|n| at_home.contains(n)) && !node.store.receipt_sent(&id, &fmt_key(peer), "listed")? { out.push((row.ts[..10].to_string(), id)); }
+            }
+            out.truncate(32);
+            Ok(out)
+        };
+        // How many each peer is asked for; the third is a stranger.
+        let same = |what: &str| -> Result<Vec<usize>> {
+            [seeds[1].public(), seeds[2].public(), Seed::generate().public()].iter().map(|peer| {
+                let found = node.unlisted(peer)?;
+                assert_eq!(found, each(peer)?, "{what}");
+                Ok(found.len())
+            }).collect()
+        };
+        // Each with a text of its own: the same one again within ten minutes is no new post.
+        let n = std::cell::Cell::new(0);
+        let text = || { n.set(n.get() + 1); format!("hello {}", n.get()) };
+        let post = |to: &str| node.post(&who, &serde_json::json!({ "to": to, "mode": "private", "text": text() })).unwrap().row.env_id.clone();
+        let set = |id: &str, what: &str| node.store.conn().execute(&format!("UPDATE messages SET {what} WHERE env_id = ?"), [id]).unwrap();
+        assert_eq!(same("nothing waits")?, [0, 0, 0]);
+        let d = there.join(",");
+        let ids: Vec<String> = ["d1", &there[..8].join(","), &d, &format!("{},e1", there[..8].join(",")), &format!("{d},e1,e2"), "e1,e2"].iter().map(|to| post(to)).collect();
+        assert_eq!(same("letters")?, [3, 2, 0]);
+        node.post(&who, &serde_json::json!({ "to": "all", "mode": "members", "text": "to all" })).unwrap();
+        assert_eq!(same("to everybody")?, [3, 2, 0]);
+
+        // A current: its posts, and those who are let in later by a grant.
+        let event = Event::Create { private: true, history: History::Full, topic: String::new(), members: there[..8].iter().map(|n| n.to_string()).collect() };
+        node.current_send(&who, "moss/plan", serde_json::json!({ "text": "a current" }), Some(&event)).unwrap();
+        for _ in 0..3 { node.current_send(&who, "moss/plan", serde_json::json!({ "text": text() }), None).unwrap(); }
+        assert_eq!(same("eight in a current")?, [3, 2, 0]);
+        node.current_op(&who, &serde_json::json!({ "op": "add", "current": "moss/plan", "members": ["e1"] })).unwrap();
+        assert_eq!(same("the ninth by a grant")?, [6, 5, 0]);
+
+        // Readers known by their keys alone, by their names alone, and in a letter that another node wrote.
+        set(&ids[2], "readers = ''");
+        assert_eq!(same("by key")?, [6, 5, 0]);
+        set(&ids[4], "audience = '[]'");
+        assert_eq!(same("by name")?, [6, 5, 0]);
+        set(&ids[2], "node = 'ed25519:x'");
+        assert_eq!(same("of another node, by key")?, [5, 5, 0]);
+        set(&ids[4], "node = 'ed25519:x'");
+        assert_eq!(same("of another node, by name")?, [5, 5, 0]);
+        // One that waits for its time.
+        set(&ids[3], "ts = '2999-01-01T00:00:00.000Z'");
+        assert_eq!(same("ahead")?, [4, 4, 0]);
+        let first = node.unlisted(&seeds[2].public())?[0].1.clone();
+        node.note_listed(&seeds[2].public(), &first)?;
+        assert_eq!(same("one is listed")?, [4, 3, 0]);
+        node.forget_listed(&first)?;
+        // More than one sync asks for.
+        for i in 0..40 {
+            let id = post(&format!("{d},e1"));
+            if i % 3 == 0 { node.note_listed(&seeds[1].public(), &id)?; }
+        }
+        assert_eq!(same("many")?, [30, 32, 0]);
+        Ok(())
+    }
+
     const CLOSELY: Watch = Watch { look: Duration::from_millis(100), still: Duration::from_secs(600), frozen: Duration::from_secs(600), alone: Duration::from_secs(600), longest: Duration::from_secs(600) };
 
     /// `stopped` nodes under a `Keeper` each, as the program runs them.
@@ -5585,7 +5808,7 @@ mod tests {
         // A certificate is revoked.
         let gone = currents_core::Revocation::sign(&a, na.bound_network(&na.members.read().unwrap()).as_deref(), "dana", &parse_key(&dana.key)?, &currents_core::now_ts());
         assert!(na.take_revocation(&gone)?);
-        until("the revocation came", || nc.store.trust_of(|_| true).unwrap().1.iter().any(|r| r.key == gone.key)).await;
+        until("the revocation came", || nc.store.revocations_of(|_, _, _| true).unwrap().iter().any(|r| r.key == gone.key)).await;
         until("quiet after it", || quiet(&net_a, 5) && quiet(&net_c, 5)).await;
         // The connection breaks: another one takes its place, and first everything is asked.
         let line = net_a.sync.lines.get(&net_c.endpoint.id()).unwrap();
@@ -6779,28 +7002,96 @@ mod tests {
         assert!(!busy.lock().unwrap().contains(&scoped_pub), "BusyGuard must release key on panic");
     }
 
-    /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs.
+    /// A peer with more than `MAX_KEL_PAGES` pages of KEL objects still delivers later objects by resuming across syncs, also
+    /// while this node comes to trust others all the time. Only then does this node count as having all of it.
     #[tokio::test(flavor = "multi_thread")]
-    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> {
-        use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
-        use currents_core::sigs::KeyPair;
-        #[derive(Debug)]
-        struct ManyKelPages { first: String, tail: String, total: i64 }
-        impl ProtocolHandler for ManyKelPages {
+    async fn kel_sync_resumes_past_max_kel_pages_across_syncs() -> Result<()> { long_key_logs(Logs::TrustChanges).await }
+
+    /// A key event that is refused on an early page, as this node doesn't trust its name yet, is asked for again after the
+    /// way through the logs during which that changed, also on a connection that stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_event_refused_on_a_way_through_long_logs_comes_with_the_next() -> Result<()> { long_key_logs(Logs::RefusedFirst).await }
+
+    /// The time from which a node has all of a peer's never goes back, whatever a later session through long logs says.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_way_through_long_logs_takes_back_no_later_sync() -> Result<()> { long_key_logs(Logs::AfterQuiet).await }
+
+    /// On a line that breaks after every 40 pages, too, the way comes to its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_way_through_long_logs_goes_on_after_a_session_that_broke_off() -> Result<()> { long_key_logs(Logs::Breaks).await }
+
+    /// What a peer comes to have while it answers the first question need not be in the answer, so it doesn't count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_counts_from_before_its_first_question() -> Result<()> {
+        #[derive(Debug, Clone)]
+        struct Slow(Arc<std::sync::Mutex<Vec<i64>>>);
+        impl ProtocolHandler for Slow {
             async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
                 while let Ok((mut send, mut recv)) = conn.accept_bi().await {
                     let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
                     let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    if matches!(req, Req::Certs | Req::CertsSince { .. }) {
+                        self.0.lock().unwrap().push(currents_core::now_millis());
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    send.write_all(&serde_json::to_vec(&Resp::default()).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, came) = (Seed::generate(), Seed::generate(), Arc::default());
+        let list = on_loopback(&[&a, &c], "olga");
+        let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
+        let (_, addr, ..) = nodes.pop().unwrap();
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, Slow(Arc::clone(&came))).spawn();
+        let (node, net) = running(nodes).await?.pop().unwrap();
+        until("a sync is through", || node.synced.lock().unwrap().contains_key(&c.public())).await;
+        let at = node.synced.lock().unwrap()[&c.public()];
+        assert!(at <= came.lock().unwrap()[0], "it counts from after the question came");
+        net.shutdown().await?;
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Logs { TrustChanges, RefusedFirst, AfterQuiet, Breaks }
+
+    async fn long_key_logs(what: Logs) -> Result<()> {
+        use currents_core::kel::{commitment, Event, Payload, Witnesses, ROLE_KEY};
+        use currents_core::sigs::KeyPair;
+        #[derive(Debug)]
+        struct ManyKelPages { first: String, early: String, tail: String, total: i64, asked: Arc<AtomicU64>, what: Logs }
+        impl ProtocolHandler for ManyKelPages {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                let mut pages = 0;
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
                     let mut resp = Resp::default();
+                    pages += matches!(req, Req::Kel { .. }) as usize;
+                    if self.what == Logs::Breaks && pages > 40 {
+                        conn.close(1u32.into(), b"broken");
+                        return Ok(());
+                    }
                     match req {
                         Req::Certs | Req::CertsSince { .. } => {
                             resp.kel = vec![self.first.clone()];
                             resp.kel_more = Some(1);
+                            // As a node that keeps the connection to its guest, and says whether there is anything new.
+                            if matches!(self.what, Logs::RefusedFirst | Logs::AfterQuiet) {
+                                resp.caps = ["scoped", "fetches_receipts", "guest_receipts", "guest_vouches"].map(String::from).into();
+                                resp.seen = Some("mark".into());
+                            }
                         }
+                        Req::Receipts { since, .. } => resp.same = since.map(|s| s == "mark"),
                         Req::Kel { after } => {
                             let next = after + 1;
+                            self.asked.store(after as u64, Relaxed);
                             if next < self.total {
-                                resp.kel = vec![self.first.clone()];
+                                resp.kel = vec![if after == 1 { self.early.clone() } else { self.first.clone() }];
                                 resp.kel_more = Some(next);
                             } else if next == self.total {
                                 resp.kel = vec![self.tail.clone()];
@@ -6815,14 +7106,15 @@ mod tests {
                 Ok(())
             }
         }
-        let (a, c, olga, olga2) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
+        let (a, c, olga, olga2, olga3) = (Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate(), Seed::generate());
         let mut list = on_loopback(&[&a, &c], "olga");
-        list.nodes[1].names.push("olga2".into());
+        list.nodes[1].names.extend(["olga2".into(), "olga3".into()]);
         let now = currents_core::now_millis();
         let certs = [
             currents_core::Cert::issue(&c, None, "olga", &olga.public(), &currents_core::ts_from_millis(now - 86_400_000)),
             currents_core::Cert::issue(&c, None, "olga2", &olga2.public(), &currents_core::ts_from_millis(now - 86_400_000)),
         ];
+        let later = currents_core::Cert::issue(&c, None, "olga3", &olga3.public(), &currents_core::ts_from_millis(now - 86_400_000));
         let mut nodes = stopped(&[list.clone(), list.clone()], &[a, c.clone()], &certs)?;
         let (writer, addr, ..) = nodes.pop().unwrap();
         let mk_icp = |name: &str, seed: &Seed| {
@@ -6841,18 +7133,67 @@ mod tests {
         };
         let icp1 = mk_icp("olga", &olga);
         let icp2 = mk_icp("olga2", &olga2);
+        let icp3 = mk_icp("olga3", &olga3);
         drop(writer);
+        let asked = Arc::new(AtomicU64::new(0));
         let handler = ManyKelPages {
+            asked: asked.clone(),
+            what,
             first: currents_core::b64u(&icp1.encode()),
+            early: currents_core::b64u(&icp3.encode()),
             tail: currents_core::b64u(&icp2.encode()),
-            total: (MAX_KEL_PAGES as i64) + 5,
+            total: 3 * (MAX_KEL_PAGES as i64) + 5,
         };
         let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
             .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
         let router = Router::builder(peer).accept(SYNC_ALPN, handler).spawn();
         let nodes = running(nodes).await?;
         let tail_raw = icp2.encode();
-        until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || nodes[0].0.store.kel_has(&tail_raw).unwrap()).await;
+        let (node, them) = (nodes[0].0.clone(), c.public());
+        let synced = || node.synced.lock().unwrap().contains_key(&them);
+        let at = || node.synced.lock().unwrap().get(&them).copied().unwrap_or(0);
+        if what == Logs::RefusedFirst {
+            let on_the_way = MAX_KEL_PAGES as u64 + 1..3 * MAX_KEL_PAGES as u64;
+            until("the way goes on in a second session", || on_the_way.contains(&asked.load(Relaxed))).await;
+            assert!(!node.store.kel_has(&icp3.encode())?, "its name is not certified yet");
+            let certified = currents_core::now_millis();
+            node.take_cert(&later)?;
+            assert!(!node.store.kel_has(&tail_raw)?, "the way isn't through");
+            // The way comes to its end without that event. It counts from when it began, as a sync does that ended before.
+            until("the way is through", synced).await;
+            assert!(node.store.kel_has(&tail_raw)? && at() < certified);
+            until("the event that was refused is here", || node.store.kel_has(&icp3.encode()).unwrap()).await;
+            until("a way that began since is through", || at() >= certified).await;
+        }
+        until("the KEL object past MAX_KEL_PAGES arrives on a subsequent sync", || {
+            if what == Logs::TrustChanges { node.trust.send_modify(|g| *g += 1); }
+            let early = synced();
+            let here = node.store.kel_has(&tail_raw).unwrap();
+            assert!(here || !early, "it counts as synced without the last of the key events");
+            here
+        }).await;
+        until("then it counts as synced", synced).await;
+        // Once nothing changes any more: from each session on, not only from the one that began the way.
+        for _ in 0..2 {
+            let now = currents_core::now_millis();
+            until("the time goes on", || at() >= now).await;
+        }
+        if what == Logs::AfterQuiet {
+            until("only the short question is asked", || {
+                asked.store(0, Relaxed);
+                let n = at();
+                std::thread::sleep(Duration::from_millis(1500));
+                at() > n && asked.load(Relaxed) == 0
+            }).await;
+            node.trust.send_modify(|g| *g += 1);
+            let (mut last, now) = (std::cell::Cell::new(at()), currents_core::now_millis());
+            until("everything was asked again", || {
+                let n = at();
+                assert!(n >= last.replace(n), "it went back");
+                n >= now
+            }).await;
+            assert!(*last.get_mut() >= now);
+        }
         for (_, net) in nodes { net.shutdown().await?; }
         router.shutdown().await?;
         Ok(())

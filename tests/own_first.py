@@ -375,6 +375,22 @@ def main():
             {"method": "notifications/initialized"}, {"id": 2, "method": "tools/call", "params": {"name": "who", "arguments": {}}}))
         rc, out = go("new", "mcp", said=call)
         check("a mail tool starts it, too", '"id": 2' in out.replace('"id":2', '"id": 2') and "moss" in out and im.proc_start(pid("new")), out)
+        # Commands that only read, while the node is started again under them: none fails.
+        said, on = [], [True]
+
+        def reads():
+            while on[0]:
+                said.append(go("new", "read", "--to-me", "--peek") + ("read",))
+                said.append(go("new", "who") + ("who",))
+        with concurrent.futures.ThreadPoolExecutor(4) as many:
+            loops = [many.submit(reads) for _ in range(3)]
+            try:
+                again = [go("new", "restart") for _ in range(4)]
+            finally:
+                on[0] = False
+            [f.result() for f in loops]
+        wrong = [x for x in said if x[0]]
+        check("%d commands that read, over four restarts: none fails" % len(said), not wrong and len(said) > 10 and all(rc == 0 for rc, _ in again), wrong[:3] or again)
         rc, out = go("new", "stop")
         check("currents stop: it is off, and says how to start it", rc == 0 and "currents restart" in out and not im.proc_start(pid("new")), out)
         rc, out = go("new", "read")

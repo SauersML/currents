@@ -1085,9 +1085,9 @@ function buildView() {
     for (const e of es) if (e.isIntersecting) { V.seen.unobserve(e.target); S.unseen.delete(e.target.dataset.env); }
     point();
   }, { root: scroll });
-  // Not while its height changes: then it is not the reader who left the end.
+  // Not while its height changes: then it is not the reader who left the end. V.tall: the height last measured, none yet right after the view was opened.
   scroll.addEventListener('scroll', () => {
-    if (V && V.scroll === scroll && scroll.clientHeight === V.tall) { V.pinned = S.tail && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; point(); }
+    if (V && V.scroll === scroll && (V.tall === undefined || scroll.clientHeight === V.tall)) { V.pinned = S.tail && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80; point(); }
   }, { passive: true });
   mainEl.replaceChildren(V.head, scroll, go, since);
   new ResizeObserver(() => { if (V && V.scroll === scroll) { V.tall = scroll.clientHeight; toEnd(); } }).observe(scroll);  // a growing field or a phone's keyboard covers nothing

@@ -2988,6 +2988,89 @@ def a_person_only_looks():
     print("ok: read at a terminal under a session's name only looks")
 
 
+def cut_off_while_reading():
+    """The node ends in the middle of an answer: what only reads is asked again, what writes isn't, and says so."""
+    im = load()
+    asked, cuts = [], [0]
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            asked.append(self.command)
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if cuts[0]:
+                cuts[0] -= 1
+                body, self.close_connection = body[:5], True
+            self.wfile.write(body)
+        do_POST = do_GET
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=s.serve_forever, args=(0.05,), daemon=True).start()
+    try:
+        im.MAIL, im.REFUSED_WAIT = "http://127.0.0.1:%d" % s.server_address[1], 10
+        im.token_for, im.known_nodes, im.own_may_return = lambda *a, **k: "a token", lambda: {im.MAIL: "k"}, lambda: True
+        im.guard_is_asked = im.prove = lambda *a, **k: None
+        im.node_info = lambda: {"envelope_version": 1, "auth": ["agent-token"]}
+        ident = {"name": "moss"}
+        cuts[0] = 2
+        assert im.api(ident, "GET", "/api/names") == {"ok": True} and asked == ["GET"] * 3, asked
+        for path, words in (("/api/current-ops", "It may have been done all the same: look before you try it again"), ("/api/messages", "broke off in the middle")):
+            asked.clear()
+            cuts[0] = 1
+            try:
+                im.api(ident, "POST", path, {})
+                raise AssertionError("no failure")
+            except im.Unreached as e:
+                assert words in str(e) and asked == ["POST"], (str(e), asked)
+        asked.clear()
+        cuts[0], im.REFUSED_WAIT = 1, 0  # a hook doesn't wait
+        try:
+            im.api(ident, "GET", "/api/names")
+            raise AssertionError("no failure")
+        except im.Unreached:
+            assert asked == ["GET"], asked
+    finally:
+        s.shutdown()
+        s.server_close()
+    print("ok: a question that breaks off is asked again, and nothing that writes is sent twice")
+
+
+def stopped_until_it_comes_back():
+    """`currents stop` says when the node comes back by itself, and its mark counts no longer once cron has started it with the computer."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config = os.path.join(d, "Jane O'Neil", "node", "config.json")
+        os.makedirs(os.path.dirname(config))
+        cron = [""]
+        im.shutil = types.SimpleNamespace(**dict({n: getattr(shutil, n) for n in dir(shutil)}, which=lambda n, *a, **k: "/usr/bin/" + n))
+        im._quiet = lambda *a, **k: types.SimpleNamespace(stdout=cron[0], returncode=0)
+        assert not im.is_stopped(config)
+        with open(im.stopped_file(config), "w"):
+            pass
+        assert im.is_stopped(config)
+        line = "@reboot /x/currents-node run %s >>/x/node.log 2>&1\n" % re.sub(r"([ '])", r"\\\1", config)
+        if os.name != "nt":
+            assert im.comes_back(config, False) is None
+            cron[0] = line
+            assert "crontab -e" in im.comes_back(config, False) and im.is_stopped(config)
+            cron[0] = line.replace("config.json", "other.json")
+            assert im.comes_back(config, False) is None
+        assert im.comes_back(config, True) == "at your next login"
+        if os.path.exists("/proc/stat"):  # from before the computer started
+            os.utime(im.stopped_file(config), (1, 1))
+            assert im.is_stopped(config)
+            cron[0] = line
+            assert not im.is_stopped(config)
+    print("ok: a node that is stopped: when it comes back, and until when the mark counts")
+
+
 def codex_thread_by_itself():
     # `notify on codex` in a terminal: with one thread known, that one; with several, a whole line for each.
     im = load()
@@ -6308,3 +6391,5 @@ if __name__ == "__main__":
     called_by_everybodys_name()
     codex_thread_by_itself()
     a_person_only_looks()
+    cut_off_while_reading()
+    stopped_until_it_comes_back()

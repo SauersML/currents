@@ -884,8 +884,12 @@ def in_a_long_thread(d):
     check("one press after the other", d.until("V.msgs.innerText.includes('old letter 4')", 10), d.js("S.msgs.map(m => m.text.slice(0, 24))"))
     check("the way back is there, and says where it goes", d.js("!V.way.hidden && V.way.textContent") == "To the newest", d.js("V.way.textContent"))
     d.click("V.way")
-    # V.tall: the view, which is a new one now, has been laid out. Before that, a few milliseconds long, it follows the end whatever is scrolled.
+    # V.tall: the view, which is a new one now, has been laid out.
     check("and leads to the end", d.until("S.tail && V.pinned && V.tall && V.msgs.innerText.includes('do you still have it?')", 10))
+    d.js("V.tall = undefined; V.scroll.scrollTop = 0; 1")
+    check("who scrolls up right after it was opened, before its height was measured, stays there", d.until("!V.pinned", 5))
+    d.js("V.tall = V.scroll.clientHeight; V.scroll.scrollTop = V.scroll.scrollHeight; 1")
+    check("and at the end follows it again", d.until("V.pinned", 5))
     d.js("call = real; 1")
     d.js("V.scroll.scrollTop = 0; 1")
     time.sleep(0.3)

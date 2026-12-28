@@ -2162,7 +2162,7 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=Fals
             if len(out) > limit:
                 raise Fail("response exceeds %d bytes" % limit)
             if expected is not None and len(out) != expected:
-                raise Unreached("incomplete response")
+                raise Unreached(BROKE_OFF)
             if not raw:
                 try:
                     said = json.loads(out or b"{}")
@@ -2176,8 +2176,9 @@ def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=Fals
             return (out, r) if proof else out
     except urllib.error.HTTPError as e:
         raise http_error(e)
-    except HTTPException as e:
-        raise Unreached("incomplete HTTP response") from e
+    except (HTTPException, ConnectionError) as e:
+        _node_info.clear()  # as below
+        raise Unreached(BROKE_OFF) from e
     except urllib.error.URLError as e:
         # The node may be restarting, and another process may take its port meanwhile: prove it again next time.
         _node_info.clear()
@@ -2232,17 +2233,20 @@ REFUSED_WAIT = 0  # seconds; main sets it for the commands somebody waits for: s
 _handover = False  # the node is just going over to launchd or systemd: it ends in the middle of an answer, and comes back
 
 
-def when_back(ask):
+BROKE_OFF = "the connection to the node broke off in the middle, as when it restarts"
+
+
+def when_back(ask, reads=False):
     # What ASK gets from the node. A node this computer has had before may be restarting: while its address refuses, ASK
     # runs again, for REFUSED_WAIT seconds. Only then: a request that went out is never sent twice. A node that is off,
     # as far as can be told at the first refusal, is not waited for; one that ends after that is restarting. In a handover
-    # (after-join, whose requests do no harm twice) a connection that breaks off counts as a refusal.
+    # (after-join, whose requests do no harm twice) a connection that breaks off counts as a refusal, and so it does for one that only READS.
     until, may = time.monotonic() + REFUSED_WAIT, _handover or None
     while True:
         try:
             return ask()
         except (Unreached, ConnectionError) as e:
-            if not isinstance(e, Refused) and not _handover:
+            if not isinstance(e, Refused) and not _handover and (not reads or isinstance(e, Barred)):
                 raise
             if isinstance(e, Refused) and not _handover and wake_own_node():
                 continue
@@ -2265,7 +2269,7 @@ def wake_own_node():
     global _woke, _tried
     config = default_config()
     if not STARTS_NODE or _tried is not None and time.monotonic() - _tried < 30 or not has_config(config) or not started_pid(config) \
-            or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or os.path.exists(stopped_file(config)):
+            or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or is_stopped(config):
         return False
     if runs_node(config) or service_file(config):
         return False
@@ -2279,7 +2283,7 @@ def wake_own_node():
         return False
     with setting_up(config):  # two commands at once start one node
         if not node_up(5):
-            if os.path.exists(stopped_file(config)) or not store_free(config, 5):
+            if is_stopped(config) or not store_free(config, 5):
                 return False
             try:
                 pid = start_node(exe, config)
@@ -2299,7 +2303,7 @@ def start_for_later(exe, config):
         return
     with contextlib.suppress(Fail, OSError):
         with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time() + 0.2):  # held: somebody is starting it
-            if not os.path.exists(stopped_file(config)) and not runs_node(config) and store_free(config, 0):
+            if not is_stopped(config) and not runs_node(config) and store_free(config, 0):
                 write_private(woken_file(config), "%d\n" % spawn_node(exe, config).pid)
 
 
@@ -2313,8 +2317,33 @@ def at_own_address(config):
 
 
 def stopped_file(config):
-    # There as long as the node is off because somebody wanted that.
+    # There as long as the node is off because somebody wanted that (is_stopped).
     return os.path.join(os.path.dirname(config), "stopped")
+
+
+def by_cron(config):
+    # Whether cron starts the node of CONFIG when the computer starts, by the line of join.sh.
+    if os.name == "nt" or not shutil.which("crontab"):
+        return False
+    try:
+        lines = _quiet("crontab", "-l").stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(x.startswith("@reboot ") and " run %s " % config in re.sub(r"\\(.)", r"\1", x) for x in lines)
+
+
+def is_stopped(config):
+    # Whether the node of CONFIG is off by `currents stop`. Not any more once cron has started it with the computer, which takes no mark away.
+    try:
+        since = os.path.getmtime(stopped_file(config))
+    except OSError:
+        return False
+    try:
+        with open("/proc/stat") as f:
+            began = next(int(x.split()[1]) for x in f if x.startswith("btime "))
+    except (OSError, ValueError, StopIteration):
+        return True
+    return since >= began or not by_cron(config)
 
 
 def woken_file(config):
@@ -2477,7 +2506,7 @@ def start_line(config, exe="currents-node"):
 
 
 def start_again(config):
-    if os.path.exists(stopped_file(config)):
+    if is_stopped(config):
         return "It was stopped with currents stop. To start it: " + start_line(config)
     return "It may be restarting; if it stays away, start it with: " + start_line(config)
 
@@ -2563,7 +2592,7 @@ def node_info():
         plain = url.scheme == "http"  # an HTTPS server is known by its certificate, and may be at another address than its node
         nonce = proof_nonce(("127.0.0.1" if url.hostname == "localhost" else url.hostname, url.port or 80) if plain else None)
         try:
-            info, came = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce, proof=True))
+            info, came = when_back(lambda: http("GET", MAIL + "/api/node?nonce=" + nonce, proof=True), reads=True)
         except Fail as e:
             if plain and str(e).startswith("403 "):
                 raise not_its_address() from None
@@ -2650,9 +2679,12 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
         return http(method, MAIL + path, body, h, raw=raw, timeout=timeout)
     for attempt in (0, 1):
         try:
-            return when_back(ask)
-        except Unreached:
-            raise
+            return when_back(ask, reads=method == "GET")
+        except Unreached as e:
+            # What writes is never sent twice by itself. put_letter has words of its own for a letter.
+            if method == "GET" or isinstance(e, (Refused, Barred)) or path == "/api/messages":
+                raise
+            raise Unreached("%s. It may have been done all the same: look before you try it again" % e) from None
         except Fail as e:
             try:
                 again = not attempt and certify_missing(ident, e)
@@ -5003,6 +5035,8 @@ def cmd_run_node(a):
             raise
     with open(os.path.join(folder, "node.pid"), "w") as f:
         f.write("%d\n" % p.pid)
+    with contextlib.suppress(OSError):
+        os.unlink(stopped_file(config))  # it was off until this login, as `currents stop` said
 
 
 def autostart_after(a, config):
@@ -5085,8 +5119,21 @@ def cmd_restart(a):
         restart_node(a, config)
 
 
+def comes_back(config, service):
+    # When the node of CONFIG starts by itself after `currents stop`, and what keeps it off then; None: it doesn't.
+    if service:
+        return "at your next login"
+    if os.name == "nt":
+        try:
+            _run_key(lambda w, k: w.QueryValueEx(k, at_login(config)[0]))
+        except OSError:
+            return None
+        return "at your next login (currents autostart off prevents that)"
+    return "when this computer starts again (without its line in crontab -e it doesn't)" if by_cron(config) else None
+
+
 def cmd_stop(a):
-    # Off until somebody starts it: no command, mail tool or hook does that by itself.
+    # Off until somebody starts it, or the system does: no command, mail tool or hook does that by itself.
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
     with setting_up(config):
@@ -5102,7 +5149,7 @@ def cmd_stop(a):
                 os.unlink(stopped_file(config))
             raise
     print("the node is stopped. No mail comes or goes until it runs again%s: currents restart\nTo have mail that wakes no agent: currents notify off"
-          % (", at your next login or with" if service else ""))
+          % (", %s or with" % comes_back(config, service) if comes_back(config, service) else ""))
 
 
 def restart_node(a, config):
@@ -6505,7 +6552,7 @@ def ephemeral():
 def ensure_local(a):
     # Only a node this client launched. No stop, no replacement, no starting a service or a remote URL.
     config = os.path.abspath(getattr(a, "config", None) or default_config())
-    if not has_config(config) or not started_pid(config) or os.path.exists(stopped_file(config)):
+    if not has_config(config) or not started_pid(config) or is_stopped(config):
         return
     _, cfg, _, _ = node_config(config)
     at = "http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")

@@ -26,6 +26,16 @@ fn next(count: u32, ran: Duration) -> u32 {
     if ran >= WORKED { 1 } else { count.saturating_add(1) }
 }
 
+/// Ends the program at once, while other threads may still answer. The mail store is whole at any moment. `std::process::exit` has the
+/// libraries put away what they hold first, and OpenSSL does so under the threads that still read or write the store: "database disk
+/// image is malformed" was in the log then, and a command got a server error. So they are left out; on Windows they don't run.
+pub fn end() -> ! {
+    #[cfg(unix)]
+    unsafe { libc::_exit(0) }
+    #[cfg(not(unix))]
+    std::process::exit(0)
+}
+
 /// Starts the program anew with the same arguments, folder and log. The mail store is whole at any moment. Uses
 /// nothing that a blocked thread could hold up, and returns only if it did not work. `ran`: how long it has run.
 pub fn now(why: &'static str, ran: Duration) {
@@ -89,6 +99,41 @@ fn replace(mut c: Command) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// This test starts itself again: that program reads an encrypted store in eight threads and ends meanwhile.
+    #[test]
+    fn a_program_that_ends_while_others_read_the_store_says_nothing_wrong() {
+        const STORE: &str = "CURRENTS_TEST_END_STORE";
+        let open = |path: &std::path::Path| {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch("PRAGMA key = 'for this test alone'; PRAGMA cache_size = 0;").unwrap();
+            db
+        };
+        if let Some(path) = std::env::var_os(STORE) {
+            for n in 0..8 {
+                let db = open(path.as_ref());
+                std::thread::spawn(move || for i in n.. {
+                    let got = db.query_row("SELECT length(v) FROM t WHERE k = ?", [i % 500], |r| r.get::<_, i64>(0));
+                    if !matches!(got, Ok(900)) { eprintln!("FAILED {got:?}"); return }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            end()
+        }
+        let path = std::env::temp_dir().join(format!("currents-end-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let db = open(&path);
+        db.execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT);
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 499) INSERT INTO t SELECT i, printf('%0900d', i) FROM n;").unwrap();
+        drop(db);
+        let all: Vec<_> = (0..20).map(|_| Command::new(std::env::current_exe().unwrap())
+            .args(["restart::tests::a_program_that_ends_while_others_read_the_store_says_nothing_wrong", "--exact", "--nocapture"])
+            .env(STORE, &path).output().unwrap()).collect();
+        let _ = std::fs::remove_file(&path);
+        for (i, out) in all.iter().enumerate() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && !said.contains("FAILED"), "program {i}: {} {said}", out.status);
+        }
+    }
 
     #[test]
     fn restarts_that_do_not_help_become_seldom() {

@@ -302,7 +302,7 @@ async fn run(path: &Path) -> Result<()> {
     // The other nodes hear it at once, so that live connections wait for this one instead of for its silence. Whatever
     // is still at work cannot hold this up: the store is whole at any moment.
     let _ = tokio::time::timeout(STOP_WAIT, net.shutdown()).await;
-    std::process::exit(0)
+    currents_node::restart::end()
 }
 
 /// The client that set this node up keeps the number of its process in node.pid beside the config. Started by hand or by a

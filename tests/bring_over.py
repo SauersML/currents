@@ -953,6 +953,23 @@ def no_bus(h):
     check("no session bus: check says so", line and "can't be reached" in line["says"], line)
     h.whole("no session bus: all of it is there", folder=h.old)
     os.unlink(mark)
+    for step in ("planned", "prepared", "stopped"):  # the folder has not moved: undone, and the node is restarted. systemd has the one that ran
+        what = "no session bus, cut off when %s" % step
+        h.fresh()
+        h.cl("restart", CURRENTS_TEST_KILL_AT=step)
+        was = h.running()
+        open(mark, "w").close()
+        rc, out = h.cl("restart")
+        first = h.running()
+        check("%s: the node is restarted, and what is old stays" % what, rc == 0 and "can't be reached from this session" in out and login_files(h) == login
+              and len(first) == 1 and first != was, (rc, was, first, out[-400:]))
+        time.sleep(4)  # the stand-in starts one that ended again after 1 s
+        check("%s: nobody starts a second one" % what, h.running() == first, (first, h.running()))
+        h.whole("%s: all of it is there" % what, folder=h.old)
+        os.unlink(mark)
+        rc, out = h.cl("restart")
+        check("%s: the next restart brings it over" % what, rc == 0 and "under Currents" in out, out[-400:])
+        h.whole("%s: brought over, all of it is there" % what)
     for step in ("moved", "put"):
         h.fresh()
         h.cl("restart", CURRENTS_TEST_KILL_AT=step)
@@ -998,6 +1015,17 @@ def start_changed(h):
             check("%s: restart %d: one node, and it starts at the next login" % (what, n), h.at_login() and wait_for(lambda: len(h.running()) == 1, timeout=20)[0], h.running())
         h.whole("%s: all of it is there" % what)
         check("%s: it has the new name in the end" % what, there == [name], there)
+    # Both of them changed: both stay, and it says which one to take away.
+    h.fresh()
+    h.cl("restart", CURRENTS_TEST_KILL_AT="put")
+    for at in (h.file, new):
+        with open(at, encoding="utf-8") as f:
+            text = f.read()
+        with open(at, "w", encoding="utf-8") as f:
+            f.write(text.replace("kettle.example", "kettle.example,fern.example"))
+    rc, out = h.cl("restart")
+    check("both start files changed: both stay, and it says which one to take away", rc == 0 and sorted(os.listdir(folder)) == sorted([name, os.path.basename(h.file)])
+          and "Take this one away: %s" % h.file in out, (rc, os.listdir(folder), out[-500:]))
     # A file of that name that is about something else.
     h.fresh()
     h.cl("restart", CURRENTS_TEST_KILL_AT="moved")
@@ -1056,6 +1084,24 @@ def one_rule(h):
         if sh.stdout != py.stdout or not sh.stdout.strip():
             wrong.append((old, new, sh.stdout + sh.stderr, py.stdout + py.stderr[-200:]))
     check("join.sh and the client take the same folder, whatever the two hold", not wrong, wrong)
+
+
+def join_line(h):
+    # join.sh run again, with and without an invite, while a cut-off move lies there: it starts nothing and changes nothing.
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "join.sh")
+    for step in ("stopped", "moved"):
+        for args in ((), ("im1abc",), ("--start", "fern")):
+            what = "join.sh %s after a cut when %s" % (args[0] if args else "without an invite", step)
+            h.fresh()
+            h.cl("restart", CURRENTS_TEST_KILL_AT=step)
+            before = sorted(os.path.join(d, f) for d, ds, fs in os.walk(h.dir) for f in ds + fs)
+            p = subprocess.run(["bash", script, *args, "--no-test", "--no-service", "--from", h.work], env=h.env, cwd=h.work, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
+            after = sorted(os.path.join(d, f) for d, ds, fs in os.walk(h.dir) for f in ds + fs)
+            check("%s: it says what ends it, and does nothing" % what, p.returncode == 1 and "was cut off" in p.stdout and "currents restart" in p.stdout
+                  and not h.running() and before == after, (p.returncode, h.running(), p.stdout[-400:]))
+            rc, out = h.cl("restart")
+            h.whole("%s: restart does it" % what)
 
 
 def nobody_starts_it(h):
@@ -1138,6 +1184,7 @@ def main():
         if not WINDOWS:
             other_user(homes[1])
             one_rule(homes[1])
+            join_line(homes[1])
         homes[1].stop_all()
         h = homes[0]
         login = h.by in ("launchd", "systemd")

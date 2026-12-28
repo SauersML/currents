@@ -5959,6 +5959,8 @@ def start_files_over(m, back=False):
         source = s["from"] + ".currents-old" if to == s["from"] and (back or s["to"] != s["from"]) else s["to"] + ".currents-new"
         for path in sorted(changed):
             sys.stderr.write("currents: %s was changed meanwhile, so it stays as it is\n" % path)
+        if to != leave and changed.get(to) and changed.get(leave):
+            sys.stderr.write("currents: both of them start the node, and one is enough. Take this one away: %s\n" % leave)
         if to in changed or os.path.lexists(source):
             if to not in changed:
                 put_file(source, to)
@@ -6054,11 +6056,12 @@ def go_forward(m, exe):
         start_keeper()
 
 
-def go_back(m, exe, start=True):
+def go_back(m, exe, start=True, stop=True):
     # Everything as it was.
     global DIR
     move_step("back")
-    stop_for_move(m)
+    if stop:
+        stop_for_move(m)
     move_step("back-stopped")
     start_files_over(m, back=True)
     move_step("back-login")
@@ -6138,7 +6141,8 @@ def finish_move():
             raise Fail("an earlier restart was cut off while it brought your folder over, and %s, so it can't be finished from here. Nothing is lost. "
                        "Log in as this user, and there: currents restart" % NO_SYSTEMD)
         if not moved(m):
-            go_back(m, None, start=False)
+            # Where systemd can't be asked, a node that runs is left to it: it would start that again beside the one of `restart`. The folder has not moved.
+            go_back(m, None, start=False, stop=not out_of_reach(m))
             return False
         sys.stderr.write("currents: an earlier restart was cut off while it brought your folder over; finishing that\n")
         return move_over(m, None) or None

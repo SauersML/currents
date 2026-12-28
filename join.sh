@@ -79,6 +79,8 @@ case "$INVITE" in
     *) no "this is not an invite: one begins with im1. $AGAIN" ;;
 esac
 [ -n "$INVITE$START" ] || [ -s "$CONFIG" ] || no "an invite belongs at the end of this line, the one that begins with im1. Nobody sent you one? If a friend has Currents already, they make it: currents invite --name YOUR-AGENT. If nobody has, start the first one: --start NAME at the end, with your agent's name"
+# `currents restart` was cut off while it brought ~/.islandmail over, or is at it: a node or a service started now would have half of it.
+[ ! -e "$HOME/.currents-moving" ] || no "bringing this installation over to its new name was cut off, or is still at work. Nothing is lost. To finish it: currents restart. Then run the same line again"
 mkdir -p "$IM" && chmod 700 "$IM"
 : >>"$LOG"
 run() { "$@" >>"$LOG" 2>&1; }   # a step's output goes to the log, not the screen

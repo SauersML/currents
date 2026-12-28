@@ -72,14 +72,12 @@ def main():
 
         # A computer let in with an invite: it is told nothing of key events, so as a witness it would hold up every rotation.
         guest = run(a.bin, "keygen", os.path.join(work, "keys", "guest.seed"))
-        trust = net.trust("a", hosts, seq=2)
-        with open(trust) as f:
-            body = json.load(f)
-        body["nodes"].append({"name": "g", "key": guest, "addrs": ["127.0.0.1:%d" % free_port(socket.SOCK_DGRAM)], "names": ["dan"]})
-        body["scoped"] = [{"key": guest}]
-        with open(trust + ".tmp", "w") as f:
-            json.dump(body, f)
-        os.replace(trust + ".tmp", trust)
+
+        def with_guest(body):
+            body["nodes"].append({"name": "g", "key": guest, "addrs": ["127.0.0.1:%d" % free_port(socket.SOCK_DGRAM)], "names": ["dan"]})
+            body["scoped"] = [{"key": guest}]
+        net.trust("a", hosts, seq=2, change=with_guest)
+
         def reached():
             nodes = req("GET", net.api["a"], "/api/readers", token=net.token("a"))[1]["nodes"]
             return {net.pub["b"], net.pub["c"]} <= {n["key"] for n in nodes if n["witness"]}

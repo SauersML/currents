@@ -4716,6 +4716,55 @@ def helper_that_reads_nothing():
     print("ok: a helper that hangs before it has read a long letter is given up in time")
 
 
+def only_the_asked_command_is_built():
+    """A command builds its own parser and not those of the ninety others, reads no certificates of the system, and says the very same."""
+    import ssl
+    made, before = [], ssl._create_default_https_context   # what Python's own handler calls
+    ssl._create_default_https_context = lambda *a, **k: made.append(1) or before(*a, **k)
+    try:
+        im = load()
+    finally:
+        ssl._create_default_https_context = before
+    assert not made, "certificates are read for a node that is asked over HTTP"
+    built, init, seen = [], im.argparse.ArgumentParser.__init__, []
+
+    def counted(self, *a, **k):
+        built.append(1)
+        init(self, *a, **k)
+
+    def said(*argv):
+        out, keep, built[:] = io.StringIO(), sys.argv, []
+        sys.argv = ["currents", *argv]
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                im.main()
+        except SystemExit as e:
+            return e.code, out.getvalue(), len(built)
+        finally:
+            sys.argv = keep
+        return 0, out.getvalue(), len(built)
+    add = im._Commands.add_parser
+    im.argparse.ArgumentParser.__init__ = counted
+    im._Commands.add_parser = lambda self, name, **k: seen.append(name) or seen.extend(k.get("aliases", ())) or add(self, name, **k)
+    try:
+        said("--help")
+        names = list(dict.fromkeys(seen))
+        asked, most = im.asked_command, 0
+        for argv in [(n, "--help") for n in names] + [("help", "send"), ("--as", "fern", "--take", "send", "--help"), ("--as=fern", "get"), ("get", "--bogus", "x"),
+                                                      ("sned",), ("--bogus",), ("--as",), (), ("help",), ("help", "sned"), ("live", "open"), ("current", "read"), ("rooms", "--help")]:
+            im.asked_command = asked
+            one = said(*argv)
+            im.asked_command = lambda argv: ""
+            all_ = said(*argv)
+            assert one[:2] == all_[:2], (argv, one, all_)
+            if asked(list(argv)):
+                most = max(most, one[2])
+        assert len(names) > 40 and all_[2] > 60 and most < 30, (len(names), all_[2], most)
+    finally:
+        im.asked_command, im._Commands.add_parser, im.argparse.ArgumentParser.__init__ = asked, add, init
+    print("ok: a command builds its own parser only, and reads no certificates")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -5685,6 +5734,7 @@ if __name__ == "__main__":
     remove_with_config_port()
     number_goes_to_another_node()
     helper_that_reads_nothing()
+    only_the_asked_command_is_built()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()

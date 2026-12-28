@@ -1945,7 +1945,19 @@ class _NodeHandler(urllib.request.HTTPHandler):
         return r
 
 
-_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _NodeHandler)
+class _SecureHandler(urllib.request.HTTPSHandler):
+    # Python's own reads all certificates of the system as it is made, which takes long on Windows, and nearly every node is asked over
+    # HTTP. This one makes it when an HTTPS address is asked.
+    def __init__(self):
+        urllib.request.AbstractHTTPHandler.__init__(self)
+        self.real = None
+
+    def https_open(self, req):
+        self.real = self.real or urllib.request.HTTPSHandler()
+        return self.real.https_open(req)
+
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _NodeHandler, _SecureHandler)
 
 
 def prove(sock):
@@ -13518,6 +13530,36 @@ def help_text():
         "Your keys and settings are in ~/.currents (CURRENTS_DIR), readable only by you. The node: CURRENTS_URL.", ""])
 
 
+def without_options(argv):
+    # ARGV from the command on: without --take and --as NAME, which stand before it in any order.
+    while argv[:1] and (argv[0] in ("--take", "--as") or argv[0].startswith("--as=")):
+        argv = argv[2 if argv[0] == "--as" else 1:]
+    return argv
+
+
+def asked_command(argv):
+    # The command that ARGV asks for, or asks help for; "" if it names none.
+    words = without_options(argv)
+    word = (words[1:] if words[:1] == ["help"] else words)[:1]
+    return word[0] if word and not word[0].startswith("-") else ""
+
+
+class _Unasked:
+    # In place of the parser of a command that isn't asked for: takes whatever is added to it.
+    def __getattr__(self, name):
+        return lambda *a, **k: self
+
+
+class _Commands(argparse._SubParsersAction):
+    # Makes the parser of the command ASKED alone ("": all): those of all the others take most of the time of a short command.
+    asked, names = "", ()
+
+    def add_parser(self, name, **kw):
+        names = (name, *kw.get("aliases", ()))
+        self.names += names
+        return super().add_parser(name, **kw) if not self.asked or self.asked in names else _Unasked()
+
+
 def main():
     global MAIL, _take, REFUSED_WAIT
     if sys.argv[1:] == ["calls"]:
@@ -13533,7 +13575,8 @@ def main():
     ap = Parser(prog="currents", usage="currents [--as NAME] COMMAND ...    (every command: currents --help)")
     ap.add_argument("--as", dest="as_", help="which identity to use (default: the only one; on first use, a name in this host's names)")
     ap.add_argument("--take", action="store_true", help="use the name although a running session here has it; that session is told")
-    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=argparse.ArgumentParser)
+    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=argparse.ArgumentParser, action=_Commands)
+    sub.asked = asked_command(sys.argv[1:])
     sub.add_parser("whoami", help="the name you write as, and your node").set_defaults(fn=cmd_whoami)
     p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "
                                      "Changes nothing, and is safe to pass on")
@@ -14005,9 +14048,7 @@ def main():
     p.add_argument("--harness", choices=HARNESSES, default="claude-code")
     p.set_defaults(fn=cmd_notify_hook)
     argv, program = sys.argv[1:], []
-    words = argv
-    while words[:1] and (words[0] in ("--take", "--as") or words[0].startswith("--as=")):  # in any order
-        words = words[2 if words[0] == "--as" else 1:]
+    words = without_options(argv)
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]) + tuple(["guard", w] for w in ("set", "status", "off")):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
@@ -14025,8 +14066,8 @@ def main():
         argv = argv[:len(argv) - len(words)] + words[1:] + ["--help"]
         words = words[1:] + ["--help"]
     asked = words[0] if words else ""
-    if asked and not asked.startswith("-") and asked not in sub.choices:
-        sys.stderr.write("currents: %s\n" % no_such_command(asked, [c for c in sub.choices if c not in ("run-node", "service-proxy")]))
+    if asked and not asked.startswith("-") and asked not in sub.names:
+        sys.stderr.write("currents: %s\n" % no_such_command(asked, [c for c in sub.names if c not in ("run-node", "service-proxy")]))
         sys.exit(2)
     if words in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")

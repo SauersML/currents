@@ -4671,6 +4671,30 @@ def remove_with_config_port():
     print("ok: remove --config uses the configured node address on a non-default port")
 
 
+def number_goes_to_another_node():
+    """Windows gives the number of a node that has ended to another program, which may be the node of another folder: that one isn't taken
+    for the one that ended, so nobody waits for it, and `currents restart` doesn't stop it."""
+    from types import SimpleNamespace
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config, note = os.path.join(d, "config.json"), os.path.join(d, "node.pid")
+        with open(note, "w") as f:
+            f.write("7804\n")
+        noted = int(time.time()) - 60
+        os.utime(note, (noted, noted))
+        im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, name="nt"))
+        im.subprocess = SimpleNamespace(run=lambda *a, **k: SimpleNamespace(stdout=b'"currents-node.exe","7804","Console","1","20,000 K"\r\n'),
+                                        SubprocessError=subprocess.SubprocessError)
+
+        def found(began):
+            im.proc_start = lambda pid: began if isinstance(began, str) else str(int((began + 11644473600) * 1e7))
+            return im.node_processes(config)
+        assert found(noted - 0.2) == [7804] and found(noted + 1) == [7804], "the node itself"
+        assert found("?") == [7804], "one of which the system doesn't say since when it runs"
+        assert found(noted + 20) == [], "another node has the number now"
+    print("ok: a node that got the number of another one that has ended isn't taken for it")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -5616,6 +5640,7 @@ if __name__ == "__main__":
     claude_waiter_stops_when_gone()
     wake_short_pages()
     remove_with_config_port()
+    number_goes_to_another_node()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()

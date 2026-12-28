@@ -4465,10 +4465,22 @@ def autostart_after(a, config):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
 
+def began_after(pid, file):
+    # Windows: whether process PID began after its number was written into FILE, which happens right after a start. Then the one that was
+    # meant has ended, and the system gave its number to another. (Some file systems keep the time of a file to two seconds.)
+    began = proc_start(pid)
+    try:
+        return began.isdigit() and int(began) / 1e7 - 11644473600 > os.stat(file).st_mtime + 2  # 100 ns since 1601
+    except OSError:
+        return False
+
+
 def node_processes(config):
     # The processes of this user that run the node of CONFIG.
     if os.name == "nt":
         pid = started_pid(config)
+        if began_after(pid, os.path.join(os.path.dirname(config), "node.pid")):
+            return []  # maybe another node: its program has the same name
         try:
             # Bytes: what it says when there is none is in the system's language and code page.
             tasklist = os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "tasklist.exe")

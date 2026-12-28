@@ -7673,7 +7673,7 @@ def show_people(v, find=""):
             print("you are %s as: %s%s" % ("in the list" if me["in_list"] else "on your way into the list", _one_line(me["words"]),
                                            " (everyone there may write to you)" if me["open"] else ""))
         for p in hits[:PEOPLE_SHOWN]:
-            state = {"contact": "  you can write to each other", "asked": "  you asked", "asks_you": "  asks to write to you"}.get(
+            state = {"contact": "  you said yes; their computer hasn't answered yet" if p.get("unanswered") else "  you can write to each other", "asked": "  you asked", "asks_you": "  asks to write to you"}.get(
                 p["state"], "  everyone may write" if p["open"] else "")
             print("%s%s\n> %s" % (_name(p["name"]), state, _one_line(p["words"])))
         if len(hits) > PEOPLE_SHOWN:
@@ -7723,6 +7723,15 @@ def cmd_people(a):
             "; everyone there may write to you" if out["open"] else "; to write to you they ask first, and you decide"))
     elif do == "hide":
         print("you leave the list with its next version. Those you agreed with can still write to you, and you to them")
+    elif (do == "yes" or do == "ask" and state == "yes") and out.get("told", True) is False:
+        # Nothing says yet that the two can write to each other. A node before 0.5.12 sends no letter once it does.
+        hears = out.get("hears") is True
+        if out.get("left"):
+            print("your yes to %s waits, sealed, with others in the current until %s's computer gets it there. It hasn't answered yet%s" % (
+                name, name, ": you get a letter when it has" if hears else ""))
+        else:
+            print("%s's computer hasn't answered your yes yet. It is tried again for 14 days%s" % (
+                name, ": you get a letter when it has answered" if hears else ""))
     elif do == "ask":
         later = " It is tried again for 14 days, and the answer comes to your mail"
         print({"already": "you and %s can write to each other already: currents send --to %s \"...\"" % (name, name),
@@ -7737,9 +7746,7 @@ def cmd_people(a):
                "full": "%s has too many asks waiting.%s" % (name, later)}.get(
                    state, "%s's computer can't be reached right now.%s" % (name, later)))
     elif do == "yes":
-        print("you and %s can write to each other now%s" % (name, "" if out["told"] else
-                                                            " (their computer can't be reached right now; the yes waits with others in the current until it gets it there)"
-                                                            if out.get("left") else " (their computer can't be reached right now; it learns of it once yours reaches it)"))
+        print("you and %s can write to each other now" % name)
     elif do == "no":
         print("%s is told no" % name)
     elif do == "end":

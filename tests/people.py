@@ -202,7 +202,8 @@ def main():
         got, t = gets("pickle", "\n> is it soft?", timeout=120)
         check("it arrives, with gloom's computer off now", got, "%.1fs" % t)
         rc, out = cl("pickle", "people", "yes", "gloom")
-        check("pickle's yes waits with others too", rc == 0 and "the yes waits" in out, out[-300:])
+        check("pickle's yes waits with others too", rc == 0 and "waits, sealed" in out and "hasn't answered yet: you get a letter" in out
+              and "can write" not in out, out[-300:])
         net.nodes["p"].stop()
         net.nodes["g"].start()
         got, t = gets("gloom", "pickle said yes", timeout=120)

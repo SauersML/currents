@@ -57,7 +57,14 @@ case " $* " in *http_code*) printf 200 ;; esac
 """); os.chmod(W + "/bin/curl", 0o755)
 FAKE = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, [Parameter(Position=0)][string]$Uri, [string]$OutFile) { "
         "$f = Join-Path $env:SERVED ($Uri -split '/')[-1]; if (($Uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $OutFile } "
-        "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; ")
+        "else { Microsoft.PowerShell.Utility\\Invoke-WebRequest -UseBasicParsing $Uri -OutFile $OutFile } }; "
+        # From 0.5.10 on the installer downloads by a WebClient (as in tests/signed_install.py).
+        "function New-Object { if ($args[0] -ne 'Net.WebClient') { return Microsoft.PowerShell.Utility\\New-Object @args }; "
+        "$c = Microsoft.PowerShell.Utility\\New-Object Net.WebClient; "
+        "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -PassThru -Value { param($uri, $to) "
+        "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
+        "if (([string]$uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $to; [Threading.Tasks.Task]::FromResult($true) } "
+        "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } } }; ")
 class Computer:
     def __init__(s, name, real=False):
         s.name, s.home = name, os.path.expanduser("~") if real else os.path.join(W, name); os.makedirs(s.home, exist_ok=True); homes.append(s)

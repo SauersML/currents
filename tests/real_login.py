@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """`currents restart` brings over an installation that v0.4.4's own join.sh has made, with the system's own launchd, systemd or cron:
-tests/bring_over.py has stand-ins for them. Killed at every step, with a start that goes wrong, and twice in a row. After each all mail
+tests/bring_over.py has stand-ins for them. Killed at every step, with a start that goes wrong, twice in a
+row, without a session bus, and with the start file changed in between. After each all mail
 is there, one node runs, the system starts it again when it is killed, and nothing is left under the old name.
 
   python3 tests/real_login.py DIST      DIST: a release's files, as the build lays them out
@@ -216,6 +217,37 @@ def main():
     rc, said = currents("restart")
     check("and the next restart brings it over", rc == 0 and "under Currents" in said, said)
     works(by, "after that", 1)
+
+    if by.kind == "systemd":  # as after su: systemd runs the node, and `systemctl --user` reaches nothing
+        alone = ("env", "-u", "XDG_RUNTIME_DIR", "-u", "DBUS_SESSION_BUS_ADDRESS", PYTHON, CLIENT, "restart")
+        fresh(by)
+        was = nodes()
+        check("without a session bus systemctl --user fails here", out("env", "-u", "XDG_RUNTIME_DIR", "-u", "DBUS_SESSION_BUS_ADDRESS", "systemctl", "--user", "show-environment")[0] != 0)
+        rc, said = out(*alone)
+        check("without a session bus: it stays, and says why", rc == 0 and "can't be reached from this session" in said and nodes() != was, said)
+        works(by, "without a session bus", 0)
+        time.sleep(15)  # systemd starts one that ended again after 10 s: a second node would show now
+        works(by, "without a session bus, 15 s later", 0)
+        currents("restart", CURRENTS_TEST_KILL_AT="moved")
+        rc, said = out(*alone)
+        check("cut off, and then without a session bus: it says so", rc == 1 and "can't be finished from here" in said, said)
+        rc, said = currents("restart")
+        check("and the next restart with one does it", rc == 0, said)
+        works(by, "after a restart without a session bus", 1)
+    if by.file(0):  # somebody writes the start file anew in between
+        for step in ("stopped", "moved"):
+            fresh(by)
+            currents("restart", CURRENTS_TEST_KILL_AT=step)
+            with open(by.file(0), encoding="utf-8") as f:
+                text = f.read()
+            with open(by.file(0), "w", encoding="utf-8") as f:
+                f.write(text.replace("</dict></plist>", "<key>EnvironmentVariables</key><dict><key>NO_PROXY</key><string>kettle.example</string></dict>\n</dict></plist>") if MAC
+                        else text.replace("[Service]\n", "[Service]\nEnvironment=\"NO_PROXY=kettle.example\"\n"))
+            for n in (1, 2):
+                rc, said = currents("restart")
+                there = [p for p in (by.file(0), by.file(1)) if os.path.lexists(p)]
+                check("start file changed when %s: restart %d keeps the change, in one file" % (step, n), rc == 0 and len(there) == 1 and "kettle.example" in open(there[0]).read(), (rc, there, said[-600:]))
+            works(by, "start file changed when %s" % step, 1)
 
     # A crontab is one line that changes, without files to prepare; only systemd is told which unit starts at login.
     for step in [s for s in STEPS if by.kind != "cron" or s not in ("preparing start", "put")] + ["enabled"] * (by.kind == "systemd"):

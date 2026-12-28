@@ -1959,7 +1959,12 @@ mod vouched_tests {
                 list.scoped.push(currents_core::ScopedNode { key: fmt_key(&ext.public()), share: vec!["h.bob".into()] });
             }
             let others: Vec<String> = (0..FROM_ONE + 2).map(|i| format!("ext.e{i}")).collect();
-            for e in &others { assert!(n.mac.take_cert(&currents_core::cert::Cert::issue(&ext, bound.as_deref(), e, &Seed::generate().public(), &currents_core::now_ts())).unwrap()); }
+            crate::node::tests::knows(&n.mac, &[&ext]);
+            for e in &others {
+                let key = Seed::generate();
+                crate::node::tests::knows(&n.mac, &[&key]);
+                assert!(n.mac.take_cert(&currents_core::cert::Cert::issue(&ext, bound.as_deref(), e, &key.public(), &currents_core::now_ts())).unwrap());
+            }
             n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: others.clone() })).unwrap();
             assert!(told().is_empty() && members_of(&n.mac, &id).len() == 3 + FROM_ONE + others.len(), "as many as may: {:?}", members_of(&n.mac, &id));
             // The maker's own add always counts, and is nobody else's.

@@ -147,7 +147,7 @@ def fresh():
     with open(os.path.join(KEPT, "entries.json")) as f:
         entries(json.load(f))
     login()
-    check("the old one runs", waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90) and waited(lambda: running(WAITERS)[0], 60), entries())
+    check("the old one runs", waited(lambda: cl("--take", "--as", "moss", "whoami")[0] == 0, 90) and waited(lambda: running(WAITERS)[0], 60), entries())
 
 
 count = [0]
@@ -157,8 +157,8 @@ def works(what, new, extra=(), programs=None):
     """All of it: the mail, one node, one folder that both names lead to, both entries, the job, its waiter, and a letter that wakes."""
     # PROGRAMS: whether hooks and entries lead to the new program, where that isn't the same as the folder's name.
     programs = new if programs is None else programs
-    ok = waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90)
-    said, tea = [cl("--as", who, "read", "--latest", "50")[1] for who in ("moss", "moss.tea")]
+    ok = waited(lambda: cl("--take", "--as", "moss", "whoami")[0] == 0, 90)
+    said, tea = [cl("--take", "--as", who, "read", "--latest", "50")[1] for who in ("moss", "moss.tea")]
     once = lambda text, where: len(re.findall(r"(?m)> %s\s*$" % re.escape(text), where)) == 1  # noqa: E731
     ok = check("%s: all mail is there once, and one node runs" % what, ok and len(running(NODES)[0]) == 1
                and all(once(t, said) for t in LETTERS) and all(once(t, tea) for t in extra), (running(NODES), said[-1500:], tea[-600:])) and ok
@@ -183,9 +183,9 @@ def works(what, new, extra=(), programs=None):
 
 def old_commands(what):
     old = os.path.join(SHARE, "islandmail")
-    said = [cl("--as", "moss", "read", "--latest", "50", by="islandmail"),
-            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "islandmail.py"), "--as", "moss", "read", "--latest", "50"),
-            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "currents.py"), "--as", "moss", "read", "--latest", "50")]
+    said = [cl("--take", "--as", "moss", "read", "--latest", "50", by="islandmail"),
+            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "islandmail.py"), "--take", "--as", "moss", "read", "--latest", "50"),
+            out(os.path.join(old, "venv", "Scripts", "python.exe"), os.path.join(old, "currents.py"), "--take", "--as", "moss", "read", "--latest", "50")]
     check("%s: the old command and the old paths read the mail" % what, all(rc == 0 and LETTERS[0] in s for rc, s in said), said)
     rc, said = out(os.path.join(BIN, "islandmail-node.exe"), "--version")
     check("%s: the old node command is there" % what, rc == 0 and said.startswith("currents-node "), said)
@@ -279,11 +279,11 @@ def main():
                 stop()
                 login()
                 waited(lambda: running(NODES)[0], 60)
-                check("%s: one node, one folder" % what, waited(lambda: cl("--as", "moss", "whoami")[0] == 0, 90) and len(running(NODES)[0]) == 1
+                check("%s: one node, one folder" % what, waited(lambda: cl("--take", "--as", "moss", "whoami")[0] == 0, 90) and len(running(NODES)[0]) == 1
                       and len([p for p in (OLD, NEW) if os.path.isdir(p) and not link(p)]) == 1, (running(NODES), os.listdir(HOME)))
-            # A letter in between goes out once, or its sender is told that it didn't.
+            # (--take: the attached session has that name.) A letter in between goes out once, or its sender is told that it didn't.
             text = "in between %s %s" % (step, then)
-            rc, said = cl("--as", "moss", "send", "--to", "moss.tea", text, by="islandmail")
+            rc, said = cl("--take", "--as", "moss", "send", "--to", "moss.tea", text, by="islandmail")
             sent = rc == 0
             rc, said = cl("restart")
             check("%s: the next restart does it" % what, rc == 0, said[-600:])

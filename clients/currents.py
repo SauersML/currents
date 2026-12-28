@@ -5581,9 +5581,9 @@ def moving_lock():
         if os.name != "nt":
             os.unlink(path)
         f.close()
-        if os.name == "nt":
+        if os.name == "nt":  # `moving` of another program may have it open for an instant
             with contextlib.suppress(OSError):
-                os.unlink(path)
+                _while_open_elsewhere(os.unlink, path)
 
 
 def move_step(name):

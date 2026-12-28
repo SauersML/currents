@@ -460,7 +460,7 @@ class Home:
                  and c["mcpServers"]["currents"]["args"] == [*ISOLATED, self.a.currents, *self.named, "mcp"], "claude mcp")
         t = self.get(".codex/config.toml")
         must("islandmail" not in t and "startup_timeout_sec = 40" in t and '[mcp_servers.currents.tools.send]\napproval_mode = "approve"' in t
-             and "[mcp_servers.birds]" in t and "args = [%s]" % ", ".join(map(json.dumps, [*ISOLATED, self.a.currents, *self.named, "mcp"])) in t, "codex")
+             and "[mcp_servers.birds]" in t and "args = [%s]" % ", ".join("'%s'" % x if "\\" in x else json.dumps(x) for x in [*ISOLATED, self.a.currents, *self.named, "mcp"]) in t, "codex %s" % t)
         g = json.loads(self.get(".gemini/config/hooks.json"))
         must(sorted(g) == ["currents-moss", "mine"], "antigravity")
         for f in (".gemini/config/mcp_config.json", ".gemini/settings.json"):

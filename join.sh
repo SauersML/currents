@@ -385,6 +385,10 @@ proxy_said() {
         removed*) say "the node no longer gets ${PROXY#removed }" ;;
     esac
 }
+by_itself() {  # how the node starts again where the system doesn't start it
+    if grep -q '^def wake_own_node' "$CLIENT"; then echo "each command starts the node if it isn't running"
+    else echo "after a restart of this computer run: $TYPED restart"; fi
+}
 no_password() {  # a proxy's password is written nowhere without a word: true if there is one, and it says $1
     case "$PROXY" in password*) ;; *) return 1 ;; esac
     say "autostart: $1, because ${PROXY#password } holds a password, and it would have to be written into a file. If that is fine (only you can read the file), run the same line again with --keep-proxy-password at its end"
@@ -453,17 +457,17 @@ with open(new, "wb") as f:
             elif command -v crontab >/dev/null; then
                 line="@reboot $start >>$(printf %q "$IM/node/node.log") 2>&1"
                 table="$WORK/crontab" was=" already set"   # it may hold a password: gone at the end, however that comes
-                crontab -l >"$table" 2>/dev/null || true
+                refuses=""   # cron is there, but not for this user; or what is in the table can't be seen, and it would be lost
+                LC_ALL=C crontab -l >"$table" 2>"$WORK/crontab.said" || grep -qiE 'no crontab|no such file' "$WORK/crontab.said" || refuses=1
                 grep '^@reboot ' "$table" | grep -qF " run $(printf %q "$CONFIG") " || { was=""; echo "$line" >>"$table"; }
                 proxy cron "$table"
-                if ! no_password "cron @reboot$( [ -n "$was" ] && echo "$was, but without the proxy" || echo " not set up")"; then
-                    if [ -z "$was" ] || [ "$PROXY" != same ]; then crontab "$table" || die "crontab refused the line; after a reboot run: $CMD restart"; fi
-                    say "autostart: cron @reboot$was"; proxy_said
+                if [ -n "$refuses" ]; then say "autostart: cron is here, but not for you; $(by_itself)"
+                elif ! no_password "cron @reboot$( [ -n "$was" ] && echo "$was, but without the proxy" || echo " not set up")"; then
+                    if { [ -n "$was" ] && [ "$PROXY" = same ]; } || run crontab "$table"; then say "autostart: cron @reboot$was"; proxy_said
+                    else say "autostart: crontab refused the line; $(by_itself)"; fi   # the node runs, and the join has gone through
                 fi
             else
-                again="after a restart of this computer run: $TYPED restart"
-                ! grep -q '^def wake_own_node' "$CLIENT" || again="each command starts the node if it isn't running"
-                say "autostart: nothing here starts programs by itself (no systemd --user, no cron); $again"
+                say "autostart: nothing here starts programs by itself (no systemd --user, no cron); $(by_itself)"
             fi ;;
     esac
 fi

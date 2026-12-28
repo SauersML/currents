@@ -1110,11 +1110,15 @@ try {
         $id = $nodes[0].Id
         $line = Get-CimInstance Win32_Process -Filter "ProcessId = $id" -ErrorAction SilentlyContinue |
             Select-Object -ExpandProperty CommandLine
-        # The one of join and start: `currents restart` finds it, however it was started, and refuses one from v0.1.
+        # The one of join and start: `currents restart` finds it by its number in node.pid, and refuses one from v0.1. Before v0.5.10 a node
+        # started by hand, as this installer said then, did not write its number there.
         # Not where an older version, by -Tag, doesn't have that command.
         $folders = if ($env:CURRENTS_DIR) { @($env:CURRENTS_DIR) } else { @((Join-Path $HOME ".currents"), (Join-Path $HOME ".islandmail")) }
         $usual = $nodes.Count -eq 1 -and (Select-String -Quiet -SimpleMatch 'add_parser("restart"' (Join-Path $Share "currents.py")) -and
-            @($folders | Where-Object { "$line".TrimEnd().TrimEnd('"').EndsWith((Join-Path $_ "node\config.json"), [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+            @($folders | Where-Object {
+                $noted = Get-Content -LiteralPath (Join-Path $_ "node\node.pid") -ErrorAction SilentlyContinue | Select-Object -First 1
+                "$noted".Trim() -eq "$id" -and "$line".TrimEnd().TrimEnd('"').EndsWith((Join-Path $_ "node\config.json"), [StringComparison]::OrdinalIgnoreCase)
+            }).Count -gt 0
         if (-not $usual) {
             Write-Host "Coming from v0.1? Don't restart yet, read this first:"
             Write-Host "  https://github.com/$Repo/blob/main/docs/upgrade-before-2027-01-15.md"

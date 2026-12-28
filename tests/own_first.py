@@ -403,7 +403,8 @@ def main():
         maybe = [x for x in letters if x[0] and "may have gone out" in x[1]]
         wrong = [(there.count(t), rc, out) for rc, out, t in letters if there.count(t) not in ((1,) if rc == 0 else (0, 1) if "may have gone out" in out else (0,))]
         check("  %d letters written meanwhile, %d of them told as sent, %d as perhaps gone out: each is there once, or as it was told" % (
-            len(letters), sum(rc == 0 for rc, _, _ in letters), len(maybe)), p.returncode == 0 and letters and not wrong, wrong[:3] or p.stderr)
+            len(letters), sum(rc == 0 for rc, _, _ in letters), len(maybe)), p.returncode == 0 and any(rc == 0 for rc, _, _ in letters) and not wrong,
+            wrong[:3] or p.stderr or letters[:3])
         rc, out = go("new", "stop")
         check("currents stop: it is off, and says how to start it", rc == 0 and "currents restart" in out and not im.proc_start(pid("new")), out)
         rc, out = go("new", "read")

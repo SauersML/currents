@@ -93,8 +93,12 @@ failed() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; look_here >
 
 # One at a time: two of these would stop each other's node while they set up its service. The lock is a link that names the
 # process; one that was cut off leaves its link behind.
-program() {  # PID [stat]: the name of the program with that number, or its state; nothing when it has ended. Small systems have no ps
-    ps -p "$1" -o "${2:-comm}=" 2>/dev/null || if [ "${2:-}" = stat ]; then sed 's/.*) //; s/ .*//' "/proc/$1/stat" 2>/dev/null; else cat "/proc/$1/comm" 2>/dev/null; fi || true
+program() {  # PID [stat|args]: the name of the program with that number, its state, or its command line; nothing when it has ended. Small systems have no ps
+    ps -ww -p "$1" -o "${2:-comm}=" 2>/dev/null || case "${2:-}" in
+        stat) sed 's/.*) //; s/ .*//' "/proc/$1/stat" 2>/dev/null ;;
+        args) tr '\0' ' ' 2>/dev/null <"/proc/$1/cmdline" | sed 's/ $//' ;;
+        *) cat "/proc/$1/comm" 2>/dev/null ;;
+    esac 2>/dev/null || true
 }
 LOCK="$IM/join.lock" waited=0
 until ln -s "$$" "$LOCK" 2>/dev/null; do
@@ -103,7 +107,7 @@ until ln -s "$$" "$LOCK" 2>/dev/null; do
     case "$(program "${pid:-0}")" in
         *sh)
             [ "$waited" != 0 ] || echo "currents: the same is being done here already (process $pid): waiting for it"
-            [ "$waited" -lt 900 ] || die "process $pid has been at it for 15 minutes. If it hangs, end it (kill $pid) and run your command again" ;;
+            [ "$waited" -lt 900 ] || { since=$(ps -p "$pid" -o lstart= 2>/dev/null || true); die "process $pid, a shell${since:+ that runs since $since}, has been at it for 15 minutes. If that is another program of yours, delete $LOCK. If it is this one and hangs, end it (kill $pid). Then run your command again"; } ;;
         *) [ "$(readlink "$LOCK" 2>/dev/null || true)" != "$pid" ] || rm -f "$LOCK"; [ -w "$IM" ] || die "$IM can't be written to" ;;
     esac
     waited=$((waited + 1))
@@ -250,19 +254,19 @@ start_node_bg() {
     echo $! >"$IM/node/node.pid"
     up_within 30
 }
-bg_node_pid() {  # the pid of a node this script or join started by hand, if it still runs
-    local pid comm
+bg_node_pid() {  # the pid of a node this script or join started by hand, if it still runs; not of the node of another config, which may have its number now
+    local pid args
     pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
     [ -n "$pid" ] || return 1
-    comm=$(program "$pid")
-    case "$comm" in *currents-node*|*islandmail-node*) echo "$pid" ;; *) return 1 ;; esac
+    args=$(program "$pid" args)
+    case "$args" in *currents-node" run "*|*islandmail-node" run "*) ;; *) return 1 ;; esac
+    [ "${args#*-node run }" -ef "$CONFIG" ] || return 1
+    echo "$pid"
 }
 stop_bg_node() {  # the node join started by hand, so the service can take its port
-    local pid comm
-    pid=$(cat "$IM/node/node.pid" 2>/dev/null || true)
-    [ -n "$pid" ] || return 0
-    comm=$(program "$pid")
-    case "$comm" in *currents-node*|*islandmail-node*) kill "$pid" 2>/dev/null || true ;; *) return 0 ;; esac
+    local pid
+    pid=$(bg_node_pid) || return 0
+    kill "$pid" 2>/dev/null || true
     # Until it has ended: it stops answering a few seconds before it lets go of its store, and a new one needs that.
     local until=$((SECONDS + 30))
     while [ "$SECONDS" -lt "$until" ]; do case "$(program "$pid" stat)" in ""|*Z*) return 0 ;; esac; sleep 0.1; done

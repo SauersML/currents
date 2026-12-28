@@ -110,7 +110,7 @@ def main():
         cl("a", "current", "new", "garden")
         says("the same current again", cl("a", "current", "new", "garden"), "you already have a current fern/garden")
         says("a name with a mark", cl("a", "current", "new", "Garden!"), "letters, digits")
-        says("nobody to add", cl("a", "current", "add", "garden", "bob"), "nobody named bob is known here", "nobody was added", "currents invite --name")
+        says("nobody to add", cl("a", "current", "add", "garden", "bob"), "bob isn't known on this computer", "nothing was changed", "currents invite --name bob --current fern/garden")
         for args, why in ((("add", "gardne", "fern"), "nobody was added"), (("accept", "gardne"), "nothing was accepted")):
             helps("a", says("a current that isn't there: " + args[0], cl("a", "current", *args), "there is no current gardne here", why), "currents list")
             check("and none was made of it", "gardne" not in cl("a", "list")[1], cl("a", "list"))
@@ -191,7 +191,7 @@ def main():
         out = says("a damaged sessions.json", cl("a", "whoami"), book, "is damaged")
         rc, checked = cl("a", "check")
         row = next((l for l in checked.splitlines() if l.startswith("waking")), "")
-        check("check sees it", rc == 1 and "WRONG" in row and "currents whoami" in row and " S3" in checked, checked[-900:])
+        check("check sees it", rc == 1 and "not yet: " in row and "currents whoami" in row and " S3" in checked, checked[-900:])
         helps("a", out, "mv ")
         if posix:
             check("and mail works again", cl("a", "whoami")[0] == 0 and not os.path.exists(book + ".damaged/x"), cl("a", "whoami"))
@@ -206,11 +206,13 @@ def main():
             os.remove(state)
 
         # The node is away, and its port is somebody else's.
+        with open(home("a", "c", "node", "node.pid")) as f:
+            os.kill(int(f.read()), signal.SIGTERM)
+        if posix:
+            says("a node whose program is gone is started by the next command", person("a", "whoami"), "started this computer's node again", rc=0)
+
         def end():
-            with open(home("a", "c", "node", "node.pid")) as f:
-                pid = int(f.read())
-            os.kill(pid, signal.SIGTERM)
-            wait_for(lambda: cl("a", "whoami")[0] != 0, timeout=60)
+            check("the node is stopped", person("a", "stop")[0] == 0)
         end()
         out = says("the node is away", person("a", "whoami"), "cannot reach", "currents restart") if posix else ""
         if posix:

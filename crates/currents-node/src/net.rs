@@ -89,7 +89,7 @@ const MAX_PULL_HINTS: usize = 12;
 const PULL_WINDOW: Duration = Duration::from_secs(60);
 const PULL_LATE: Duration = Duration::from_secs(5);
 /// How long after a peer took a hint of this node it gets another one for the same, in `sync_now`.
-const PULL_AGAIN: Duration = Duration::from_secs(6);
+const PULL_AGAIN: Duration = Duration::from_secs(3);
 
 /// By peer: when hints were followed at once, and when the one that waits is due.
 #[derive(Debug, Default)]
@@ -815,9 +815,9 @@ pub async fn check(node: &Node) -> serde_json::Value {
 }
 
 /// POST /api/sync: fetches now what waits at other computers, and has them fetch what waits here. Answers when that is done, or after
-/// WAIT; where one was reached and others are off, soon after the first. Numbers only. TELL: the others hear at once that something
-/// waits here; else only if none of them has heard so lately, as after a letter was written, which says it by itself.
-pub async fn sync_now(node: &Node, wait: Duration, mut tell: bool) -> serde_json::Value {
+/// WAIT; where one was reached and others are off, soon after the first. Numbers only. TELL: the others hear each second that something
+/// waits here; else only if one of them hasn't heard so lately, as after a letter was written, which says it by itself.
+pub async fn sync_now(node: &Node, wait: Duration, tell: bool) -> serde_json::Value {
     let (began, until) = (currents_core::now_millis(), std::time::Instant::now() + wait);
     // Whoever invited this computer, if somebody did; else those it has invited.
     let all: Vec<PublicKey> = {
@@ -851,7 +851,7 @@ pub async fn sync_now(node: &Node, wait: Duration, mut tell: bool) -> serde_json
             let lately = currents_core::now_millis() - PULL_AGAIN.as_millis() as i64;
             let heard = || { let (accepts, heard) = (node.accepts_pull.lock().unwrap(), node.pull_heard.lock().unwrap());
                              all.iter().filter(|k| accepts.contains(*k)).all(|k| heard.get(k).is_some_and(|t| *t > lately)) };
-            if gave < told && (std::mem::take(&mut tell) || !heard()) { node.nudge.notify_one(); }
+            if gave < told && (tell || !heard()) { node.nudge.notify_one(); }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -5920,7 +5920,7 @@ mod tests {
         net_a.sync.asked.lock().unwrap().clear();
         for _ in 0..4 { sync_now(&nc, Duration::from_secs(1), false).await; }
         let hints = net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
-        assert!(hints <= 1, "{hints} hints in about 4 s");
+        assert!(hints <= 2, "{hints} hints in about 4 s");
         net_c.shutdown().await?;
         net_a.shutdown().await
     }

@@ -583,6 +583,22 @@ def main():
         rc, out = cl("f", "join", late, "--bin", node)
         check("and once the way is free the same invite joins", rc == 0 and "joined as hazel" in out, out)
 
+        # On Windows a node was only ended by this: the others then waited half a minute for its silence, and their letters with them.
+        well("b is well before its restart", "b")
+        check("b runs again", cl("b", "restart")[0] == 0)
+        began = time.monotonic()
+        rc, out = cl("a", "send", "--to", "biscuit", "there again?")
+        check("moss writes to biscuit", rc == 0, out)
+        got, t = wait_for(lambda: "there again?" in cl("b", "read", "--to-me", "--all")[1], timeout=90, every=0.5)
+        check("a letter to a computer that was just started again is there within 12 s", got and time.monotonic() - began < 12, "%.1fs" % t)
+
+        # The node's own letters have no reader for an answer.
+        letters = json.loads(cl("b", "read", "--to-me", "--peek", "--json", "--limit", "200")[1])
+        own = [m["id"] for m in letters if m["from"] == "islandmail"]
+        if check("biscuit has a letter from its own node", own, str(letters)[:600]):
+            rc, out = cl("b", "reply", own[0], "thanks")
+            check("an answer to the node's own letter says that nobody reads it", rc == 1 and "from your own node, and nobody reads an answer" in out, out)
+
         # What was printed can be passed on.
         text = "\n".join(printed)
         with open(path("b", "mail", "identities", "biscuit.json")) as f:

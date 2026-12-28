@@ -360,6 +360,8 @@ pub struct Node {
     pub resync: tokio::sync::Notify,
     /// A node that is alone has no network (`net::Keeper`): tells it to look at once whether it needs one now.
     pub net_wake: tokio::sync::Notify,
+    /// Its owner asked it to end (POST /api/stop).
+    pub stop: tokio::sync::Notify,
     /// Until when a join under way needs the network, before any other node is on the trust file.
     pub net_wanted: Mutex<Option<std::time::Instant>>,
     /// The way to the relays that the network is opened with (ways.rs).
@@ -593,6 +595,7 @@ impl Node {
             outbound,
             resync: tokio::sync::Notify::new(),
             net_wake: tokio::sync::Notify::new(),
+            stop: tokio::sync::Notify::new(),
             net_wanted: Mutex::new(None),
             net_way: Mutex::default(),
             net_fault: Mutex::new(None),
@@ -2820,6 +2823,9 @@ impl Node {
         if !agents.iter().any(|a| addressed_to(to, &[&a.name])) {
             if let Some(n) = currents_core::addr::items(to).find(|n| key_is_coming(members, n)) {
                 return Err(ApiError::new(409, format!("{n}{KEY_COMING}")));
+            }
+            if currents_core::addr::items(to).any(|n| currents_core::addr::same(n, currents_core::wire::NOTICE_SENDER)) {
+                return Err(ApiError::new(400, "nothing was sent: this letter is from your own node, and nobody reads an answer to it"));
             }
             return Err(ApiError::new(400, "no trusted agent matches the private recipient (a new one is known here within a minute, once the nodes have synced)"));
         }

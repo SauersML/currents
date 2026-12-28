@@ -1178,6 +1178,14 @@ pub fn revoke(node: &Node, body: &Value) -> Result<Value, ApiError> {
     Ok(json!({ "revoked": n, "name": name }))
 }
 
+/// POST /api/stop {ts, sig}: the node ends as after Ctrl-C and says goodbye to the others, so that they don't wait for its
+/// silence. For Windows, where one program can't ask another to end, only end it.
+pub fn stop(node: &Node, body: &Value) -> Result<Value, ApiError> {
+    operator(node, body, "stop", "")?;
+    node.stop.notify_one();
+    Ok(json!({ "stopping": true }))
+}
+
 /// POST /api/accepts {reply, ts, sig}: the inviting node could not be reached at join; the owner hands in the reply.
 pub fn accept(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let raw = arg_str(body, "reply").trim();
@@ -2421,7 +2429,8 @@ pub(crate) mod tests {
         let (theirs, guest) = (week(&other, "alice"), node_on([7u8; 32], &[]));
         let (reply, key) = (reply_of(&guest, &week(&n, "bob"), "bob"), fmt_key(&guest.seed.public()));
         type Step = fn(&Node, &Value) -> Result<(), ApiError>;
-        let steps: [(&str, String, Value, Step); 6] = [
+        let steps: [(&str, String, Value, Step); 7] = [
+            ("stop", String::new(), json!({}), |n, b| stop(n, b).map(|_| ())),
             ("widen", "allow".into(), json!({ "do": "allow" }), |n, b| widen(n, b).map(|_| ())),
             ("invites", String::new(), json!({}), |n, b| open_invites(n, b).map(|_| ())),
             ("join", theirs.clone(), json!({ "invite": theirs }), |n, b| join_prepare(n, b).map(|_| ())),

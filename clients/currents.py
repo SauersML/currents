@@ -4702,6 +4702,13 @@ def cmd_restart(a):
             runs(its)
 
     def stop(which):
+        if os.name == "nt" and which:  # there a signal only ends it, and the others would wait half a minute for its silence
+            try:
+                owner_step("stop", config, "", {}, timeout=5, path="stop")
+                if gone(8, which):
+                    return
+            except (Fail, OSError):
+                pass  # one from before 0.5.12, or it hangs
         for p in which:
             signal_node(p, before[p], signal.SIGTERM)
 
@@ -8664,7 +8671,13 @@ def cmd_notify_on(a):
                    "codex THREAD | opencode | antigravity | gemini | pi")
     if program == "codex" and not sid:
         if not key.startswith("codex:"):
-            raise Fail("name the thread: currents notify on codex THREAD (in the thread itself: currents notify on)")
+            # In a terminal: the one thread that has a name here, as `notify status` shows it; of several, the line for each.
+            there = [(n, k[6:]) for n, k, *_ in wake_rows(read_book()) if k.startswith("codex:") and (not a.as_ or _addr(n) == _addr(a.as_))]
+            if len(there) != 1:
+                raise Fail("name the thread%s" % (". Those that have used mail here:" + "".join(
+                    "\n    currents --as %s notify on codex %s" % (n, shlex.quote(_one_line(t))) for n, t in there) if there else
+                    ": currents notify on codex THREAD (in the thread itself: currents notify on)"))
+            a.as_, key = there[0][0], "codex:" + there[0][1]
         sid = key[6:]
     if sid and program != "codex":
         raise Fail("only codex takes a thread ID here")

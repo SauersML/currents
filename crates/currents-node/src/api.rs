@@ -72,6 +72,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/invites/widen", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::widen)))
         .route("/api/invites/revoke", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::revoke)))
         .route("/api/accepts", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::accept)))
+        .route("/api/stop", axum::routing::post(|s: State<AppState>, h: HeaderMap, b: Bytes| owner_step(s, h, b, crate::invite::stop)))
         .route("/api/people", get(people).post(people_act))
         .route("/api/messages", get(list).post(post))
         .route("/api/messages/{id}", get(one))

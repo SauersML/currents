@@ -2964,6 +2964,30 @@ def pages_agree():
     size = re.search(r"Together that is \d+ to (\d+) MB", page["join"])[1]
     assert "(up to %s MB, needs Python)" % size in page["invite"], size
     print("ok: the pages say the same of who decides what wakes, and of the size")
+def codex_thread_by_itself():
+    # `notify on codex` in a terminal: with one thread known, that one; with several, a whole line for each.
+    im = load()
+    did, rows = [], []
+    im.this_session, im.read_book, im.wake_rows = lambda: (None, None), dict, lambda book: rows
+    im.cmd_notify_attach = lambda a: did.append((a.as_, a.id))
+
+    def on(as_=None):
+        did.clear()
+        try:
+            im.cmd_notify_on(argparse.Namespace(as_=as_, harness="codex", id=None))
+        except im.Fail as e:
+            return str(e)
+        return did[0]
+    assert "currents notify on codex THREAD" in on()
+    rows[:] = [("moss", "claude-code:s1", True, "", ""), ("biscuit", "codex:0199-aa", False, "", "")]
+    assert on() == ("biscuit", "0199-aa") and "codex THREAD" in on("moss")
+    rows.append(("fern", "codex:0199-bb", False, "", ""))
+    said = on()
+    assert "--as biscuit notify on codex 0199-aa\n" in said and said.endswith("--as fern notify on codex 0199-bb"), said
+    assert on("Fern") == ("fern", "0199-bb")
+    print("ok: notify on codex without a thread takes the one that is known, or names them all")
+
+
 def called_by_everybodys_name():
     # Woken by @current of somebody it doesn't know, an agent is told in one line how to end that for this current.
     im = load()
@@ -5970,3 +5994,4 @@ if __name__ == "__main__":
     the_word_ID()
     leaves_and_blocks()
     called_by_everybodys_name()
+    codex_thread_by_itself()

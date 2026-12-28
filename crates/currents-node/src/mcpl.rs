@@ -415,6 +415,8 @@ struct Conn {
     /// When the list of currents was last read, and whether a row since asked for it again (`rescan_soon`).
     last_scan: Option<std::time::Instant>,
     rescan_due: bool,
+    /// The last row there was when the list of currents was read.
+    scanned_to: i64,
     /// Its own words count as somebody else's.
     #[cfg(test)]
     another: bool,
@@ -578,6 +580,7 @@ impl Conn {
             refresh: false,
             last_scan: None,
             rescan_due: false,
+            scanned_to: 0,
             #[cfg(test)]
             another: false,
             said_waiting: 0,
@@ -1262,7 +1265,9 @@ impl Conn {
         }
         self.rescan_due = false;
         self.last_scan = Some(std::time::Instant::now());
+        let last = self.node.store.last_done(); // of a row after it the list may know nothing
         let Ok(currents) = self.node.currents(&self.who) else { return };
+        if let Ok(last) = last { self.scanned_to = last; }
         // One the agent set to never is read on demand: its channel stays closed, as that of one it has not accepted.
         let never = self.node.choices(&self.who.name).unwrap_or_default();
         // A thread of letters (`store::letters_of`) is no current: nothing is posted there.
@@ -1393,7 +1398,7 @@ impl Conn {
         // one in no open current. The cursor stops at the first one that it would pass and the read may still open
         // (`may_open`), and that row holds up what comes after it in its own current, so that each current keeps its order.
         // The rest goes out now: a mention elsewhere wakes at once. It looks no further than one page past such a row.
-        let owed = self.rescan_due && self.registered && self.channels_allowed();
+        let mut owed = self.rescan_due && self.registered && self.channels_allowed();
         let pushing = self.host.takes_pushes();
         let incoming = self.registered && self.channels_allowed();
         if !pushing && !incoming { return; }
@@ -1439,6 +1444,10 @@ impl Conn {
                 }
                 if tell {
                     return self.push(row);
+                }
+                // This look may come before the news of a row (`on_rows`): one in a current that the list did not have yet.
+                if incoming && !owed && !own && row.id > self.scanned_to && row.current().is_some_and(|c| !self.channels.contains_key(c)) {
+                    (self.rescan_due, owed) = (true, true);
                 }
                 if owed && !own && self.may_open(row) {
                     held.extend(row.current().map(String::from));
@@ -2005,6 +2014,34 @@ mod tests {
         let rest = accept(&mut c);
         assert!(rest.ends_with(&[new1, new2]) && !rest.contains(&plan1) && !rest.contains(&plan2), "{rest:?}");
         assert_eq!(node.store.cursor(&c.who.key).unwrap(), plan2, "and the cursor is past them all");
+    }
+
+    /// The host's answer to a push can bring a look before the news of a new current's first post does: it isn't passed over.
+    #[test]
+    fn a_post_in_a_new_current_is_not_passed_over_before_its_news() {
+        let (node, who, mut c) = registered_conn();
+        node.store.advance_cursor(&c.who.key, node.store.last_id().unwrap()).unwrap();
+        node.new_current(&who, "new", &[], "", false).unwrap();
+        let post = node.current_send(&who, "a.alice/new", json!({ "text": "tea" }), None).unwrap().row.id;
+        c.flush_backlog();
+        assert!(c.pending.is_none() && c.next_scan().is_some(), "it waits for a read of the list");
+        assert!(node.store.cursor(&c.who.key).unwrap() < post);
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.owed_scan();
+        let mut got = vec![];
+        while let Some((rpc, id, _)) = c.pending.clone() {
+            got.push(id);
+            c.frame(&json!({ "jsonrpc": "2.0", "id": rpc, "result": {} }).to_string());
+            assert!(got.len() < 20);
+        }
+        assert_eq!(got.last(), Some(&post), "{got:?}");
+        // One that the list never has is looked for once, and then passed.
+        c.channels.remove("a.alice/new");
+        c.open.remove("a.alice/new");
+        node.store.conn().execute("UPDATE cursors SET last_id = ?", [post - 1]).unwrap();
+        node.store.conn().execute("DELETE FROM receipts_sent", []).unwrap();
+        c.flush_backlog();
+        assert_eq!((c.rescan_due, node.store.cursor(&c.who.key).unwrap()), (false, post));
     }
 
     /// What went ahead and can't be marked as brought ends the connection, and the next one brings it again.

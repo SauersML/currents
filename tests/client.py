@@ -3067,7 +3067,8 @@ def reset_before_the_answer():
             with c:
                 c.settimeout(5)
                 got = b""
-                while b"\r\n\r\n" not in got:
+                # The whole request, its body too: the client is still sending otherwise, and meets a broken pipe.
+                while b"\r\n\r\n" not in got or len(got.split(b"\r\n\r\n", 1)[1]) < int((re.findall(rb"(?i)content-length: *(\d+)", got) or [0])[0]):
                     more = c.recv(65536)
                     if not more:
                         break

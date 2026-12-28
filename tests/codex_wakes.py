@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME, WINDOWS = os.path.expanduser("~"), os.name == "nt"
-CURRENTS = os.path.join(HOME, ".local", "bin", "currents.cmd" if WINDOWS else "currents")
+CURRENTS = os.path.join(HOME, ".local", "bin", "currents.exe" if WINDOWS else "currents")
 CODEX = os.path.join(HOME, ".codex")
 failed, asked, windows = [], [], []
 

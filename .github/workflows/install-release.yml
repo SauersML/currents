@@ -60,7 +60,7 @@ jobs:
           if ($said -notlike "*signature is right: built by $env:CURRENTS_REPO from $env:TAG*") { throw "it didn't say that the signature is right" }
           & "$HOME\.local\bin\currents-node.exe" --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          & "$HOME\.local\bin\currents.cmd" --help | Out-Null
+          & "$HOME\.local\bin\$(if (Test-Path "$HOME\.local\bin\currents.exe") { "currents.exe" } else { "currents.cmd" })" --help | Out-Null   # before 0.5.13 it was the .cmd
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: The README's line for Windows
         if: runner.os == 'Windows' && !github.event.release.prerelease

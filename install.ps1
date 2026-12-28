@@ -1033,17 +1033,52 @@ try {
     if ($same -and $how -eq "venv") { $done = (Move-Venv (Join-Path $tmp "venv") $venv) -and (& $there) }
     if (-not $done) { New-Venv $venv @("-r", (Join-Path $Share "requirements.txt")) }
 
-    # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
-    $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
-        "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\$ShareName`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
-        "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
-    Again { [IO.File]::WriteAllText((Join-Path $BinDir "currents.cmd"), $wrapper) }
+    # The command: currents.exe is the node's program under that name, which starts the client (client.rs). The program of an older
+    # release (-Tag) can't: there currents.cmd does it, as that release has it. Other installers use this folder, too: a program
+    # of that name that isn't ours stays as it is.
+    $exe = Join-Path $BinDir "currents.exe"
+    $cmd = Join-Path $BinDir "currents.cmd"
+    # What is written in the program's file says which it is. It isn't started for that: v0.5.2, given a word it doesn't know, was seen to hang.
+    $has = { param($file, $words) [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($words) }
+    $program = Join-Path $tmp $NodeAsset
+    $starts = & $has $program "currents.exe starts the client"
+    $script:Ours = $true
+    if (Test-Path -LiteralPath $exe) { Again { $script:Ours = & $has $exe "currents-node keygen SEED_FILE" } }
+    $ours = $script:Ours
+    if (-not $ours) {
+        Write-Host "note: $exe is not the installer's, so it stays as it is, and ``currents`` starts that program, not Currents. To have Currents there, move it away and install again. Until then the command is $cmd"
+    }
+    # One that runs, as `currents update` does, can only be renamed. It goes away with the next start of the new one, or here.
+    $away = {
+        for ($n = 1; $true; $n++) {
+            $aside = "$exe.replaced$n"
+            Remove-Item -Force -LiteralPath $aside -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $aside)) { break }
+        }
+        if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
+    }
+    $gone = { Get-ChildItem -LiteralPath $BinDir -Filter "currents.exe.replaced*" | Remove-Item -Force -ErrorAction SilentlyContinue }
+    if ($starts -and $ours) {
+        Again { Copy-Item -LiteralPath $program -Destination "$exe.new" -Force }
+        . $away
+        Again { Move-Item -LiteralPath "$exe.new" -Destination $exe }
+        & $gone
+        # Lines that name currents.cmd go on working.
+        $wrapper = "@rem For lines that name this file, installed by install.ps1. The command is currents.exe beside it.`r`n@`"%~dp0currents.exe`" %*`r`n"
+    } else {
+        # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
+        $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
+            "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\$ShareName`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
+            "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
+    }
+    Again { [IO.File]::WriteAllText($cmd, $wrapper) }
+    if ($ours -and -not $starts) { . $away; & $gone }   # it would go before the .cmd
     # On every computer: whoever is invited from a version before 0.5 is told to type `islandmail join im1...` after this installer.
     $oldCmd = Join-Path $BinDir "islandmail.cmd"
     if ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
     } else {
-        Again { [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0currents.cmd`" %*`r`n") }
+        Again { [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0$(if ($starts -and $ours) { "currents.exe" } else { "currents.cmd" })`" %*`r`n") }
     }
 
     & $node --version

@@ -13775,7 +13775,22 @@ def reader_gone():
     return False
 
 
+def close_compiled():
+    # Python makes the folder of the compiled client with the umask of whoever calls. One that others can write to, in a folder where
+    # they can't, is closed at once, and what lay in it goes: nobody but this user may say what runs here.
+    here = os.path.dirname(os.path.realpath(__file__))
+    kept = os.path.join(here, "__pycache__")
+    try:
+        if os.name != "nt" and os.stat(kept).st_mode & 0o022 and not os.stat(here).st_mode & 0o022:
+            os.chmod(kept, 0o700)
+            for name in os.listdir(kept):
+                os.unlink(os.path.join(kept, name))
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
+    close_compiled()
     try:
         if _ours:
             signal.signal(signal.SIGINT, signal.default_int_handler)

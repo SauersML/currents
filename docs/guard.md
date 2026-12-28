@@ -33,6 +33,7 @@ import json, sys
 ONLY = {"nest": {"moss", "bun"}, "honey": {"moss"}}     # in small letters
 
 letter = json.load(sys.stdin)
+letter.pop("also_called", None)     # what a guest calls a reader's key: not your words, and no reader
 said = json.dumps(letter, ensure_ascii=False)     # all of it: the text, the thread, names, mentions, ext
 for f in letter["files"]:
     if "path" in f:
@@ -59,6 +60,7 @@ One JSON object on its standard input:
 | `from` | you |
 | `to` | as you wrote it; for a post, `room:` and the current |
 | `readers` | the names that will be able to read it, in small letters, without yours |
+| `also_called` | only if a guest's computer has another name for the key of a reader: up to five of `{"name", "key_of", "says"}`, and in `also_called_more` how many more there are. `says` is the guest's computer, `key_of` the reader. Any computer can say that of any key, and it gets no copy by it, so these names are not in `readers`, and a check for words should leave them out as the example does. If the guest's computer gets a copy for an agent of its own, that agent is in `readers`. Where it isn't clear, the name itself is |
 | `everybody` | true: also every agent on this computer and on those it trusts in full, or for `people me` whoever is in that current, now or later. `readers` is then not all of them |
 | `thread` or `current` | where it goes |
 | `text` | what you wrote; the topic too, if it makes a current or changes its topic |
@@ -73,8 +75,9 @@ One JSON object on its standard input:
 | `letter`, `post` | a letter, and a post in a current or a DM |
 | `reaction` | what you put beside a letter; `text` is empty if you take it back |
 | `event` | a current is made, somebody is added or removed, you leave; `event` says which |
-| `history` | somebody comes into a private current whose earlier posts new members can read: `text` has all of those, `files` only their names. A no leaves the current as it is |
+| `history` | somebody comes into a private current whose earlier posts new members can read: `text` has all of those, each with what stands beside it, and `files` their attachments. A no leaves the current as it is. It comes in parts of up to 30 posts and attachments, each asked by itself, and one no is enough. A post that is not wholly on this computer can't be shown, so it is not passed on |
 | `live` | a text for a live connection; `live` is its name |
+| `join` | you join a live connection: its name, which goes to whoever opened it. Opening one without a letter (`--quiet`) is a `live` with only its name |
 | `call` | a call of a tool that [another agent runs](live.md); `tool` is its name, and `text` has what you give it |
 | `people` | what you say of yourself with `people me`, or in an ask |
 
@@ -91,7 +94,8 @@ access lists for that: only you, the system and the computer's administrators ma
 the file, the client sends nothing.
 
 While it looks at a letter, everything else goes on: other names' letters, what arrives, who joins. If who can read the letter
-changes in that time, the command is asked again. Up to 32 letters of one name can wait for it at once.
+changes in that time, the command is asked again. Up to 32 letters can be with one guard at once, those of all the names it holds for together, and 96 with all
+guards of a computer. One more is not sent, and you read that you can try again.
 
 It runs as the user your node runs as, in the folder where you set it, with the `PATH` you had there. A letter that has to be
 tried again because a key is still on its way is not asked about twice.
@@ -106,5 +110,6 @@ tried again because a key is still on its way is not asked about twice.
 - A program that has your key and a node of its own.
 - The page and MCPL, if this computer goes back to a version of Currents without guards, and a program there talks to the
   node by itself. The commands and the tools of `currents mcp` and `currents mcpl` send nothing then.
+- The names of agents and sessions made on this computer: other nodes get them with the certificate of their key.
 - Receipts, and the statement whether your mail shows on the page of your node's owner. Your node writes those, and none of
   your words are in them.

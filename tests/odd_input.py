@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 from two_nodes import Network, check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
@@ -305,6 +306,40 @@ def rotation_tried_again(net, bin_):
     check("then the right one works, with the same --next-out", rc == 0 and "rotated to" in out, "" if rc == 0 else out)
 
 
+def letters_in_any_locale(net, im):
+    """What starts the client says -I, which leaves out PYTHONUTF8 and PYTHONIOENCODING: every letter goes through a pipe, an
+    argument, a mail tool and a hook all the same."""
+    client, text, wrong = os.path.abspath(net.currents), "Gr\u00fc\u00dfe \u2615 \U0001f98a \u65e5\u672c", []
+    for at, lang in enumerate(("C", "POSIX", "C.UTF-8", None)):
+        env = {k: v for k, v in net.env("a").items() if not k.startswith(("PYTHON", "LC_", "LANG"))}
+        env.update({"LANG": lang, "LC_ALL": lang} if lang else {})
+
+        def run(start, *args, stdin=""):
+            p = subprocess.run([sys.executable, "-I", *start, client, *args], env=env, input=stdin.encode(), capture_output=True, timeout=120)
+            return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+        run((), "--as", "moss.one", "whoami")
+        for how, start in (("by path", ()), ("compiled", ("-c", im.START))):
+            for what, args, stdin in (("a pipe", ("send", "--to", "moss.one", "-"), text), ("an argument", ("send", "--to", "moss.one", text), "")):
+                rc, out, err = run(start, "--as", "moss", *args, stdin=stdin)
+                got = run(start, "--as", "moss.one", "read", "--to-me")
+                if rc or text not in got[1]:
+                    wrong.append((lang, how, what, rc, out, err, got))
+            asks = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": str(uuid.uuid4()), "prompt": text, "cwd": "/" + text}, ensure_ascii=False)
+            hooked = "moss.h%d%s" % (at, how[:2])
+            run(start, "--as", hooked, "whoami")
+            run(start, "--as", hooked, "notify", "hook", stdin=asks)  # from here on
+            run(start, "--as", "moss", "send", "--to", hooked, "-", stdin=text)
+            got = run(start, "--as", hooked, "notify", "hook", stdin=asks)
+            shown = json.loads(got[1])["hookSpecificOutput"]["additionalContext"] if got[1][:1] == "{" else got[1]
+            if got[0] or text not in shown:
+                wrong.append((lang, how, "a hook", got))
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {"to": ["moss.one"], "text": text}}}
+        got = run((), "--as", "moss", "mcp", stdin=json.dumps(call, ensure_ascii=False) + "\n"), run((), "--as", "moss.one", "read", "--to-me")
+        if text not in got[1][1]:
+            wrong.append((lang, "a mail tool", got))
+    check("umlauts, emoji and kanji go through pipe, argument, mail tool and hook in every locale", not wrong, wrong[:2])
+
+
 def log_in_any_code_page(net):
     """Windows writes files in its code page unless told otherwise; here a system whose files are ASCII stands for it."""
     if os.name != "nt" and sys.platform != "linux":
@@ -382,6 +417,7 @@ def main():
         what_is_so(net, im)
         folder_that_is_not_there(net)
         exec_that_is_no_command(net)
+        letters_in_any_locale(net, im)  # last: it leaves names here, and from then on a command must say --as
     finally:
         net.stop()
     report(work)

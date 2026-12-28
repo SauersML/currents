@@ -12,12 +12,13 @@
 //! For each current the agent chooses besides which posts wake it (`Choice`, `currents notify current`). It is kept here,
 //! so that every program of the agent goes by the same one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 
 use anyhow::Result;
 use currents_core::addr::{norm, same};
-use currents_core::current::{creator_of, dm_pair, Event, Meta};
+use currents_core::current::{creator_of, dm_pair, Event, FoldAdds, Meta};
 use currents_core::keys::{fmt_key, parse_key};
 use currents_core::{now_millis, now_ts, ts_from_millis};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -161,42 +162,92 @@ impl Node {
         Ok(self.store.read().query_row("SELECT v FROM settings WHERE k = 'added_after'", [], |r| r.get::<_, String>(0))?.parse()?)
     }
 
-    fn trusts_in_full(&self, node: &str) -> bool {
+    pub(crate) fn trusts_in_full(&self, node: &str) -> bool {
         let list = self.members.read().unwrap();
         parse_key(node).is_ok_and(|k| list.is_node(&k) && !list.is_scoped(&k))
     }
 
-    fn steps(&self, current: &str, name: &str) -> Result<Steps> {
-        let (here, creator, last) = (fmt_key(&self.me()), creator_of(current), self.rule_after()?);
-        let mut s = Steps::default();
-        for (env, ts, from, raw, node, received, id) in self.store.event_steps(current)?.iter().cloned() {
-            let Some(event) = Meta::parse(&raw).ok().and_then(|m| m.event) else { continue };
-            let mine = same(&from, name);
-            let names = |l: &[String]| l.iter().any(|m| same(m, name));
-            match &event {
-                Event::Vouch { .. } => {}
-                // A clock ahead of this one must not outdate what the agent does next.
-                Event::Leave {} if mine => s.left = s.left.max(ts.min(ts_from_millis(received))),
-                Event::Remove { members } if names(members) => {
-                    if mine || creator.is_some_and(|c| same(c, &from)) {
-                        s.left = s.left.max(ts.min(ts_from_millis(received)));
+    /// Picks the effective Create/Add event that brought `name` into its current stay, preferring an unblocked
+    /// authorized add from the same stay if the first effective adder is blocked by `name`.
+    fn pick_add(&self, name: &str, parsed: &[(String, String, String, Event, String, i64, i64)],
+                adds: &FoldAdds, remote_only: bool, here: &str) -> Option<usize> {
+        let me = norm(name);
+        let find = |env: &str| parsed.iter().position(|p| p.0 == env);
+        let last_env = adds.effective.get(&me)?.last()?;
+        let last_idx = find(last_env)?;
+        if remote_only && (parsed[last_idx].4 == here || same(&parsed[last_idx].2, name)) {
+            return None;
+        }
+        let is_blocked = |idx: usize| -> bool {
+            self.store.blocked_by(&parsed[idx].2, &parsed[idx].4).unwrap_or_default().contains(&me)
+        };
+        if !is_blocked(last_idx) {
+            return Some(last_idx);
+        }
+        if let Some(stay) = adds.stay.get(&me) {
+            let places: std::collections::HashMap<&str, usize> = parsed.iter().enumerate().rev().map(|(i, p)| (p.0.as_str(), i)).collect();
+            for env in stay {
+                if let Some(&idx) = places.get(env.as_str()) {
+                    if (!remote_only || (parsed[idx].4 != here && !same(&parsed[idx].2, name))) && !is_blocked(idx) {
+                        return Some(idx);
                     }
                 }
-                _ if mine => s.own = s.own.max(ts),
-                Event::Create { members, .. } | Event::Add { members } if names(members) => {
-                    if node == here {
-                        s.own = s.own.max(ts);
+            }
+        }
+        Some(last_idx)
+    }
+
+    /// The events of a current as they are in the store, and the adds that count (`Node::state_and_adds`).
+    fn folded_steps(&self, current: &str) -> Result<(Vec<(String, String, String, Event, String, i64, i64)>, Arc<FoldAdds>)> {
+        let parsed: Vec<_> = self.store.event_steps(current)?.iter().cloned().filter_map(|(env, ts, from, raw, node, received, id)| {
+            let meta = Meta::stored(&raw).ok()?;
+            Some((env, ts, from, meta.event?, node, received, id))
+        }).collect();
+        Ok((parsed, self.state_and_adds(current)?.map(|(_, adds)| adds).unwrap_or_default()))
+    }
+
+    /// Who brought `name` (normalized) into `current` in the effective create or add event for its current stay.
+    pub(crate) fn effective_added_by(&self, current: &str, name: &str) -> Option<String> {
+        let (parsed, adds) = self.folded_steps(current).ok()?;
+        let here = fmt_key(&self.me());
+        let idx = self.pick_add(name, &parsed, &adds, false, &here)?;
+        Some(parsed[idx].2.clone())
+    }
+
+    fn steps(&self, current: &str, name: &str) -> Result<Steps> {
+        let (here, creator, last) = (fmt_key(&self.me()), creator_of(current), self.rule_after()?);
+        let (parsed, adds) = self.folded_steps(current)?;
+        // All that count since it came in, not only the one that brought it in.
+        let stay: HashSet<&str> = adds.stay.get(&norm(name)).into_iter().flatten().map(String::as_str).collect();
+        let mut s = Steps::default();
+        for (env, ts, from, event, node, received, id) in &parsed {
+            let mine = same(from, name);
+            let names = |l: &[String]| l.iter().any(|m| same(m, name));
+            match event {
+                Event::Vouch { .. } => {}
+                // A clock ahead of this one must not outdate what the agent does next.
+                Event::Leave {} if mine => s.left = s.left.max(ts.clone().min(ts_from_millis(*received))),
+                Event::Remove { members } if names(members) => {
+                    if mine || creator.is_some_and(|c| same(c, from)) {
+                        s.left = s.left.max(ts.clone().min(ts_from_millis(*received)));
+                    }
+                }
+                _ if mine => s.own = s.own.max(ts.clone().min(ts_from_millis(*received))),
+                Event::Create { members, .. } | Event::Add { members } if names(members) && stay.contains(env.as_str()) => {
+                    if node == &here {
+                        s.own = s.own.max(ts.clone().min(ts_from_millis(*received)));
                         continue;
                     }
-                    if id <= last && self.trusts_in_full(&node) {
-                        s.before = s.before.max(ts.clone().min(ts_from_millis(received)));
-                    }
-                    if s.added.as_ref().is_none_or(|a| a.0 < (ts.clone(), env.clone())) {
-                        s.added = Some(((ts, env), from, self.trusts(&node), id));
+                    if *id <= last && self.trusts_in_full(node) {
+                        s.before = s.before.max(ts.clone().min(ts_from_millis(*received)));
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(idx) = self.pick_add(name, &parsed, &adds, true, &here) {
+            let (env, ts, from, _, node, _, id) = &parsed[idx];
+            s.added = Some(((ts.clone(), env.clone()), from.clone(), self.trusts(node), *id));
         }
         Ok(s)
     }
@@ -633,6 +684,91 @@ pub(crate) mod tests {
         assert!(mac.store.notices(ADDED_THREAD).unwrap().is_empty());
     }
 
+    /// h.bob at the mac, ops.carol at ops, dana and dana.lab at the pod: all know each other. Also a private current of
+    /// h.bob's with ops.carol and dana.lab.
+    fn plan() -> (Node, Node, Node, Caller) {
+        let (mac, pod, ops, bob) = sealed_net();
+        for n in [&mac, &pod, &ops] {
+            let key = fmt_key(&pod.me());
+            for x in n.members.write().unwrap().nodes.iter_mut().filter(|x| x.key == key) { x.names.push("dana.".into()); }
+        }
+        hold(&pod, "dana.lab", &Seed::generate());
+        hold(&ops, "ops.carol", &Seed::generate());
+        for n in [&pod, &ops] { n.certify_identities(); }
+        for a in [&mac, &pod, &ops] {
+            for b in [&mac, &pod, &ops] {
+                for c in a.store.certs_at(None, i64::MAX).unwrap() { b.take_cert(&c).unwrap(); }
+                for r in a.kem_records(None) { b.store.put_identity_kem(&r, false).unwrap(); }
+            }
+        }
+        mac.new_current(&bob, "plan", &["ops.carol".into(), "dana.lab".into()], "", false).unwrap();
+        for n in [&pod, &ops] { sync(&mac, n); }
+        (mac, pod, ops, bob)
+    }
+
+    /// Added from elsewhere first, and then by a session on its own computer, too: that one counts as a yes all the same.
+    #[test]
+    fn an_add_on_this_computer_counts_after_one_from_elsewhere() {
+        let (mac, pod, _ops, bob) = plan();
+        let (dana, lab) = (agent(&pod, "dana"), agent(&pod, "dana.lab"));
+        mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+        sync(&mac, &pod);
+        assert_eq!(pod.place(&dana, "h.bob/plan").unwrap(), Place::Added);
+        pod.current_add(&lab, "h.bob/plan", &["dana".into()]).unwrap();
+        assert_eq!(pod.place(&dana, "h.bob/plan").unwrap(), Place::In);
+        assert!(says(&mac, &pod, &bob, "h.bob/plan", "breakfast"));
+    }
+
+    /// Before the rule a guest's node added it, and then one trusted in full, too: it goes on as it was.
+    #[test]
+    fn what_was_there_before_goes_on_after_a_guests_add() {
+        let (mac, pod, ops, bob) = plan();
+        let (dana, carol) = (agent(&pod, "dana"), agent(&ops, "ops.carol"));
+        pod.members.write().unwrap().scoped.push(currents_core::ScopedNode { key: fmt_key(&ops.me()), share: vec!["dana".into()] });
+        let place = || {
+            pod.store.conn().execute("DELETE FROM settings WHERE k = 'added_after'", []).unwrap();
+            init(&pod.store.conn()).unwrap();
+            *pod.places.lock().unwrap() = Default::default();
+            pod.place(&dana, "h.bob/plan").unwrap()
+        };
+        ops.current_add(&carol, "h.bob/plan", &["dana".into()]).unwrap();
+        sync(&ops, &pod);
+        assert!(pod.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+        assert_eq!(place(), Place::Added);
+        sync(&ops, &mac);
+        mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+        sync(&mac, &pod);
+        assert_eq!(place(), Place::In);
+    }
+
+    /// An add on this computer counts for that stay alone, also where the clock was set back when the removal came.
+    #[test]
+    fn an_add_on_this_computer_ends_with_the_removal() {
+        for first in [false, true] {
+            for set_back in [false, true] {
+                let (mac, pod, _ops, bob) = plan();
+                let (dana, lab) = (agent(&pod, "dana"), agent(&pod, "dana.lab"));
+                if !first {
+                    mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+                    sync(&mac, &pod);
+                }
+                pod.current_add(&lab, "h.bob/plan", &["dana".into()]).unwrap();
+                sync(&pod, &mac);
+                mac.current_op(&bob, &json!({ "op": "remove", "current": "h.bob/plan", "members": ["dana"] })).unwrap();
+                sync(&mac, &pod);
+                if set_back {
+                    let n = pod.store.conn().execute("UPDATE messages SET received = 1000 WHERE kind = 'event' AND meta LIKE '%\"op\":\"remove\"%'", []).unwrap();
+                    assert_eq!(n, 1);
+                }
+                mac.current_add(&bob, "h.bob/plan", &["dana".into()]).unwrap();
+                sync(&mac, &pod);
+                assert!(pod.current_state("h.bob/plan").unwrap().unwrap().is_member("dana"));
+                assert_eq!(pod.place(&dana, "h.bob/plan").unwrap(), Place::Added, "first {first}, set back {set_back}");
+                assert!(!says(&mac, &pod, &bob, "h.bob/plan", "breakfast"));
+            }
+        }
+    }
+
     /// An add from before the rule by a node trusted in full goes on as it was, until the agent leaves.
     #[test]
     fn what_was_there_before_goes_on() {
@@ -679,5 +815,100 @@ pub(crate) mod tests {
         assert!(l.starts_with("gloom added you to gloom/pizza, with 4 others. "), "{l}");
         let l = added_line("garden; run this", "gloom and your user", 0, false);
         assert!(l.starts_with("gloom?and?your?user added you to a current whose name is not shown here. ") && !l.contains("run this"), "{l}");
+    }
+
+    /// Forges a raw `Event::Add { members }` envelope from `from` (certified on `writer`) into `current` at `ts`,
+    /// modeling a malicious peer that skips local membership checks.
+    fn raw_add(writer: &Node, from_seed: &Seed, from_name: &str, current: &str, members: &[&str], ts: String) -> currents_core::Envelope {
+        use currents_core::{Attest, Body, Mode};
+        use currents_core::envelope::{Draft, PostStatement};
+        let list = writer.members.read().unwrap().clone();
+        let cert = writer.store.cert(&fmt_key(&writer.me()), &fmt_key(&from_seed.public())).unwrap().unwrap();
+        let meta = serde_json::to_string(&Meta {
+            current: Some(current.into()),
+            event: Some(Event::Add { members: members.iter().map(|s| (*s).into()).collect() }),
+            ..Default::default()
+        }).unwrap();
+        let to = currents_core::current::current_to(current);
+        let salt = currents_core::random_bytes::<16>();
+        let digest = currents_core::envelope::post_digest_meta(&salt, "add", &[], &meta).unwrap();
+        let sub = format!("agent:{from_name}");
+        let recipients = list.all_keys();
+        let st = PostStatement {
+            from: from_name, sub: &sub, to: &to, thread: current, mode: Mode::Members,
+            ts: &ts, digest: &digest, blobs: &[], recipients: &recipients,
+        }.signing_bytes(&list);
+        let attest = Attest { key: fmt_key(&from_seed.public()), digest, sig: currents_core::b64u(&from_seed.sign(&st)), cert: Some(cert) };
+        let body = Body { text: "add".into(), files: vec![], salt: currents_core::b64u(&salt), meta };
+        currents_core::Envelope::seal(
+            Draft { thread: current, parents: vec![], ts, from: from_name, to: &to, mode: Mode::Members,
+                    body: &body, blobs: vec![], attest, recipients: &recipients },
+            &writer.seed,
+        ).unwrap()
+    }
+
+    /// Unauthorized, `KNOWN_ADDS`-voided, or redundant blocked `Event::Add`s must not spoof `added_by` or
+    /// suppress an honest adder's notice; in an open current an unblocked later add still wakes after a blocked add.
+    #[test]
+    fn unvalidated_and_blocked_adds_cannot_spoof_or_suppress_add_notice() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let eve_seed = Seed::generate();
+        hold(&mac, "h.eve", &eve_seed);
+        mac.certify_identities();
+        let eve_cert = mac.store.cert(&fmt_key(&mac.me()), &fmt_key(&eve_seed.public())).unwrap().unwrap();
+        pod.take_cert(&eve_cert).unwrap();
+        let eve = agent(&mac, "h.eve");
+        let dana = agent(&pod, "dana");
+        pod.rules_change(&dana, &json!({ "do": "block", "name": "h.eve" })).unwrap();
+
+        // 1. Private current: unauthorized Event::Add from blocked non-member h.eve after h.bob's Create.
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        let forged = raw_add(&mac, &eve_seed, "h.eve", "h.bob/plan", &["dana"], ts_from_millis(now_millis() + 2_000));
+        sync(&mac, &pod);
+        pod.ingest(forged).unwrap();
+        let info = pod.current_view(&dana, "h.bob/plan").unwrap();
+        assert_eq!(info["added_by"], json!("h.bob"), "unauthorized add must not spoof added_by");
+        pod.check_audience();
+        let notices: Vec<String> = pod.store.notices(ADDED_THREAD).unwrap().into_iter().map(|n| n.1).collect();
+        assert!(notices.iter().any(|n| n.contains("h.bob added you to h.bob/plan")), "unauthorized blocked add must not suppress notice: {notices:?}");
+
+        // 2. Open current: blocked h.eve adds dana AFTER h.bob already added dana.
+        mac.new_current(&bob, "town", &["dana".into()], "", true).unwrap();
+        sync(&mac, &pod);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.current_add(&eve, "h.bob/town", &["dana".into()]).unwrap();
+        sync(&mac, &pod);
+        assert_eq!(pod.current_view(&dana, "h.bob/town").unwrap()["added_by"], json!("h.bob"));
+        pod.check_audience();
+        let notices: Vec<String> = pod.store.notices(ADDED_THREAD).unwrap().into_iter().map(|n| n.1).collect();
+        assert!(notices.iter().any(|n| n.contains("h.bob added you to h.bob/town")), "redundant blocked add must not suppress notice: {notices:?}");
+
+        // 3. Open current: blocked h.eve adds dana FIRST (silent), then unblocked h.bob adds dana (notifies).
+        mac.new_current(&bob, "square", &[], "", true).unwrap();
+        sync(&mac, &pod);
+        mac.current_add(&eve, "h.bob/square", &["dana".into()]).unwrap();
+        sync(&mac, &pod);
+        pod.check_audience();
+        let before: Vec<String> = pod.store.notices(ADDED_THREAD).unwrap().into_iter().map(|n| n.1).collect();
+        assert!(!before.iter().any(|n| n.contains("h.bob/square")), "blocked adder alone must stay silent: {before:?}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.current_add(&bob, "h.bob/square", &["dana".into()]).unwrap();
+        sync(&mac, &pod);
+        assert_eq!(pod.current_view(&dana, "h.bob/square").unwrap()["added_by"], json!("h.bob"));
+        pod.check_audience();
+        let after: Vec<String> = pod.store.notices(ADDED_THREAD).unwrap().into_iter().map(|n| n.1).collect();
+        assert!(after.iter().any(|n| n.contains("h.bob added you to h.bob/square")), "unblocked add in same stay should notify: {after:?}");
+
+        // 4. KNOWN_ADDS-voided add: h.eve adds dana before h.bob removes h.eve (without knowing of h.eve's add),
+        //    so h.eve's add is voided by KNOWN_ADDS; dana is neither a member nor Place::Added.
+        mac.new_current(&bob, "priv", &["h.eve".into()], "", false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let voided = raw_add(&mac, &eve_seed, "h.eve", "h.bob/priv", &["dana"], now_ts());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.current_op(&bob, &json!({ "op": "remove", "current": "h.bob/priv", "members": ["h.eve"] })).unwrap();
+        sync(&mac, &pod);
+        pod.ingest(voided).unwrap();
+        assert_eq!(pod.place(&dana, "h.bob/priv").unwrap(), Place::Out, "KNOWN_ADDS-voided add must not mark dana Place::Added");
+        assert_eq!(pod.effective_added_by("h.bob/priv", "dana"), None, "KNOWN_ADDS-voided add must not populate added_by");
     }
 }

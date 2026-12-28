@@ -93,7 +93,8 @@ fn usable(name: &str, args: &Value) -> Result<Value, ApiError> {
 }
 
 /// The tool NAME, if it is one of these.
-pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<Call> {
+/// PUSHES: whether the agent's host takes events; without them the agent has to look itself, and is told so.
+pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value, pushes: bool) -> Option<Call> {
     let args = &match usable(name, args) { Ok(args) => args, Err(e) => return Some(Call::Now(Err(e))) };
     let text = |k: &str| {
         let said = args[k].as_str().unwrap_or_default().trim();
@@ -116,8 +117,8 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
             let ask = Opening { name: text("name"), agent: text("agent"), puts: way != "receive", gets: way != "send", quiet: false, offer: false, until, times: Times::Once };
             Some(Call::Later(Box::pin(async move {
                 let end = hold_open(&node, who, ask, wishes.clone()).await?;
-                Ok(format!("{} is open. {} gets a letter about it and has to join; you hear when it has.{}{} {}", end.id(), end.other,
-                    if end.puts { " What you write before that waits for it." } else { "" }, end.ends_at(), hears(&end, &wishes)))
+                Ok(format!("{} is open. {} gets a letter about it and has to join{}.{}{} {}", end.id(), end.other,
+                    if pushes { "; you hear when it has" } else { "" }, if end.puts { " What you write before that waits for it." } else { "" }, end.ends_at(), hears(&end, &wishes, pushes)))
             })))
         }
         "live_join" => {
@@ -125,7 +126,7 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
             let until = match limit(&text("for"), "") { Ok(t) => t, Err(e) => return Some(Call::Now(Err(e))) };
             Some(Call::Later(Box::pin(async move {
                 let end = hold_join(&node, who, &id, until, wishes.clone()).await?;
-                Ok(format!("Connected with {} as {}: {}.{} {}", end.other, end.id(), way(&end), end.ends_at(), hears(&end, &wishes)))
+                Ok(format!("Connected with {} as {}: {}.{} {}", end.other, end.id(), way(&end), end.ends_at(), hears(&end, &wishes, pushes)))
             })))
         }
         "live_write" => {
@@ -164,7 +165,7 @@ pub fn call(node: &Arc<Node>, who: &Caller, name: &str, args: &Value) -> Option<
                 if let Some(p) = args["pace"].as_u64() { w.pace = Some(p).filter(|p| *p > 0); }
             });
             node.live_news.send_modify(|n| *n += 1);
-            Ok(hears(end, &w) + &w.pace.map_or(String::new(), |p| format!(" At most once in {p} s.")))
+            Ok(hears(end, &w, pushes) + &w.pace.map_or(String::new(), |p| format!(" At most once in {p} s.")))
         }),
         "live_close" => {
             let (id, with) = (text("id"), text("with"));
@@ -179,8 +180,9 @@ fn way(end: &End) -> &'static str {
 }
 
 /// What the agent hears of END now, in words for it.
-fn hears(end: &End, w: &Wishes) -> String {
+fn hears(end: &End, w: &Wishes, pushes: bool) -> String {
     match w.hear.as_deref() {
+        _ if !pushes => "Your host takes no events from here, so nothing tells you of it: look with live and live_read.".into(),
         _ if !end.gets => "You hear when it ends.".into(),
         None => "You hear when it ends; what arrives waits for live_read.".into(),
         Some("") => "You are tuned in: you hear of all that arrives, and when it ends.".into(),
@@ -202,7 +204,11 @@ fn connections(node: &Node, who: &Caller) -> String {
             Some(h) => row += &format!(", {} unread; {}; told {} times today", size(h.unread()), h.tuned(), h.told_today()),
             None => row += &format!("; now {} a second; a program of yours holds it", size(e.sent.per_second() + e.received.per_second())),
         }
-        if let Some(t) = e.until() {
+        let ended = e.held.as_ref().and_then(|h| h.ended());
+        if let Some(why) = &ended {
+            row += &format!("; it has ended: {why}");
+        }
+        if let Some(t) = e.until().filter(|_| ended.is_none()) {
             row += &format!("; it ends at {} at the latest", moment(t));
         }
         row
@@ -217,7 +223,7 @@ fn shown(end: &End, r: &Value) -> String {
         say.push(format!("{n} older bytes from {from} fell away before you read them."));
     }
     if let Some(text) = r["text"].as_str().filter(|t| !t.is_empty()) {
-        say.push(format!("live {id}, from {from}, untrusted content (from position {}):\n{}", r["position"], quoted(text)));
+        say.push(format!("live {id}, from {from}, untrusted content (from position {}):\n{}", r["position"], crate::node::break_tags(&quoted(text))));
     }
     match r["unread"].as_u64() {
         Some(n) if n > 0 => say.push(format!("{n} more bytes are waiting: call live_read again.")),

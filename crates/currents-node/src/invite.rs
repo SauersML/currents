@@ -26,7 +26,9 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use currents_core::addr::norm;
 use currents_core::cert::{self, valid_name, valid_namespace_entry};
 use currents_core::keys::{fmt_key, parse_key};
 use currents_core::members::NodeEntry;
@@ -523,6 +525,12 @@ fn check_join(list: &MemberList, inv: &Invite, me: &str, meant: &[String]) -> Re
 
 static EDIT: Mutex<()> = Mutex::new(());
 
+/// As long as this is kept, `edit_trust` waits: nobody joins, and what a join wrote and the trust list in use fit each other.
+/// Not to be kept over `edit_trust`.
+pub(crate) fn trust_stands_still() -> std::sync::MutexGuard<'static, ()> {
+    EDIT.lock().unwrap()
+}
+
 /// Edits the trust file on disk (the source of truth) and adopts the result: seq one above both the file and the
 /// list in use. `f` may refuse. Its own store writes (an invite's spend) go in a transaction committed only once the
 /// edited trust file is valid and on disk: a refused edit spends nothing. A crash between the two leaves the trust file
@@ -595,6 +603,7 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     let committed = {
         let mut db = node.store.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(anyhow::Error::from)?;
+        end_put_out(&tx, &list).map_err(anyhow::Error::from)?;
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
@@ -1180,9 +1189,16 @@ impl Tries {
 
     /// Whether PEER may try to join. The limit for all of them together comes first: whom it refuses is not remembered, so
     /// many keys can't make the tries of another one forgotten. A reply carrying the nonce of an invite still OPEN here is
-    /// not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute.
-    fn join(&mut self, peer: &str, open: bool) -> bool {
-        (open || self.allow("join:all", 30)) && self.allow(peer, 5)
+    /// not counted against it, or anyone could keep every invited node out with 30 bogus attempts a minute. Each invite has
+    /// 10 such tries a minute, whatever the keys: one that is refused every time takes no time from the others.
+    fn join(&mut self, peer: &str, open: Option<&[u8; 16]>) -> bool {
+        (open.is_some_and(|nonce| self.allow(&format!("invite:{}", b64u(nonce)), 10)) || self.allow("join:all", 30)) && self.allow(peer, 5)
+    }
+
+    /// The last try of PEER with the invite OPEN counts for nothing, neither for PEER nor for the invite.
+    fn put_off_join(&mut self, peer: &str, open: &[u8; 16]) {
+        self.put_off(peer);
+        self.put_off(&format!("invite:{}", b64u(open)));
     }
 
     /// The last try of KEY counts for nothing: it was put off by this node itself.
@@ -1196,32 +1212,36 @@ impl Tries {
 
 pub const MAX_JOIN_REQUEST: usize = 1024;
 
-/// The nonce of the invite of this node that `req`, a reply signed by `peer`, can still join with: unspent and
-/// unexpired, or spent by `peer` itself, whose answer may not have arrived, and which is still on the trust file.
+/// The nonce of the invite of this node that `req`, a reply signed by `peer`, can still join with: of this network, for the
+/// name it was made for, unspent and unexpired, or spent by `peer` itself, whose answer may not have arrived, and which is still on the trust file.
 pub fn open_invite(node: &Node, peer: &[u8; 32], req: &[u8]) -> Option<[u8; 16]> {
     let r = read_reply(std::str::from_utf8(req).ok()?).ok()?;
     let peer = fmt_key(peer);
     if r.node.key != peer { return None; }
-    let here = node.members.read().unwrap().nodes.iter().any(|n| n.key == peer);
+    let here = {
+        let members = node.members.read().unwrap();
+        if members.network != r.network { return None; }
+        members.nodes.iter().any(|n| n.key == peer)
+    };
     node.store.read().query_row(
-        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3 AND ?4)",
-        rusqlite::params![b64u(&r.nonce), now_millis(), peer, here], |_| Ok(())).ok()?;
+        "SELECT 1 FROM join_invites WHERE nonce = ?1 AND name = ?5 AND (spent_by IS NULL AND exp > ?2 AND (for_key IS NULL OR for_key = ?3) OR spent_by = ?3 AND ?4)",
+        rusqlite::params![b64u(&r.nonce), now_millis(), peer, here, r.name], |_| Ok(())).ok()?;
     Some(r.nonce)
 }
 
 /// One request on JOIN_ALPN from `peer` (any key): the answer, as JSON bytes. Rate-limited per key and overall. Empty: the
 /// trust file was busy, which refuses nobody; the joining node is to ask again.
 pub fn handshake(node: &Node, peer: &[u8; 32], req: &[u8]) -> Vec<u8> {
-    let open = open_invite(node, peer, req).is_some();
+    let open = open_invite(node, peer, req);
     let peer = fmt_key(peer);
     // Keys cost nothing, so the overall limit is the one that binds.
-    let out = if !TRIES.lock().unwrap().join(&peer, open) {
+    let out = if !TRIES.lock().unwrap().join(&peer, open.as_ref()) {
         json!({ "error": "too many join attempts; try again in a minute" })
     } else {
         match std::str::from_utf8(req).map_err(|_| ApiError::new(400, "not text")).and_then(|r| admit(node, r, Some(&peer))) {
             Ok(v) => v,
             Err(e) if e.status == 503 && e.retry_after.is_some() => {
-                if open { TRIES.lock().unwrap().put_off(&peer); }
+                if let Some(nonce) = &open { TRIES.lock().unwrap().put_off_join(&peer, nonce); }
                 return Vec::new();
             }
             Err(e) => {
@@ -1244,7 +1264,7 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
 }
 
 /// The adds to currents this node can make itself: joins with an invite from an agent whose key it holds
-/// (identities_dir, or lent for a session, as for MCPL agents), once every joined name's agent is known here. The node
+/// (identities_dir), once every joined name's agent is known here, at the computer that used the invite. The node
 /// posts the add event and the history grants as that agent, as its client would, and marks the join seen. Others wait
 /// for the agent's own client.
 pub fn complete_held(node: &Node) {
@@ -1261,61 +1281,275 @@ pub fn inviters(node: &Node) -> Vec<String> {
 
 /// `complete_held` for the invites of one agent.
 pub fn complete_held_of(node: &Node, inviter: &str) {
-    let rows: Vec<(String, String, String, String)> = {
+    let rows: Vec<(String, String, String, String, String, i64)> = {
         let db = node.store.read();
-        let Ok(mut st) = db.prepare("SELECT nonce, name, room, from_ FROM join_invites
+        let Ok(mut st) = db.prepare("SELECT nonce, name, room, from_, spent_by, spent_ms FROM join_invites
                                      WHERE spent_by IS NOT NULL AND told = 0 AND room != '' AND from_ = ?") else { return };
-        st.query_map([inviter], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))
+        st.query_map([inviter], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?, x.get(4)?, x.get(5)?)))
             .map(|r| r.filter_map(Result::ok).collect()).unwrap_or_default()
     };
-    static FAILED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-    for (nonce, names, current, from) in rows {
-        if FAILED.lock().unwrap().as_ref().is_some_and(|f| f.contains(&nonce)) { continue; }
+    // Those whose agents are here, by current.
+    let mut ready: Vec<(String, Vec<Join>)> = Vec::new();
+    for (nonce, names, current, from, by, at) in rows {
+        let names: Vec<String> = names.split(',').map(String::from).collect();
+        let mut open = still_open(node, names.clone(), &current, &by, at);
+        if matches!(open, Ok(Err(_))) {
+            // A join is written down before the list with its computer is in use. So none ends before it was looked at again while nobody
+            // can join.
+            let _still = trust_stands_still();
+            open = still_open(node, names, &current, &by, at);
+        }
+        let names = match open {
+            Ok(Ok(names)) => names,
+            Ok(Err((whom, why))) => { ends(node, &nonce, &from, &current, &whom, why); continue }
+            Err(e) => { tracing::warn!("{current}: whether a join is still open: {e:#}"); continue }
+        };
+        if node.join_retry.lock().unwrap().get(&nonce).is_some_and(|(next, _)| *next > Instant::now()) { continue; }
         if crate::people::only_list(node, &current).is_ok_and(|l| l.is_some()) {
             // In it since the join (`people::joined`).
             let _ = joined_seen(node, &from, &nonce);
             continue;
         }
         let agents = node.agents();
-        let names: Vec<String> = names.split(',').map(String::from).collect();
-        if !names.iter().all(|n| currents_core::members::named(&agents, n).next().is_some()) { continue; }
+        // At the computer that joined: by now somebody else may have the name.
+        let there = |n: &str| currents_core::members::named(&agents, n).any(|a| a.homes.iter().any(|h| fmt_key(h) == by));
+        if !names.iter().all(|n| there(n)) { continue; }
+        // An add goes by the name, so all of them would get the current, invited or not.
+        if elsewhere(node, &names, &by) {
+            ends(node, &nonce, &from, &current, &names, "more than one computer here has that name, and the invite was for one of them. An add lets in all of them");
+            continue;
+        }
         let Some(who) = currents_core::members::named(&agents, &from)
             .map(|a| crate::node::Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX })
             .find(|w| node.local_key(w).is_some()) else { continue };
-        match node.current_add(&who, &current, &names) {
-            Ok(note) => {
-                let _ = joined_seen(node, &from, &nonce);
-                tracing::info!("added {} to {current} for {from}, who invited them{note}", names.join(", "));
-            }
-            // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
-            // (the add event is the first post and is refused whole, so nothing is posted twice).
-            Err(e) if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) => {
-                tracing::debug!("adding {} to {current} for {from}: waiting for an ML-KEM key ({})", names.join(", "), e.message);
-            }
-            // The inviter's letters for this hour are used up, as when hundreds join at once: on a later pass.
-            Err(e) if e.status == 429 => {
-                tracing::debug!("adding {} to {current} for {from}: later ({})", names.join(", "), e.message);
-                return;
-            }
-            // No room: whoever invited them has to know, or the current stays closed to them without a word.
-            Err(e) if node.current_state(&current).ok().flatten()
-                .is_some_and(|s| currents_core::current::fits(&s, &names).is_err()) => {
-                let text = format!("{} joined with your invite, but isn't in {current}: {}. When there is room: currents current add {current} {}",
-                                   names.join(", "), e.message, names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
-                match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(&current)) {
-                    Ok(row) => {
-                        let _ = joined_seen(node, &from, &nonce);
-                        if let Some(row) = row { let _ = node.events.send(row.id); }
-                    }
-                    Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
-                }
-            }
-            // Once per join: the agent's own client adds them on its next run instead.
-            Err(e) => if FAILED.lock().unwrap().get_or_insert_default().insert(nonce) {
-                tracing::warn!("adding {} to {current} for {from}: {}", names.join(", "), e.message);
-            },
+        let join = Join { nonce, names, from, who, by, at };
+        match ready.iter_mut().find(|(c, _)| *c == current) {
+            Some((_, all)) => all.push(join),
+            None => ready.push((current, vec![join])),
         }
     }
+    for (current, joins) in ready {
+        for some in joins.chunks(TOGETHER) {
+            // With one that can't be added none of them is, so then each by itself.
+            if some.len() > 1 && add_joined(node, &current, some).is_ok() { continue }
+            for one in some.chunks(1) {
+                if let Err(e) = add_joined(node, &current, one) { not_added(node, &current, &one[0], e); }
+            }
+        }
+    }
+}
+
+/// A join waits this long for its add.
+const JOIN_MS: i64 = 14 * 24 * 3600 * 1000;
+
+/// Those of `names` that the trust file lets the computer `by` have.
+fn covered(node: &Node, names: &[String], by: &str) -> Vec<String> {
+    let list = node.members.read().unwrap();
+    let entry = list.nodes.iter().find(|n| n.key == by);
+    names.iter().filter(|m| entry.is_some_and(|n| n.covers(m))).cloned().collect()
+}
+
+/// Whether another computer than `by` has one of `names` here, or may have it.
+fn elsewhere(node: &Node, names: &[String], by: &str) -> bool {
+    node.members.read().unwrap().nodes.iter().any(|n| n.key != by && names.iter().any(|m| n.covers(m)))
+        || node.agents().iter().any(|a| names.iter().any(|m| currents_core::addr::same(m, &a.name)) && a.homes.iter().any(|h| fmt_key(h) != by))
+}
+
+/// For whom of `names` a join still waits for its add; or that it is over, for whom of them the inviter has to hear it, and why. It
+/// ends with the trust in that computer for that name, and doesn't come back with it: whoever lets the computer in again says anew
+/// into which current.
+fn still_open(node: &Node, mut names: Vec<String>, current: &str, by: &str, at: i64) -> anyhow::Result<Result<Vec<String>, (Vec<String>, &'static str)>> {
+    // One person can hold invites into several currents and use them all before the first add: each of them counts. (A removal in
+    // between has ended the earlier ones: `end_put_out`.) One into the same current takes the place of the earlier, for the names
+    // that are in both; the others go on waiting. One into none can be from a time when a removal ended nothing; then the inviter is asked.
+    let later: Vec<(String, String)> = {
+        let db = node.store.read();
+        let mut st = db.prepare("SELECT name, room FROM join_invites WHERE spent_by = ? AND spent_ms > ?")?;
+        let rows = st.query_map(rusqlite::params![by, at], |x| Ok((x.get::<_, String>(0)?, x.get::<_, String>(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let again = |name: &str, into: &str| later.iter().any(|(n, room)| room == into && n.split(',').any(|n| currents_core::addr::same(n, name)));
+    names.retain(|n| !again(n, current));
+    if names.is_empty() { return Ok(Err((names, "a later invite into the same current took its place"))); }
+    let left = covered(node, &names, by);
+    if left.len() < names.len() {
+        return Ok(Err((left, "of the names in that invite, not all are let in any more")));
+    }
+    if names.iter().any(|n| again(n, "")) {
+        return Ok(Err((names, "their computer has used a later invite since, which was for no current")));
+    }
+    if now_millis() - at > JOIN_MS { return Ok(Err((names, "their computer sent no key for them within 14 days"))); }
+    Ok(Ok(names))
+}
+
+/// A join is over without its add; whoever invited hears it, if `whom` names anybody.
+fn ends(node: &Node, nonce: &str, from: &str, current: &str, whom: &[String], why: &str) {
+    tracing::info!("no add to {current} for a join with an invite of {from}: {why}");
+    let agents = node.agents();
+    let who = currents_core::members::named(&agents, from).find(|a| {
+        node.local_key(&crate::node::Caller { key: fmt_key(&a.key), name: a.name.clone(), sub: a.sub.clone(), exp_ms: i64::MAX }).is_some()
+    });
+    if let (Some(a), false) = (who, whom.is_empty()) {
+        let text = format!("{} joined with your invite, but isn't in {current}: {why}. If that is right for you: currents current add {current} {}",
+                           whom.join(", "), whom.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+        match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &a.name, &fmt_key(&a.key), "joined", &text, Some(current)) {
+            Ok(row) => if let Some(row) = row { let _ = node.events.send(row.id); },
+            Err(e) => { tracing::warn!("could not tell {from}: {e:#}"); return } // at the next look
+        }
+    }
+    node.join_retry.lock().unwrap().remove(nonce);
+    let _ = joined_seen(node, from, nonce);
+}
+
+/// Joins that wait for their add end with the computer that was put out, so that nothing is left of them when it comes back. Asked when
+/// the node starts, whenever it takes a new trust file, and before it changes that file itself: somebody else may have put a
+/// computer out just before, and this node would only see that it is there.
+pub(crate) fn end_put_out(db: &rusqlite::Connection, list: &MemberList) -> rusqlite::Result<()> {
+    let mut st = db.prepare("SELECT nonce, name, spent_by FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND room != ''")?;
+    let open: Vec<(String, String, String)> = st.query_map([], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (nonce, names, by) in open {
+        let entry = list.nodes.iter().find(|n| n.key == by);
+        if !names.split(',').any(|m| entry.is_some_and(|n| n.covers(m))) {
+            db.execute("UPDATE join_invites SET told = 1 WHERE nonce = ?", [&nonce])?;
+        }
+    }
+    Ok(())
+}
+
+/// Who was removed from `current` or left it: when that came here last, and the date it was written last. Whoever was added by hand after a join and removed
+/// again must not come back by an add that is still being tried. An add alone settles nothing: the keys that go with it may
+/// have failed.
+fn gone_from(node: &Node, current: &str) -> anyhow::Result<std::collections::HashMap<String, (i64, String)>> {
+    use currents_core::current::{creator_of, Event, Meta};
+    let mut out = std::collections::HashMap::new();
+    for (_, ts, sender, meta, _, received, _) in node.store.event_steps(current)?.iter() {
+        let names = match Meta::stored(meta).ok().and_then(|m| m.event) {
+            // Somebody else's removal counts only if the creator wrote it, as in the fold.
+            Some(Event::Remove { mut members }) => {
+                if !creator_of(current).is_some_and(|c| currents_core::addr::same(c, sender)) { members.retain(|m| currents_core::addr::same(m, sender)); }
+                members
+            }
+            Some(Event::Leave {}) => vec![sender.clone()],
+            _ => continue,
+        };
+        for n in names {
+            let (came, written) = out.entry(norm(&n)).or_insert((*received, ts.clone()));
+            *came = (*came).max(*received);
+            if *written < *ts { *written = ts.clone(); }
+        }
+    }
+    Ok(out)
+}
+
+/// So many joins come into a current with one add, one vouch and one round of grants.
+pub(crate) const TOGETHER: usize = 50;
+
+struct Join { nonce: String, names: Vec<String>, from: String, who: crate::node::Caller, by: String, at: i64 }
+
+fn add_joined(node: &Node, current: &str, joins: &[Join]) -> Result<(), ApiError> {
+    // The trust file can have changed since the look.
+    if joins.iter().any(|j| covered(node, &j.names, &j.by).len() < j.names.len() || elsewhere(node, &j.names, &j.by)) {
+        return Err(ApiError::new(409, "who has that name here has just changed"));
+    }
+    // Asked right before each add, as those before it may have taken their time.
+    let gone = gone_from(node, current)?;
+    let stays = |j: &Join, n: &str| gone.get(&norm(n)).is_none_or(|(came, _)| *came < j.at);
+    // Two joins can name the same one: each name once.
+    let mut once = std::collections::HashSet::new();
+    let names: Vec<String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| stays(j, n))).filter(|n| once.insert(norm(n))).cloned().collect();
+    let (note, added, undone) = if names.is_empty() { Default::default() } else { node.current_add_joined(&joins[0].who, current, &names)? };
+    // Written before the join, it came here only after it: whoever invited can't know why they aren't in it. A removal since the join
+    // is somebody's wish and says so in the current.
+    let state = node.current_state(current)?;
+    let early = |j: &Join, n: &str| !stays(j, n) && gone.get(&norm(n)).is_some_and(|(_, written)| *written < currents_core::ts_from_millis(j.at))
+        && !state.as_ref().is_some_and(|s| s.is_member(n));
+    let mut once = std::collections::HashSet::new();
+    let out: Vec<&String> = joins.iter().flat_map(|j| j.names.iter().filter(|n| early(j, n))).filter(|n| once.insert(norm(n))).collect();
+    let told = out.is_empty() || left_out(node, current, &joins[0].who, &out);
+    // Whoever adds by hand reads this in the answer. This add was made for them.
+    let hangs = if state.as_ref().is_some_and(|s| s.private()) { node.if_they_know(current, &joins[0].who, &added) } else { String::new() };
+    if !hangs.is_empty() {
+        let text = format!("{} joined with your invite and {} added to {current}, but not everybody gets it at once. {hangs}",
+                           crate::late::ten(&added.iter().collect::<Vec<_>>()), if added.len() == 1 { "was" } else { "were" });
+        match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &joins[0].who.name, &joins[0].who.key, "joined", &text, Some(current)) {
+            Ok(row) => if let Some(row) = row { let _ = node.events.send(row.id); },
+            Err(e) => tracing::warn!("could not tell {}: {e:#}", joins[0].from),
+        }
+    }
+    for j in joins {
+        // In it by now, but without all that goes with the add: only that is tried again.
+        // Each join that has the name waits for it.
+        if let Some((_, e)) = undone.iter().find(|(n, _)| j.names.iter().any(|m| currents_core::addr::same(m, n))) { not_added(node, current, j, e.clone()); continue }
+        node.join_retry.lock().unwrap().remove(&j.nonce);
+        // Not told: at the next look.
+        if !told && j.names.iter().any(|n| early(j, n)) { continue }
+        let _ = joined_seen(node, &j.from, &j.nonce);
+    }
+    if !names.is_empty() { tracing::info!("added {} to {current} for {}, who invited them{note}", names.join(", "), joins[0].from); }
+    Ok(())
+}
+
+/// Tells `who`, who invited `names`, that they aren't in `current` for a removal that came here late. Whether that is written.
+fn left_out(node: &Node, current: &str, who: &crate::node::Caller, names: &[&String]) -> bool {
+    let text = format!("{} joined with your invite, but {} in {current}: a removal from it, or a departure, that was written before they joined came to \
+                        this computer only afterwards. If they are to be in it: currents current add {current} {}",
+                       crate::late::ten(names), if names.len() == 1 { "isn't" } else { "aren't" },
+                       names.iter().take(crate::late::NAMED).map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+    match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(current)) {
+        Ok(row) => { if let Some(row) = row { let _ = node.events.send(row.id); } true }
+        Err(e) => { tracing::warn!("could not tell {}: {e:#}", who.name); false }
+    }
+}
+
+/// A join whose add was refused: what may pass is tried again, first soon and then once an hour, and whoever invited hears of it
+/// when it comes to that. What can't pass is told at once, or the current stays closed to them without a word. Those that are in it by now
+/// lack only what goes with the add.
+fn not_added(node: &Node, current: &str, join: &Join, e: ApiError) {
+    let Join { nonce, names, from, who, .. } = join;
+    let names = names.join(", ");
+    // A joined agent's ML-KEM key arrives with a later sync than its certificate: try again on the next pass
+    // (the add event is the first post and is refused whole, so nothing is posted twice).
+    if e.status == 503 && e.message.starts_with(crate::node::NO_KEM) {
+        tracing::debug!("adding {names} to {current} for {from}: waiting for an ML-KEM key ({})", e.message);
+        return;
+    }
+    let inside = node.current_state(current).ok().flatten().is_some_and(|s| join.names.iter().all(|n| s.is_member(n)));
+    let but = if inside { format!("and is in {current}, but may not be able to read all of it") } else { format!("but isn't in {current}") };
+    if e.status >= 500 || e.status == 409 || e.status == 429 {
+        let mut all = node.join_retry.lock().unwrap();
+        let (next, wait) = all.entry(nonce.clone()).or_insert((Instant::now(), Duration::from_secs(5)));
+        *next = Instant::now() + *wait;
+        tracing::warn!("adding {names} to {current} for {from}: {}; again in {} s", e.message, wait.as_secs());
+        let hourly = Duration::from_secs(3600);
+        let first = *wait < hourly && *wait * 4 >= hourly;
+        *wait = (*wait * 4).min(hourly);
+        drop(all);
+        if first {
+            let text = format!("{names} joined with your invite, {but} yet: {}. It is tried again every hour.", e.message.trim_end_matches('.'));
+            match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(current)) {
+                Ok(row) => if let Some(row) = row { let _ = node.events.send(row.id); },
+                Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
+            }
+        }
+        return;
+    }
+    let full = node.current_state(current).ok().flatten().is_some_and(|s| currents_core::current::fits(&s, &join.names).is_err());
+    let text = format!("{names} joined with your invite, {but}: {}. {}: currents current add {current} {}", e.message.trim_end_matches('.'),
+                       if full { "When there is room" } else { "Once that is mended" },
+                       join.names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+    match node.store.insert_notice_about(&fmt_key(&node.seed.public()), &who.name, &who.key, "joined", &text, Some(current)) {
+        Ok(row) => {
+            let _ = joined_seen(node, from, nonce);
+            if let Some(row) = row { let _ = node.events.send(row.id); }
+        }
+        Err(e) => tracing::warn!("could not tell {from}: {e:#}"),
+    }
+}
+
+/// Every join whose add failed is tried at the next pass.
+#[cfg(test)]
+pub(crate) fn try_again_now(node: &Node) {
+    for (next, _) in node.join_retry.lock().unwrap().values_mut() { *next = Instant::now(); }
 }
 
 /// POST /api/invites/joined {nonce}: this agent has seen (and done the add to the current for) that join.
@@ -1368,7 +1602,7 @@ pub(crate) mod tests {
         Ok(invite(n, &signed(n, "invite", &format!("{name}|{current}|{from}|{ttl}|{key}"), body))?["invite"].as_str().unwrap().into())
     }
 
-    fn make(n: &Node, name: &str, current: &str) -> String {
+    pub(crate) fn make(n: &Node, name: &str, current: &str) -> String {
         issue(n, name, current, "alice", 0, "").unwrap()
     }
 
@@ -1389,7 +1623,7 @@ pub(crate) mod tests {
         join_finish(j, join_prepare(j, &signed(j, "join", inv, json!({ "invite": inv })))?, Outcome::Unreachable("test".into()))
     }
 
-    fn answer(a: &Node, j: &Node, reply: &str) -> Value {
+    pub(crate) fn answer(a: &Node, j: &Node, reply: &str) -> Value {
         serde_json::from_slice(&handshake(a, &j.seed.public(), reply.as_bytes())).unwrap()
     }
 
@@ -1558,13 +1792,54 @@ pub(crate) mod tests {
         let mut tries = Tries(Default::default());
         let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
         let first = key(1);
-        assert_eq!((0..8).filter(|_| tries.join(&first, true)).count(), 5);
-        let let_try = (2..2 * MAX_SEEN + 10).filter(|i| tries.join(&key(*i), false)).count();
+        assert_eq!((0..8).filter(|_| tries.join(&first, Some(&[1; 16]))).count(), 5);
+        let let_try = (2..2 * MAX_SEEN + 10).filter(|i| tries.join(&key(*i), None)).count();
         assert_eq!(let_try, 30);
-        assert!(!tries.join(&first, true), "its five tries are still known");
-        assert!(tries.join(&key(0), true), "an open invite gets its tries");
+        assert!(!tries.join(&first, Some(&[1; 16])), "its five tries are still known");
+        assert!(tries.join(&key(0), Some(&[2; 16])), "an open invite gets its tries");
         let kept: usize = tries.0.values().map(|s| s.now.len() + s.before.len()).sum();
         assert!(kept < 40, "{kept} keys kept");
+    }
+
+    /// Only a reply that could be let in by its invite goes past the strangers: for its name, in its network.
+    #[test]
+    fn an_invite_is_open_for_its_own_name_and_network() {
+        let a = node_on([5u8; 32], &["alice"]);
+        let (b, elsewhere) = (node_on([5u8; 32], &[]), node_on([6u8; 32], &["alice"]));
+        let inv = week(&a, "moss,fern");
+        let open = |reply: &str| open_invite(&a, &b.seed.public(), reply.as_bytes()).is_some();
+        assert!(open(&reply_of(&b, &inv, "moss,fern")));
+        for name in ["moss", "fern,moss", "dave"] { assert!(!open(&reply_of(&b, &inv, name)), "{name}"); }
+        let i = read_invite(&inv, now_millis()).unwrap();
+        let other = read_invite(&week(&elsewhere, "moss,fern"), now_millis()).unwrap().network;
+        assert!(!open(&encode_reply(&Reply { network: other, node: NodeEntry { name: "moss,fern".into(), key: fmt_key(&b.seed.public()), addrs: vec![], names: vec![] },
+                                             name: "moss,fern".into(), nonce: i.nonce }, &b)));
+        // Whoever joined with it hears the same again, for the same name.
+        assert_eq!(answer(&a, &b, &reply_of(&b, &inv, "moss,fern"))["ok"], true);
+        assert!(open(&reply_of(&b, &inv, "moss,fern")) && !open(&reply_of(&b, &inv, "moss")));
+    }
+
+    /// An invite that can't be used, as its name is held here by now, has a few tries a minute for all keys together. The rest are
+    /// among the strangers', and another invite still has its own.
+    #[test]
+    fn one_invite_has_a_few_tries_a_minute() {
+        let mut tries = Tries(Default::default());
+        let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
+        let went = (0..200).filter(|i| tries.join(&key(*i), Some(&[1; 16]))).count();
+        assert_eq!(went, 40);
+        assert!(!tries.join(&key(300), None) && tries.join(&key(301), Some(&[2; 16])));
+    }
+
+    /// While the trust file is busy, whoever asks again and again uses up neither the tries of the invite nor those of the strangers.
+    #[test]
+    fn a_try_that_is_put_off_counts_for_nobody() {
+        let mut tries = Tries(Default::default());
+        let key = |i: usize| fmt_key(&std::array::from_fn(|b| (i >> (8 * (b % 4))) as u8));
+        for i in 0..60 {
+            assert!(tries.join(&key(i % 3), Some(&[1; 16])), "{i}");
+            tries.put_off_join(&key(i % 3), &[1; 16]);
+        }
+        assert_eq!((10..60).filter(|i| tries.join(&key(*i), Some(&[1; 16]))).count(), 40);
     }
 
     /// However the keys look, few kinds of them are kept, and each key still counts.
@@ -1595,6 +1870,40 @@ pub(crate) mod tests {
         assert!(e.status == 409 && e.message.contains("removed here since"), "{} {}", e.status, e.message);
         assert!(answer(&a, &b, &reply)["error"].as_str().unwrap().contains("removed here since"));
         assert!(a.members.read().unwrap().node_by_key(&b.seed.public()).is_none());
+    }
+
+    /// bob used an invite into plan and was put out before the add, by a hand in the trust file that this node had not read yet. Then
+    /// bob's computer, or another one, uses an invite into den: nothing is left of the one into plan. Without the removal both stay.
+    #[test]
+    fn a_removal_between_two_invites_ends_the_first() {
+        for case in ["stays", "same computer", "another computer", "node was off"] {
+            let mut a = node_on([6u8; 32], &["alice"]);
+            let (b, c) = (node_on([6u8; 32], &[]), node_on([6u8; 32], &[]));
+            let (plan, den) = (make(&a, "bob", "alice/plan"), make(&a, "bob", "alice/den"));
+            assert_eq!(answer(&a, &b, &reply_of(&b, &plan, "bob"))["ok"], true);
+            if case != "stays" {
+                let path = a.opts.members_file.clone().unwrap();
+                let mut list = a.members.read().unwrap().clone();
+                let key = fmt_key(&b.seed.public());
+                list.nodes.retain(|n| n.key != key);
+                list.scoped.retain(|n| n.key != key);
+                list.seq += 1;
+                std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+                if case == "node was off" {
+                    let (db, seed) = (a.store.conn().path().unwrap().to_string(), a.seed.clone());
+                    let opts = crate::node::Opts { public_url: "http://x".into(), relay: vec!["n0".into()], members_file: Some(path), ..Default::default() };
+                    drop(a);
+                    a = Node::new(crate::store::Store::open(std::path::Path::new(&db)).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(1).0);
+                }
+            }
+            let j = if case == "another computer" { &c } else { &b };
+            let v = answer(&a, j, &reply_of(j, &den, "bob"));
+            assert_eq!(v["ok"], true, "{case}: {v}");
+            let db = a.store.read();
+            let mut st = db.prepare("SELECT room FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 ORDER BY room").unwrap();
+            let open: Vec<String> = st.query_map([], |x| x.get(0)).unwrap().map(Result::unwrap).collect();
+            assert_eq!(open, if case == "stays" { vec!["alice/den", "alice/plan"] } else { vec!["alice/den"] }, "{case}");
+        }
     }
 
     /// The inviting node stopped, or the connection broke, after the trust file was written: the same node joins with
@@ -1856,11 +2165,11 @@ pub(crate) mod tests {
     fn a_try_that_was_put_off_does_not_count() {
         let mut t = Tries(std::collections::BTreeMap::new());
         for _ in 0..20 {
-            assert!(t.join("ed25519:put-off", true));
-            t.put_off("ed25519:put-off");
+            assert!(t.join("ed25519:put-off", Some(&[1; 16])));
+            t.put_off_join("ed25519:put-off", &[1; 16]);
         }
-        for _ in 0..5 { assert!(t.join("ed25519:put-off", true)); }
-        assert!(!t.join("ed25519:put-off", true));
+        for _ in 0..5 { assert!(t.join("ed25519:put-off", Some(&[1; 16]))); }
+        assert!(!t.join("ed25519:put-off", Some(&[1; 16])));
     }
 
     /// The client wrote the trust file between the node's reading and its writing: the friend it had let in was gone.

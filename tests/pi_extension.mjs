@@ -6,6 +6,7 @@
 // Prints one "ok"/"FAIL" line per check and exits 1 when any check fails. The bridge itself (claims, dedupe, current
 // settings, superseding, ending with stdin) is tested against a fake node in tests/client.py (pi).
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -107,10 +108,18 @@ if (args[2] === "notify" && args[3] === "bridge") {
 `);
 const entries = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 
+const python = ["python3", "python"].find((p) => spawnSync(p, ["-I", "-c", "pass"]).status === 0);
+const launcher = join(work, "client.py"); // what Python is given for the client: it starts the fake one, if nothing of the current folder could come before it
+writeFileSync(launcher, `import os, subprocess, sys
+assert sys.flags.isolated
+argv = [${JSON.stringify(process.execPath)}, *(["--no-warnings"] if "marked" in sys._xoptions else []), ${JSON.stringify(client)}, *sys.argv[1:]]
+if os.name != "nt": os.execv(argv[0], argv)
+sys.exit(subprocess.call(argv))
+`);
 // Two installed mailboxes, both served by the fake client.
 const piHome = join(work, "pi-home");
 mkdirSync(join(piHome, "extensions"), { recursive: true });
-const mailbox = (name) => ({ name, python: process.execPath, ...(name === "bob" && { start: ["--no-warnings"] }), client, url: "http://127.0.0.1:1", dir: work });
+const mailbox = (name) => ({ name, python, start: ["-I", ...(name === "bob" ? ["-X", "marked"] : [])], client: launcher, url: "http://127.0.0.1:1", dir: work });
 const config = (preview, names = ["alice", "bob"]) => writeFileSync(join(piHome, "extensions", "pi-currents.config.json"),
 	JSON.stringify({ preview, identities: names.map(mailbox) }));
 config(true);

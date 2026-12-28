@@ -15,6 +15,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -147,7 +148,7 @@ def page_from(path, api):
             script, style = (base64.b64encode(hashlib.sha256(text.split("<%s>" % t)[1].split("</%s>" % t)[0].encode()).digest()).decode()
                              for t in ("script", "style"))
             self.answer(200, text.encode(), {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy":
-                        "default-src 'none'; script-src 'sha256-%s'; style-src 'sha256-%s'; img-src blob:; worker-src blob:; frame-src blob:; "
+                        "default-src 'none'; script-src 'sha256-%s'; style-src 'sha256-%s'; img-src blob:; worker-src blob:; "
                         "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'" % (script, style)})
 
         def do_POST(self):
@@ -332,6 +333,8 @@ def as_written(d):
     """A letter's text comes out as it was meant, and no text stops the page."""
     d.open()
     d.js("window.as = s => { const b = document.createElement('div'); renderText(b, s); return b; }; 1")
+    got = d.js("[...as('1. dig\\n\\n2. sow\\n\\n```\\nwater\\n```\\n\\n3. wait\\n7. eat').querySelectorAll('li')].map(l => l.value)")
+    check("steps keep their numbers over a gap and over code", got == [1, 2, 3, 7], got)
     got = d.js("[...as('- fruit\\n  - apple\\n    - red\\n  - pear\\n- nuts').querySelectorAll('li')].map(l => l.style.marginInlineStart)")
     check("a list in a list stands further in", got[0] == got[4] == "" and got[1] == got[3] != "" and got[2] not in got[:2], got)
     got = d.js("[as('look into __init__.py and a__b__c, __this one__').innerText, plain('snake_case, C# and 2 > 1, **so** *it* is `x`')]")
@@ -694,6 +697,28 @@ def as_in_safari(d):
     check("after a file is closed the focus is on what opened it", got == [True, "fcard"], got)
 
 
+def quiet_links(d):
+    """A link in a letter has its address only from when it is pressed; mouse and keyboard then open it."""
+    d.letter("heron", d.new("links"), "[the garden](https://garden.example/a) and " + " and ".join("https://garden.example/" + x for x in "bcd"))
+    d.open()
+    d.thread(d.new("links"), "the garden")
+    d.js("window.went = []; document.addEventListener('click', ev => { const a = ev.target.closest('.text a'); "
+         "if (a && !ev.defaultPrevented) { went.push([a.href, a.target, a.rel]); ev.preventDefault(); } }); 1")
+    links = "V.msgs.querySelectorAll('.text a')"
+    got = d.js("[...%s].map(a => [a.hasAttribute('href'), a.getAttribute('role'), a.tabIndex, a.textContent])" % links)
+    check("a link says where it goes, and has no address yet", got == [[False, "link", 0, "the garden (https://garden.example/a)"],
+                                                                                 *([False, "link", 0, "https://garden.example/" + x] for x in "bcd")], got)
+    d.click(links + "[0]")
+    d.js("%s[1].focus()" % links)
+    d.key("Enter", 13, text="\r")
+    d.js("%s[2].click()" % links)
+    got = d.js("(() => { const a = %s[3]; a.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); return a.href; })()" % links)
+    check("its menu has the address to copy", got == "https://garden.example/d", got)
+    got = d.js("went")
+    check("pressed, by mouse, by Enter and by a screen reader, it opens once",
+          got == [["https://garden.example/" + x, "_blank", "noopener noreferrer"] for x in "abc"], got)
+
+
 def a_no_is_heard(d):
     """Where nothing can be marked as read (ui_listen answers 404), the page asks once; where the node was away, again."""
     d.letter("heron", d.new("read"), "the kettle is on")
@@ -710,8 +735,108 @@ def a_no_is_heard(d):
     check("one the node was too busy for is tried again", d.until("marks >= 3", 15), d.js("marks"))
 
 
+def not_held_up(d):
+    """No letter and no file makes the browser stand still while it lays it out: 100,000 characters of each, beside an ordinary letter."""
+    d.letter("heron", d.new("long"), "a place to try")
+    d.open()
+    d.thread(d.new("long"), "a place")
+    d.js("window.lay = (s, how) => { const t = performance.now(), box = how(s); box.classList.add('text'); V.msgs.append(box); box.getBoundingClientRect(); V.scroll.scrollHeight; "
+         "return [performance.now() - t, box]; }; window.took = (s, how) => { const [ms, box] = lay(s, how); box.remove(); return ms; }; "
+         "window.asLetter = s => { const x = el('div'); renderText(x, s); return x; }; window.asTable = s => csvTable(s, ','); 1")
+    best = lambda text, how="asLetter": min(d.js("took(%s, %s)" % (text, how)) for _ in range(2))  # noqa: E731
+    ordinary = best("'The beans are up, all of them. '.repeat(3200)")
+    both, arabic = "'a\\u05d0'.repeat(N / 2)", "'\\u0627\\u0628\\u062a\\u062b '.repeat(N / 5)"
+    # A quarter of the length first: what is slow as it was once would hold up the test, too.
+    for what, text, how in (
+            ("a row of bars", "'| a |\\n|---|\\n' + '|'.repeat(N)", "asLetter"), ("a table's head of bars", "'|'.repeat(N / 2) + '\\n|--|\\n'", "asLetter"),
+            ("code marks", "'`a` '.repeat(N / 4)", "asLetter"), ("numbered steps", "'1. a\\n'.repeat(N / 5)", "asLetter"),
+            ("Hebrew and English in turns", both, "asLetter"), ("Arabic", arabic, "asLetter"), ("the same in code", "'```\\n' + " + both + " + '\\n```'", "asLetter"),
+            ("the same in bold", "'**' + " + both + " + '**'", "asLetter"), ("the same in a cell", "'| a |\\n|---|\\n| ' + " + both + " + ' |'", "asLetter"),
+            ("all of it in turns", "('**a** `b` http://c.example \\u05d0 a \\u05d1\\n| x | y |\\n|--|--|\\n| 1 | \\u05d0 |\\n1. a\\n- b\\n> c\\n\\n').repeat(N / 77)", "asLetter"),
+            ("Chinese characters with blanks", "'\\u6f22 '.repeat(N / 2)", "asLetter"), ("Japanese", "'\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(N / 8)", "asLetter"),
+            ("mathematical signs with blanks", "'\\u2200 '.repeat(N / 2)", "asLetter"), ("emoji with blanks", "'\\u{1f600} '.repeat(N / 3)", "asLetter"),
+            ("letters no font of the page has", "'\\u014b \\u0180 \\u0080 '.repeat(N / 6)", "asLetter"), ("emoji in a cell", "'a\\n' + '\\u{1f600} '.repeat(N / 3)", "asTable"),
+            ("Thai", "'\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(N / 7)", "asLetter"), ("Chinese characters in a cell", "'\\u6f22 '.repeat(N / 2)", "asTable"),
+            ("a table file's row", "','.repeat(N)", "asTable"), ("a table file's cell in turns", both, "asTable"), ("a text file's line in turns", both, "sourceView"),
+            ("an HTML file's row", "'<table><tr>' + '<td>a</td>'.repeat(N / 10)", "htmlView"), ("an HTML file's paragraph in turns", "'<p>' + " + both, "htmlView"),
+            ("an HTML file's bold words in turns", "'<p>' + '\\u05d0a <b>a</b>'.repeat(N / 11)", "htmlView"),
+            ("an HTML file's cell over the row's width in turns", "'<table><tr>' + '<td>a</td>'.repeat(100) + '<td>' + " + both, "htmlView"),
+            ("an HTML file's link in turns in a bold word", "'<p><b><a href=\"https://garden.example/' + " + both + " + '\">a</a></b>'", "htmlView"),
+            ("an HTML file's picture's words in turns in a bold word", "'<table><tr><td><b><img alt=\"' + " + both + " + '\"></b>'", "htmlView"),
+            ("an HTML file's marks in marks", "'<b><i>'.repeat(250) + " + both, "htmlView")):
+        some = best(text.replace("N", "25000"), how)
+        all_ = best(text.replace("N", "100000"), how) if some < 20 * ordinary + 500 else None
+        check("%s of 100,000 characters does not hold the page up" % what, all_ is not None and all_ < 20 * ordinary + 500,
+              "%s ms, a quarter of it %d ms, an ordinary letter %d ms" % (all_ and round(all_), some, ordinary))
+    got = d.js("(() => { const x = asLetter('| a | b |\\n|---|---|\\n| 1 | 2 | 3 | 4 |\\n\\n' + Array.from({ length: 700 }, (_, i) => (i + 1) + '. step').join('\\n')); "
+               "return [[...x.querySelectorAll('td')].map(c => c.textContent), [...x.querySelectorAll('li')].every((l, i) => l.value === i + 1), x.querySelectorAll('li').length]; })()")
+    check("what is over a table's width stays readable, and the steps count on", got == [["1", "2 | 3 | 4"], True, 700], got)
+    # An honest long letter looks as before: nothing is plain in it, cut, or in parts.
+    got = d.js("['| ' + 'c | '.repeat(20) + '\\n|' + '--|'.repeat(20) + '\\n' + ('| ' + '12 | '.repeat(20) + '\\n').repeat(300), '```\\n' + 'a line of a log\\n'.repeat(5000) + '```', "
+               "'The beans are up. '.repeat(5000), '\\u05d0\\u05d1 '.repeat(1300)].map(s => { const x = asLetter(s); return [x.querySelectorAll('.over, .part').length, x.querySelectorAll('td').length]; })")
+    check("a large table, a long log, long prose and a Hebrew letter are laid out as ever", got == [[0, 6000], [0, 0], [0, 0], [0, 0]], got)
+    got = d.js("(() => { const x = asLetter('`a` '.repeat(4000)); return [x.querySelectorAll('code').length, (x.querySelector('.over') || {}).textContent || '', x.lastChild.textContent.match(/a/g).length]; })()")
+    check("after very many marks it goes on as plain text, says so, and nothing is lost", got[0] == 3000 and "plain text" in got[1] and got[2] == 4000, got)
+    got = d.js("(() => { const s = ('\\u05d0\\u05d1\\u05d2 one two. ').repeat(900) + '\\nand here it is English ' + 'word \\u05d0. '.repeat(900) + 'https://garden.example/a and on', x = lay(s, asLetter)[1], p = [...x.querySelectorAll('.part')], "
+               "r = getSelection(); r.selectAllChildren(x); const copied = r.toString().replace(/\\s+/g, ' ').trim(); r.removeAllRanges(); const way = e => { const g = document.createRange(); g.selectNodeContents(e); "
+               "const b = [...g.getClientRects()], q = e.getBoundingClientRect(), low = Math.max(...b.map(z => z.bottom)), z = b.filter(z => z.bottom > low - 5); "
+               "return Math.min(...z.map(z => z.left)) - q.left < 2 ? 'ltr' : q.right - Math.max(...z.map(z => z.right)) < 2 ? 'rtl' : '?'; }; const out = [p.length > 3, x.textContent === s, copied === s.replace(/\\s+/g, ' ').trim(), "
+               "p.map(way).join(' '), x.querySelectorAll('[role=link], a').length, Math.max(...p.map(e => e.textContent.length))]; x.remove(); return out; })()")
+    check("long Hebrew is laid out in parts, each in its line's direction, and copied whole", got[:3] == [True, True, True] and re.fullmatch("(rtl ?)+(ltr ?)+", got[3]) and got[4] == 1 and got[5] <= 4000, got)
+    got = d.js("(() => { const s = '\\u6f22\\u5b57\\u306e\\u6587\\u7ae0\\u3067\\u3059\\u3002'.repeat(2000), x = asLetter(s), p = [...x.querySelectorAll('.part')]; return [p.length, x.textContent === s, p.every(e => e.textContent.endsWith('\\u3002'))]; })()")
+    check("long Japanese is laid out in parts, each to the end of a sentence, and whole", got == [4, True, True], got)
+    # The whole length of a file, 500 marks in one another round it.
+    file = "'<b><i>'.repeat(250) + '%s '.repeat(%d)"
+    for what, sign, times in (("Chinese", "\\u6f22", 245000), ("emoji", "\\u{1f600}", 163000)):
+        some = best(file % (sign, times // 10), "htmlView")
+        all_, plain_ = (best(file % (c, times), "htmlView") if some < 20 * ordinary + 500 else None for c in (sign, "a"))
+        check("an HTML file of 490,000 characters, %s in 500 marks, does not hold the page up" % what, all_ is not None and all_ < 20 * plain_ + 1500,
+              "%s ms, in English %s ms, a tenth of it %d ms" % (all_ and round(all_), plain_ and round(plain_), some))
+    got = d.js("(() => { const ten = ('The beans are up, all of them. '.repeat(64) + '\\u{1f331} ').repeat(10), parts = s => asLetter(s).querySelectorAll('.part').length; "
+               "return [ten.length, parts(ten), parts('w\\u0119\\u017cszy, \\u201e\\u017c\\u00f3\\u0142ty\\u201d \\u2013 ko\\u0144. '.repeat(1000)), parts('The beans \\u2192 up. '.repeat(499)), parts('The beans \\u2192 up. '.repeat(501))]; })()")
+    check("a long English letter with ten emoji is one block, and Polish, too", got[0] > 19000 and got[1:4] == [0, 0, 0] and got[4] > 1, got)
+    # Where no sentence, blank or line ends, a cut is still between two whole characters, and nothing is copied that was not there.
+    got = d.js("(() => { const signs = new Intl.Segmenter(undefined, { granularity: 'grapheme' }), out = []; "
+               "for (const [what, one] of Object.entries({ thai: '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27', hindi: '\\u0915\\u094d\\u0937\\u093f\\u0928\\u0940', tamil: '\\u0ba8\\u0bbf\\u0b95\\u0bcd', family: '\\u05d0\\u{1f469}\\u200d\\u{1f33e}', "
+               "flags: '\\u05d0\\u{1f1ef}\\u{1f1f5}\\u{1f1ef}\\u{1f1f5}', skin: '\\u05d0\\u{1f44d}\\u{1f3fd}', rare: '\\u{20000}\\u{20001}', accents: '\\u05d0e\\u0301\\u0323' })) "
+               "for (const before of ['', 'x', 'xy', 'xyz']) { const s = before + one.repeat(9000 / one.length), x = asLetter(s), p = [...x.querySelectorAll('.part')], ends = new Set([...signs.segment(s)].map(c => c.index)); let at = 0; "
+               "const whole = p.every(e => { const ok = !at || ends.has(at); at += e.textContent.length; return ok; }); if (p.length < 3 || at !== s.length || x.textContent !== s || !whole) out.push(what + ' after ' + before.length); } return out; })()")
+    check("a cut leaves each character whole, with its signs", got == [], got)
+    # And each of these at every place of the first cut: nothing is cut between its first sign and its last.
+    got = d.js("(() => { const out = []; for (const one of ['\\u0e04\\u0e33', '\\u0e40\\u0e01', '\\u0ec0\\u0e81', '\\u0915\\u094d\\u0937', '\\u0938\\u094d\\u0924\\u094d\\u0930\\u0940', '\\u1780\\u17d2\\u1781', "
+               "'\\u{1f468}\\u200d\\u{1f469}\\u200d\\u{1f467}\\u200d\\u{1f466}', '\\u{1f44b}\\u{1f3fd}', '\\u{1f1fa}\\u{1f1f8}', '\\u1112\\u1161\\u11ab', '\\u06001', '\\u6f22\\u{e0100}', '\\u2764\\ufe0f']) "
+               "for (let k = 0; k <= one.length; k++) { const s = '\\u05d0'.repeat(4000 - k) + one + '\\u05d0'.repeat(3000); let at = 0; "
+               "for (const e of asLetter(s).querySelectorAll('.part')) { if (at > 4000 - k && at < 4000 - k + one.length) out.push([one, k]); at += e.textContent.length; } if (at !== s.length) out.push([one, 'lost', at, s.length]); } return out; })()")
+    check("also a vowel before its letter, joined letters, families and flags, at every place of a cut", got == [], got)
+    got = d.js("(() => { const s = '\\u0915\\u094d\\u0937 \\u0928\\u0964 '.repeat(2000), p = [...asLetter(s).querySelectorAll('.part')]; return [p.length > 2, p.every(e => e.textContent.endsWith('\\u0964 '))]; })()")
+    check("Hindi is cut at the end of a sentence", got == [True, True], got)
+    got = d.js("(() => { const he = '\\u05d0\\u05d1\\u05d2 one two. ', copy = x => { const r = getSelection(); r.selectAllChildren(x); const s = r.toString(); r.removeAllRanges(); return s; }, "
+               "ways = { paragraph: s => asLetter(s), code: s => asLetter('```\\n' + s + '\\n```'), item: s => asLetter('- ' + s), cell: s => asTable('a\\n' + s), html: s => htmlView('<p>' + s), source: s => sourceView(s) }, out = []; "
+               "for (const k in ways) for (const [n, s] of ['x' + he.repeat(900) + 'end', '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27'.repeat(1500)].entries()) { const x = lay(s, ways[k])[1], p = [...x.querySelectorAll('.part')].map(e => e.getBoundingClientRect()); "
+               "if (p.length < 3 || !copy(x).replace(/\\n$/, '').endsWith(s)) out.push([k, n, 'copied']); if (p.some((b, i) => i && b.top < p[i - 1].bottom - 1)) out.push([k, n, 'beside each other']); x.remove(); } return out; })()")
+    check("copied, a text laid out in parts is the letter's own, and no part stands on another", got == [], got)
+    got = d.js("(() => { const s = '\\u05d0a '.repeat(3000), x = htmlView('<table><tr>' + '<td>b</td>'.repeat(99) + '<td>' + s + '</td><td>' + s + '</td></tr></table>'), c = x.querySelectorAll('td'), p = [...c[99].querySelectorAll('.part')]; "
+               "return [c.length, c[99].textContent.trim() === (s + ' | ' + s).trim(), Math.max(...p.map(e => e.textContent.length)), x.querySelectorAll('.part .part').length, p.map(e => e.textContent).join('') === c[99].textContent]; })()")
+    check("cells over a row's width are laid out in parts, once, and nothing is lost", got == [100, True, got[2], 0, True] and got[2] <= 2000, got)
+    got = d.js("(() => { const x = asTable((','.repeat(99) + '\\n').repeat(1500)); return [x.querySelectorAll('tr').length, x.querySelector('.cut').textContent]; })()")
+    check("of a very large table file it shows the first rows, and says so", got[0] == 1000 and got[1].startswith("The first 1000 rows. 500 more rows are"), got)
+    got = d.js("[sourceView('a'.repeat(700000)), asTable('a'.repeat(700000)), htmlView('<p>' + 'a'.repeat(700000)), sourceView('a\\n'.repeat(300000))].map(x => (x.querySelector('.cut') || {}).textContent || '')")
+    check("one very long line of a file ends, too, and it says so", all(g.startswith("The first 500000 characters. 20000") for g in got[:2]) and got[2].startswith("The first 500000 characters.")
+          and got[3].startswith("The first 20000 lines. 280000 more lines"), got)
+    big = os.path.join(d.work, "big.md")
+    with open(big, "w", encoding="utf-8") as f:
+        f.write("# Beds\n\n" + "beans\n\n" * 100000)
+    d.cl("heron", "send", "--to", "moss", "--thread", d.new("long"), "a long file", "--file", big)
+    card = "[...document.querySelectorAll('#main .fcard')].find(c => c.innerText.includes('big.md'))"
+    d.until("!!" + card)
+    d.click(card)
+    d.until("!!document.querySelector('.reader h3')")
+    got = d.js("[(document.querySelector('.reader .cut') || {}).textContent || '', document.querySelectorAll('.reader p').length]")
+    check("of a very long markdown file, too", got[0].startswith("The first 499") and got[1] < 75000, got)
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
-              without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, a_no_is_heard]
+               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard, not_held_up]
 
 
 def no_mail_yet(chrome, cl, at):
@@ -748,14 +873,31 @@ def no_mail_yet(chrome, cl, at):
 def files(chrome, work, letters):
     """Files are attached in the open thread, a private current, go out with the letter, and open as what they are."""
     # A picture of 2 x 2, a table, a page that would like to run a script, and more than a small call may have.
-    # Whoever loads something from here is seen.
-    asked, web = [], http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Seen", (http.server.BaseHTTPRequestHandler,), {
-        "do_GET": lambda self: (asked.append(self.path), self.send_error(404)), "log_message": lambda self, *a: None}))
+    # Whoever loads something from here, or only calls, is seen.
+    asked = []
+
+    class Seen(http.server.BaseHTTPRequestHandler):
+        def setup(self):
+            asked.append("a call")
+            super().setup()
+
+        def do_GET(self):
+            asked.append(self.path)
+            self.send_error(404)
+
+        def log_message(self, *a):
+            pass
+
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Seen)
     threading.Thread(target=web.serve_forever, daemon=True).start()
     at = "http://127.0.0.1:%d/" % web.server_port
-    page = ("<h1>The beds</h1><style>h1 { color: red; background: url(%scss) }</style><link rel=stylesheet href='%slink'><img src='%simg'>"
-            "<iframe src='%sframe'></iframe><script src='%ssrc'></script><script>parent.reached = 1; top.document.title = 'reached'; "
-            "fetch('%sfetch')</script>" % ((at,) * 6)).encode()
+    page = ("<title>no</title><h1 onclick='reached = 1' style='color: red'>The beds</h1><style>h1 { color: red; background: url(@css) }</style>"
+            "<link rel=stylesheet href='@link'><link rel=preconnect href='@pre'><link rel=prerender href='@prerender'><link rel=dns-prefetch href='@dns'>"
+            "<img src='@img' srcset='@set 2x' alt='a rose' onerror='reached = 1'><iframe src='@frame'></iframe><iframe srcdoc=\"&lt;link rel=preconnect href='@doc'>\"></iframe>"
+            "<svg><link xmlns='http://www.w3.org/1999/xhtml' rel=preconnect href='@svg'/></svg><object data='@object'></object><embed src='@embed'>"
+            "<video src='@video' autoplay></video><table background='@table'><tr><td colspan=2>beans<tr><td>1<td>2</table><p>See <a href='https://garden.example/' ping='@ping'>the garden</a>"
+            "<a href='javascript:reached=1'>or not</a><base href='@base'><meta http-equiv=refresh content='0;url=@meta'><script src='@src'></script>"
+            "<script>parent.reached = 1; top.document.title = 'reached'; fetch('@fetch')</script>").replace("@", at).encode()
     big = os.urandom(3 << 20)
     have = {"seed.png": PICTURE, "beds.csv": b'bed,what\n1,"beans, tall"\n2,peas\n', "plan.html": page, "sack.bin": big}
     for name, data in have.items():
@@ -781,7 +923,7 @@ def files(chrome, work, letters):
     said = len(chrome.said)
     for name, there in (("seed.png", "!!%s && %s.naturalWidth === 2" % ((shown % ".full",) * 2)),
                         ("beds.csv", "[...document.querySelectorAll('.reader td')].map(x => x.textContent).join('|') === '1|beans, tall|2|peas'"),
-                        ("plan.html", "!!%s && %s.getAttribute('sandbox') === ''" % ((shown % "iframe",) * 2)),
+                        ("plan.html", "!!%s && %s.innerText.includes('The beds')" % ((shown % ".body h3",) * 2)),
                         ("sack.bin", "document.querySelector('.reader .body').innerText.includes('not shown here')")):
         chrome.click(card % json.dumps(name))
         check("%s opens as what it is" % name, chrome.until(there), chrome.js("(document.querySelector('.reader') || {}).innerText"))
@@ -789,6 +931,19 @@ def files(chrome, work, letters):
         check("  and is saved under a name of ours", saved.startswith("currents-") and name.split(".")[0] not in saved, saved)
         if name == "seed.png":
             chrome.shot("viewer")
+        if name == "plan.html":
+            time.sleep(3)
+            got = chrome.js("(() => { const b = document.querySelector('.reader .body'); return [b.innerText, [...new Set([...b.querySelectorAll('.page *')].flatMap(e => "
+                            "[e.localName, ...e.getAttributeNames().filter(n => n !== 'dir')]))].sort().join(' '), b.querySelectorAll('a').length]; })()")
+            check("  of the page in it there is the text, and nothing else", all(x in got[0] for x in ("beans", "[a rose]", "the garden (https://garden.example/)", "or not"))
+                  and "reached" not in got[0] and got[1:] == ["class div h3 p table tbody td tr", 0], got)
+            check("  and its sender does not learn that somebody opened it", not asked, asked)
+            room = "(() => { const t = document.querySelector('.reader .page').firstElementChild, a = t.getBoundingClientRect(), b = document.querySelector('.reader .sheet').getBoundingClientRect(); return a.left - b.left; })()"
+            check("  its text does not touch the edge", chrome.js(room) >= 14, chrome.js(room))
+            chrome.click("document.querySelector('.reader .hbar button')")
+            check("  Source shows its source", chrome.until("(document.querySelector('.reader .src') || { innerText: '' }).innerText.includes('<h1')"))
+            chrome.click("document.querySelector('.reader .hbar button')")
+            check("  and Page the page again", chrome.until("!!%s && !%s" % (shown % ".body h3", shown % ".src")))
         chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
         check("  Escape shuts it", chrome.until("!document.querySelector('.reader')"))
     title = "document.querySelector('.reader .rh b').textContent"
@@ -808,10 +963,11 @@ def files(chrome, work, letters):
     web.shutdown()
     check("the page in the file ran no script", chrome.js("window.reached") is None and chrome.js("document.title") != "reached")
     check("and loaded nothing", not asked, asked)
-    # What that file wanted was refused in its own frame, and Chrome says so.
-    other = [x for x in chrome.said[said:] if not any(w in x for w in ("inline", "sandbox", at))]
-    check("nothing else was refused", not other, other)
+    # Its <base> is refused even in a document that is never shown, and Chrome says so.
+    other = [x for x in chrome.said[said:] if "base-uri" not in x]
+    check("nor did it try", not other, other)
     del chrome.said[said:]
+    chrome.js("refused = refused.filter(x => !x.startsWith('base-uri')); 1")
     chrome.click("document.querySelector('#main .filesbtn')")
     check("all files of the thread stand in one list", chrome.until("document.querySelectorAll('.reader .tile').length === 4"))
     chrome.js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")

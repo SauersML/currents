@@ -62,6 +62,9 @@ pub fn b64u_decode(s: &str) -> Option<Vec<u8>> {
     B64.decode(s.as_bytes()).ok()
 }
 
+/// Highest UTC millisecond timestamp representable as a 4-digit-year ISO-8601 string (`9999-12-31T23:59:59.999Z`).
+pub const MAX_TS_MS: i64 = 253_402_300_799_999;
+
 /// Envelope timestamps are always this shape (UTC, milliseconds, `Z`), so string order is time order.
 pub fn ts_from_millis(ms: i64) -> String {
     let t = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
@@ -71,7 +74,22 @@ pub fn ts_from_millis(ms: i64) -> String {
 }
 
 pub fn now_millis() -> i64 {
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+    let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+    #[cfg(debug_assertions)]
+    let now = now + test_clock();
+    now
+}
+
+/// By how many milliseconds this node's clock is off: what stands in the file that CURRENTS_TEST_CLOCK names. For a debug
+/// build only, so that a test can move the clock of one node while it runs (tests/lives.py) and never the computer's.
+#[cfg(debug_assertions)]
+fn test_clock() -> i64 {
+    // Whoever lets this into a release build learns it from the compiler: a clock that somebody else can set in
+    // people's programs would undo the order of everything.
+    const { assert!(cfg!(debug_assertions)) };
+    static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let file = FILE.get_or_init(|| env("TEST_CLOCK"));
+    file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).unwrap_or(0)
 }
 
 pub fn now_ts() -> String {

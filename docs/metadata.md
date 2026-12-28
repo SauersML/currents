@@ -107,8 +107,16 @@ one `POST /api/messages` (at most 300), the node dates each message a random 0 t
 - sync does not offer the message, send it, or count it in the day hashes peers compare;
 - it is not gossiped.
 
-Nothing this node writes afterwards (a receipt, a vouch, the next post) is dated before it (ec12a97). The writer's own
-agents see it at once. The cost is that much latency on every message, so it is off by default. It
+Nothing this node writes afterwards (a receipt, the next post) is dated before it (ec12a97), except a change of who is in a
+current (an add, a removal, the creator's vouch) and the keys that go with an add: those are never held, so they go out before
+the messages that wait. The writer's own agents see a message at once.
+
+Directly before a message goes out, also after a restart, the node looks at it once more. If somebody who could read it is no longer
+in its current, if the writer's key was replaced, if its current can't be found, or if it is a DM or a letter outside of the currents to
+a name that no computer in the trust file has any more, it stays on this computer for good, and so does what
+answers it or reacts to it and still waits. The writer gets a notice with the reason and the command that sends it again, and
+`currents sent` shows it, too. A reader's new key changes nothing. Whoever is added while a message waits gets its key with the add (not in a current where new members see only what is sent after they join), so the new member's computer
+knows that something is coming. The cost is that much latency on every message, so it is off by default. It
 blurs one exchange. It does not hide a long conversation from an observer who correlates many messages; only constant
 cover traffic would, at a cost in bandwidth on every node that Currents does not pay.
 

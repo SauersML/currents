@@ -51,6 +51,18 @@ pub fn check_dir(path: &Path) -> Result<()> {
 #[cfg(any(windows, test))]
 const PRIVILEGED: [&str; 8] = ["SY", "S-1-5-18", "BA", "S-1-5-32-544", "OW", "S-1-3-4", "CO", "S-1-3-0"];
 
+/// FULL, an absolute path, as a call of Windows' own takes it when it is long: verbatim, `\\?\` before it. None for one that
+/// is short enough as it is, or has such a beginning already. The same length as in std, whose own calls do this.
+#[cfg(any(windows, test))]
+fn verbatim(full: &[u16]) -> Option<Vec<u16>> {
+    let begins = |s: &str| full.iter().copied().take(s.len()).eq(s.encode_utf16());
+    if full.len() + 1 < 248 || [r"\\?\", r"\\.\", r"\??\"].into_iter().any(begins) {
+        return None;
+    }
+    let (prefix, rest) = if begins(r"\\") { (r"\\?\UNC\", &full[2..]) } else { (r"\\?\", full) };
+    Some(prefix.encode_utf16().chain(rest.iter().copied()).collect())
+}
+
 /// The owner in an SDDL string: a SID, or two letters for a well-known one.
 #[cfg(any(windows, test))]
 fn sddl_owner(sddl: &str) -> Option<String> {
@@ -191,26 +203,41 @@ mod imp {
     use std::io::Error;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::ptr::null_mut;
     use windows_sys::core::PWSTR;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_NONE_MAPPED, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_NONE_MAPPED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SetNamedSecurityInfoW, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW, GetSecurityInfo, SetNamedSecurityInfoW, SetSecurityInfo, SDDL_REVISION_1,
         SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorDacl, GetTokenInformation, LookupAccountSidW, TokenUser, ACL, DACL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
+    }
+
+    /// PATH for a call that std doesn't make for us.
+    fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut name = wide(path.as_os_str());
+        if name[..name.len() - 1].contains(&0) {
+            return Err(Error::new(std::io::ErrorKind::InvalidInput, "NUL in file name"));
+        }
+        let full: Vec<u16> = std::path::absolute(path)?.as_os_str().encode_wide().collect();
+        if let Some(long) = verbatim(&full) {
+            name = long;
+            name.push(0);
+        }
+        Ok(name)
     }
 
     /// Copy and free a string the system allocated with LocalAlloc.
@@ -292,40 +319,132 @@ mod imp {
         Ok(())
     }
 
-    /// Replace the DACL of `path` with the one in `sddl` (protected: nothing inherited from the parent).
-    pub fn set_dacl(path: &Path, sddl: &str) -> Result<()> {
-        unsafe {
-            let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(OsStr::new(sddl)).as_ptr(), SDDL_REVISION_1,
-                &mut sd, null_mut()) == 0
-            {
-                return Err(Error::last_os_error().into());
-            }
-            let (mut present, mut defaulted) = (0, 0);
-            let mut dacl: *mut ACL = null_mut();
-            let err = if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 {
-                Error::last_os_error().raw_os_error().unwrap_or(1) as u32
-            } else {
-                SetNamedSecurityInfoW(wide(path.as_os_str()).as_ptr(), SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null_mut(), null_mut(), dacl,
-                    null_mut())
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0); }
+        }
+    }
+
+    impl Descriptor {
+        fn new(sddl: &str) -> std::io::Result<Self> {
+            let mut sd = null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(OsStr::new(sddl)).as_ptr(), SDDL_REVISION_1,
+                    &mut sd, null_mut())
             };
-            LocalFree(sd);
-            if err != 0 {
-                return Err(Error::from_raw_os_error(err as i32).into());
+            if ok == 0 {
+                return Err(Error::last_os_error());
             }
+            Ok(Self(sd))
+        }
+
+        fn private_file() -> std::io::Result<Self> {
+            Self::new(&format!("D:P(A;;FA;;;{})", user_sid().map_err(Error::other)?))
+        }
+
+        // The ACL points into this descriptor. Keep it alive until the system has copied the list.
+        fn dacl(&self) -> std::io::Result<*mut ACL> {
+            let (mut present, mut defaulted) = (0, 0);
+            let mut dacl = null_mut();
+            if unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            if present == 0 || dacl.is_null() {
+                return Err(Error::other("missing access list"));
+            }
+            Ok(dacl)
+        }
+    }
+
+    pub fn set_dacl(path: &Path, sddl: &str) -> Result<()> {
+        let (sd, name) = (Descriptor::new(sddl)?, wide_path(path)?);
+        let err = unsafe {
+            SetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null_mut(), null_mut(), sd.dacl()?,
+                null_mut())
+        };
+        if err != 0 {
+            return Err(Error::from_raw_os_error(err as i32).into());
         }
         Ok(())
     }
 
-    pub fn options() -> OpenOptions {
-        let mut o = OpenOptions::new();
-        o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        o
+    // std's OpenOptions has no way to supply a security descriptor at creation.
+    #[derive(Clone, Default)]
+    pub struct PrivateOptions {
+        read: bool,
+        write: bool,
+        create: bool,
+        create_new: bool,
     }
 
-    pub fn restrict_file(_file: &File, path: &Path) -> Result<()> {
-        set_dacl(path, &format!("D:P(A;;FA;;;{})", user_sid()?))
+    pub fn options() -> PrivateOptions {
+        PrivateOptions::default()
+    }
+
+    impl PrivateOptions {
+        pub fn read(&mut self, read: bool) -> &mut Self {
+            self.read = read;
+            self
+        }
+
+        pub fn write(&mut self, write: bool) -> &mut Self {
+            self.write = write;
+            self
+        }
+
+        pub fn create(&mut self, create: bool) -> &mut Self {
+            self.create = create;
+            self
+        }
+
+        pub fn create_new(&mut self, create_new: bool) -> &mut Self {
+            self.create_new = create_new;
+            self
+        }
+
+        pub fn open(&self, path: impl AsRef<Path>) -> std::io::Result<File> {
+            let path = path.as_ref();
+            if !self.write {
+                // Reading an existing key does not require permission to change its access list.
+                return OpenOptions::new().read(self.read).create(self.create).create_new(self.create_new)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path);
+            }
+            let name = wide_path(path)?;
+            let access = GENERIC_WRITE | WRITE_DAC | if self.read { GENERIC_READ } else { 0 };
+            let disposition = if self.create_new { CREATE_NEW } else if self.create { OPEN_ALWAYS } else { OPEN_EXISTING };
+            // CreateFileW uses this protected list only for a new file. Existing files are restricted by handle.
+            let sd = Descriptor::private_file()?;
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: 0,
+            };
+            let handle = unsafe {
+                CreateFileW(name.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    &attributes, disposition, FILE_FLAG_OPEN_REPARSE_POINT, null_mut())
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: CreateFileW returned an owned, synchronous file handle. File closes it.
+            Ok(unsafe { File::from_raw_handle(handle) })
+        }
+    }
+
+    pub fn restrict_file(file: &File, _path: &Path) -> Result<()> {
+        let sd = Descriptor::private_file()?;
+        let err = unsafe {
+            SetSecurityInfo(file.as_raw_handle() as HANDLE, SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null_mut(), null_mut(), sd.dacl()?,
+                null_mut())
+        };
+        if err != 0 {
+            return Err(Error::from_raw_os_error(err as i32).into());
+        }
+        Ok(())
     }
 
     pub fn create_dir(path: &Path) -> Result<()> {
@@ -431,6 +550,41 @@ mod tests {
         assert_eq!(free_space(&here.join("currents-no-such-folder").join("x")), None);
     }
 
+    #[test]
+    fn only_a_long_path_becomes_verbatim() {
+        let long = |begin: &str| verbatim(&format!("{begin}{}", "x".repeat(247 - begin.len())).encode_utf16().collect::<Vec<_>>())
+            .map(|v| String::from_utf16(&v).unwrap());
+        assert_eq!(long(r"C:\"), Some(format!(r"\\?\C:\{}", "x".repeat(244))));
+        assert_eq!(long(r"\\host\share\"), Some(format!(r"\\?\UNC\host\share\{}", "x".repeat(234))));
+        for already in [r"\\?\C:\", r"\\?\UNC\host\share\", r"\\.\pipe\", r"\??\C:\"] { assert_eq!(long(already), None, "{already}"); }
+        assert_eq!(verbatim(&format!(r"C:\{}", "x".repeat(243)).encode_utf16().collect::<Vec<_>>()), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_files_in_a_deep_folder() -> Result<()> {
+        let top = std::env::temp_dir().join(format!("currents-node-deep-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let mut dir = top.clone();
+        while dir.as_os_str().len() < 300 { dir.push("a folder with a long name"); }
+        create_dir(&dir)?;
+        check_dir(&dir)?;
+        let path = dir.join("key");
+        write(&path, b"one")?;
+        assert_eq!(options().write(true).create_new(true).open(&path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(options().read(true).write(true).open(dir.join("none")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        let file = options().read(true).write(true).create(true).open(&path)?;
+        restrict_file(&file, &path)?;
+        check_file(&file, &path)?;
+        drop(file);
+        // Under the name it has already, too, and with the other separator.
+        for same in [std::fs::canonicalize(&path)?, path.to_string_lossy().replace('\\', "/").into()] {
+            check_file(&options().read(true).write(true).open(&same)?, &same)?;
+        }
+        assert_eq!(std::fs::read(&path)?, b"one");
+        std::fs::remove_dir_all(top)?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn config_and_trust_files_others_can_write_are_refused() -> Result<()> {
@@ -455,6 +609,58 @@ mod tests {
         check_writers(&path)?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         check_writers(&path)?;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn shared_test_folder() -> Result<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("currents-node-acl-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        imp::set_dacl(&dir, &format!("D:P(A;OICI;FA;;;{})(A;OICI;FR;;;WD)", imp::user_sid()?))?;
+        Ok(dir)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_from_first_open() -> Result<()> {
+        let dir = shared_test_folder()?;
+        let ordinary = dir.join("ordinary");
+        std::fs::write(&ordinary, b"")?;
+        assert!(check_file(&File::open(&ordinary)?, &ordinary).is_err(), "fixture must inherit the folder list");
+        for new in [true, false] {
+            let path = dir.join(if new { "new" } else { "store" });
+            let mut opts = options();
+            opts.write(true);
+            if new { opts.create_new(true); } else { opts.read(true).create(true); }
+            let file = opts.open(&path)?;
+            // No restrict_file call and no data written yet.
+            check_file(&file, &path)?;
+            if new {
+                assert_eq!(opts.open(&path).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_restricts_the_open_file() -> Result<()> {
+        let dir = shared_test_folder()?;
+        let old = dir.join("old");
+        let moved = dir.join("moved");
+        std::fs::write(&old, b"existing")?;
+        let file = options().read(true).write(true).open(&old)?;
+        assert!(check_file(&file, &old).is_err());
+        std::fs::rename(&old, &moved)?;
+        std::fs::write(&old, b"other")?;
+        restrict_file(&file, &old)?;
+        check_file(&file, &moved)?;
+        assert!(check_file(&File::open(&old)?, &old).is_err());
+        drop(file);
+        assert_eq!(std::fs::read(&moved)?, b"existing");
+        assert_eq!(std::fs::read(&old)?, b"other");
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

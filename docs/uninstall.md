@@ -65,7 +65,7 @@ currents autostart off
 currents stop
 ```
 
-`currents stop` is there from 0.5.10 on. Before that, `pkill -x currents-node`, on Windows `Stop-Process -Name currents-node`. A node that
+`currents stop` is there from 0.5.12 on. Before that, `pkill -x currents-node`, on Windows `Stop-Process -Name currents-node`. A node that
 is only killed is started again by the next command.
 
 ## 3. Delete the programs

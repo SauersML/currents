@@ -141,8 +141,10 @@ def main():
             got = []
             t = threading.Thread(target=lambda: got.append(cl("a", "watch", "--until", "--exec", shlex.quote(script))))
             t.start()
-            while t.is_alive():
-                cl("a", "send", "--to", "fern", "for the script")
+            n = 0
+            while t.is_alive():  # each with words of its own: the same ones again are taken for a repeat, and the first may come before the watch
+                n += 1
+                cl("a", "send", "--to", "fern", "letter %d for the script" % n)
                 t.join(1)
             says("and then it runs", got[0], "for the script", rc=0)
             check("with the letter", os.path.exists(script + ".got"))

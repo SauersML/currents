@@ -95,6 +95,14 @@ def main():
             rc, out = cl(who, "whoami")
             check("%s is there" % who, rc == 0, out[-300:])
         cl("pickle", "send", "--to", "all", "--open", "--thread", "garden", "an old open thread")
+        # Two that nobody uses: a second one for biscuit, whose name is still free, and one for somebody else.
+        old = {}
+        for name in ("biscuit", "plum"):
+            rc, out = cl("moss", "invite", "--name", name)
+            old[name] = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
+            check("moss has an open invite for %s" % name, rc == 0 and old[name], out[-300:])
+        rc, out = cl("moss", "invite", "--name", "biscuit.tests")
+        check("none is made for a session of one that is invited", rc == 1 and "a session of biscuit" in out, out[-300:])
         invite("biscuit")
         check("the invite shares moss alone", share() == [["moss"]], share())
 
@@ -204,6 +212,11 @@ def main():
             check("the trust file is as it was", f.read() == before)
         rc, out = cl("moss", "remove", "biscuit")
         check("moss removes biscuit", rc == 0 and out.startswith("removed the computer of biscuit") and "moss/den" in out, out[-500:])
+        check("and says that its open invite is closed", "closed 1 open invite for biscuit" in out, out[-500:])
+        rc, out = cl("moss", "invite", "list")
+        check("the other invite is open", rc == 0 and out.startswith("plum") and "biscuit" not in out, out[-300:])
+        rc, out = setup("biscuit", "join", old["biscuit"])
+        check("biscuit doesn't join with the invite from before", rc != 0 and "revoked" in out, out[-500:])
         with open(trust) as f:
             now = json.load(f)
         check("biscuit is off the trust file, juniper is not", "biscuit" not in json.dumps(now) and "juniper" in json.dumps(now), json.dumps(now)[-400:])

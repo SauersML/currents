@@ -3,6 +3,8 @@
 reconnects. Run: python3 tests/client.py"""
 import alone  # noqa: F401 - first: a home folder of its own
 from in_time import in_time
+import argparse
+import ast
 import importlib.util
 import base64
 import contextlib
@@ -14,10 +16,12 @@ import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -32,6 +36,7 @@ def load():
     spec = importlib.util.spec_from_file_location("im", os.path.join(os.path.dirname(__file__), "..", "clients", "currents.py"))
     im = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(im)
+    im._isolated[sys.executable] = True  # so that nothing is asked where a test stands in for subprocess
     im.found_proxy, im.system_proxy = im.system_proxy, lambda: None  # what this computer's settings say is nobody's business here
     return im
 
@@ -1377,7 +1382,7 @@ def antigravity():
             check("notify install gemini", rc == 0 and "nothing can wake" in out.lower(), out)
             with open(os.path.join(d, "gem & home", ".gemini", "settings.json"), encoding="utf-8") as f:
                 gem = json.load(f)
-            check("Gemini CLI gets the mail tools under the same name", gem["mcpServers"]["currents"]["args"][1:] == ["--as", "t.alice", "mcp", "--for", "gemini"]
+            check("Gemini CLI gets the mail tools under the same name", gem["mcpServers"]["currents"]["args"][2:] == ["--as", "t.alice", "mcp", "--for", "gemini"]
                   and gem["mcpServers"]["currents"]["env"] == {"CURRENTS_URL": url, "CURRENTS_DIR": keys}, gem)
 
             def gemini(kind, **more):
@@ -1970,7 +1975,7 @@ def pi():
         assert rc == 0 and "installed Pi notifications for t.alice" in out, out
         assert open(ext).read() == open(os.path.join(os.path.dirname(client), "pi-currents.ts")).read()
         cfg = json.load(open(config))
-        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-c", im.START], "client": client,
+        assert cfg["preview"] is True and cfg["identities"] == [{"name": "t.alice", "python": sys.executable, "start": ["-I", "-c", im.START], "client": client,
                                                                 "url": env["CURRENTS_URL"], "dir": keys}], cfg
         body = open(skill).read()
         # Claude Code's skill as it is, then the part for Pi.
@@ -2711,6 +2716,28 @@ def a_recovered_key_has_no_predecessor():
     print("ok: a recovered key is not kept as its own predecessor")
 
 
+def a_witness_too_old_to_tell_is_named_at_once():
+    # On a guest's computer: a witness before 0.5.10 gives a guest no vouch, and waiting for its word would be in vain.
+    im = load()
+    asked = []
+    im.kel_submit = lambda *o, **k: asked.append(k)
+    log = {"sn": 0, "tv": 2, "status": "live", "witnesses": ["a", "b"], "objects": [], "heard": {"a": False, "b": 1e18}}
+    im.kel_state = lambda name: log
+    im.time = types.SimpleNamespace(time=time.time, sleep=lambda s: (_ for _ in ()).throw(AssertionError("it waits")))
+    p = {"recovery": True, "sn": 1, "id": "first", "digest": "d", "made": time.time() - 700}
+    for more in ([], ["c"]):  # with c there are enough without a
+        log["witnesses"] += more
+        log["heard"].update(dict.fromkeys(more, 1e18))
+        asked.clear()
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                im.before_another_recovery(types.SimpleNamespace(replace=False), {"name": "moss"}, p, log)
+            raise AssertionError("not refused")
+        except im.Fail as e:
+            assert "a is too old to tell this computer" in str(e) and asked == [{"ask": True}] and ("--replace" in str(e)) == bool(more), e
+    print("ok: a witness too old to tell a guest of its vouch is named at once")
+
+
 def a_large_current_is_announced():
     # What a letter to many costs is said before the 51st member comes, and again only where it doubles.
     im = load()
@@ -2977,6 +3004,15 @@ def remove_computer():
         did.append((ident["name"], body["op"], body["current"], body["members"], len(trust()["nodes"])))
         return {}
     im.current_api = current_api
+    closed = []
+
+    def owner_step(action, config, arg, body, timeout=60, path=None):
+        if path == "invites/open":
+            return {"invites": [{"name": n} for n in ("Gloom,fern", "gloom", "gloom.tests", "gloomy", "biscuit")]}
+        closed.append((action, arg, body, path, len(trust()["nodes"])))
+        return {"revoked": 2 if arg == "Gloom" else 1}
+    im.owner_step = owner_step
+    im.api = lambda ident, method, path, *a, **k: {"nodes": trust()["nodes"]}
 
     def run(name):
         keep, sys.stdout = sys.stdout, io.StringIO()
@@ -2990,12 +3026,21 @@ def remove_computer():
             run(name)
             raise AssertionError("removed " + name)
         except im.Fail as e:
-            assert "nothing was changed" in str(e) and trust() == start and not did, e
+            assert "nothing was changed" in str(e) and trust() == start and not did and not closed, e
     said = run("Gloom")
     assert did == [("alice", "remove", "alice/plan", ["gloom", "gloom.tests"], 3)], did  # before the trust file changes
+    assert closed == [("revoke", n, {"name": n}, "invites/revoke", 3) for n in ("Gloom", "gloom.tests")], closed
+    assert "closed 3 open invites for Gloom, gloom.tests. One was for fern as well: to let them in, make a new one\n" in said, said
     now = trust()
-    assert [n["name"] for n in now["nodes"]] == ["a", "biscuit"] and [s["key"] for s in now["scoped"]] == ["ed25519:b"] and now["seq"] == 5, now
+    assert [n["name"] for n in now["nodes"]] == ["a", "biscuit"] and [s["key"] for s in now["scoped"]] == ["ed25519:b"] and now["seq"] == 6, now
     assert "out of the currents made here: alice/plan\n" in said and "others made, where they may write: biscuit/town." in said, said
+    # Off the file, and nobody can ask the node: that isn't "removed".
+    im.write_private(path, json.dumps(start))
+    im.identities_here = lambda: []
+    try:
+        raise AssertionError(run("gloom"))
+    except im.Fail as e:
+        assert "To be sure that it is out: currents restart" in str(e) and [n["name"] for n in trust()["nodes"]] == ["a", "biscuit"], e
     print("ok: remove puts a computer out of the currents made here and off the trust file, and no other")
 
 
@@ -3979,7 +4024,7 @@ def opencode():
             wrote = json.load(f)
         with open(plugin, "rb") as f:
             assert wrote.pop("sha256") == hashlib.sha256(f.read()).hexdigest()
-        assert wrote == {"name": "moss", "python": sys.executable, "client": client, "url": env["CURRENTS_URL"], "dir": keys}
+        assert wrote == {"name": "moss", "python": sys.executable, "start": ["-I"], "client": client, "url": env["CURRENTS_URL"], "dir": keys}
         assert not os.path.exists(os.path.join(home, "opencode.json")), "somebody's config is not ours to write"
 
         with im.Book() as book:
@@ -4436,6 +4481,38 @@ def guard():
     print("ok: with a guard nothing is sent through a node that wouldn't ask it")
 
 
+def offered_program_fails():
+    # An offered program that fails closes its output a moment before its exit code is there, most of all on Windows. Its guest leaves
+    # at that end of the output, and still the program counts as failed, so that it starts again less and less often.
+    shuts = "import os, time; os.close(1); time.sleep(0.5); os._exit(%d)"
+    im = load()
+    for code in (3, 0):
+        gone = threading.Event()
+        said = iter([{"joined": "bob", "puts": True, "gets": True, "until": 0}])
+
+        def send(data, kind=1):
+            if b"eof" in data:
+                gone.set()
+
+        def receive(_binary):
+            m = next(said, None)
+            if m is None:
+                assert gone.wait(20), "the end of the program's output was not passed on"
+                m = {"end": "bob ended it", "reason": "closed"}
+            return False, json.dumps(m).encode()
+
+        a = argparse.Namespace(as_=None, tag="bob: ", until=None, offer=True, again=True, name="broken", program=[sys.executable, "-c", shuts % code])
+        out = sys.stdout, sys.stderr
+        im.node_socket, im.load_identity = lambda *_: (send, receive), lambda *_: None
+        try:
+            sys.stderr = io.StringIO()
+            im.live_pipe(a, "/api/live/open?name=broken")
+        finally:
+            sys.stdout, sys.stderr = out
+        assert a.failed == code, "exit code %d was taken for %r" % (code, a.failed)
+    print("ok: an offered program that fails as its guest leaves counts as failed")
+
+
 def cursor_lock_windows():
     # On Windows, _CursorLock waits only for a held lock (PermissionError / EACCES) until free or until its deadline,
     # and lets any other OSError (e.g. a drive with no locks) pass immediately instead of hanging.
@@ -4577,9 +4654,12 @@ def remove_with_config_port():
         im.write_private(cfg, json.dumps({
             "api_listen": "127.0.0.1:9999", "node_key_file": "node.seed", "members_file": "members.json",
         }))
-        im.identities_here = lambda: []
+        im.identities_here, im._load_identity = lambda: ["alice"], lambda name, create=True: {"name": name}
+        im.current_api = lambda *a, **k: []
+        im.api = lambda ident, method, path, *a, **k: {"nodes": json.load(open(members))["nodes"]}
         im.node_info = lambda: {"node": me_key, "members_seq": json.load(open(members))["seq"]}
         im.node_key = lambda: me_key
+        im.owner_step = lambda *a, **k: {"invites": []}
         keep, sys.stdout = sys.stdout, io.StringIO()
         try:
             im.cmd_remove(type("A", (), {"name": "gloom", "config": cfg})())
@@ -4587,7 +4667,7 @@ def remove_with_config_port():
             sys.stdout = keep
         assert im.MAIL == "http://127.0.0.1:9999", im.MAIL
         now = json.load(open(members))
-        assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 3, now
+        assert [n["name"] for n in now["nodes"]] == ["a"] and now["seq"] == 4, now
     print("ok: remove --config uses the configured node address on a non-default port")
 
 
@@ -5113,6 +5193,7 @@ def words_for_cmd():
         with tempfile.TemporaryDirectory() as d:
             im.DIR, im.__dict__["__file__"] = d, os.path.join(os.sep, "Jos\u00e9", "currents.py")
             im.sys = types.SimpleNamespace(executable="/bin/python3")
+            im._isolated["/bin/python3"] = True
             line = lambda windows: im.codex_wake_text({"name": "t.alice"}, [{"id": "aaaa1111"}], {"harness": "antigravity"}, windows=windows)
             assert "Jos\u00e9" in line(False) and line(True).isascii() and ": currents --as t.alice read --batch " in line(True), line(True)
     finally:
@@ -5234,6 +5315,98 @@ def install_sh_says_a_broken_download():
     print("ok: install.sh says that a download broke off")
 
 
+def join_sh_cron_temp_cleaned():
+    """join.sh removes the temporary crontab file (which may hold a proxy password) when crontab fails."""
+    if os.name == "nt":
+        return
+    import shlex
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "join.sh"), encoding="utf-8").read()
+    m = re.search(r'(?s)elif command -v crontab >/dev/null; then\n(.*?)\n            else\n', src)
+    assert m, "cron block not found in join.sh"
+    work = next(line for line in src.splitlines() if line.startswith("WORK=$(mktemp -d)"))
+    trap_line = next(line for line in src.splitlines() if line.startswith("trap "))
+    with tempfile.TemporaryDirectory() as td:
+        tmpd = os.path.join(td, "tmp")
+        os.mkdir(tmpd)
+        script = (
+            "set -euo pipefail\n"
+            "LOCK=/nonexistent\n"
+            + work + "\n" + trap_line + "\n"
+            "IM=" + shlex.quote(td) + "\n"
+            "CONFIG=" + shlex.quote(os.path.join(td, "config.json")) + "\n"
+            "LOG=" + shlex.quote(os.path.join(td, "join.log")) + "\n"
+            "start='/x/currents-node run /x/config.json'\n"
+            "PROXY='changed HTTPS_PROXY'\n"
+            "die() { exit 1; }\n"
+            "say() { :; }\n"
+            "proxy_said() { :; }\n"
+            "no_password() { return 1; }\n"
+            "proxy() { echo 'HTTPS_PROXY=http://u:SECRET@p:8080' >> \"$2\"; }\n"
+            "crontab() { if [ \"${1:-}\" = '-l' ]; then return 1; fi; return 1; }\n"
+            + m.group(1) + "\n"
+        )
+        p = subprocess.run(["bash", "-c", script], env=dict(os.environ, TMPDIR=tmpd), capture_output=True, text=True)
+        assert p.returncode == 1, (p.returncode, p.stderr)
+        leftover = os.listdir(tmpd)
+        assert not leftover, f"leaked temp crontab file(s) with proxy password: {leftover}"
+    print("ok: join.sh cleans up temporary crontab file when crontab fails")
+
+
+def join_sh_plist_escapes_home():
+    """join.sh writes valid launchd plist XML via plistlib even when HOME/paths contain XML-special characters (&, <)."""
+    if os.name == "nt":
+        return
+    import plistlib, shlex
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "join.sh"), encoding="utf-8").read()
+    m = re.search(r'(?s)            elif other_service; then\n.*?\n            else\n(.*?)\n                proxy plist ', src)
+    assert m, "plist generation block not found in join.sh"
+    with tempfile.TemporaryDirectory() as td:
+        tricky = os.path.join(td, "a&b<c")
+        os.makedirs(os.path.join(tricky, "node"), exist_ok=True)
+        plist = os.path.join(td, "org.currents.node.plist")
+        script = (
+            "set -euo pipefail\n"
+            "PY=" + shlex.quote(sys.executable) + "\n"
+            'pyq() { "$PY" -I -c "$@"; }\n'
+            "LABEL=org.currents.node\n"
+            "NODE_BIN=" + shlex.quote(os.path.join(tricky, "currents-node")) + "\n"
+            "CONFIG=" + shlex.quote(os.path.join(tricky, "node", "config.json")) + "\n"
+            "IM=" + shlex.quote(tricky) + "\n"
+            "plist=" + shlex.quote(plist) + "\n"
+            + m.group(1) + "\n"
+        )
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        assert p.returncode == 0, (p.returncode, p.stderr)
+        with open(plist + ".new", "rb") as f:
+            parsed = plistlib.load(f)
+        assert parsed["Label"] == "org.currents.node"
+        assert parsed["ProgramArguments"] == [os.path.join(tricky, "currents-node"), "run", os.path.join(tricky, "node", "config.json")], parsed
+        assert parsed["StandardOutPath"] == os.path.join(tricky, "node", "node.log"), parsed
+    print("ok: join.sh escapes XML-special characters in launchd plist paths")
+
+
+def programs_are_looked_for_on_path_only():
+    """A codex.exe or claude.exe in the current folder (somebody's repository), which shutil.which finds on Windows, is no program that is here."""
+    im = load()
+    with tempfile.TemporaryDirectory() as td:
+        im.shutil.which = lambda name, *a, **kw: os.path.join(td, name + ".exe")
+        im.claude_dir = lambda: os.path.join(td, ".claude")
+        im.codex_config = lambda: os.path.join(td, ".codex", "config.toml")
+        kept = {k: os.environ.pop(k, None) for k in ("CLAUDECODE", "PATH")}
+        os.environ["PATH"] = td + "/empty"
+        try:
+            assert not im.claude_code_here()
+            assert im.set_up_tools() is False
+        finally:
+            for k, v in kept.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+    print("ok: agent programs are looked for on PATH only")
+
+
 def the_word_ID():
     # `currents reply ID 'text'`, typed as the pages print it, answers nobody, also where a letter's ID begins with "id".
     im, asked = load(), []
@@ -5250,6 +5423,130 @@ def the_word_ID():
     print("PASS the word ID in a command is no letter's ID")
 
 
+def nothing_foreign_starts_with_the_client():
+    """Every line that starts the client, played in a folder with somebody else's sitecustomize.py or site.py, which Python
+    itself imports before our first line when PYTHONPATH has an empty or a relative entry: neither runs, by -I."""
+    im = load()
+    client, seen = os.path.abspath(im.__file__), []
+
+    class Seen(Exception):
+        pass
+
+    def note(argv, **more):
+        seen.append((argv, more.get("env") or {}))
+        raise Seen
+    with tempfile.TemporaryDirectory() as d:
+        ran, folder = os.path.join(d, "ran"), os.path.join(d, "a folder")
+        os.makedirs(os.path.join(folder, "part"))
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        clean.update(CURRENTS_DIR=os.path.join(d, "keys"), CURRENTS_URL="http://127.0.0.1:1", HOME=d, USERPROFILE=d)
+
+        def foreign(argv, stdin="{}", **more):  # what of theirs ran when ARGV was started there, and how it went
+            theirs, last = [], None
+            for name in ("sitecustomize.py", "site.py"):
+                for entry, at in (("", folder), ("part", os.path.join(folder, "part"))):
+                    file = os.path.join(at, name)
+                    with open(file, "w", encoding="utf-8") as f:
+                        f.write("open(%r, 'w').close()\n" % ran)
+                    p = subprocess.run(argv, cwd=folder, env=dict(clean, PYTHONPATH=entry + os.pathsep + os.path.join(d, "none"), **more.get("env", {})),
+                                       input=stdin, capture_output=True, encoding="utf-8", timeout=60, shell=isinstance(argv, str))
+                    if os.path.exists(ran):
+                        os.unlink(ran)
+                        theirs.append((name, entry))
+                    else:
+                        last = p
+                    os.unlink(file)
+            return theirs, last
+        theirs = foreign([sys.executable, client, "--help"])[0]  # since Python 3.11 site.py is built in and only the other one is found
+        assert [t for t in theirs if t[0] != "site.py"] == [("sitecustomize.py", ""), ("sitecustomize.py", "part")], ("this test measures nothing", theirs)
+
+        lines = {"hook": im.notify_hook_command("alice"), "Antigravity's hook": im.antigravity_hook_command("alice"),
+                 "Gemini CLI's hook": im.gemini_hook_command("alice")}
+        bash = r"C:\Program Files\Git\bin\bash.exe"  # not by its name alone: that may be WSL's
+        for what, line in lines.items():
+            if os.name == "nt":  # as Claude Code (Git Bash), Antigravity (cmd) and Gemini CLI (PowerShell) run them
+                line = {"Gemini CLI's hook": ["powershell", "-NoProfile", "-Command", line], "hook": [bash, "-c", line]}.get(what, line)
+                if isinstance(line, list) and not shutil.which(line[0]):
+                    continue
+            theirs, p = foreign(line)
+            assert not theirs and p.returncode == 0 and "Error" not in p.stderr, (what, line, theirs, p)
+
+        shown = io.StringIO()
+        with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(io.StringIO()):
+            im.cmd_mcp(argparse.Namespace(add=False, print_=True, remove=None))
+        starts = {"mcp --print": json.loads(shown.getvalue())["mcpServers"]["currents"],
+                  "Antigravity's tools": im.tools_piece("alice")["mcpServers"]["currents"],
+                  "Gemini CLI's tools": im.tools_piece("alice", "--for", "gemini")["mcpServers"]["currents"]}
+        starts = {k: [e["command"]] + e["args"] for k, e in starts.items()}
+        toml = os.path.join(d, "config.toml")
+        assert im.codex_tools_in(toml) is True
+        with open(toml, encoding="utf-8") as f:
+            text = f.read()
+        starts["Codex's tools"] = [sys.executable] + ast.literal_eval(re.search(r"(?m)^args = (.*)$", text)[1].replace("'%s'" % client, repr(client)))
+        assert im.codex_tools_out(toml) is True
+        with open(toml, "w", encoding="utf-8") as f:
+            f.write(text.replace('"-I", ', ""))
+        assert im.codex_tools_out(toml) is True, "the entry of an older version is no longer ours"
+        orig = im.subprocess.run
+        im.subprocess.run = lambda argv, **more: seen.append((argv, {})) or types.SimpleNamespace(returncode=int("get" in argv), stdout=b"", stderr=b"")
+        try:
+            assert im.claude_tools_in("claude", d) is True
+        finally:
+            im.subprocess.run = orig
+        add = next(argv for argv, _ in seen if "add" in argv)
+        starts["Claude Code's tools"] = add[add.index("--") + 1:]
+        for what, argv in starts.items():
+            theirs, p = foreign(argv, '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n')
+            assert not theirs and '"tools"' in p.stdout, (what, argv, theirs, p)
+
+        # The client's own second starts: what it hands to subprocess, played with --help instead of what they do for long.
+        seen.clear()
+        popen, im.subprocess.Popen = im.subprocess.Popen, note
+        try:
+            with contextlib.suppress(Seen):
+                im.start_push("alice")
+        finally:
+            im.subprocess.Popen = popen
+        own = {"push": seen[-1][0]}
+        own["run-node"] = [w for w in im.shlex.split(im.at_login(os.path.join(d, "node.json"))[1].replace("\\", "/"))]
+        wake = im.wake_text({"name": "alice"})
+        own["wake"] = shlex.split(re.search(r"\S*%s.*? --as alice" % re.escape(shlex.quote(sys.executable)), wake)[0])
+        im.codex_mail_server = lambda target: None
+        im.keep_batch = lambda ident, msgs: "b1"
+        own["codex wake"] = im.codex_wake_text({"name": "alice"}, [{}], {}).split(" with: ")[1].split() if " " not in sys.executable + client else [sys.executable, "-I", client]
+        for what, argv in own.items():
+            assert argv[1] == "-I", (what, argv)
+            theirs, p = foreign([sys.executable, *argv[1:argv.index("-I") + 2], "--help"])
+            assert not theirs and p.returncode == 0, (what, argv, theirs, p)
+    print("PASS nothing of the current folder starts with the client, however it is started: a sitecustomize.py and a site.py there, by an empty and "
+          "a relative PYTHONPATH entry; hooks, mail tools, waiter, node at login and wake lines")
+
+
+def python_without_a_cryptography_of_its_own():
+    """A Python that finds cryptography only by PYTHONPATH or in the user's own folder finds none with -I: its lines stay as they
+    were, and work, and setting up says so. With -I the client says what helps."""
+    client = os.path.abspath(load().__file__)
+    base = next((p for p in (os.path.join(sys.base_prefix, "bin", "python3"), os.path.join(sys.base_prefix, "python.exe")) if os.path.exists(p)), sys.executable)
+    if not subprocess.run([base, "-I", "-c", "import cryptography"], capture_output=True).returncode:
+        print("ok: (not played: the Python beneath this one has cryptography of its own)")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        env.update(CURRENTS_DIR=os.path.join(d, "keys"), CURRENTS_URL="http://127.0.0.1:1", HOME=d, USERPROFILE=d,
+                   PYTHONPATH=os.pathsep.join({sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}))
+
+        def run(*argv, stdin=""):
+            return subprocess.run([base, *argv], cwd=d, env=env, input=stdin, capture_output=True, encoding="utf-8", timeout=60)
+        p = run(client, "mcp", "--print")
+        entry = json.loads(p.stdout)["mcpServers"]["currents"]
+        assert entry["args"] == [client, "mcp"] and "own Python environment" in p.stderr and "pip" not in p.stderr, p
+        p = run(*entry["args"], stdin='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"who","arguments":{}}}\n')
+        assert '"result"' in p.stdout and "cryptography" not in p.stdout, p  # its own second start finds it, too
+        p = run("-I", client, "--help")
+        assert p.returncode == 1 and "own Python environment" in p.stderr and "pip" not in p.stderr, p
+    print("PASS a Python without a cryptography of its own keeps lines that work, and is told of the installer")
+
+
 if __name__ == "__main__":
     paseto()
     wire()
@@ -5264,6 +5561,7 @@ if __name__ == "__main__":
     every_code_is_explained()
     pages_agree()
     a_recovered_key_has_no_predecessor()
+    a_witness_too_old_to_tell_is_named_at_once()
     a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()
@@ -5313,6 +5611,7 @@ if __name__ == "__main__":
     config_changed_meanwhile()
     networks()
     guard()
+    offered_program_fails()
     cursor_lock_windows()
     claude_waiter_stops_when_gone()
     wake_short_pages()
@@ -5321,4 +5620,9 @@ if __name__ == "__main__":
     socket_timeout_handled()
     join_sh_sets_up_again()
     install_sh_says_a_broken_download()
+    join_sh_cron_temp_cleaned()
+    join_sh_plist_escapes_home()
+    programs_are_looked_for_on_path_only()
+    nothing_foreign_starts_with_the_client()
+    python_without_a_cryptography_of_its_own()
     the_word_ID()

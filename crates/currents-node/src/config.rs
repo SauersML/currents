@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use currents_core::keys::Seed;
 use currents_core::MemberList;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -304,14 +305,14 @@ pub fn read_private(path: &Path) -> Result<String> {
         anyhow::bail!("{} is not a regular file", path.display());
     }
     crate::private_fs::check_file(&file, path)?;
-    let mut text = String::new();
+    let mut text = String::with_capacity(md.len().min(16_384) as usize + 64); // never moved, so that `read_seed` wipes all of it
     file.take(16_385).read_to_string(&mut text)?;
     anyhow::ensure!(text.len() <= 16_384, "private key file too large");
     Ok(text)
 }
 
 pub fn read_seed(path: &Path) -> Result<Seed> {
-    Seed::from_hex(&read_private(path)?)
+    Seed::from_hex(&Zeroizing::new(read_private(path)?))
 }
 
 pub fn write_seed(path: &Path, seed: &Seed) -> Result<()> {
@@ -323,7 +324,7 @@ pub fn write_seed(path: &Path, seed: &Seed) -> Result<()> {
     // Publish the complete file without replacing a key another process just created.
     let result = (|| -> Result<()> {
         crate::private_fs::restrict_file(&f, &tmp)?;
-        f.write_all(seed.to_hex().as_bytes())?;
+        f.write_all(Zeroizing::new(seed.to_hex()).as_bytes())?;
         f.sync_all()?;
         Ok(std::fs::hard_link(&tmp, path)?)
     })();

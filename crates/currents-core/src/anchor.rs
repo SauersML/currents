@@ -103,14 +103,24 @@ impl Anchor {
     }
 }
 
-/// What a host holds of a day's anchors, as (node, hash) pairs: peers send each other a day's anchors only when this
-/// differs, so equivocation and earlier signing times reach every host without resending what it has.
+/// What a host holds of a day's anchors, as (node, hash) pairs (used with <= 0.5.9 peers).
 pub fn digest(anchors: &[Anchor]) -> String {
     let mut pairs: Vec<String> = anchors.iter().map(|a| format!("{} {}", a.node, a.hash)).collect();
     pairs.sort();
     let mut h = DayHasher::default();
     pairs.iter().for_each(|p| h.add(p));
     h.finish()
+}
+
+/// What a host holds of a day's anchors, including signing times (`anchor_ts` capability): peers advertising
+/// `anchor_ts` send this so equivocation and earlier signing times for the same `(node, hash)` both converge,
+/// while older peers keep using `digest` without resending anchors on every round.
+pub fn digest_with_ts(anchors: &[Anchor]) -> String {
+    let mut triples: Vec<String> = anchors.iter().map(|a| format!("{} {} {}", a.node, a.hash, a.ts)).collect();
+    triples.sort();
+    let mut h = DayHasher::default();
+    triples.iter().for_each(|p| h.add(p));
+    format!("ts:{}", h.finish())
 }
 
 /// A day's fixed hash and when a majority first held it.

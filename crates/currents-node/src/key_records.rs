@@ -61,6 +61,8 @@ pub struct Had {
     /// Records were left out because they are of nobody this node knew: a digest of whom it knew (`known`). Once it
     /// knows others, all are asked for again.
     pub unknown: Option<[u8; 32]>,
+    /// `Store::kems_dropped` before the first of these records came. Once it differs, all are asked for again.
+    pub dropped: u64,
 }
 
 /// A digest of a set of keys.

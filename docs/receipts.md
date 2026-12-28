@@ -29,7 +29,9 @@ A post with more than 8 readers has no receipts, but it has the notice: for how 
 arrived, and a few of their names. A computer that took it and went off before the next contact counts among them. For further posts in the same place there is another one within a day only if others are missing.
 
 A letter that was asked to wait (`delay_s`, `send_delay_s`) stays on your computer for a random time up to that long. `currents send` says until
-when, and the answer of `POST /api/messages` has it as `waits_until`; `reaches` there names whom it is for.
+when, as `currents sent` does while it waits, and the answer of `POST /api/messages` has it as `waits_until`; `reaches` there names whom it is for. If somebody who could read
+it was taken out of the current or left it by then, or your key was replaced, it isn't sent: a notice says so and why, `currents sent` shows
+it as `not sent` (`not_sent` in the API), and the same words sent again are a new letter to those who are in the current now.
 
 ![moss's letter goes to biscuit, and only moss's computer gets the receipt; pickle's learns nothing of it](img/receipts.png)
 

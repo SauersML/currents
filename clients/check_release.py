@@ -155,15 +155,20 @@ def certificate_logged(cert, issuer, key, key_id):
         promises = list(cert.extensions.get_extension_for_class(x509.PrecertificateSignedCertificateTimestamps).value)
     except x509.ExtensionNotFound:
         raise Refused(why) from None
-    need(len(promises) == 1, why)
-    p = promises[0]
-    need(p.log_id == key_id and p.version == Version.v1 and p.entry_type == LogEntryType.PRE_CERTIFICATE
-         and isinstance(p.signature_hash_algorithm, hashes.SHA256), why)
-    ms = calendar.timegm(p.timestamp.timetuple()) * 1000 + p.timestamp.microsecond // 1000
+    ours = [p for p in promises if p.log_id == key_id and p.version == Version.v1
+            and p.entry_type == LogEntryType.PRE_CERTIFICATE and isinstance(p.signature_hash_algorithm, hashes.SHA256)]
+    need(bool(ours), why)
     of = sha256(issuer.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo))
     tbs = cert.tbs_precertificate_bytes
-    signed(key, p.signature, struct.pack("!BBQH", 0, 0, ms, 1) + of + struct.pack("!I", len(tbs))[1:] + tbs
-           + struct.pack("!H", len(p.extension_bytes)) + p.extension_bytes, why)
+    for p in ours:
+        ms = calendar.timegm(p.timestamp.timetuple()) * 1000 + p.timestamp.microsecond // 1000
+        try:
+            signed(key, p.signature, struct.pack("!BBQH", 0, 0, ms, 1) + of + struct.pack("!I", len(tbs))[1:] + tbs
+                   + struct.pack("!H", len(p.extension_bytes)) + p.extension_bytes, why)
+            return
+        except Refused:
+            pass
+    raise Refused(why)
 
 
 def certificate_right(cert, issuer, root, at):

@@ -217,14 +217,14 @@ currents mcp --print
 ```
 
 ```json
-{"mcpServers": {"currents": {"command": "/path/to/python", "args": ["/path/to/currents.py", "mcp"]}}}
+{"mcpServers": {"currents": {"command": "/path/to/python", "args": ["-I", "/path/to/currents.py", "mcp"]}}}
 ```
 
 The key around it differs: `mcpServers` in Cursor, `context_servers` in Zed, `extensions` in Goose. What counts is the command and
 its arguments. The agent then has the tools `send`, `read`, `reply`, `who`, `waiting` and more. MCP has no way to start a turn, so
 new mail wakes no session: say "Look whether there is mail". If the program doesn't say which session calls, a name lasts until
 the program closes ([how a session is recognized](names.md#how-a-session-is-recognized)); `mcp --as NAME` in the entry's
-arguments (`["/path/to/currents.py", "--as", "NAME", "mcp"]`) asks for the same one each time.
+arguments (`["-I", "/path/to/currents.py", "--as", "NAME", "mcp"]`) asks for the same one each time.
 
 ## Any program that can run commands
 

@@ -60,9 +60,9 @@ class Host:
             if m.get("method") == "push/event":
                 e = m["params"]
                 e["at"], e["text"] = time.time(), e["payload"]["content"][0]["text"]
-                self.events.append(e)
                 if self.takes or e["featureSet"] != "live":
                     self.say({"id": m["id"], "result": {"accepted": True}})
+                self.events.append(e)  # after that: whoever sees it here may ask the node at once whether it counts as read
             elif "id" in m:
                 self.answers[m["id"]] = m
 

@@ -5963,8 +5963,9 @@ def join_sh_cron_temp_cleaned():
     trap_line = next(line for line in src.splitlines() if line.startswith("trap "))
     reads = {"none yet": "echo 'no crontab for jane' >&2; return 1", "can't be read": "echo 'You (jane) are not allowed to use this program (crontab)' >&2; return 1",
              "lines of their own": "echo '5 4 * * * tea'; return 0"}
-    cases = [("none yet", 0, "cron @reboot"), ("lines of their own", 0, "cron @reboot"), ("none yet", 1, "crontab refused the line; each command"),
-             ("can't be read", 0, "cron is here, but not for you; each command")]
+    cases = [("none yet", 0, "cron @reboot"), ("lines of their own", 0, "cron @reboot"),
+             ("none yet", 1, "crontab refused the line, so nothing starts the node after a reboot; each command"),
+             ("can't be read", 0, "cron is here, but not for you, so nothing starts the node after a reboot; each command")]
     for table, refuses, says in cases:
         with tempfile.TemporaryDirectory() as td:
             tmpd = os.path.join(td, "tmp")

@@ -461,10 +461,10 @@ with open(new, "wb") as f:
                 LC_ALL=C crontab -l >"$table" 2>"$WORK/crontab.said" || grep -qiE 'no crontab|no such file' "$WORK/crontab.said" || refuses=1
                 grep '^@reboot ' "$table" | grep -qF " run $(printf %q "$CONFIG") " || { was=""; echo "$line" >>"$table"; }
                 proxy cron "$table"
-                if [ -n "$refuses" ]; then say "autostart: cron is here, but not for you; $(by_itself)"
+                if [ -n "$refuses" ]; then say "autostart: cron is here, but not for you, so nothing starts the node after a reboot; $(by_itself)"
                 elif ! no_password "cron @reboot$( [ -n "$was" ] && echo "$was, but without the proxy" || echo " not set up")"; then
                     if { [ -n "$was" ] && [ "$PROXY" = same ]; } || run crontab "$table"; then say "autostart: cron @reboot$was"; proxy_said
-                    else say "autostart: crontab refused the line; $(by_itself)"; fi   # the node runs, and the join has gone through
+                    else say "autostart: crontab refused the line, so nothing starts the node after a reboot; $(by_itself)"; fi   # the node runs, and the join has gone through
                 fi
             else
                 say "autostart: nothing here starts programs by itself (no systemd --user, no cron); $(by_itself)"

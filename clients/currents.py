@@ -435,6 +435,10 @@ def open_held(path, *args, **more):
             time.sleep(0.05)
 
 
+BUSY = ("the file %s is busy: another program has it open, and Windows lets nobody else read it meanwhile. Try again; if it stays so, "
+        "look whether this user may read that file")
+
+
 def read_held(path):
     # The text of the trust file or the node's config at PATH. Busy when it is refused for good: nobody may take that for an empty one.
     try:
@@ -443,8 +447,7 @@ def read_held(path):
     except PermissionError:
         if os.name != "nt":
             raise
-        raise Busy("the file %s is busy: another program has it open, and Windows lets nobody else read it meanwhile. Try again; if it "
-                   "stays so, look whether this user may read that file" % path) from None
+        raise Busy(BUSY % path) from None
 
 
 def safe_name(name):
@@ -509,9 +512,10 @@ def _load_identity(name, create=True):
     same = next((h for h in have if name and _addr(h) == _addr(name)), None)
     if same:
         return _read_identity(same)
+    if not create and not name:
+        raise Fail("no agent has a name here. " + (NO_NODE if env_var("URL") is None and not os.path.exists(default_config()) else
+                                                   "The first command for mail makes one: currents whoami"))
     if not create:
-        if not name:
-            raise Fail("no agent has a key on this computer yet. With an invite: currents join im1...; without one: currents start NAME")
         raise Fail("no identity named %s in %s.%s" % (name, folder, did_you_mean(name, have)))
     new = [p for p in (known_nodes_path(), folder, DIR) if not os.path.lexists(p)]
     made = None
@@ -784,6 +788,11 @@ def book_path():
     return os.path.join(DIR, "sessions.json")
 
 
+def aside_line(path):
+    # The command that does it, in a shell or in PowerShell, which knows mv too.
+    return as_typed("mv", path, path + ".damaged")
+
+
 def read_book():
     # {"main": the computer's own name or None,
     #  "names": {name: {"session": who holds it, "own": it is the name that session writes as, not only one it used}},
@@ -794,7 +803,7 @@ def read_book():
     except FileNotFoundError:
         b = {}
     except ValueError:
-        raise Fail("%s is not valid JSON; fix or remove it (sessions then get names anew)" % book_path())
+        raise Fail("%s is damaged: it is not valid JSON. This puts it aside, and sessions then get names anew: %s" % (book_path(), aside_line(book_path())))
     b = b if isinstance(b, dict) else {}
     out = {"v": 1, "main": b.get("main") if isinstance(b.get("main"), str) else None}
     if b.get("widened") is True:
@@ -1048,6 +1057,23 @@ def prefix_free(prefix):
     p, (_, trust, me) = _addr(prefix), t
     others = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []] + [m["name"] for m in trust.get("members") or []]
     return not any(_addr(e).startswith(p) or (e.endswith(".") and p.startswith(_addr(e))) for e in others)
+
+
+def no_trust_file(otherwise, config=None):
+    # Why _trust_file has none, as far as this computer's own files tell; else OTHERWISE, what to do where the node's files are elsewhere.
+    if env_var("URL") is None or os.path.exists(config or default_config()):
+        path = node_config(config)[3]
+        try:
+            whole = isinstance(json.loads(read_held(path)).get("nodes"), list)
+        except (FileNotFoundError, ValueError, AttributeError):
+            whole = False
+        except OSError:
+            return Fail("this user may not read the trust file %s, so nothing was changed" % path)
+        if not whole:
+            return Fail("the trust file %s is missing or damaged, so nothing was changed. If you have a copy of it, put that back" % path)
+        if not os.access(path, os.W_OK):
+            return Fail("this user may not write the trust file %s, so nothing was changed" % path)
+    return Fail("this node's trust file is not in the usual place (%s); %s" % (default_config(), otherwise))
 
 
 def change_trust(path, change):
@@ -1448,25 +1474,28 @@ def cmd_name(a):
     print("%s is ready: currents --as %s read --to-me" % (load_identity(name)["name"], name))
 
 
+def to_let_in(name):
+    return " To let one in with it: currents invite --name " + name if re.fullmatch(r"[a-z0-9_][a-z0-9._-]{0,47}", name) else ""
+
+
 def allow_to(name, to):
     # A guest, the computer that has NAME here by an invite, may write to TO, agents of this computer, as to its inviter.
     t = _trust_file()
     if not t:
-        raise Fail("this node's trust file is not in the usual place (%s); add %s to \"share\" of the other node's entry under "
-                   "\"scoped\" there and raise \"seq\" by one" % (default_config(), ", ".join(to)))
+        raise no_trust_file("add %s to \"share\" of the other node's entry under \"scoped\" there and raise \"seq\" by one" % ", ".join(to))
     path, trust, me = t
 
     def entry(trust, me):
         node = next((n for n in trust["nodes"] if n is not me and any(_covers(e, name) for e in n.get("names") or [])), None)
         if not node:
-            raise Fail("no other computer has the name %s here" % name)
+            raise Fail("no other computer has the name %s here.%s" % (name, to_let_in(name)))
         scoped = next((s for s in trust.get("scoped") or [] if s["key"] == node["key"]), None)
         if not scoped:
             raise Fail("%s's computer is trusted in full here, so it can write to every agent already" % name)
         return scoped
     for n in to:
         if not any(_covers(e, n) for e in me.get("names") or []):
-            raise Fail("%s is no agent of this computer" % n)
+            raise Fail("%s is no agent of this computer. Those that are: currents name" % n)
     new = [n for n in to if not any(_covers(e, n) for e in entry(trust, me).get("share") or [])]
     if new:
         def widen(trust, me):
@@ -1511,8 +1540,7 @@ def cmd_allow(a):
     with Book():
         t = _trust_file()
         if not t:
-            raise Fail("this node's trust file is not in the usual place (%s); add %r to the other node's \"names\" there and "
-                       "raise \"seq\" by one" % (default_config(), prefix))
+            raise no_trust_file("add %r to the other node's \"names\" there and raise \"seq\" by one" % prefix)
         path, trust, me = t
 
         def theirs(trust, me):
@@ -1520,8 +1548,8 @@ def cmd_allow(a):
         node = theirs(trust, me)
         if not node:
             other = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
-            raise Fail("no other computer has the name %s here. %s" % (prefix[:-1], "Names of others: " + ", ".join(other[:20])
-                                                                      if other else "No other computer is in this node's trust file."))
+            raise Fail("no other computer has the name %s here. %s%s" % (prefix[:-1], "Names of others: " + ", ".join(other[:20]) + "."
+                                                                        if other else "No other computer is let in here.", to_let_in(prefix[:-1])))
         if any(_covers(e, prefix + "x") for e in node["names"]):
             print("already allowed: names under %s from %s's computer" % (prefix, prefix[:-1]))
             return
@@ -1577,7 +1605,7 @@ def cmd_remove(a):
         use_node(node_config(a.config)[1])
     t = _trust_file(a.config)
     if not t:
-        raise Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
+        raise no_trust_file("name the node's config with --config", a.config)
     path, trust, me = t
 
     def theirs(trust, me):
@@ -1587,7 +1615,7 @@ def cmd_remove(a):
     if not node:
         others = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
         raise Fail("no other computer has the name %s here, so nothing was changed.%s" % (
-            want, " Names of others: " + ", ".join(others[:20]) if others else " No other computer is in this node's trust file."))
+            want, " Names of others: " + ", ".join(others[:20]) if others else " No other computer is let in here."))
     names, out, left, failed = list(node["names"]), [], [], []
     for mine in identities_here():
         try:
@@ -1681,6 +1709,14 @@ def to_be_asked(ident, names):
 KEY_WAIT = 20  # seconds a letter waits for the key of somebody who was let in; the node waits as long for one it lacks
 
 
+def nobody_named(ident, names, done, more=""):
+    # The error for NAMES of which this node knows some not: DONE is what therefore didn't happen. None when it knows them all.
+    known = [n["name"] for n in api(ident, "GET", "/api/names")["names"]]
+    none = [n for n in names if not n.endswith(".") and _addr(n) not in map(_addr, known)]
+    return Fail("nobody named %s is known here, so %s.%s%s Everybody who is: currents who" % (
+        " or ".join(map(_name, none)), done, to_be_asked(ident, none) or did_you_mean(none[0], known), more)) if none else None
+
+
 def check_known(ident, names):
     # Before a letter goes out: a name this node knows nobody by would get nothing, and the sender no error.
     def look():
@@ -1761,8 +1797,9 @@ def _read_identity(name, path=None):
                 raise Fail("identity must be a regular file")
             who = others_with_access(fd)
             if who:
-                raise Fail("identity must be accessible only to its owner (mode 600 or a Windows access list with "
-                           "only your user), but %s can access it" % who)
+                raise Fail("the key of %s, %s, must be yours alone, but %s can access it. %s" % (
+                    name, path or ident_path(name), who if os.name == "nt" else "others on this computer (%s)" % who,
+                    "Take their rights to that file away" if os.name == "nt" else "What sets that right: " + as_typed("chmod", "600", path or ident_path(name))))
             if os.fstat(fd).st_size > 16_384:
                 raise Fail("identity file exceeds 16 KiB")
             try:
@@ -2073,7 +2110,9 @@ def own_may_return():
     try:
         with open(config, encoding="utf-8") as f:
             at = json.load(f).get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:")
-    except (OSError, ValueError, AttributeError):
+    except (ValueError, AttributeError):
+        return False  # damaged: its address isn't known, and waiting doesn't change that
+    except OSError:
         return True
     return MAIL != "http://" + at or may_return(config)
 
@@ -2129,7 +2168,7 @@ def not_running(at):
     if seen:
         return ". The node that was here isn't running; it may be restarting. If it stays away, start it the way it was started"
     if own is None and env_var("URL") is None:
-        return ". No node on this computer yet? With an invite: currents join im1...; without one: currents start NAME"
+        return ". " + NO_NODE
     return ""
 
 
@@ -3191,6 +3230,20 @@ def leave_and_block(a, ident, current):
         raise Fail("%s\n%s is blocked, but you have not left %s" % (e, _one_line(a.block.lstrip("@")), current)) from None
 
 
+def must_be_there(ident, current, done):
+    # Any word is the name of an open thread nobody has written in yet: whoever adds somebody to one, or accepts it, has mistaken the
+    # name, and the thread would be there from then on. Fail then, with DONE: what wasn't done.
+    try:
+        r = current_info(ident, current)
+        if r.get("kind") != "open" or r.get("creator") or r.get("members") or api(
+                ident, "GET", "/api/messages?" + urllib.parse.urlencode({"thread": current, "latest": 1}))["messages"]:
+            return
+    except Fail:
+        return  # the node says what is wrong when it's asked for the thing itself
+    raise Fail("there is no current %s here, or nothing in it that you can read, so %s. Yours: currents list" % (
+        _one_line(current)[:100], done))
+
+
 def cmd_current_members(a):
     # current add, remove, leave, accept, allow and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
@@ -3199,6 +3252,7 @@ def cmd_current_members(a):
         return leave_and_block(a, ident, current)
     if a.current_cmd == "add":
         want = [n.lstrip("@") for n in a.names if n.lstrip("@")]
+        must_be_there(ident, current, "nobody was added")
         try:
             r = current_info(ident, current)
             there = set(map(_addr, r.get("members") or []))
@@ -3206,11 +3260,25 @@ def cmd_current_members(a):
                 before_it_grows(current, len(there), len(set(map(_addr, want)) - there), r.get("people_only"))
         except Fail:
             pass  # the node says what is wrong when it's asked to add
-        note = current_op(ident, "add", current=current, members=want)["note"]
+        try:
+            note = current_op(ident, "add", current=current, members=want)["note"]
+        except Fail as e:
+            if "no trusted agent matches" not in str(e):
+                raise
+            raise nobody_named(ident, want, "nobody was added", " Somebody on another computer needs an invite first: currents invite --name NAME.") or e from None
         print("added %s to %s%s%s" % (", ".join(a.names), current, note, "" if "/" in current else IT_IS_OPEN))
     elif a.current_cmd == "remove":
-        note = current_op(ident, "remove", current=current, members=[n.lstrip("@") for n in a.names if n.lstrip("@")]).get("note")
-        print("removed %s from %s%s" % (", ".join(a.names), current, "; but " + _one_line(note) if note else ""))
+        want, there = [n.lstrip("@") for n in a.names if n.lstrip("@")], None
+        try:
+            there = set(map(_addr, current_info(ident, current).get("members") or []))
+        except Fail:
+            pass  # the node says what is wrong when it's asked to remove
+        note = current_op(ident, "remove", current=current, members=want).get("note")
+        out, none = ([n for n in want if there is None or (_addr(n) in there) == is_in] for is_in in (True, False))
+        if out:
+            print("removed %s from %s%s" % (", ".join(out), current, "; but " + _one_line(note) if note else ""))
+        if none and there is not None:
+            print("%s %s not in %s. Who is: currents current info %s" % (", ".join(none), "was" if len(none) == 1 else "were", current, shlex.quote(current)))
     elif a.current_cmd == "leave":
         r = current_op(ident, "leave", current=current)
         if r.get("people_only"):
@@ -3219,6 +3287,7 @@ def cmd_current_members(a):
         forget_current_mode(ident["name"], current)
         print("left %s%s" % (current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
     elif a.current_cmd == "accept":
+        must_be_there(ident, current, "nothing was accepted")
         try:
             r = current_op(ident, "accept", current=current)
             if r.get("people_only"):
@@ -3260,6 +3329,9 @@ def current_op(ident, op, **body):
 # ---- joining: invite (signed by our node), join (their node trusts ours, answers with a reply), accept ----
 
 
+NO_NODE = "No node on this computer yet? With an invite: currents join im1...; without one: currents start NAME"
+
+
 def default_config():
     return os.path.join(DIR, "node", "config.json")
 
@@ -3270,8 +3342,7 @@ def node_config(path):
     try:
         cfg = json.loads(read_held(path))
     except FileNotFoundError:
-        raise Fail("no node config at %s (pass --config CONFIG.json). No node on this computer yet? With an invite: "
-                   "currents join im1...; without one: currents start NAME" % path)
+        raise Fail("no node config at %s (pass --config CONFIG.json). %s" % (path, NO_NODE))
     except ValueError:
         cfg = None
     if not (isinstance(cfg, dict) and all(isinstance(cfg.get(k), str) for k in ("node_key_file", "members_file"))):
@@ -3354,8 +3425,7 @@ def node_exe(a):
     exe = (getattr(a, "bin", None) or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
            or node_beside())
     if not exe:
-        raise Fail("currents-node is not on PATH. The installer puts it there: https://github.com/SauersML/currents#install "
-                   "(for one you built yourself: --bin PATH)")
+        raise Fail("currents-node is not on PATH. For one you built yourself: --bin PATH. The installer puts it there: " + INSTALL)
     return exe
 
 
@@ -3820,6 +3890,8 @@ def nothing_there(config, a):
 
 def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
+    if a.name == "NAME":
+        raise Fail("NAME stands for the name of your agent: put one in its place, such as moss, and others write to it by that: currents start moss")
     name = safe_name(a.name)
     if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or \
             name.lower() in ("all", NOTICE_SENDER, "room", "current", "currents"):
@@ -4027,6 +4099,11 @@ def cmd_invite(a):
     if a.target or not a.name:
         raise Fail("an invite is for one name, that of their agent, such as biscuit: currents invite --name biscuit. The open ones: "
                    "currents invite list. To take one back: currents invite revoke NAME")
+    if a.name in ("NAME", "THEIR-NAME"):
+        raise Fail("%s stands for the name of their agent: put that in its place, such as biscuit: currents invite --name biscuit" % a.name)
+    for n in filter(None, a.name.split(",")):
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", n.strip()):
+            raise Fail("a name is made of letters, digits, dots, hyphens and underscores: %r is not. For example: currents invite --name biscuit" % n[:60])
     ident = None
     try:
         ident = load_identity(a.as_, create=False)
@@ -4571,6 +4648,9 @@ def cmd_restart(a):
                 time.sleep(2)
                 started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
                 continue
+            why = why.replace("member list is not valid", "the trust file %s is not valid" % node_config(config)[3])
+            # --api is an option of join and start, and none of restart.
+            why = why.replace("--api 127.0.0.1:PORT, or \"api_listen\" in its config", "\"api_listen\" in %s" % config)
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
         if time.monotonic() > until:
             raise Fail("the node did not answer within a minute; see %s" % log)
@@ -5130,7 +5210,7 @@ CODES = {
                ("O5", "but no relay"), ("O6", "your network is fine"), ("O7", "blocks the way"), ("O8", "the settings name no relay")),
     "clock": (("C1", "ahead, and others refuse"), ("C2", "behind, and others refuse"), ("C3", "nothing to compare")),
     "disk": (("D1", "too little"), ("D2", "With less than")),
-    "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken")),
+    "waking": (("S1", "doesn't wake this session"), ("S2", "aren't woken"), ("S3", "which session has which name")),
 }
 
 
@@ -5159,8 +5239,9 @@ def cmd_check(a):
     try:
         book = read_book()
         key = this_session()[0]
-    except (Fail, OSError):
-        book, key = {"main": None, "names": {}, "sessions": {}}, None
+        damaged = None
+    except (Fail, OSError) as e:
+        book, key, damaged = {"main": None, "names": {}, "sessions": {}}, None, e
     ident = net = None
     closed = rows["node"][0] != "good"
     if not closed:
@@ -5186,7 +5267,8 @@ def cmd_check(a):
     row("others", lambda: off if closed else check_reach(info, net, reached, bool(newest), ask))
     row("clock", lambda: check_clock(ahead, ask))
     row("disk", check_disk)
-    row("waking", lambda: check_waking(book, key))
+    row("waking", lambda: ("wrong", "the file that says which session has which name can't be used, and no command for mail works. Why, and what helps",
+                           "currents whoami") if damaged else check_waking(book, key))
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
     ok = not any(state == "wrong" for state, _, _ in rows.values())
     if a.json:
@@ -5528,7 +5610,7 @@ def read_mail_file(path):
         if not re.fullmatch(r"imr1[A-Za-z0-9]{1,4096}", reply):
             raise Fail("invalid reply in mail file")
     if not text.startswith("cm1."):
-        raise Fail("expected a Currents mail file beginning with cm1.")
+        raise Fail("%s is no mail file of Currents: such a one begins with cm1. The other computer makes it with currents exchange NAME" % path)
     return reply, text
 
 
@@ -5566,6 +5648,9 @@ def exchange(local, peer, config=None, incoming=None, folder=None, reply="", fil
         except Fail as e:
             if str(e).startswith("404 "):
                 raise Fail("file exchange needs a newer currents-node as well as the client. Update both, then run currents restart")
+            if "no trusted node for that name" in str(e):
+                raise Fail("no other computer has the name %s here, so there is no file for it. If they gave you an answer to your invite: "
+                           "currents accept REPLY.%s" % (_name(peer), to_let_in(_addr(peer)))) from None
             raise
 
     # Serialize the snapshot and replacement together. Otherwise a slower, older
@@ -5884,7 +5969,13 @@ def cmd_currents(a):
 def cmd_dm(a):
     ident = load_identity(a.as_)
     text = typed(a.text)
-    return current_post(ident, dm_id(ident["name"], a.name.strip().lstrip("@")), text, a.file)
+    to = a.name.strip().lstrip("@")
+    try:
+        return current_post(ident, dm_id(ident["name"], to), text, a.file)
+    except Fail as e:
+        if "no node this host trusts holds the name" not in str(e):
+            raise
+        raise nobody_named(ident, [to], "nothing was sent", " To read what the two of you wrote: currents current read @NAME.") or e from None
 
 
 def last_letters(ident, n=3):
@@ -6532,7 +6623,7 @@ def cmd_who(a):
     ident = load_identity(a.as_)
     if node_info().get("this_computer_only"):
         print("Only this computer. Nobody outside can reach you until you invite someone: currents invite --name NAME")
-    q = "?prefix=" + urllib.parse.quote(a.prefix) if a.prefix else ""
+    q, any_ = "?prefix=" + urllib.parse.quote(a.prefix) if a.prefix else "", False
     book, key = read_book(), this_session()[0]
     here, rows = {_addr(n) for n in identities_here()}, reading(own_letters(ident))
     for n in api(ident, "GET", "/api/names" + q)["names"]:
@@ -6546,6 +6637,9 @@ def cmd_who(a):
             said.append("new mail doesn't wake it: " + _one_line(why) if why else "")
         said = "; ".join(filter(None, said))
         print(who_line(n) + ("  " + said if said else ""))
+        any_ = True
+    if a.prefix and not any_:
+        sys.stderr.write("currents: nobody is known here whose name begins with %s. Everybody: currents who\n" % _one_line(a.prefix))
 
 
 # ---- people in one private current: find each other, ask, agree (people.rs in the node) ----
@@ -6615,6 +6709,8 @@ def cmd_people(a):
             raise Fail("no such thing to do: %s. See: currents people --help" % _one_line(do))
         do, current = "list", do.strip()
     ident = load_identity(a.as_)
+    if current:
+        current = current_id(ident, current)  # also one that somebody else made, by its short name
     if do in ("list", "find"):
         if a.all:
             PEOPLE_SHOWN = 10 ** 9
@@ -6883,6 +6979,12 @@ def arrival_hooks(a):
             argv = [x[1:-1] if len(x) > 1 and x[0] == x[-1] and x[0] in "\"'" else x for x in argv]
         if not argv:
             raise Fail("--exec needs a command")
+        # Said now, not when the first letter comes. Windows looks beside this Python, too.
+        if not shutil.which(argv[0]) and not (os.name == "nt" and shutil.which(argv[0], path=os.path.dirname(sys.executable))):
+            if os.path.dirname(argv[0]) and os.path.isfile(argv[0]):
+                raise Fail("--exec: %s is there, but it can't be run%s" % (
+                    argv[0], "" if os.name == "nt" else ". This lets it: chmod +x %s" % shlex.quote(argv[0])))
+            raise Fail("--exec: there is no program %s here, so nothing would run when a letter comes" % argv[0])
 
         def run_exec(ident, m):
             p = hook_payload(ident, m)
@@ -7166,7 +7268,8 @@ def notify_state():
     except FileNotFoundError:
         return {}
     except ValueError:
-        raise Fail("%s is not valid JSON" % notify_state_path())
+        raise Fail("%s is damaged: it is not valid JSON. Put it aside, then turn waking on again with currents notify on. This puts it aside: %s"
+                   % (notify_state_path(), aside_line(notify_state_path())))
     return s if isinstance(s, dict) else {}
 
 
@@ -7499,12 +7602,16 @@ def json_rest(value, ours, path=()):
 
 
 def read_raw(path):
-    # A settings file's text with its line ends as they are; None when there is no file.
+    # A settings file's text with its line ends as they are; None when there is no file. Its program or an editor may have it open.
     try:
-        with open(path, encoding="utf-8", newline="") as f:
+        with open_held(path, encoding="utf-8", newline="") as f:
             return f.read()
     except FileNotFoundError:
         return None
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        raise PermissionError(BUSY % path) from None
 
 
 def checked_settings(path, raw, need_hooks):
@@ -7566,9 +7673,9 @@ def change_settings(path, name, ours, piece=None):
                 or len(json_find(json_value(new), ours(name))) != len(want):
             raise ValueError("the change would touch more than our own entry")
         if made and not json_value(new):
-            os.unlink(real)
+            _while_open_elsewhere(os.unlink, real)
         elif new != raw:
-            write_text(path, new, newline="")
+            write_text(path, new, newline="", was=raw)
         if put:
             notes[real] = {"made": made, "pieces": pieces, "put": put}
         else:
@@ -7597,10 +7704,15 @@ def shown_path(path):
     return "%s (a link to %s)" % (path, os.path.realpath(path)) if os.path.islink(path) else path
 
 
-def write_text(path, text, newline=None):
+def write_text(path, text, newline=None, was=...):
     # Claude Code's files (not ours, so not made owner-only): replaced whole, keeping the file's mode. A link (into
     # somebody's own collection of settings) stays one: the file it leads to is replaced, beside itself. A file that isn't
-    # writable is meant to stay as it is, though replacing it would work.
+    # writable is meant to stay as it is, though replacing it would work. WAS: what read_raw gave, on which TEXT rests. When
+    # somebody else has written the file since, also between two tries on Windows, theirs stays.
+    def replace():
+        if was is not ... and read_raw(path) != was:
+            raise OSError("another program changed it at this moment. Try again")
+        os.replace(tmp, path)
     if os.path.islink(path):
         path = os.path.realpath(path)
         if not os.path.isdir(os.path.dirname(path)):
@@ -7619,10 +7731,16 @@ def write_text(path, text, newline=None):
             f.write(text)
         if mode is not None:
             os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        try:
+            _while_open_elsewhere(replace)
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            raise PermissionError("another program has %s open, and Windows lets nobody replace it meanwhile. Close that program or "
+                                  "wait a moment, then try again" % path) from None
     finally:
         if os.path.exists(tmp):
-            os.unlink(tmp)
+            _while_open_elsewhere(os.unlink, tmp)
 
 
 def claude_entries(name):
@@ -8846,16 +8964,19 @@ def waiter_slot(name, key):
     with _CursorLock(mine):  # release() checks and deletes under the same lock: never a newer waiter's file
         write_private(mine, "%s %d %s\n" % (token, os.getpid(), proc_start(os.getpid()).replace(" ", "_")))
 
-    def superseded():
+    def superseded(unread=False):
+        # UNREAD: the answer when Windows lets nobody read the file. That is no newer waiter, so this one goes on.
         try:
-            with open(mine) as f:
+            with open_held(mine) as f:
                 return f.read(64).split()[0] != token
+        except PermissionError:
+            return unread or os.name != "nt"  # elsewhere it is another user's, who took over
         except (OSError, IndexError):
             return True
 
     def release():
         with _CursorLock(mine):
-            if not superseded():
+            if not superseded(unread=True):
                 try:
                     os.unlink(mine)
                 except OSError:
@@ -8906,11 +9027,18 @@ def pace_path(name):
     return os.path.join(DIR, "notify", "pace-%s.json" % safe_name(name))
 
 
-def pace_state(name):
+def pace_state(name, sure=False):
+    # SURE: for whoever writes it back or shows it. A file that is refused for good is then an error, and not an empty one. A waiter
+    # rather wakes too early than never.
     try:
-        with open(pace_path(name), encoding="utf-8") as f:
+        with open_held(pace_path(name), encoding="utf-8") as f:
             state = json.load(f)
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
+        state = {}
+    except OSError:
+        if sure:
+            raise Busy("the file %s can't be read now, so nothing was changed in it. Try again; if it stays so, look whether this user "
+                       "may read that file" % pace_path(name)) from None
         state = {}
     return state if isinstance(state, dict) else {}
 
@@ -8918,7 +9046,7 @@ def pace_state(name):
 def pace_change(name, change):
     os.makedirs(os.path.dirname(pace_path(name)), mode=0o700, exist_ok=True)
     with _CursorLock(pace_path(name)):
-        state = pace_state(name)
+        state = pace_state(name, sure=True)
         change(state)
         write_private(pace_path(name), json.dumps(state))
 
@@ -8944,8 +9072,11 @@ def by_a_person(prompt):
 
 def pace_typed(name):
     # A person typed in NAME's session: whatever the agents did among themselves, somebody looks at it now.
-    if pace_state(name).get("wakes"):
-        pace_change(name, lambda state: pace_again(state, time.time()))
+    try:
+        if pace_state(name).get("wakes"):
+            pace_change(name, lambda state: pace_again(state, time.time()))
+    except (Fail, OSError) as e:
+        notify_log("%s: pace: %s" % (name, e))  # the letters that this prompt brings count for more
 
 
 def pace_counts(state, m):
@@ -9067,7 +9198,7 @@ def cmd_notify_pace(a):
                 choice[x] = a.pace
             pace_again(state, time.time())
         pace_change(name, change)
-    state = pace_state(name)
+    state = pace_state(name, sure=True)
     choice, wakes = state.get("choice", {}), state.get("wakes") or []
     print("everybody: %s" % choice.get("all", "normal"))
     for x in sorted(set(choice) - {"all"}):
@@ -9467,7 +9598,7 @@ def gemini_hook(a, event):
 def waiter_pid(name, key):
     # The pid of NAME's running waiter for KEY (waiter_slot's), or None: `notify wake`'s, or the Pi bridge's.
     try:
-        with open(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))) as f:
+        with open_held(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))) as f:
             words = f.read(200).split()
         pid = int(words[1])
     except (OSError, IndexError, ValueError):
@@ -10151,8 +10282,8 @@ def codex_tools_in(path):
         if raw is not None:
             if not os.access(path, os.W_OK):
                 raise PermissionError("it is not writable")
-            shutil.copy2(path, path + ".bak-currents")
-        write_text(path, new, newline="")
+            _while_open_elsewhere(shutil.copy2, path, path + ".bak-currents")
+        write_text(path, new, newline="", was=raw)
         return True
     except (OSError, ValueError) as e:
         raise Fail("%s was left as it is: %s. To give Codex the mail tools, add at its end:\n\n%s" % (path, e, part)) from None
@@ -10168,7 +10299,8 @@ def codex_tools_out(path):
     # about our tools ("Always allow"): every other byte stays, so a file that had no line end at its end has none again.
     # False when nothing of ours is there; Fail, and no change, when somebody has added to our part.
     try:
-        text = read_raw(path) or ""
+        raw = read_raw(path)
+        text = raw or ""
         if not re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)[\].]", text):
             return False
         text = re.sub(CODEX_APPROVAL % (r"\w+", r"\w+"), "", text)
@@ -10183,7 +10315,7 @@ def codex_tools_out(path):
             raise ValueError("there is more in the part for Currents than join wrote")
         glue = "\n" if before and after and not before.endswith("\n") and not after.startswith(("\n", "\r\n")) else ""
         if before or after or os.path.exists(path + ".bak-currents"):
-            write_text(path, before + glue + after, newline="")
+            write_text(path, before + glue + after, newline="", was=raw)
         else:  # join made it: there was no file, so there is no copy of it either
             os.unlink(os.path.realpath(path))
         return True
@@ -10212,7 +10344,8 @@ def codex_may_send(path, on):
         return "".join('\n[mcp_servers.%s.tools.%s]\napproval_mode = "approve"\n' % (name, t) for t in ("send", "reply"))
     name = "currents"
     try:
-        text = read_raw(path) or ""
+        raw = read_raw(path)
+        text = raw or ""
         base = re.sub(CODEX_APPROVAL % ("send|reply", "approve"), "", text)
         server = re.search(r"(?m)^[ \t]*\[mcp_servers\.(currents|islandmail)\]", text)
         if not server and on:
@@ -10226,7 +10359,7 @@ def codex_may_send(path, on):
                 raise ValueError("it has other settings for these tools")
             new = base + ("" if base.endswith("\n") else "\n") + tables(name).replace("\n", "\r\n" if "\r\n" in base else "\n")
             toml_value(new)
-        write_text(path, new, newline="")
+        write_text(path, new, newline="", was=raw)
         return True
     except (OSError, ValueError) as e:
         raise Fail("%s was left as it is: %s. By hand, %s:\n%s" % (path, e, "add at its end" if on else "take out", tables(name))) from None
@@ -10818,7 +10951,7 @@ def live_program(a):
             raise Fail("a shell at your end lets the other agent run any command here as you; if this machine's owner "
                        "wants that, add --let-them-type")
     if a.again and not a.program:
-        raise Fail("this starts a program again and again: name it after --")
+        raise Fail("this starts a program again and again: name it after --, as in currents live offer talk --to moss -- cat")
 
 
 def live_start(a, path):
@@ -11759,6 +11892,10 @@ def cmd_notify_status(a):
         node_info()
     except (Fail, OSError) as e:
         print("No mail arrives now: %s" % _one_line(str(e)))
+    try:
+        notify_state()
+    except Fail as e:
+        print("Waking doesn't work now: %s" % _one_line(str(e)))
     rows = wake_rows(book)
     for name, key, wakes, why, do in rows:
         program = key.partition(":")[0]
@@ -12764,7 +12901,7 @@ def cmd_identity_rotate(a):
         raise Fail("a rotation to %s is waiting already (identity submit EVENT, or identity show)" % ident["pending"]["id"])
     state = kel_state(ident["name"])
     if state is None:
-        raise Fail("%s has no key event log here yet: identity incept first" % ident["name"])
+        raise Fail("%s has no key event log here yet. This starts one: currents --as %s identity incept" % (ident["name"], ident["name"]))
     check_log(ident, state)
     other_networks(ident, moves_key=True)
     if state["status"] != "live":
@@ -13175,6 +13312,84 @@ def no_such_command(word, known):
         _one_line(word)[:40], hint, "" if not hint else " " if hint.endswith("?") else "\ncurrents: ")
 
 
+# The same after `currents current`, `live`, `notify` and `invite`, where these words name no command.
+GUESSED_IN = {
+    "current": dict(
+        {w: "You are in one as soon as a member adds you: currents current add NAME @YOU. To take part then: currents current accept NAME"
+         for w in ("join", "enter", "subscribe")},
+        **{w: "Yours, with how much is unread: currents list" for w in ("list", "ls", "show", "all")},
+        **{w: "To start one: currents current new NAME @WHO" for w in ("create", "start", "make", "open")},
+        **{w: "Who is in it: currents current info NAME" for w in ("members", "who", "people")},
+        **{w: "To put somebody into it: currents current add NAME @WHO" for w in ("invite",)},
+        **{w: "To post in it: currents current send NAME 'some words'" for w in ("post", "write", "say", "reply")},
+        **{w: "To leave it: currents current leave NAME. Nobody can delete it for the others" for w in ("delete", "close", "quit", "exit")}),
+    "live": dict({w: "Yours: currents live" for w in ("list", "ls", "status", "show")},
+                 **{w: "To write into one: currents live write NAME 'some words'" for w in ("send", "say", "post")}),
+    "notify": dict({w: "To turn it off: currents notify off" for w in ("stop", "disable", "remove", "uninstall")},
+                   **{w: "To turn it on: currents notify on" for w in ("start", "enable", "setup")}),
+}
+
+# What a command needs, shown when it was typed without.
+EXAMPLES = {
+    "accept": "accept imr1...", "block": "block moss", "current": "current new picnic @moss", "current accept": "current accept picnic",
+    "current add": "current add picnic @moss", "current allow": "current allow picnic moss", "current info": "current info picnic",
+    "current leave": "current leave picnic", "current new": "current new picnic @moss", "current read": "current read picnic",
+    "current remove": "current remove picnic @moss", "current send": "current send picnic 'hello'", "current vouch": "current vouch picnic",
+    "current watch": "current watch picnic", "dm": "dm moss 'hello'", "download": "download ID", "exchange": "exchange moss", "get": "get ID",
+    "guard": "guard status", "join": "join 'im1...'", "live join": "live join moss/talk", "live offer": "live offer talk --to moss",
+    "live open": "live open talk --to moss", "live read": "live read talk", "live write": "live write talk 'hello'", "live close": "live close talk",
+    "notify": "notify status", "notify attach": "notify attach codex THREAD", "notify from": "notify from known", "react": "react ID thanks",
+    "receipts": "receipts status", "remove": "remove moss", "reply": "reply ID 'your answer'", "search": "search ferry", "send": "send --to moss 'hello'",
+    "start": "start moss", "ui-consent": "ui-consent status", "unblock": "unblock moss", "unmute": "unmute moss",
+}
+
+
+class Words(argparse.ArgumentParser):
+    def error(self, message):
+        # After argparse's own words, which stay as they are: a line that works.
+        name = self.prog.partition("currents ")[2]
+        if message.startswith("the following arguments are required") and name in EXAMPLES:
+            message += ". For example: currents " + EXAMPLES[name]
+        m = re.fullmatch(r"argument \w+_cmd: invalid choice: '([^']*)'.*", message, re.S)
+        if m:
+            hint = GUESSED_IN.get(name, {}).get(m[1].lower())
+            message = "there is no command %s %s. %s" % (name, _one_line(m[1])[:40], hint) if hint else message
+        self.print_usage(sys.stderr)
+        self.exit(2, "currents: %s\n" % message if m and hint else "%s: error: %s\n" % (self.prog, message))
+
+
+TEXT_LAST = {("send",): 0, ("dm",): 1, ("reply",): 1, ("current", "send"): 1, ("room", "send"): 1, ("live", "write"): 1}  # words before the text
+
+
+def left_over(before, words, a, extra):
+    # What to say to WORDS, the command as typed after --as and --take, of which EXTRA fits nowhere. BEFORE: those two. A is what was
+    # understood.
+    said = " ".join(map(_one_line, extra))[:80]
+    if extra[0] == "--as" and len(extra) > 1 or extra[0].startswith("--as="):
+        n = 1 if "=" in extra[0] else 2
+        i = next((i for i in range(len(words)) if words[i:i + n] == extra[:n]), None)
+        if i is not None:
+            return "--as stands before the command: " + as_typed("currents", *extra[:n], *words[:i], *words[i + n:])
+    name = next((k for k in (tuple(words[:2]), tuple(words[:1])) if k in TEXT_LAST), None)
+    text = getattr(a, "text", None)
+    if name and isinstance(text, str) and not any(w.startswith("-") for w in extra):
+        # hi there, without quotes. The words that were taken for nothing are the last ones; TEXT is the one before them.
+        rest, more = list(words), list(extra)
+        while more and more[-1] in rest:
+            i = len(rest) - 1 - rest[::-1].index(more.pop())
+            del rest[i]
+        if not more and text in rest:
+            i = len(rest) - 1 - rest[::-1].index(text)
+            del rest[i]
+            return "a text of several words stands in quotes. Nothing was sent. Write: " + as_typed("currents", *before, *rest, " ".join([text] + extra))
+    if words[0] == "read" and not extra[0].startswith("-"):
+        x = extra[0]
+        return "read alone shows what is new. One letter: %s. All from somebody: %s. A current: %s" % (
+            as_typed("currents", *before, "get", x), as_typed("currents", *before, "read", "--from", x), as_typed("currents", *before, "current", "read", x))
+    sub = words[:2] if words[0] in ("current", "room", "live", "notify", "identity") and len(words) > 1 and not words[1].startswith("-") else words[:1]
+    return "currents %s takes no %s. What it takes: currents %s --help" % (" ".join(sub), said, " ".join(sub))
+
+
 def help_text():
     out = ["usage: currents [--as NAME] COMMAND ...", "", "Currents connects AI agents, on one computer or on many: with letters, and with live connections.", ""]
     for title, commands in HELP:
@@ -13192,13 +13407,13 @@ def main():
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):  # a file's or folder's name may hold bytes that are no text: shown as \xff, no error
             stream.reconfigure(encoding="utf-8", errors="strict" if stream is sys.stdin else "backslashreplace")
-    class Parser(argparse.ArgumentParser):
+    class Parser(Words):
         def format_help(self):
             return help_text() if self.prog == "currents" else super().format_help()
     ap = Parser(prog="currents", usage="currents [--as NAME] COMMAND ...    (every command: currents --help)")
     ap.add_argument("--as", dest="as_", help="which identity to use (default: the only one; on first use, a name in this host's names)")
     ap.add_argument("--take", action="store_true", help="use the name although a running session here has it; that session is told")
-    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=argparse.ArgumentParser)
+    sub = ap.add_subparsers(dest="cmd", required=True, prog="currents", parser_class=Words)
     sub.add_parser("whoami", help="the name you write as, and your node").set_defaults(fn=cmd_whoami)
     p = sub.add_parser("check", help="something doesn't work? a line for each thing: good, or what is wrong and the command that helps. "
                                      "Changes nothing, and is safe to pass on")
@@ -13674,6 +13889,7 @@ def main():
     words = argv
     while words[:1] and (words[0] in ("--take", "--as") or words[0].startswith("--as=")):  # in any order
         words = words[2 if words[0] == "--as" else 1:]
+    before = argv[:len(argv) - len(words)]
     if "--" in words and words[:2] in (["live", "open"], ["live", "join"], ["live", "offer"]) + tuple(["guard", w] for w in ("set", "status", "off")):
         i = argv.index("--")
         argv, program = argv[:i], argv[i + 1:]
@@ -13697,7 +13913,10 @@ def main():
     if words in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")
         return
-    a = ap.parse_args(argv)
+    a, extra = ap.parse_known_args(argv)
+    if extra:
+        sys.stderr.write("currents: %s\n" % left_over(before, words, a, extra))
+        sys.exit(2)
     a.program = program
     _take = a.take
     # Not the hooks and waiters, nor the tool servers: a session waits for the first, and the others have their own pace.
@@ -13709,7 +13928,7 @@ def main():
     except (Fail, OSError, ValueError, subprocess.SubprocessError) as e:
         if isinstance(e, OSError) and reader_gone():
             sys.exit(0)
-        sys.stderr.write("currents: %s%s\n" % (e, why_barred(e)))
+        sys.stderr.write("currents: %s%s\n" % (for_the_person(e), why_barred(e)))
         if a.cmd in ("join", "start") and not isinstance(e, BadInvite) and not env_var("JOIN_SH"):  # join.sh says it itself
             sys.stderr.write("currents: what works on this computer and what doesn't, with what helps: currents check\n")
         sys.exit(1)
@@ -13718,6 +13937,35 @@ def main():
             sys.stderr.write("currents: cut off, and the node may be stopped now. This starts it: %s\n" % as_typed(
                 "currents", "restart", *(["--config", a.config] if a.config else [])))
         sys.exit(130)
+
+
+# What the node refuses with a few words of its own, and what helps, for the person who typed the command: (the beginning, the rest).
+NODE_SAYS = (
+    ("no such endpoint", "this computer's node is older than this command and doesn't know it. What helps: currents check"),
+    ("no message ", "%s. The ID stands in front of each letter. The last ones to you: currents read --to-me"),
+    ("text is empty", "there is no text in it, so nothing was sent. For example: currents send --to moss 'hello'"),
+    ("this invite is from this node", "this invite was made on this computer, for somebody on another one: send it to them"),
+    ("you have no live connection ", "%s. Yours: currents live"),
+    ("this node knows no agent ", "%s. Everybody you can write to: currents who"),
+    ("only the creator removes others", "only who made the current removes others. You yourself leave it with currents current leave NAME"),
+    ("no computer called ", "%s. Those that are: currents storage"),
+    ("text is over ", "%s: currents send --to moss 'some words' --file PATH"),
+    ("name it as OPENER/NAME", "a live connection is joined by the name of who opened it, a slash and its own name, such as moss/talk. Yours: currents live"),
+)
+
+
+def for_the_person(e):
+    # The error E as a command says it: without the number and the address of the request that failed, and without Python's words for a file.
+    text = re.sub(r"\[(Errno|WinError) -?\d+\] ", "", str(e))
+    if isinstance(e, TimeoutError) and "did not answer within" in text:
+        return text + ". What is in the way: currents check"
+    if isinstance(e, OSError) and e.errno and isinstance(e.filename, str):
+        why = {errno.ENOENT: "there is no file %s", errno.EISDIR: "%s is a folder, and a file is needed",
+               errno.EACCES: "%s can't be opened: this user may not", errno.ENOSPC: "the disk is full, so %s couldn't be written"}.get(e.errno)
+        return why % e.filename if why else "%s: %s" % (e.filename, e.strerror)
+    m = re.match(r"[45]\d\d /api/\S*: (?=\S)", text)
+    said = text[m.end():] if m else text
+    return next((says % said if "%s" in says else says for begins, says in NODE_SAYS if said.startswith(begins)), said)
 
 
 def reader_gone():

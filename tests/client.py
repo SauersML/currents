@@ -2261,6 +2261,180 @@ def files_held():
     print("ok: our own files are waited for when they are refused for a moment")
 
 
+def refused(im, path, times, what="open"):
+    # As Windows does while another program has PATH open: open() of it, or os.replace() onto it, is refused TIMES times. Returns the waits.
+    from types import SimpleNamespace
+    left, slept, now = [times], [], [time.monotonic()]
+
+    def refuse(p):
+        if os.path.abspath(p) == path:
+            left[0] -= 1
+            if left[0] >= 0:
+                raise PermissionError(13, "Permission denied", p)
+
+    def held(p, *x, **k):
+        refuse(p) if what == "open" else None
+        return open(p, *x, **k)
+
+    def replace(a, b):
+        refuse(b) if what == "replace" else None
+        os.replace(a, b)
+
+    def sleep(s):
+        slept.append(s)
+        now[0] += s
+    im.open, im.os = held, SimpleNamespace(**{n: getattr(os, n) for n in dir(os)})
+    im.os.name, im.os.replace, im.restrict, im._CursorLock = "nt", replace, lambda *x, **k: None, lambda *x: contextlib.nullcontext()
+    im.time = SimpleNamespace(**dict(vars(time), sleep=sleep, monotonic=lambda: now[0]))
+    return slept
+
+
+def settings_held():
+    """The settings file of an agent program that has it open for a moment: waited for. Open for good: the file stays, and it is said why."""
+    wrong, was = [], '{\n  "theme": "dark"\n}\n'
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for what in ("open", "replace"):
+            for times in (3, 10 ** 6):
+                im, name = load(), "%s, %d times" % (what, times)
+                im.DIR = os.path.join(d, what + str(times))
+                os.makedirs(im.DIR)
+                path = os.path.join(im.DIR, "settings.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(was)
+                piece = im.claude_piece("moss")
+                slept, said = refused(im, path, times, what), ""
+                try:
+                    im.change_settings(path, "moss", im.claude_entries, piece)
+                except im.Fail as e:
+                    said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = f.read()
+                if times == 3 and (said or "notify hook" not in now or '"theme": "dark"' not in now):
+                    wrong.append("%s: %s" % (name, said or now))
+                if times > 3 and (now != was or "was left as it is" not in said or not re.search("another program has (it|%s) open" % re.escape(path), said)
+                                  or "ry again" not in said):
+                    wrong.append("%s: %s" % (name, said or now))
+                if not 0 < sum(slept) < 11:
+                    wrong.append("%s: waited %.1f s" % (name, sum(slept)))
+                left = [f for f in os.listdir(im.DIR) if f.startswith(".currents-")]
+                if left:
+                    wrong.append("%s: left %s" % (name, left))
+        # Its program writes it between two tries: what it wrote stays.
+        im, path = load(), os.path.join(d, "meanwhile.json")
+        im.DIR = os.path.join(d, "meanwhile")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(was)
+        piece, theirs, said = im.claude_piece("moss"), '{"theme": "light"}', ""
+        refused(im, path, 1, "replace")
+        sleep = im.time.sleep
+
+        def writes(s):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(theirs)
+            sleep(s)
+        im.time.sleep = writes
+        try:
+            im.change_settings(path, "moss", im.claude_entries, piece)
+        except im.Fail as e:
+            said = str(e)
+        with open(path, encoding="utf-8") as f:
+            now = f.read()
+        if now != theirs or "changed it at this moment" not in said:
+            wrong.append("written meanwhile: %s, %s" % (now, said))
+        if os.name == "nt":  # and for real
+            im = load()
+            im.DIR, path = os.path.join(d, "real"), os.path.join(d, "settings.json")
+            for name in ("moss", "fern"):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(was)
+                said = ""
+                with held(path, 0.4 if name == "moss" else None):
+                    try:
+                        im.change_settings(path, name, im.claude_entries, im.claude_piece(name))
+                    except im.Fail as e:
+                        said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = f.read()
+                if (said or "notify hook" not in now) if name == "moss" else (now != was or "another program has it open" not in said):
+                    wrong.append("Windows, %s: %s" % (name, said or now))
+            im.write_private(im.pace_path("moss"), json.dumps({"choice": {"all": "gather"}}))
+            with held(im.pace_path("moss"), 0.4):
+                im.pace_woke({"name": "moss"}, [{"seq": 4, "from": "fern"}])
+            if im.pace_state("moss").get("choice") != {"all": "gather"} or im.pace_state("moss").get("seq") != 4:
+                wrong.append("Windows: the pace is now %s" % im.pace_state("moss"))
+            over, release = im.waiter_slot("moss", "push")
+            slot = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if re.fullmatch(r"moss\.[0-9a-f]{16}", f)))
+            with held(slot, 0.4):
+                if im.waiter_pid("moss", "push") != os.getpid():
+                    wrong.append("Windows: no waiter was seen")
+            with held(slot, 0.4):
+                if over():
+                    wrong.append("Windows: the waiter ends")
+            release()
+    assert not wrong, "\n".join(wrong)
+    print("ok: a settings file that its program has open is waited for")
+
+
+def pace_held_file():
+    """What somebody chose with `notify pace` outlasts a moment in which Windows lets nobody read the file, and no letter is lost to it."""
+    choice, wrong = {"choice": {"all": "gather"}, "since": 1, "wakes": [[1, ["fern"]]], "time": time.time(), "seq": 3}, []
+    letter = {"seq": 4, "from": "fern"}
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        for times in (3, 10 ** 6):
+            for name, run in (("pace_woke", lambda im: im.pace_woke({"name": "moss"}, [letter])), ("pace_typed", lambda im: im.pace_typed("moss")),
+                              ("notify pace", lambda im: im.cmd_notify_pace(im.argparse.Namespace(as_=None, who="fern", pace="fast"))),
+                              ("notify pace, shown", lambda im: im.cmd_notify_pace(im.argparse.Namespace(as_=None, who=None, pace=None)))):
+                im = load()
+                im.DIR, im.load_identity = os.path.join(d, "%s%d" % (name, times)), lambda *x: {"name": "moss"}
+                path, out, said = im.pace_path("moss"), io.StringIO(), ""
+                im.write_private(path, json.dumps(choice))
+                slept = refused(im, path, times)
+                try:
+                    with contextlib.redirect_stdout(out):
+                        run(im)
+                except im.Fail as e:
+                    said = str(e)
+                with open(path, encoding="utf-8") as f:
+                    now = json.load(f)
+                shown = name.startswith("notify")
+                if now.get("choice", {}).get("all") != "gather" or times > 3 and now != choice:
+                    wrong.append("%s, %d times: the file is now %s" % (name, times, now))
+                if (times > 3 and shown) != ("can't be read now" in said) or shown and times == 3 and "everybody: gather" not in out.getvalue():
+                    wrong.append("%s, %d times: it said %r" % (name, times, said + out.getvalue()))
+                if not 0 < sum(slept) < 1.1:
+                    wrong.append("%s, %d times: waited %.1f s" % (name, times, sum(slept)))
+    assert not wrong, "\n".join(wrong)
+    print("ok: what notify pace was told outlasts a moment in which the file can't be read")
+
+
+def waiter_held():
+    """A waiter whose file can't be read for a moment is still the waiter: no second one is started, and it doesn't end by itself."""
+    with tempfile.TemporaryDirectory() as d:
+        im = load()
+        im.DIR = os.path.realpath(d)
+        over, release = im.waiter_slot("moss", "push")
+        path = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if re.fullmatch(r"moss\.[0-9a-f]{16}", f)))
+        start = im.proc_start(os.getpid())
+        im.proc_start = lambda pid: start
+        assert im.waiter_pid("moss", "push") == os.getpid() and not over()
+        refused(im, path, 3)
+        assert im.waiter_pid("moss", "push") == os.getpid(), "refused for a moment: no waiter was seen"
+        refused(im, path, 3)
+        assert not over(), "refused for a moment: the waiter took it for a newer one"
+        refused(im, path, 10 ** 6)
+        assert not over(), "refused for good: the waiter took it for a newer one"
+        release()
+        assert os.path.exists(path), "a file that can't be read may be a newer waiter's"
+        refused(im, path, 0)
+        newer, _ = im.waiter_slot("moss", "push")
+        assert over() and not newer()
+        release()
+        assert not newer(), "the older waiter took the newer one's file away"
+    print("ok: a waiter whose file is busy is still the waiter")
+
+
 def trust_file_held():
     """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
     it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
@@ -2482,30 +2656,32 @@ def config_changed_meanwhile():
     print("ok: what somebody writes into the config while the client changes it stays")
 
 
-def held_by_windows(im, path):
-    # The file held for real, by a handle that shares it with nobody.
+@contextlib.contextmanager
+def held(path, seconds=None):
+    # On Windows: PATH open for real, by a handle that shares it with nobody, for SECONDS or as long as the block takes.
     import ctypes
     from ctypes import wintypes
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.restype, k.CloseHandle.argtypes = wintypes.HANDLE, [wintypes.HANDLE]
     k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
+    assert h != wintypes.HANDLE(-1).value, ctypes.get_last_error()
+    t = threading.Timer(seconds, k.CloseHandle, [h]) if seconds else None
+    if t:
+        t.start()
+    try:
+        yield
+    finally:
+        t.join() if t else k.CloseHandle(h)
 
-    @contextlib.contextmanager
-    def hold(seconds=None):
-        h = k.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)
-        assert h != wintypes.HANDLE(-1).value, ctypes.get_last_error()
-        t = threading.Timer(seconds, k.CloseHandle, [h]) if seconds else None
-        if t:
-            t.start()
-        try:
-            yield
-        finally:
-            t.join() if t else k.CloseHandle(h)
+
+def held_by_windows(im, path):
+    # The file held for real.
     wrong = []
-    with hold(0.4):
+    with held(path, 0.4):
         if not im._trust_file():
             wrong.append("Windows: held for 0.4 s, and not waited for")
-    with hold():
+    with held(path):
         began = time.monotonic()
         for _ in range(3):
             try:
@@ -2926,6 +3102,51 @@ def options_among_the_words():
                              env=dict(os.environ, CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=os.path.join(tempfile.gettempdir(), "no-currents-here")))
         assert "unrecognized arguments" not in got.stderr, (option, got.stderr[-300:])
     print("ok: an option of people may stand between its words")
+
+
+def wrongly_typed():
+    """A command that was typed in a wrong way: what is said has the right one, and that one is understood."""
+    import shlex
+    im, home = load(), tempfile.TemporaryDirectory()
+    # Nothing answers there, and nothing is found that could be started or set up.
+    env = {k: v for k, v in os.environ.items() if k in ("SYSTEMROOT", "SystemRoot", "TEMP", "TMP", "PYTHONUTF8")}
+    env.update(CURRENTS_URL="http://127.0.0.1:1", CURRENTS_DIR=os.path.join(home.name, "c"), HOME=home.name, USERPROFILE=home.name, PATH="")
+
+    def run(*argv):
+        p = subprocess.run([sys.executable, im.__file__, *argv], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL, env=env)
+        return p.returncode, p.stderr
+    wrong = []
+    for typed, right in ((("send", "--to", "bob", "hi", "there", "you"), ["send", "--to", "bob", "hi there you"]),
+                         (("--as", "moss", "send", "hi", "there", "--to", "bob"), ["--as", "moss", "send", "--to", "bob", "hi there"]),
+                         (("dm", "bob", "hi", "there"), ["dm", "bob", "hi there"]),
+                         (("reply", "abcd", "hi", "hi", "it's"), ["reply", "abcd", "hi hi it's"]),
+                         (("reply", "abcd", "--dm", "hi", "you"), ["reply", "abcd", "--dm", "hi you"]),
+                         (("current", "send", "garden", "hi", "there"), ["current", "send", "garden", "hi there"]),
+                         (("read", "--as", "bob"), ["--as", "bob", "read"]), (("read", "--to-me", "--as=bob"), ["--as=bob", "read", "--to-me"])):
+        rc, said = run(*typed)
+        line = im.as_typed("currents", *right)
+        if rc != 2 or not said.endswith(": " + line + "\n") or "usage" in said:
+            wrong.append("%s: %s" % (typed, said))
+        rc, said = run(*right)
+        if rc == 2 or "takes no" in said:
+            wrong.append("printed, and yet not understood: %s: %s" % (line, said))
+    for typed, what in ((("read", "zzz"), "currents get zzz"), (("sent", "nobody"), "currents sent --help"), (("identity", "show", "x"), "currents identity show --help"),
+                        (("current", "join", "garden"), "currents current accept NAME"), (("live", "list"), "currents live"),
+                        (("notify", "stop"), "currents notify off"), (("current", "xyzzy"), "invalid choice")):
+        rc, said = run(*typed)
+        if rc != 2 or what not in said or "unrecognized" in said:
+            wrong.append("%s: %s" % (typed, said))
+    # What each command needs is shown with an example that it understands.
+    for name, example in im.EXAMPLES.items():
+        rc, said = run(*name.split())
+        if rc != 2 or "For example: currents %s\n" % example not in said:
+            wrong.append("%s: %s" % (name, said))
+        rc, said = run(*shlex.split(example))
+        if rc == 2:
+            wrong.append("the example %s: %s" % (example, said))
+    assert not wrong, "\n".join(wrong)
+    home.cleanup()
+    print("ok: a command typed in a wrong way is shown the right one")
 
 
 def one_function_for_each_name():
@@ -5451,6 +5672,7 @@ if __name__ == "__main__":
     the_view_can_be_read()
     limits_allow_for_the_machine()
     options_among_the_words()
+    wrongly_typed()
     one_function_for_each_name()
     every_command_in_help()
     current_wake()
@@ -5491,6 +5713,9 @@ if __name__ == "__main__":
     trust_file_held()
     trust_file_changed_meanwhile()
     config_changed_meanwhile()
+    settings_held()
+    waiter_held()
+    pace_held_file()
     networks()
     guard()
     offered_program_fails()

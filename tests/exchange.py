@@ -53,7 +53,7 @@ def main():
         reply = answer.splitlines()[0]
         key = root / "fern" / "outbox" / "join-mail-fern+moss.currents"
         check("join provides a reply and a private file with public keys", reply.startswith("imr1") and owner_only(key))
-        check("a file cannot admit a node", "no trusted node" in cli("moss", "exchange", "fern", key, fail=True))
+        check("a file cannot admit a node", "no other computer has the name fern here" in cli("moss", "exchange", "fern", key, fail=True))
         check("trust alone did not exchange keys", "agent:moss" not in cli("fern", "who"))
         missing = cli("fern", "send", "--to", "moss", "not sent", fail=True)
         check("missing key offers a file without claiming delivery", "nothing was sent" in missing
@@ -84,7 +84,7 @@ def main():
         check("a mark that an editor puts in front does no harm", "0 new" in cli("fern", "exchange", "moss", marked))
         marked.write_bytes(b"\xff\xfe" + letter.read_bytes())
         out = cli("fern", "exchange", "moss", marked, fail=True)
-        check("a file with other bytes is refused in words", "expected a Currents mail file" in out and "Traceback" not in out, out)
+        check("a file with other bytes is refused in words", "is no mail file of Currents" in out and "Traceback" not in out, out)
         out = cli("fern", "exchange", "moss", letter, url="http://localhost:%d" % ports["fern"])
         check("localhost is this computer, too", "0 new" in out, out)
         check("replay harmless", "0 new" in cli("fern", "exchange", "moss", letter))
@@ -140,7 +140,7 @@ def main():
         (folder / "mail-juniper+fern.currents").write_text(good)
         out = cli("fern", "read", "--to-me", shared=True, other="juniper")
         check("where the file isn't at fault, the true reason is said and nobody is asked for a new one",
-              "no trusted node for that name" in out and "can't be used" not in out and "another letter" in out, out[-800:])
+              "no other computer has the name juniper here" in out and "can't be used" not in out and "another letter" in out, out[-800:])
         check("nor does it stop send", "sent beside a spoilt file" in cli("moss", "read", "--to-me", shared=True))
     finally:
         for h in ports:

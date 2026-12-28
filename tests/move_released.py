@@ -287,6 +287,13 @@ class Pair:
         wait_for(lambda: os.path.exists(rc), timeout=120, every=0.5)
         code, out = [open(f, errors="replace").read().strip() if os.path.exists(f) else "none" for f in (rc, said)]
         check("%s: the hook of an open session goes on" % when, code == "0" and "Traceback" not in out and "rror" not in out, (self.hook, code, out[-400:]))
+        # And an open session of Pi the helper that runs its commands, by the same path.
+        with open(os.path.join(c.share, "currents", "currents.py"), encoding="utf-8") as f:
+            helper = '["calls"]' in f.read()
+        if helper:
+            p = subprocess.run([os.path.join(old, "venv", "bin", "python"), "-I", os.path.join(old, "currents.py" if os.path.exists(os.path.join(old, "currents.py")) else "islandmail.py"), "calls"],
+                               input=json.dumps({"argv": ["--as", c.agent, "whoami"]}) + "\n", env=c.env, cwd=c.dir, capture_output=True, encoding="utf-8", timeout=120)
+            check("%s: the helper of an open session goes on" % when, '"code": 0' in p.stdout and c.agent in p.stdout, (p.returncode, p.stdout[-400:], p.stderr[-400:]))
         for name in ("islandmail", "currents"):
             rc, out = c.run(os.path.join(c.bin, name), "--as", c.agent, "whoami")
             check("%s: the command %s goes on" % (when, name), rc == 0, out[-300:])

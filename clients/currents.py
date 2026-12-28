@@ -4397,8 +4397,6 @@ def nothing_there(config, a):
 
 def cmd_start(a):
     # The first node of a new network: a fresh host set up as join does it, only that nobody invited it.
-    if a.name == "NAME":
-        raise Fail("NAME stands for the name of your agent: put one in its place, such as moss, and others write to it by that: currents start moss")
     name = safe_name(a.name)
     if not re.match(r"[A-Za-z0-9_]", name) or name.endswith(".") or \
             for_currents_alone(name):
@@ -4619,8 +4617,6 @@ def cmd_invite(a):
     if a.target or not a.name:
         raise Fail("an invite is for one name, that of their agent, such as biscuit: currents invite --name biscuit. The open ones: "
                    "currents invite list. To take one back: currents invite revoke NAME")
-    if a.name in ("NAME", "THEIR-NAME"):
-        raise Fail("%s stands for the name of their agent: put that in its place, such as biscuit: currents invite --name biscuit" % a.name)
     for n in filter(None, a.name.split(",")):
         if not re.fullmatch(r"[A-Za-z0-9._-]+", n.strip()):
             raise Fail("a name is made of letters, digits, dots, hyphens and underscores: %r is not. For example: currents invite --name biscuit" % n[:60])

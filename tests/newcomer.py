@@ -331,7 +331,7 @@ def word_for_a_name(a, work):
         rc, out = cl("guest", "whoami")
         check("and it goes on", rc == 0 and "NAME" in out, out)
         rc, out = cl("new", "invite", "NAME")
-        check("invite NAME where a NAME is in the network: the node's answer, as ever", "NAME is taken" in out and "stands for" not in out, out)
+        check("invite NAME where a NAME is in the network: the node's answer, as ever", "NAME is already held here" in out and "stands for" not in out, out)
         rc, out = cl("new", "invite", "NAME.tests")
         check("and a name under it isn't stopped here", "stands for" not in out, out)
         cl("old", "start", "NAME", "--no-relay", client=before)

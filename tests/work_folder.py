@@ -174,7 +174,30 @@ def _processes():
         m = re.match(r"\s*(\d+)\s+(\d+)\s+(.*)", line)
         if m:
             found.append((int(m[1]), int(m[2]), m[3]))
-    return found
+    return found or None
+
+
+def _runs(pid):
+    if pid <= 0:
+        return False
+    if not WINDOWS:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            pass
+        return True
+    import ctypes   # there os.kill would end it
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x00100000, False, pid)   # SYNCHRONIZE
+    if not h:
+        return ctypes.get_last_error() == 5   # it is there, and somebody else's
+    try:
+        return k.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0x102   # WAIT_TIMEOUT: not ended
+    finally:
+        k.CloseHandle(ctypes.c_void_p(h))
 
 
 def _names_of(path):
@@ -354,9 +377,8 @@ def sweep(folder=None, now=None):
             old.append((path, ours[1]))
     if not old:
         return []
-    running = {pid for pid, _, _ in _processes() or []}
     used = _in_use([p for p, _ in old])
-    gone = [p for p, pid in old if p not in used and pid not in running]
+    gone = [p for p, pid in old if p not in used and not _runs(pid)]
     for p in gone:
         remove(p)
     return gone

@@ -64,8 +64,13 @@ def main():
     os.mkdir(temp)
     env = dict(os.environ, TMPDIR=temp, TEMP=temp, TMP=temp)
 
+    def heeds():   # a run in the background of a script leaves SIGINT out, and so would what it starts
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_DFL)
+
     def begin(end, *more):
-        p = subprocess.Popen([sys.executable, "-c", STORY, HERE, a.bin, end, *more], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([sys.executable, "-c", STORY, HERE, a.bin, end, *more], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             preexec_fn=None if WINDOWS else heeds)
         said = b""
         while not said.rstrip().split(b"\n")[-1].startswith(b"FOLDER"):
             line = p.stdout.readline()

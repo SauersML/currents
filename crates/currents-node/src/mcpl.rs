@@ -420,6 +420,9 @@ struct Conn {
     /// Its own words count as somebody else's.
     #[cfg(test)]
     another: bool,
+    /// The list of currents can't be read.
+    #[cfg(test)]
+    no_list: bool,
     /// How many letters the host was last told wait unread (`more_waiting`).
     said_waiting: i64,
     /// Rows behind one that waits for a read of the list of currents, which are done with; and whether `pending` is behind
@@ -583,6 +586,8 @@ impl Conn {
             scanned_to: 0,
             #[cfg(test)]
             another: false,
+            #[cfg(test)]
+            no_list: false,
             said_waiting: 0,
             ahead: Default::default(),
             past_held: false,
@@ -1266,8 +1271,12 @@ impl Conn {
         self.rescan_due = false;
         self.last_scan = Some(std::time::Instant::now());
         let last = self.node.store.last_done(); // of a row after it the list may know nothing
-        let Ok(currents) = self.node.currents(&self.who) else { return };
+        // Also when the list can't be read: the row that asked for it would ask again each time, and hold up all mail for good.
         if let Ok(last) = last { self.scanned_to = last; }
+        let currents = self.node.currents(&self.who);
+        #[cfg(test)]
+        let currents = if self.no_list { Err(ApiError::new(500, "no list")) } else { currents };
+        let Ok(currents) = currents else { return };
         // One the agent set to never is read on demand: its channel stays closed, as that of one it has not accepted.
         let never = self.node.choices(&self.who.name).unwrap_or_default();
         // A thread of letters (`store::letters_of`) is no current: nothing is posted there.
@@ -2042,6 +2051,29 @@ mod tests {
         node.store.conn().execute("DELETE FROM receipts_sent", []).unwrap();
         c.flush_backlog();
         assert_eq!((c.rescan_due, node.store.cursor(&c.who.key).unwrap()), (false, post));
+    }
+
+    /// While the list of currents can't be read, a post in a new current holds up no more than one read: more than a page behind
+    /// it, a mention still comes.
+    #[test]
+    fn a_list_that_cannot_be_read_holds_up_no_mail_for_good() {
+        let (node, who, mut c) = registered_conn();
+        node.new_current(&who, "plan", &[], "", false).unwrap();
+        c.sync_channels();
+        c.host.grant.as_mut().unwrap().push("pushEvents".into());
+        c.open.remove("a.alice/plan");
+        node.store.advance_cursor(&c.who.key, node.store.last_id().unwrap()).unwrap();
+        c.no_list = true;
+        node.new_current(&who, "new", &[], "", false).unwrap();
+        let say = |to: &str, text: String| node.current_send(&who, to, json!({ "text": text }), None).unwrap().row.id;
+        say("a.alice/new", "tea".into());
+        for i in 0..60 { say("a.alice/plan", format!("cup {i}")); }
+        let mention = say("a.alice/plan", "@a.alice look".into());
+        c.flush_backlog();
+        assert!(c.pending.is_none() && c.rescan_due, "one read is waited for");
+        c.last_scan = Some(std::time::Instant::now() - RESCAN_EVERY);
+        c.owed_scan();
+        assert_eq!(c.pending.as_ref().map(|(_, id, _)| *id), Some(mention));
     }
 
     /// What went ahead and can't be marked as brought ends the connection, and the next one brings it again.

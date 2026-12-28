@@ -405,6 +405,12 @@ mod imp {
             self
         }
 
+        /// As on Unix, where it has to be said. `open` empties no file: it uses OPEN_ALWAYS or OPEN_EXISTING.
+        pub fn truncate(&mut self, truncate: bool) -> &mut Self {
+            debug_assert!(!truncate, "open() empties no file here");
+            self
+        }
+
         pub fn open(&self, path: impl AsRef<Path>) -> std::io::Result<File> {
             let path = path.as_ref();
             if !self.write {

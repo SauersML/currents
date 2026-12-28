@@ -5056,6 +5056,145 @@ def helper_that_reads_nothing():
     print("ok: a helper that hangs before it has read a long letter is given up in time")
 
 
+def only_the_asked_command_is_built():
+    """A command builds its own parser and not those of the ninety others, reads no certificates of the system, and says the very same."""
+    import ssl
+    made, before = [], ssl._create_default_https_context   # what Python's own handler calls
+    ssl._create_default_https_context = lambda *a, **k: made.append(1) or before(*a, **k)
+    try:
+        im = load()
+    finally:
+        ssl._create_default_https_context = before
+    assert not made, "certificates are read for a node that is asked over HTTP"
+    built, init, seen = [], im.argparse.ArgumentParser.__init__, []
+
+    def counted(self, *a, **k):
+        built.append(1)
+        init(self, *a, **k)
+
+    def said(*argv):
+        out, keep, built[:] = io.StringIO(), sys.argv, []
+        sys.argv = ["currents", *argv]
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                im.main()
+        except SystemExit as e:
+            return e.code, out.getvalue(), len(built)
+        finally:
+            sys.argv = keep
+        return 0, out.getvalue(), len(built)
+    add = im._Commands.add_parser
+    im.argparse.ArgumentParser.__init__ = counted
+    im._Commands.add_parser = lambda self, name, **k: seen.append(name) or seen.extend(k.get("aliases", ())) or add(self, name, **k)
+    try:
+        said("--help")
+        names = list(dict.fromkeys(seen))
+        asked, most = im.asked_command, 0
+        for argv in [(n, "--help") for n in names] + [("help", "send"), ("--as", "fern", "--take", "send", "--help"), ("--as=fern", "get"), ("get", "--bogus", "x"),
+                                                      ("sned",), ("--bogus",), ("--as",), (), ("help",), ("help", "sned"), ("live", "open"), ("current", "read"), ("rooms", "--help")]:
+            im.asked_command = asked
+            one = said(*argv)
+            im.asked_command = lambda argv: ""
+            all_ = said(*argv)
+            assert one[:2] == all_[:2], (argv, one, all_)
+            if asked(list(argv)):
+                most = max(most, one[2])
+        assert len(names) > 40 and all_[2] > 60 and most < 30, (len(names), all_[2], most)
+    finally:
+        im.asked_command, im._Commands.add_parser, im.argparse.ArgumentParser.__init__ = asked, add, init
+    print("ok: a command builds its own parser only, and reads no certificates")
+
+
+def little_is_loaded():
+    """A command loads no module that only few need: a hook runs at each prompt, and loading is most of its time. Older versions of the
+    package cryptography, which don't give the bytes of a key without more, still work."""
+    client = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "clients", "currents.py")
+    code = "import sys;before=set(sys.modules);import runpy;sys.argv=['currents','version'];runpy.run_path(%r,run_name='__main__');print(sorted(set(sys.modules)-before))"
+    p = subprocess.run([sys.executable, "-I", "-c", code % client], capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    loaded = ast.literal_eval(p.stdout.splitlines()[-1])
+    few = {"csv", "html", "mimetypes", "queue", "traceback", "unicodedata", "uuid", "_colorize", "cryptography.hazmat.primitives.serialization"} & set(loaded)
+    p = subprocess.run([sys.executable, "-I", "-c", "import sys, urllib.request, http.client, argparse, subprocess, tempfile, importlib.machinery, runpy;"
+                        "import cryptography.hazmat.primitives.asymmetric.ed25519; print(sorted(sys.modules))"], capture_output=True, text=True, timeout=60)
+    others = set(ast.literal_eval(p.stdout))  # what this Python loads itself with those that nearly every command needs
+    assert not few - others, few - others
+    im = load()
+    assert isinstance(im.uuid, im._Later) and len(im.uuid.uuid4().hex) == 32 and im.uuid is sys.modules["uuid"]
+    real = im.Ed25519PrivateKey
+
+    class Older:  # as version 39
+        def __init__(self, key):
+            self.public_bytes = key.public_bytes
+    im.Ed25519PrivateKey = types.SimpleNamespace(from_private_bytes=lambda b: types.SimpleNamespace(public_key=lambda: Older(real.from_private_bytes(b).public_key())))
+    assert im.ed25519_public(SEED) == PUBLIC
+    print("ok: a command loads only what it needs")
+
+
+def connected_without_waiting():
+    """Windows: the connection to the node is made with a wait of the client's own, as Python's takes 11 ms. It says the same as that one where
+    nobody listens, and gives up in time where nobody answers."""
+    im = load()
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        with socket.socket(family) as there:
+            try:
+                there.bind((host, 0))
+            except OSError:
+                continue  # a computer without IPv6
+            at = there.getsockname()[:2]
+            there.listen(5)
+            before = im.socket.create_connection
+            if os.name == "nt":
+                im.socket.create_connection = None
+            try:
+                with im.connect_node(at, 5) as s, there.accept()[0] as other, im.connect_here(at, 5) as s2:
+                    assert s.gettimeout() == 5 and s2.getpeername()[:2] == at
+                    s.sendall(b"moss")
+                    assert other.recv(4) == b"moss"
+            finally:
+                im.socket.create_connection = before
+        try:
+            im.connect_here(at, 1)
+            raise AssertionError("connected with nobody")
+        except (ConnectionRefusedError, TimeoutError):  # Windows tries for two seconds
+            pass
+    # The three ways as Windows tells them, with its numbers: it is under way (10035); done, refused (10061, only in the last list), silence.
+    real_select, real_socket, real_errno, closed = im.select, im.socket.socket, im.errno, []
+
+    class Windows:
+        def __init__(self, family):
+            pass
+
+        def setblocking(self, on):
+            assert not on
+
+        def connect_ex(self, at):
+            return 10035
+
+        def getsockopt(self, level, what):
+            return end
+
+        def close(self):
+            closed.append(end)
+    im.errno = types.SimpleNamespace(**dict({n: getattr(errno, n) for n in dir(errno) if n.startswith("E")}, WSAEWOULDBLOCK=10035, WSAECONNREFUSED=10061))
+    im.socket.socket = Windows
+    try:
+        for end, lists, wanted in ((0, lambda s: ([], [s], []), None), (10061, lambda s: ([], [], [s]), ConnectionRefusedError),
+                                   (10051, lambda s: ([], [], [s]), OSError), (0, lambda s: ([], [], []), TimeoutError)):
+            waited = []
+            im.select = types.SimpleNamespace(select=lambda r, w, x, limit: waited.append((w == x, limit)) or lists(w[0]))
+            closed.clear()
+            try:
+                got = im.connect_here(("127.0.0.1", 9), 0.7)
+                said = None
+            except OSError as e:
+                said = type(e)
+            assert said is wanted and len(closed) == (wanted is not None) and waited == [(True, 0.7)], (end, said, closed, waited)
+            assert said or isinstance(got, Windows)
+    finally:
+        im.select, im.socket.socket, im.errno = real_select, real_socket, real_errno
+    print("ok: a connection to the node is made without Python's own wait, and in time")
+
+
 def forget_ipv6_loopback():
     # currents forget works for a stopped IPv6 loopback node at http://[::1]:PORT.
     im = load()
@@ -6029,6 +6168,9 @@ if __name__ == "__main__":
     remove_with_config_port()
     number_goes_to_another_node()
     helper_that_reads_nothing()
+    only_the_asked_command_is_built()
+    little_is_loaded()
+    connected_without_waiting()
     forget_ipv6_loopback()
     socket_timeout_handled()
     join_sh_sets_up_again()

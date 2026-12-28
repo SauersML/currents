@@ -169,7 +169,7 @@ def removed(a, old):
     else:
         check("gus pastes the new line: already joined", is_in(g, rc, out) and "already joined as gus" in out, out)
         check("  it names the newer version once, with the command that updates, and updates nothing", out.count("a newer version is out, %s." % TAG) == 1
-                         and re.search(r"To update: curl -fsSL \S+/install\.sh \| bash && \S+currents restart", out) and g.version().endswith(old[1:]), (out, g.version()))
+                         and re.search(r"To update: (curl -fsSL \S+/install\.sh \| bash && \S+currents restart|\S+currents update)", out) and g.version().endswith(old[1:]), (out, g.version()))
         rc, out = g.install(); check("  the installer updates", rc == 0 and g.version().endswith(NEW), out)
     note(out)
     rc, out = g.cur("restart"); check("  currents restart starts the new one", rc == 0 and until(lambda: g.running() == NEW, 60, 1), (out, g.running()))

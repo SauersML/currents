@@ -13,7 +13,7 @@ import sys
 import uuid
 
 import alone  # noqa: F401  a home of the tests' own
-from two_nodes import Network, check, report, suite_args
+from two_nodes import Network, check, report, req, suite_args, wait_for
 
 SESSION = "7c0a5f0e-3f0b-4f43-9a55-0d3b6a1f2c11"
 # Runs the client as its program would, and writes down each request and each connection.
@@ -75,6 +75,13 @@ def main():
         rc, out = net.client("m", "--as", "fern", "send", "--to", to, text)[:2]
         if rc:
             check("fern writes to %s" % to, False, out)
+    def told(program, start):
+        # The node writes its own letters when it next looks, every five seconds. The hook takes this one before anything is counted.
+        name = events[program][0]
+        got, _ = wait_for(lambda: any(m["text"].startswith(start) for m in req(
+            "GET", net.api["m"], "/api/messages?to_me=1&thread=readers&latest=100", net.token("m", name))[1].get("messages", [])), timeout=40, every=1)
+        check("the node's letter to %s has come: %s" % (name, start), got)
+        hook(program)
     try:
         if not check("a network", net.start()):
             return report(work)
@@ -82,6 +89,7 @@ def main():
         for program, (name, _) in events.items():
             net.agent("m", name)
             hook(program)  # the first one makes its place in the mail
+            told(program, "You are ")
             write("fern", "somebody else's letter")
             out, asked, lines = hook(program)
             print("     %s, nothing new: %d requests, %d connections: %s" % (program, len(asked), lines, ", ".join(asked)))
@@ -102,7 +110,7 @@ def main():
             return check(" ".join((who,) + args), rc == 0, out) and out
         cl("fern", "current", "new", "picnic", "@moss")
         cl("moss", "notify", "current", "fern/picnic", "all")
-        hook("claude-code")
+        told("claude-code", "Who can read your mail grew")
         for round_ in ("a post", "the next one"):
             word = "word" + uuid.uuid4().hex[:8]
             cl("fern", "current", "send", "picnic", word)

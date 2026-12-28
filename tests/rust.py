@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -105,13 +106,17 @@ def main():
             env["RUSTC_BOOTSTRAP"] = "1"
             cmd = cmd + ["-Z", "unstable-options", "--report-time"]
         start = time.time()
-        p = subprocess.run(cmd, cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        out = p.stdout.decode(errors="replace")
+        # Into a file: a program that a test started and that goes on would hold a pipe open.
+        with tempfile.TemporaryFile() as f:
+            p = subprocess.run(cmd, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+            f.seek(0)
+            said = f.read()
+        out = said.decode(errors="replace")
         ok = {}
         for name, took in re.findall(r"test (\S+)(?: - should panic)? \.\.\. ok(?: <([\d.]+)s>)?", out):
             ok[name] = float(took or 0)
         with printing:
-            sys.stdout.buffer.write(b"\n==== %s\n" % what.encode() + p.stdout)
+            sys.stdout.buffer.write(b"\n==== %s\n" % what.encode() + said)
             sys.stdout.buffer.flush()
             missing = [t for t in names or [] if t not in ok]
             good = p.returncode == 0 and not missing

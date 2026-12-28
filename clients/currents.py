@@ -4048,12 +4048,15 @@ def make_room(config):
     if not never_joined(config) or service_file(config):
         return False
     use_node(node_config(config)[1])
-    if not runs_node(config) and (started_pid(config) is None or node_up(5)):
+    # Only what is seen to be this node is ended: the number in node.pid may be another program's by now.
+    began = {p: proc_start(p) for p in node_processes(config)}
+    if not began and (started_pid(config) is None or node_up(5)):
         return False
-    if runs_node(config):
-        os.kill(started_pid(config), signal.SIGTERM)
+    if began:
+        for p, t in began.items():
+            signal_node(p, t, signal.SIGTERM)
         until = time.monotonic() + 20
-        while runs_node(config):
+        while any(t and proc_start(p) == t for p, t in began.items()):
             if time.monotonic() > until:
                 return False
             time.sleep(0.1)

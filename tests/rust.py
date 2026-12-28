@@ -4,7 +4,7 @@
   python3 tests/rust.py [--target TARGET] [--part K/N] [--passed FILE] [--threads N] [--times] [--list]
 
 Builds them as `cargo test` does and asks each test program for its list. --part 1/3, 2/3 and 3/3 are all of them together: every
-test goes to exactly one part, by the same reckoning on each machine. A part is right only if each of its tests was seen to pass.
+test goes to exactly one part, by the same reckoning on each machine. A part is right only if its programs count as many passed as it has.
 The unit tests of the libraries run beside the programs of tests/, as most of their time is waiting on timers; the tests in the
 documentation run in the first part. --passed notes the tests that passed and, in lines that begin with "all", every test there is;
 tests/run.py --complete reads both. --times prints how long the slowest took.
@@ -20,7 +20,8 @@ import threading
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LINE = 24_000   # letters of names in one command: Windows takes 32,767 for a whole command line
+# Letters of names in one command: Windows takes 32,767 for a whole command line.
+LINE = 30_000 if os.name == "nt" else 500_000
 
 # Tests that take long, in seconds on GitHub's Windows machines: the parts take about equally long. Any other counts 2.
 SECONDS = {}
@@ -112,28 +113,26 @@ def main():
             f.seek(0)
             said = f.read()
         out = said.decode(errors="replace")
-        ok = {}
-        for name, took in re.findall(r"test (\S+)(?: - should panic)? \.\.\. ok(?: <([\d.]+)s>)?", out):
-            ok[name] = float(took or 0)
+        # The program's own count, as other output comes in the middle of the lines about single tests.
+        count = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored;", out, re.M)
         with printing:
             sys.stdout.buffer.write(b"\n==== %s\n" % what.encode() + said)
             sys.stdout.buffer.flush()
-            missing = [t for t in names or [] if t not in ok]
-            good = p.returncode == 0 and not missing
+            good = p.returncode == 0 and count and (names is None or int(count[-1]) == len(names))
             print("== %s: %s in %.0f s" % (what, "ok" if good else "FAILED (exit %d)" % p.returncode, time.time() - start), flush=True)
             if not good:
-                wrong.append(what + "".join("\n    did not pass: " + t for t in missing))
-            for t in names or []:
-                if t in ok:
-                    passed.add("%s %s" % (what, t))
-                    times["%s %s" % (what, t)] = ok[t]
+                wrong.append("%s, %s" % (what, "exit %d" % p.returncode if p.returncode else "%s of %s tests passed" % (count[-1] if count else "none", "?" if names is None else len(names))))
+                return
+            passed.update("%s %s" % (what, t) for t in names or [])
+            for name, took in re.findall(r"test (\S+)(?: - should panic)? \.\.\. ok <([\d.]+)s>", out):
+                times["%s %s" % (what, name)] = float(took)
 
     def one_after_the_other(kinds):
         for p in sorted(built):
             names = sorted(t.split(" ", 1)[1] for t in mine if t.split(" ", 1)[0] == p)
             if names and p.split("/")[1] in kinds:
                 pieces = commands(names)
-                each = max(1, (a.threads or os.cpu_count() or 4) // len(pieces))
+                each = -(-(a.threads or os.cpu_count() or 4) // len(pieces))
                 at_once = [threading.Thread(target=run, args=(p, [built[p][0], "--exact", "--test-threads", str(each)] + piece, built[p][1], piece)) for piece in pieces]
                 for t in at_once:
                     t.start()

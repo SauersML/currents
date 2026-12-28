@@ -1238,6 +1238,8 @@ def main():
 
         got, t = wait_for(lambda: letters("seeds") and len(letters("mixed")) == 2, timeout=90, every=1)
         check("moss's view has fern's letters", got, "%.0fs" % t)
+        check("the node says of each letter how its writer came", [[m["from"], m.get("from_where")] for m in letters("mixed") + letters("both")]
+              == [["fern", "invited"], ["moss", "here"], ["moss", "here"]], [[m["from"], m.get("from_where")] for m in letters("mixed") + letters("both")])
         asked = letters("seeds")[0]
         st, j = ui_req("POST", api, "/ui/api/messages", key, {"current": "seeds", "text": "leak", "reply_to": asked["id"], "open": True})
         check("the node refuses an answer to a private letter that is for everybody", st == 400 and "must be private" in j.get("error", ""), j)
@@ -1287,6 +1289,9 @@ def main():
         alone, everyone = "Answer fern (nobody else gets it)", "To everyone on this network"
         thread("seeds", "which seeds first?")
         says("below a private letter the field names who gets it", alone, "Send")
+        came = chrome.js("[...document.querySelectorAll('#main .msg')].map(n => [(n.querySelector('.who') || {}).textContent || '', (n.querySelector('.came') || {}).textContent || ''])")
+        check("beside a guest's name stands that they were invited, beside the own one nothing", came and came[0] == ["fern", "invited"]
+              and all(not c for w, c in came if w != "fern"), came)
         chrome.shot("answer-fern")
         sends("then the beans", "seeds", "private", "fern")
         reply("which seeds first?")

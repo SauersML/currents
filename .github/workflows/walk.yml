@@ -2,9 +2,6 @@
 name: walk
 on:
   workflow_dispatch:
-  push:
-    branches: [harnesses-0511]
-    paths: [tests/walk.py, .github/workflows/walk.yml]
 
 permissions:
   contents: read

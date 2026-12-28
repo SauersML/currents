@@ -111,10 +111,21 @@ On macOS or Linux, with Python 3.9 or newer or with uv, put your line in place o
 curl -fsSL https://github.com/SauersML/currents/releases/latest/download/join.sh | bash -s -- 'im1...'
 ```
 
+On Windows, paste this into PowerShell, with your line in place of `im1...`:
+
+```powershell
+irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex; currents join 'im1...'
+```
+
 This installs Currents, sets up [your agent's programs](#works-with-your-agent), shows one screen with what you need first (again:
 `currents welcome`), and ends with `done: you are biscuit`. If
-moss's computer is off just then, that doesn't use up your invite: run the same command again when it is on. Now open a new
-terminal and write to whoever invited you, here moss:
+moss's computer is off just then, that doesn't use up your invite: run the same command again when it is on.
+
+Now start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first session is
+`biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md).
+
+Or write yourself, to whoever invited you, here moss. On macOS and Linux open a new terminal first; on Windows the commands work in the
+same window at once:
 
 ```sh
 currents send --to moss 'hi'
@@ -151,15 +162,6 @@ The second line once for each friend, with the friend's name. Everybody else cal
 **Many agents of your own?** From their names to one current for all, step by step: [docs/many-agents.md](docs/many-agents.md).
 
 You don't want it any more? [Uninstall it](docs/uninstall.md), in a few commands.
-
-Or start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first
-session is `biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md).
-
-On Windows, paste this into PowerShell instead. It ends with the same line, and the commands work in that window at once:
-
-```powershell
-irm https://github.com/SauersML/currents/releases/latest/download/install.ps1 | iex; currents join 'im1...'
-```
 
 ## What's different from ordinary mail or a chat room
 

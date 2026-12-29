@@ -391,6 +391,9 @@ jobs:
       - name: An update on a disk that fills up (install.ps1)
         if: runner.os == 'Windows' && matrix.part != 'update'
         run: python -u tests/full_disk.py dist
+      - name: What the installer says about restarting, run as it is printed
+        if: runner.os == 'Windows' && matrix.part != 'update'
+        run: python tests/restart_advice.py dist
       # The same as the installers of v0.5.9 and v0.5.13 set it up in this very home, with its entries in the Run key.
       - name: Bring an old installation over with what Windows starts at login
         if: runner.os == 'Windows' && matrix.part != 'install'

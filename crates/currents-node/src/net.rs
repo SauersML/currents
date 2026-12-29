@@ -6058,14 +6058,23 @@ mod tests {
                 if let (Some(there), Some(here)) = (there.filter(new), here.filter(new)) { break [there, here]; }
             }
         };
+        // The guest knows its old connection no more. A sync that still runs there puts it back when it is done, so it is taken away until that
+        // is over: otherwise the guest goes on asking there, as no ended program does.
+        let lost = async |old: &Connection| {
+            net_c.sync.silent.store(old.stable_id() as u64, Relaxed);
+            for _ in 0..20 {
+                net_c.sync.lines.0.lock().unwrap().remove(&net_a.endpoint.id());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(net_c.sync.lines.get(&net_a.endpoint.id()).is_none(), "the old connection is still in use");
+        };
         let within = Duration::from_secs(60);
         let done = sync_now(&nc, Duration::from_secs(60), true).await;
         assert_eq!((&done["peers"], &done["fetched"], &done["gave"]), (&1.into(), &1.into(), &1.into()), "{done}");
         let mut ended = Vec::new();
         for n in 0..3 {
             let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
-            net_c.sync.lines.0.lock().unwrap().remove(&net_a.endpoint.id());
-            net_c.sync.silent.store(old.stable_id() as u64, Relaxed);
+            lost(&old).await;
             ended.extend([there, old]);
             let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
             let began = std::time::Instant::now();
@@ -6075,8 +6084,7 @@ mod tests {
         }
         // The same while the inviting node is in the middle of a sync on the old connection.
         let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
-        net_c.sync.lines.0.lock().unwrap().remove(&net_a.endpoint.id());
-        net_c.sync.silent.store(old.stable_id() as u64, Relaxed);
+        lost(&old).await;
         ended.extend([there, old]);
         na.resync.notify_one();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -6761,6 +6769,12 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(gone(&conn, came(&conn), open).await, Gone::Yes); // after the two seconds, as before
         line.percent.store(0, Relaxed);
+        // The way is short again before the end: closing takes up to three times as long as a packet and its answer, and has five seconds.
+        line.delay.store(0, Relaxed);
+        until("the way is short again", || {
+            let _ = conn.send_datagram(Bytes::new());
+            open().iter().chain([&conn]).all(|c| c.paths().iter().all(|p| p.rtt() < Duration::from_millis(100)))
+        }).await;
         conn.close(0u32.into(), b"done");
         two.end().await
     }

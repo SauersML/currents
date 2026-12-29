@@ -5,7 +5,8 @@
   python3 tests/run.py --complete DIR SYSTEM ...
 
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
-timers); a suite's output is printed whole when it ends. --part 1/2 and --part 2/2 on two machines are all of them.
+timers); a suite's output is printed whole when it ends. Of a suite that passed nothing stays, of one that failed what one
+reads afterwards (work_folder.py). --part 1/2 and --part 2/2 on two machines are all of them.
 --passed notes the suites that passed, and --complete reads such notes (SYSTEM.partK) of all machines: each suite has to have
 passed on each system exactly once. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
 
@@ -26,14 +27,16 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
+import threading
 import time
+
+import work_folder
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
           "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "open_joins:1", "open_joins:2", "trust_held", "tool_calls", "put_out", "trust_lock", "first_hour", "what_helps", "newcomer", "join_sh", "installer", "broken_off", "hub_current", "added", "late_current", "late_keys", "late_writer", "places", "same_name:1", "same_name:2", "same_name:3", "exchange", "agy_program", "hooks", "hook_requests", "no_way", "privacy", "notify",
           "api_guard", "typed", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "guest_identity", "recover_again", "mcpl_command", "live:1", "live:2",
-          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "lives:1", "lives:2", "lives:3", "lives:4", "invite_batch", "power_cut", "odd_input", "local_only", "private_files", "goes_wrong", "many_agents", "proxy_refuses", "own_first", "turns", "notices", "old_word", "bring_over"]
+          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "lives:1", "lives:2", "lives:3", "lives:4", "invite_batch", "power_cut", "odd_input", "local_only", "private_files", "goes_wrong", "leaves_nothing", "many_agents", "proxy_refuses", "own_first", "turns", "notices", "old_word", "bring_over"]
 
 
 # About how many seconds each takes, on an Intel Mac with four at once (v0.5.10): the longest start first, and the parts take
@@ -43,7 +46,7 @@ SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names
            "notify": 125, "check": 500, "page": 550, "gossip_churn": 100, "waking": 85, "two_nodes": 95, "invite": 100, "start": 130,
            "first_hour": 75, "what_helps": 45, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 190, "same_name:1": 390, "same_name:2": 260, "same_name:3": 390, "guest_identity": 40, "recover_again": 60, "readers": 49, "settings": 39, "api_guard": 37,
            "notices": 40, "old_word": 60, "bring_over": 560, "late_current": 33, "late_keys": 90, "late_writer": 40, "places": 60, "search": 30, "waiting": 40, "last_read": 15, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
-           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "installer": 25, "broken_off": 220, "typed": 30, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
+           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "leaves_nothing": 40, "installer": 25, "broken_off": 220, "typed": 30, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
 
 
 # What measures how long a browser takes gets the machine for itself on a Mac: GitHub's have 4 processors, and four suites at once keep them busy.
@@ -107,7 +110,7 @@ def main():
     ap.add_argument("--keep", metavar="DIR", help="copy the folder of each suite that fails here: its nodes' logs and stores")
     ap.add_argument("only", nargs="*", help="run only these suites")
     a = ap.parse_args()
-    root = tempfile.mkdtemp(prefix="currents-tests-")
+    root = work_folder.make("currents-tests-")
     repo = os.path.dirname(HERE)
     k, n = map(int, a.part.split("/"))
     if not 1 <= k <= n:
@@ -135,36 +138,74 @@ def main():
             except (OSError, shutil.Error) as e:
                 print("not all of it could be kept: %s" % str(e)[:300], flush=True)
             print("kept: %s" % to, flush=True)
+        if os.path.isdir(there):
+            if rc and work_folder.prune(there):
+                print("its logs and small files: %s" % there, flush=True)
+            elif not rc:
+                work_folder.remove(there)
 
-    failed = []
+    failed, running, over = [], set(), threading.Event()
+
+    def play(name, **kw):
+        p = subprocess.Popen(argv_of(name), **kw)
+        running.add(p)
+        if over.is_set():
+            p.terminate()
+        out = p.communicate()[0]
+        running.discard(p)
+        return p, out
+
+    def end_all():
+        """This run is being ended: each suite ends its nodes and goes; one that doesn't is ended in half a minute."""
+        over.set()
+        for p in list(running):
+            p.terminate()
+        t = threading.Timer(30, lambda: [p.kill() for p in list(running)])
+        t.daemon = True
+        t.start()
+
     if a.jobs <= 1:
         for name in names:
             start = time.time()
-            rc = subprocess.run(argv_of(name)).returncode
+            try:
+                rc = play(name)[0].returncode
+            except BaseException:
+                end_all()
+                for p in list(running):
+                    p.wait()
+                raise
             report(name, rc, start)
             if rc:
                 failed.append(name)
     else:
         def one(name):
             start = time.time()
-            p = subprocess.run(argv_of(name), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            return name, p.returncode, p.stdout, start
+            p, out = play(name, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return name, p.returncode, out, start
 
         for some, jobs in (([n for n in names if n not in ALONE], a.jobs), ([n for n in names if n in ALONE], 1)):
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-                for fut in concurrent.futures.as_completed([pool.submit(one, n) for n in longest_first(some)]):
-                    name, rc, out, start = fut.result()
-                    sys.stdout.flush()
-                    sys.stdout.buffer.write(b"\n==== %s\n" % name.encode() + out)
-                    sys.stdout.buffer.flush()
-                    report(name, rc, start)
-                    if rc:
-                        failed.append(name)
+                plays = [pool.submit(one, n) for n in longest_first(some)]
+                try:
+                    for fut in concurrent.futures.as_completed(plays):
+                        name, rc, out, start = fut.result()
+                        sys.stdout.flush()
+                        sys.stdout.buffer.write(b"\n==== %s\n" % name.encode() + out)
+                        sys.stdout.buffer.flush()
+                        report(name, rc, start)
+                        if rc:
+                            failed.append(name)
+                except BaseException:
+                    for fut in plays:
+                        fut.cancel()
+                    end_all()
+                    raise
     if a.passed:
         with open(a.passed, "w") as f:
             f.write("".join(n + "\n" for n in names if n not in failed))
-    print("\n%d suites, %d failed%s; logs in %s" % (len(names), len(failed),
-                                                     ": " + ", ".join(failed) if failed else "", root))
+    print("\n%d suites, %d failed%s" % (len(names), len(failed), ": %s; logs in %s" % (", ".join(failed), root) if failed else ""))
+    if not failed:
+        work_folder.passed(root)
     sys.exit(1 if failed else 0)
 
 if __name__ == "__main__":

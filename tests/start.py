@@ -121,7 +121,15 @@ def main():
             wait_for(lambda: not answers(ports["a"][0]))
             # In the node's place a program that ends after a while, as the old node does in a restart. It is still there when the
             # command first finds that nobody answers: on a busy Windows machine that takes 3 s, two of them for the refusal.
-            old, got = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%d)" % (9 if os.name == "nt" else 3)]), []
+            # It is known as the node: on Windows by its program's name, elsewhere by its command line.
+            stand_in, got = path("a", "currents-node"), []
+            if os.name == "nt":
+                old = subprocess.Popen([a.bin, "kel"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # reads until the end
+                threading.Timer(9, old.stdin.close).start()
+            else:
+                with open(stand_in, "w") as f:
+                    f.write("import time; time.sleep(3)")
+                old = subprocess.Popen([sys.executable, stand_in, "run", path("a", "node", "config.json")])
             with open(path("a", "node", "node.pid"), "w") as f:
                 f.write("%d\n" % old.pid)
             t = threading.Thread(target=lambda: got.append(cl("a", *args)))

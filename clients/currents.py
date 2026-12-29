@@ -1821,6 +1821,25 @@ def names_of_open_invites():
         return set()
 
 
+def why_no_key(ident, name):
+    # What this computer's node knows of the computer that NAME is let in from, whose key isn't here. One before 0.5.14 doesn't say.
+    try:
+        there = [n for n in api(ident, "GET", "/api/readers")["nodes"] if not n["this_node"] and _addr(name) in map(_addr, n["names"] or [])]
+        reached, joined = (min((n[k] for n in there if n.get(k) is not None), default=None) for k in ("reached_ago", "joined_ago"))
+    except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError, AttributeError):
+        reached = joined = None
+    if reached is not None and (joined is None or reached <= joined):
+        return "their computer, last reached %s ago, has given no key of theirs, or they have ended it" % seconds_span(reached), ""
+    if joined is not None:
+        return ("their key hasn't come: they joined with your invite %s ago, and no contact with their computer is known since" % seconds_span(joined),
+                ". It comes when their computer is on; from a sandbox that ends every program with the turn, when a command runs there again")
+    return "their computer hasn't been reached yet, or they have ended their key", ""
+
+
+def seconds_span(s):
+    return "%d s" % s if s < 120 else ago_span(s * 1000)
+
+
 def check_known(ident, names):
     # Before a letter goes out: a name this node knows nobody by would get nothing, and the sender no error.
     def look():
@@ -1871,9 +1890,10 @@ def check_known(ident, names):
                         raise ProxyRefuses(refused_said("nothing was sent, not connected yet", refused, of, BY_FILE % n))
                     raise Fail("nothing was sent, not connected yet: the computer of whoever invited you hasn't answered. "
                                "Run your join line again, when that computer is on: %s. What is in the way: currents check" % JOIN_AGAIN)
-                raise Fail("nothing was sent: %s is let in, but their computer hasn't been reached yet, or they have ended their key, so there "
-                           "is none to seal a letter with. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
-                           % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
+                why, more = why_no_key(ident, n)
+                raise Fail("nothing was sent: %s is let in, but %s, so there "
+                           "is none to seal a letter with%s. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
+                           % (n, why, more, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
             if _addr(n) in names_of_open_invites():
                 raise Fail("nothing was sent: %s hasn't used the invite yet. Once they have, %s shows them" % (
                     n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
@@ -2567,7 +2587,7 @@ def may_return(config):
     # Whether a node that refuses may answer soon: its program runs, or launchd or systemd starts it again. (What starts
     # it at login, on Windows or by cron, doesn't.) Without a note of its program nobody can tell: it may.
     pid = started_pid(config)
-    return pid is None or bool(proc_start(pid)) or service_file(config) is not None
+    return pid is None or runs_node(config) or service_file(config) is not None
 
 
 def service_file(config):
@@ -4148,7 +4168,7 @@ def runs_node(config):
     until, other = time.monotonic() + 0.5, False
     while True:
         said = command_lines([pid]).get(pid, "")
-        if any(c in said for c in config_names(config)):
+        if is_node_of(said, config):
             return True
         if not proc_start(pid):
             return False  # it ended meanwhile: another program, or a thread of this one
@@ -4158,6 +4178,13 @@ def runs_node(config):
         if time.monotonic() >= until:
             return False
         time.sleep(0.05)  # started this moment, it can still show the command line of what started it
+
+
+def is_node_of(line, config):
+    # Whether this command line is that of the node of CONFIG: currents-node run CONFIG. Another program may name the config, too: an editor,
+    # `currents check --config`, or what reads its log. The program may still have the name of its file in a release, currents-node-x86_64-linux.
+    m = re.fullmatch(r"(?:.*/)?(?:currents|islandmail)-node[\w.-]* run (.+)", line, re.S)
+    return bool(m) and (m[1] in config_names(config) or os.path.isabs(m[1]) and os.path.realpath(m[1]) == os.path.realpath(config))
 
 
 def command_lines(pids=None):
@@ -5337,12 +5364,7 @@ def node_processes(config):
         if pid and pid > 0 and re.match(r'(?i)"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()):
             return [pid]
         return windows_nodes(config)  # there is no note of one that was started by hand
-    found = []
-    for pid, args in command_lines().items():
-        exe, _, of = args.partition("-node run ")
-        if of in config_names(config) + [os.path.realpath(config)] and os.path.basename(exe) in ("currents", "islandmail"):
-            found.append(pid)
-    return found
+    return [pid for pid, line in command_lines().items() if is_node_of(line, config)]
 
 
 def signal_node(pid, began, sig):
@@ -7264,8 +7286,9 @@ def check_waking(book, key):
     if asleep:
         return "wrong", "%d of %d sessions here aren't woken by new mail. Which, and what helps" % (asleep, len(rows)), "currents notify status"
     if not rows:
-        return "note", "no session of an agent uses mail here now", None
-    return "good", "new mail wakes %s" % ("the session here" if len(rows) == 1 else "all %d sessions here" % len(rows)), None
+        return "note", "no session of an agent uses mail here now, and nothing wakes this shell. To wait in it for the next letter", "currents watch --mine --until"
+    return "good", "new mail wakes %s, but nothing wakes this shell. To wait in it for the next letter" % (
+        "the session here" if len(rows) == 1 else "all %d sessions here" % len(rows)), "currents watch --mine --until"
 
 
 def check_waiting(ident):

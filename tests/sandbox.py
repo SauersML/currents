@@ -347,6 +347,8 @@ def main():
             wrong = []
             for n in range(10):
                 rc, said, _ = inviter_runs(me + "send --to %s 'to %s, number %d.'" % (name, name, n))
+                if rc:
+                    print("-- %s's letter %d to %s was refused: %s" % (inviter, n, name, said), flush=True)
                 got = go(me + "read")
                 if rc or got[0] or not in_time(got) or "to %s, number %d." % (name, n) not in got[1]:
                     wrong.append("read %d: %s%s" % (n, said, got[1]))

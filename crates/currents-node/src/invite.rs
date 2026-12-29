@@ -1315,6 +1315,14 @@ pub fn joined_for(node: &Node, from: &str) -> Result<Value, ApiError> {
     Ok(json!({ "joined": rows.collect::<rusqlite::Result<Vec<_>>>()? }))
 }
 
+/// When each computer last used an invite of this agent's, by its key.
+pub fn used_by(node: &Node, from: &str) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+    let db = node.store.read();
+    let mut st = db.prepare_cached("SELECT spent_by, MAX(spent_ms) FROM join_invites WHERE spent_by IS NOT NULL AND spent_ms IS NOT NULL AND lower(from_) = lower(?) GROUP BY spent_by")?;
+    let rows = st.query_map([from], |x| Ok((x.get(0)?, x.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Whether `joined_for` has any for this agent.
 pub fn has_joined(node: &Node, from: &str) -> anyhow::Result<bool> {
     Ok(node.store.read().prepare_cached("SELECT EXISTS (SELECT 1 FROM join_invites WHERE spent_by IS NOT NULL AND told = 0 AND lower(from_) = lower(?))")?

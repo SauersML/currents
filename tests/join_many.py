@@ -58,7 +58,7 @@ def main():
 
     try:
         if not net.start():
-            return
+            return report(work)
         net.agent("hub", "fern")
         with open(os.path.join(work, "names.txt"), "w") as f:
             f.write("\n".join(names))
@@ -74,7 +74,7 @@ def main():
         check("while the inviting node is off, each gets a reply line", all(rc == 0 and out.startswith("imr1") for rc, out, _, _ in first),
               next((out + err for rc, out, err, _ in first if rc or not out.startswith("imr1")), "")[-400:])
         if not check("the inviting node is back", net.nodes["hub"].start()):
-            return
+            return report(work)
 
         gate = threading.Barrier(a.count, timeout=60)
 

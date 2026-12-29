@@ -2,7 +2,9 @@
 """Pi's extension of each release is known to the client by its hash (PI_EXTENSIONS in clients/currents.py). One that is missing there counts
 as changed by somebody, and an update then leaves the old one in place. This compares the list with the tags, so it needs them:
 
-  git fetch --tags && python3 tests/pi_releases.py
+  git fetch --tags && python3 tests/pi_releases.py [COMMIT]
+
+With COMMIT it reads the client of that commit, in place of the one that lies here.
 """
 import hashlib
 import os
@@ -17,8 +19,11 @@ def git(*args):
     return subprocess.run(("git", "-C", ROOT) + args, stdout=subprocess.PIPE, check=True).stdout
 
 
-with open(os.path.join(ROOT, "clients", "currents.py"), encoding="utf-8") as f:
-    client = f.read()
+if len(sys.argv) > 1:
+    client = git("show", sys.argv[1] + ":clients/currents.py").decode()
+else:
+    with open(os.path.join(ROOT, "clients", "currents.py"), encoding="utf-8") as f:
+        client = f.read()
 known = re.findall(r'"([0-9a-f]{64})"', re.search(r"^PI_EXTENSIONS = \((.*?)^def ", client, re.S | re.M).group(1))
 version = re.search(r'^VERSION = "([^"]+)"', client, re.M).group(1)
 seen, bad = 0, 0

@@ -19,6 +19,16 @@ prints where; a later run removes them after a day, if nothing uses them (`tests
 On your own computer: see [Tests in the README](../README.md#tests). The signed trial and the lab run on GitHub's computers only, as
 they install into the home they are in and change the network.
 
+## When the version is raised
+
+The hash of the last release's `clients/pi-currents.ts` goes into `PI_EXTENSIONS` in `clients/currents.py`, in the same commit. Without it an
+update would take that release's Pi extension for one that somebody changed, if the next version has another. This tells whether it is there,
+and `build.yml` asks it, too:
+
+```sh
+git fetch --tags && python3 tests/pi_releases.py
+```
+
 ## The signed trial
 
 Push the tag, wait until its build run has drafted the release, then:

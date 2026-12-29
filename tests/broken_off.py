@@ -138,8 +138,11 @@ def main():
         p = subprocess.run(argv, env=dict(env, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600, cwd=work)
         return p.returncode, p.stdout.decode("utf-8", "replace")
 
+    shells = [n for n in ("powershell", "pwsh") if shutil.which(n)] if WINDOWS else ["bash"]
+    shell = shells[0]
+
     def install(path, files, **more):
-        return run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, "-From", files] if WINDOWS else ["bash", path, "--from", files], **more)
+        return run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, "-From", files] if WINDOWS else [shell, path, "--from", files], **more)
 
     signed = signed_release(os.path.join(work, "signed"))
     with open(os.path.join(signed, "requirements.txt"), "rb") as f, open(os.path.join(REPO, "clients", "requirements.txt"), "rb") as g:
@@ -178,9 +181,11 @@ def main():
     held = "only the packages, while a program has a file of the folder open"
     folder = ("the whole folder", "the whole folder, while a program runs from it")
     ways = {folder[0]: 3, folder[1]: 3, held: 8} if WINDOWS else {"in one step": 4, "in two steps": 8}
-    for way, step in ((w, n) for w in ways for n in range(1, 100)):
-        if way in done:
+    for shell, way, step in ((s, w, n) for s in shells for w in ways for n in range(1, 100)):
+        if (shell, way) in done:
             continue
+        if WINDOWS and step == 1:
+            print("---- %s, %s" % (shell, way), flush=True)
         make_older()
         user = None
         if way in (folder[1], held):   # with the packages loaded, as the client has them
@@ -190,7 +195,7 @@ def main():
         code, said = install(ending, dist, BREAK_AT=str(step), **({"TWO_STEPS": "1"} if way == "in two steps" else {}))
         if code == 0:   # there are no more steps
             end(user)
-            done[way] = step - 1
+            done[shell, way] = step - 1
             good = step - 1 >= ways[way] and whole()
             failed += not good
             print("%s %s: %d steps, and the whole exchange goes through" % ("PASS" if good else "FAIL", way, step - 1), flush=True)
@@ -214,7 +219,7 @@ def main():
             code, said = install(script, dist)
             assert code == 0 and whole(), said
     # One step is really one, so with fewer places to end it; and only the way with two renames has a moment without an environment.
-    right = len(done) == len(ways) and between == (set(folder) if WINDOWS else {"in two steps"}) and (WINDOWS or done["in one step"] < done["in two steps"])
+    right = len(done) == len(shells) * len(ways) and between == (set(folder) if WINDOWS else {"in two steps"}) and (WINDOWS or done["bash", "in one step"] < done["bash", "in two steps"])
     failed += not right
     print("%s each way is the one it should be: steps %s, without an environment in between: %s" % ("PASS" if right else "FAIL", done, sorted(between)))
     shutil.rmtree(work, ignore_errors=True)

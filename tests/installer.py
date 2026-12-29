@@ -419,9 +419,59 @@ def windows(base, work, exe):
             now = f.read(), g.read()[-1:]
         check("packages in use are replaced", rc == 0 and "put" in out and now == ("version = 2\n", b"2") and sorted(os.listdir(lib)) == ["pack", "pack-2.dist-info"],
               (rc, out, now, os.listdir(lib)))
+        # The new ones don't run: what was there comes back, also what is in use.
+        shutil.rmtree(new, ignore_errors=True)
+        os.makedirs(os.path.join(new, "pack"))
+        with open(os.path.join(new, "pack", "__init__.py"), "w") as g:
+            g.write("version = 3\n")
+        rc, out = run("d2", "$Share = '%s'\n%s\nPut-Packages '%s' '%s' { $false }\nWrite-Host 'put'" % (share, put[0] if put else "", new, lib))
+        with open(os.path.join(lib, "pack", "__init__.py")) as f:
+            now = f.read()
+        check("packages that don't run are taken out again, and the old ones come back", rc != 0 and "do not run" in out and now == "version = 2\n"
+              and sorted(os.listdir(lib)) == ["pack", "pack-2.dist-info"] and os.path.exists(os.path.join(lib, "pack", "part.pyd")), (rc, out, now, os.listdir(lib)))
     finally:
         holder.stdin.close()
         holder.wait()
+
+    # The client's environment: a new one takes its place, or everything is as it was. With and without a program that runs from it.
+    change = move + "".join(re.search(r"(?ms)^function %s\b.*?^\}\n" % n, script)[0] for n in ("No-Package", "Find-Program", "Find-Python", "No-Python", "New-Venv", "Put-Packages", "Set-Venv"))
+
+    def environment(folder, version):
+        subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", folder], check=True, timeout=120)
+        os.makedirs(os.path.join(folder, "Lib", "site-packages", "pack"))
+        with open(os.path.join(folder, "Lib", "site-packages", "pack", "__init__.py"), "w") as g:
+            g.write("version = %s\n" % version)
+
+    def says(folder):
+        python = os.path.join(folder, "Scripts", "python.exe")
+        return subprocess.run([python, "-I", "-B", "-c", "import pack; print(pack.version)"], stdout=subprocess.PIPE, text=True, timeout=60).stdout.strip() if os.path.exists(python) else "none"
+    for n, (used, right) in enumerate(((False, True), (False, False), (True, True), (True, False))):
+        home = os.path.join(work, "exchange %d" % n)
+        venv = os.path.join(home, "venv")
+        environment(venv, 1)
+        environment(venv + ".new", 2)
+        user = subprocess.Popen([os.path.join(venv, "Scripts", "python.exe"), "-c", "import sys; print('runs', flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if used else None
+        if user:
+            user.stdout.readline()
+        try:
+            rc, out = run("x", change + "$Share = '%s'\nSet-Venv '%s.new' '%s' { $%s }\nWrite-Host 'changed'" % (home, venv, venv, right))
+            got = says(venv)
+            check("a new environment %s, %s" % ("takes its place" if right else "that doesn't run: the old one is there again", "while a program runs from the old one" if used else "and nothing runs from the old one"),
+                  (rc == 0) == right and got == ("2" if right else "1") and not os.path.exists(venv + ".old"), (rc, out, got, os.listdir(home)))
+        finally:
+            if user:
+                user.stdin.close()
+                user.wait()
+    # No pip and no venv module, then no network: nothing but the folder for the new one is touched.
+    venv = os.path.join(work, "exchange 0", "venv")
+    for what, line in (("no venv module", "New-Venv '%s.new' @('-r', '%s') @('%s')" % (venv, at("one.txt"), os.path.join(os.environ["SystemRoot"], "System32", "where.exe"))),
+                       ("no network", "$env:PIP_INDEX_URL = 'http://127.0.0.1:9/simple'; $env:UV_INDEX_URL = $env:PIP_INDEX_URL; $env:PIP_RETRIES = '0'; New-Venv '%s.new' @('-r', '%s') @('%s')" % (
+                           venv, at("one.txt"), os.path.join(venv, "Scripts", "python.exe")))):
+        with open(at("one.txt"), "w") as g:
+            g.write("cryptography==0.0.1\n")
+        shutil.rmtree(venv + ".new", ignore_errors=True)
+        rc, out = run("y", change + "$tmp = '%s'; $WhatFor = ''\n%s" % (work, line))
+        check("%s: said, and the old environment is whole" % what, rc != 0 and "error: " in out and says(venv) == "2", (rc, out, says(venv)))
 
 
 def half_an_environment(work):

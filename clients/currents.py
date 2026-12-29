@@ -14739,6 +14739,7 @@ def remove_notify_job():
         old = _crontab() or b""
         if b"# " + label.encode() in old.split(b"\n"):
             _write_crontab(_without_job(old, label))
+            end_keeper(DIR)  # cron starts it and doesn't end it
 
 
 # ---- notify status: which session new mail wakes, and if it doesn't, why and what to do ----

@@ -1674,7 +1674,12 @@ exec /bin/cat '%s'
             now = read()
             assert now.startswith(own + b"\n# currents-test\n@reboot ") and now.count(b"@reboot") == 1, now
             assert im.notify_job()
+            ended = []
+            im.end_keeper = ended.append
             im.remove_notify_job()
+            assert ended == [im.DIR], "cron starts the job and doesn't end it"
+            im.remove_notify_job()
+            assert ended == [im.DIR], "only where our line stood"
             assert read() == own + b"\n", read()
             write(fault, b"crontab: you are not allowed to use this program")
             assert im.install_notify_job() is None and read() == own + b"\n", read()

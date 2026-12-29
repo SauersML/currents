@@ -331,7 +331,7 @@ jobs:
           $new = & "$HOME\.local\bin\currents-node.exe" --version
           $old = & "$HOME\.local\bin\islandmail-node.exe" --version
           if ("$new" -ne "$old" -or "$new" -notlike "currents-node *") { throw "islandmail-node is not currents-node: $old, $new" }
-          foreach ($c in "currents.exe", "currents.cmd", "islandmail.cmd") {
+          foreach ($c in "currents.exe", "currents.cmd", "islandmail.exe", "islandmail.cmd") {
             & "$HOME\.local\bin\$c" --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$c does not run" }
           }

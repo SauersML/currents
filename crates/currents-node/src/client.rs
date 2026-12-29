@@ -1,15 +1,18 @@
 //! `currents.exe` on Windows: this program under that name starts the client with the arguments as they came, a text of several lines
 //! whole. PowerShell, cmd and Git Bash all find it by the name `currents`. install.ps1 puts it there; currents.cmd beside it passes on to it.
+//! Where the old name was, `islandmail.exe` is the same program under that name.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// install.ps1 looks for the first words in a program's file: one without them, of an older release, can't be currents.exe.
-const AGAIN: &str = "currents.exe starts the client, and something of it is missing. Install again: https://github.com/SauersML/currents#install";
+/// install.ps1 looks for two pieces of this in a program's file. Without "currents.exe starts the client", in a release before 0.5.13, it
+/// can't be currents.exe; without "islandmail.exe does too", in one before 0.5.14, it can't be islandmail.exe.
+const AGAIN: &str = "currents.exe starts the client, islandmail.exe does too, and something of it is missing. Install again: https://github.com/SauersML/currents#install";
 
-/// The installer's folder beside `bin`, when `exe` is called currents. An install from before the new name has it as islandmail.
+/// The installer's folder beside `bin`, when `exe` is called currents, or by the old name. An install from before the new name has it as islandmail.
 fn share(exe: &Path) -> Option<PathBuf> {
-    if !exe.file_stem()?.eq_ignore_ascii_case("currents") {
+    let name = exe.file_stem()?;
+    if !["currents", "islandmail"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
         return None;
     }
     let shares = exe.parent()?.parent()?.join("share");

@@ -122,7 +122,8 @@ def main():
         """The commands in the folder, and whatever an update may have left."""
         return {n for n in os.listdir(bins) if not re.fullmatch(r"(currents|islandmail)-node\.exe", n)}
 
-    NEW, BEFORE = {"currents.exe", "currents.cmd", "islandmail.cmd"}, {"currents.cmd", "islandmail.cmd"}
+    # v0.5.9, which is there first, has the old name. There islandmail.exe is the same program as currents.exe, under the old name.
+    NEW, BEFORE = {"currents.exe", "currents.cmd", "islandmail.exe", "islandmail.cmd"}, {"currents.cmd", "islandmail.cmd"}
 
     def starts(what, names):
         for n in sorted(names):
@@ -145,6 +146,9 @@ def main():
     while_it_runs("from v0.5.9", "currents.cmd")
     while_it_runs("from this build to the next", "currents.exe")
     while_it_runs("the same by a line that names currents.cmd", "currents.cmd")
+    while_it_runs("the same by the old name", "islandmail.exe")
+    with open(path("currents.exe"), "rb") as f, open(path("islandmail.exe"), "rb") as g:
+        check("islandmail.exe is the same program", f.read() == g.read())
     with open(path("currents.exe"), "rb") as f, open(os.path.join(dist, "SHA256SUMS"), encoding="utf-8-sig") as sums:
         lines = dict(reversed(x.split()) for x in sums if x.strip())
         check("currents.exe is the program that SHA256SUMS names", hashlib.sha256(f.read()).hexdigest() == lines["currents-node-x86_64-windows.exe"])
@@ -156,6 +160,19 @@ def main():
         starts("back", BEFORE)
         install("this build again", ours, "-From", dist)
         install("back to %s by its own installer" % tag, script, *options)
+        starts("back by its own", NEW)
+        install("and this build again", ours, "-From", dist)
+        starts("again", NEW)
+        check("nothing is left of the way there and back", there() == NEW, there())
+
+    # v0.5.13 has currents.exe, and its program can't be islandmail.exe.
+    if LAST in theirs:
+        install("back to %s by today's installer" % LAST, ours, "-Tag", LAST)
+        check("back: islandmail.exe is gone, currents.exe stays", there() == NEW - {"islandmail.exe"}, there())
+        starts("back", NEW - {"islandmail.exe"})
+        install("this build again", ours, "-From", dist)
+        check("islandmail.exe is there again", there() == NEW, there())
+        install("back to %s by its own installer" % LAST, theirs[LAST], "-Tag", LAST)
         starts("back by its own", NEW)
         install("and this build again", ours, "-From", dist)
         starts("again", NEW)
@@ -182,6 +199,17 @@ def main():
     install("the whole of it once more", ours, "-From", dist)
     check("a file of another name stays", there() == NEW | {"currents.exe.old"}, there())
     os.unlink(path("currents.exe.old"))
+    shutil.copyfile(other, path("islandmail.exe"))
+    for options, others in ((("-From", dist), {"currents.exe", "currents.cmd", "islandmail.cmd"}), (("-Tag", "v0.5.9"), BEFORE)):
+        said = install("islandmail.exe is another program, %s %s" % (options[0], os.path.basename(options[1])), ours, *options)
+        check("  the installer says so", re.sub(r"\s+", "", said).count("islandmail.exeisnottheinstaller's") == 1, said)
+        with open(path("islandmail.exe"), "rb") as f:
+            check("  it stays", f.read() == whole)
+        check("  and beside it is what belongs there", there() == others | {"islandmail.exe"}, there())
+        starts("  beside it", others)
+    os.unlink(path("islandmail.exe"))
+    install("without it", ours, "-From", dist)
+    check("islandmail.exe is ours again", there() == NEW, there())
 
     with open(os.path.join(REPO, "docs", "uninstall.md"), encoding="utf-8") as f:
         lines = [x for x in f.read().split("## 3.")[1].split("```powershell")[1].split("```")[0].splitlines() if x.strip()]
@@ -200,6 +228,12 @@ def main():
             install("this build %s" % again, ours, "-From", dist)
             check("  the same commands as before, no others", set(os.listdir(bins)) == first, (first, os.listdir(bins)))
             starts("  " + again, {"currents.exe", "currents.cmd", "islandmail.cmd"})
+        code, said = run(shell("-Command", "$ErrorActionPreference = 'Stop'; " + "; ".join(lines)))
+        check("taken off again", code == 0 and not os.listdir(bins) and not os.path.exists(share), (code, said, os.listdir(bins)))
+
+    install("this build on a computer that has nothing yet", ours, "-From", dist)
+    check("nothing by the old name", set(os.listdir(bins)) == {"currents-node.exe", "currents.exe", "currents.cmd"}, os.listdir(bins))
+    starts("a new computer", {"currents.exe", "currents.cmd"})
     print("%d failed" % len(FAILED))
     if not FAILED:
         shutil.rmtree(work, ignore_errors=True)

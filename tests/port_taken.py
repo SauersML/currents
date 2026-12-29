@@ -63,11 +63,14 @@ class StandIn:
 FIRST_THEIRS = """import os, socket, subprocess, sys, time
 node, config, note, port = %r, %r, %r, %d
 if sys.argv[1] == "run" and not os.path.exists(note):
+    ended = subprocess.run([node, *sys.argv[1:]]).returncode if os.path.exists(note + "-after") else None
     p = subprocess.Popen([node, "run", config], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     with open(note, "w") as f:
         f.write(str(p.pid))
     while p.poll() is None and socket.socket().connect_ex(("127.0.0.1", port)):
         time.sleep(.05)
+    if ended is not None:
+        sys.exit(ended)
 os.execv(node, [node, *sys.argv[1:]])
 """
 
@@ -199,6 +202,23 @@ def main():
                 end_theirs()
             rc, out, _ = cl("restart", "--bin", a.bin)
             check("  the other one has ended: this one runs", rc == 0 and runs(), out)
+
+            # This one ends for another reason, and then theirs takes the port: both are said. (With the port taken first, the node says only that.)
+            with open(note + "-after", "w"):
+                pass
+            with open(trust, "wb") as f:
+                f.write(was.replace(b'"seq"', b'"sEq"'))
+            try:
+                rc, out, took = cl("restart", "--bin", first)
+                check("theirs answers and the trust file isn't valid: restart says both", rc == 1 and "the trust file" in out and "is not valid" in out
+                      and re.search(whose % (api, ""), out), (rc, took, out))
+            finally:
+                end_theirs()
+                os.unlink(note + "-after")
+                with open(trust, "wb") as f:
+                    f.write(was)
+            rc, out, _ = cl("restart", "--bin", a.bin)
+            check("  both mended, this one runs", rc == 0 and runs(), out)
 
             # Its key with so much space before it that this client, which reads the first 200 characters, finds none; the node does.
             with open(os.path.join(folder, "node", "config.json")) as f:

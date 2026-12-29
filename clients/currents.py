@@ -5709,9 +5709,9 @@ def restart_node(a, config):
             # --api is an option of join and start, and none of restart.
             why = why.replace("--api 127.0.0.1:PORT, or \"api_listen\" in its config", "\"api_listen\" in %s" % config)
             other = others_node(config, why)
-            if other:
+            if other and port:
                 raise Fail("%s. Then run this again (log: %s)" % (other, log))
-            raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
+            raise Fail("the node stopped at start: %s. %sRun this again when that is solved (log: %s)" % (why, other and "Also " + other + ". ", log))
         if time.monotonic() > look:
             look += 10
             if found_no_room(config, before_it):

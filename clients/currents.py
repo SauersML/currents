@@ -13425,7 +13425,8 @@ PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether s
     "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a",  # 0.5.6 to 0.5.8
     "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909",  # 0.5.9
     "594470863508d6a490ff9f6d1976e3187e641e678a2f4062938c750216b37bfb",  # 0.5.10
-    "4bbce4c1ed6dfeff32a264ad8ce14751d9225080bf89345f09e596b94891dc43")  # 0.5.11
+    "4bbce4c1ed6dfeff32a264ad8ce14751d9225080bf89345f09e596b94891dc43",  # 0.5.11 to 0.5.13
+    "e54375e151ebc1eb07e54eee48e03e8200bd58abb4bfcf358e09ff1d928673f8")  # 0.5.14
 
 
 def pi_changed(ext, code):

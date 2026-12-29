@@ -271,7 +271,7 @@ jobs:
         if: inputs.asset == 'x86_64-linux'
         run: |
           python3 -m venv "$RUNNER_TEMP/moved" && "$RUNNER_TEMP/moved/bin/python" -m pip install -q -r clients/requirements.txt
-          for v in new installers 0.5.4 0.5.9 0.5.10 0.5.11; do
+          for v in new installers 0.5.4 0.5.9 0.5.11 0.5.13; do
             "$RUNNER_TEMP/moved/bin/python" -u tests/move_released.py --half $v --bin "$NODE_DIR/currents-node" --currents clients/currents.py
           done
       # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.

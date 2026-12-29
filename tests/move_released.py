@@ -28,7 +28,7 @@ from bring_over import STAND_IN, STEPS
 from two_nodes import check, free_port, report, wait_for, work_directory
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VERSIONS = ["v0.5.4", "v0.5.6", "v0.5.7", "v0.5.8", "v0.5.9", "v0.5.10", "v0.5.11"]
+VERSIONS = ["v0.5.4", "v0.5.6", "v0.5.7", "v0.5.8", "v0.5.9", "v0.5.10", "v0.5.11", "v0.5.12", "v0.5.13"]
 AT = "https://github.com/SauersML/currents/releases/download/"
 PLAT = {"darwin": "aarch64-macos"}.get(sys.platform, "x86_64-linux")
 # What is as it was after the move, byte for byte: keys, who is trusted, what the user chose.

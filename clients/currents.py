@@ -2413,7 +2413,7 @@ def start_for_later(exe, config):
         return
     with contextlib.suppress(Fail, OSError):
         with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time() + 0.2):  # held: somebody is starting it
-            if not is_stopped(config) and not half_moved(config) and not runs_node(config) and store_free(config, 0):
+            if not is_stopped(config) and not half_moved(config) and not runs_node(config) and store_free(config, 0) and room_to_start(config):
                 write_private(woken_file(config), "%d\n" % spawn_node(exe, config).pid)
 
 
@@ -4325,15 +4325,47 @@ def make_room(config):
     return True
 
 
+NO_START = "this computer's disk is full, or this user has no room left on it, and without room the node can't start. The mail that is here is left as it is"
+
+
+def room_to_start(config, size=64 << 10):
+    # Whether the node of CONFIG finds room for its first files. Tried with a file: the free space says nothing of a quota or a limit.
+    folder = os.path.dirname(config)
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, Fail):
+        data = os.path.join(folder, node_config(config)[1].get("data_dir") or "")
+        folder = data if os.path.isdir(data) else folder
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".currents-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\1" * size)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        return e.errno not in NO_ROOM  # anything else the node says itself
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp:
+                os.unlink(tmp)
+    return True
+
+
 def start_node(exe, config):
     # Starts the node of CONFIG and waits until it answers. Fail: it stopped (then nothing is noted as running), or takes longer.
     folder = os.path.dirname(config)
     if half_moved(config):  # with half of a move it would make a second folder
         raise Fail(MOVING if moving() else CUT_OFF)
+    if not room_to_start(config):  # nor one that waits for room at each command: its number couldn't be noted
+        raise NodeStopped(NO_START + ". Make some room first")
     proc = spawn_node(exe, config)
     just_starting()
     until = time.monotonic() + 60
+    look = until - 55
     while time.monotonic() < until:
+        if proc.poll() is None and time.monotonic() > look:
+            look += 10
+            if not room_to_start(config, 1 << 20):  # what the node waits for
+                raise Fail(NO_START + ". Make some room, and it starts by itself")
         if proc.poll() is not None:
             with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
                 why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
@@ -5470,6 +5502,9 @@ def known_node(config):
 
 def restart_node(a, config):
     file, service, pids = known_node(config)
+    if not room_to_start(config):
+        raise Fail(NO_START + ". " + ("So the one that runs was left as it is, and what is here can be read. " if pids else "")
+                   + "Make some room, then: currents restart")
     note_proxy(config)
     before = {p: proc_start(p) for p in pids}
     by, held = None, None

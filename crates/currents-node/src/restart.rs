@@ -53,6 +53,21 @@ pub async fn after_failed_start(e: &anyhow::Error) {
 
 const PAUSE: Duration = Duration::from_secs(30);
 
+/// A start that found no room in FOLDER can't be mended by a next one before there is some, and perhaps nobody makes a next one. So the
+/// program waits for the room and then starts anew. Returns if it cannot.
+pub async fn once_there_is_room(e: &anyhow::Error, folder: &std::path::Path) {
+    tracing::error!("this node can't start: the disk is full, or this user or program has reached its limit. The mail in {} is left as it is. \
+                     Make some room, and the node starts by itself ({e:#})", folder.display());
+    loop {
+        tokio::time::sleep(LOOK).await;
+        if crate::store::room_in(folder).is_ok() { break; }
+    }
+    tracing::warn!("there is room again: starting");
+    again(count());
+}
+
+const LOOK: Duration = Duration::from_secs(10);
+
 /// Replaces this program by a new one, the `n`th in a row.
 fn again(n: u32) {
     let mut args = std::env::args_os();

@@ -707,6 +707,21 @@ pub(crate) fn no_room(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Writes a file of the size of ROOM in FOLDER and removes it: only that shows a quota or a limit, too.
+pub fn room_in(folder: &Path) -> std::io::Result<()> {
+    let path = folder.join("room.tmp");
+    let wrote = std::fs::write(&path, vec![1u8; ROOM]);
+    let _ = std::fs::remove_file(&path);
+    wrote
+}
+
+/// Whether a start failed with E because there is no room in FOLDER. SQLite calls it "unable to open database file" or a plain I/O error
+/// where it can't make its files, so then the folder is asked.
+pub fn no_room_to_start(e: &anyhow::Error, folder: &Path) -> bool {
+    let of_the_store = || e.chain().any(|c| c.is::<rusqlite::Error>());
+    no_room(e) || of_the_store() && room_in(folder).is_err_and(|e| no_room(&e.into()))
+}
+
 pub struct Store {
     /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
     /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
@@ -2422,14 +2437,9 @@ impl Store {
         None
     }
 
-    /// Writes a file of the size of ROOM beside the store, and the tokens that are only in memory.
+    /// Whether there is room beside the store; then the tokens that are only in memory are written.
     fn try_room(&self) -> Result<()> {
-        if let Some(folder) = self.wal.parent() {
-            let path = folder.join("room.tmp");
-            let wrote = std::fs::write(&path, vec![1u8; ROOM]);
-            let _ = std::fs::remove_file(&path);
-            wrote?;
-        }
+        if let Some(folder) = self.wal.parent() { room_in(folder)?; }
         self.write_tokens_down()
     }
 

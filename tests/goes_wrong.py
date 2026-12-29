@@ -300,6 +300,55 @@ def no_room_for_the_node(net):
         print("the log's end:\n" + f.read()[-2500:])
 
 
+def start_without_room(net):
+    """A node is started while nothing can be written: it is said, nothing is stopped or lost for it, and it starts once there is room."""
+    if os.name == "nt":
+        return
+    import resource
+    node, config = net.nodes["a"], os.path.join(net.work, "a.json")
+
+    def limited():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+
+    def restart():
+        p = subprocess.run([sys.executable, net.currents, "restart", "--config", config, "--bin", node.bin], env=net.env("a"), cwd=net.work,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, preexec_fn=limited)
+        return p.returncode, p.stdout.decode(errors="replace")
+    net.client("b", "send", "--to", "moss", "before the start")
+    wait_for(lambda: "before the start" in net.client("a", "read", "--peek", "--latest", "5")[1], timeout=60, every=1)
+    rc, out = restart()
+    check("restart without room: it says so", rc == 1 and "disk is full" in out and "Traceback" not in out, out[-800:])
+    check("and the node that runs is left, and read", node.proc.poll() is None and "before the start" in net.client("a", "read", "--peek", "--latest", "5")[1])
+    once = net.token("a")
+    check("a token is used", req("GET", net.api["a"], "/api/messages?latest=1", token=once)[0] == 200)
+    node.stop()
+    rc, out = restart()
+    check("restart of one that is off: it says so, too", rc == 1 and "disk is full" in out and "Traceback" not in out, out[-800:])
+    if not sys.platform.startswith("linux"):
+        check("node a starts again", node.start())
+        return  # elsewhere nobody can give the room back to a program that runs
+    said = []
+    node.proc = subprocess.Popen([node.bin, "run", config], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limited)
+    threading.Thread(target=lambda: said.extend(iter(node.proc.stdout.readline, b"")), daemon=True).start()
+    words = lambda: b"".join(said).decode(errors="replace")
+    wait_for(lambda: "starts by itself" in words() or node.proc.poll() is not None, timeout=30, every=0.2)
+    check("a node that finds no room says what is wrong and what helps", "the disk is full" in words() and "Make some room" in words(), words()[-1500:])
+    time.sleep(12)  # it has looked for room once by then
+    check("it waits, says it once, and answers nobody", node.proc.poll() is None and words().count("can't start") == 1 and not node._up(), words()[-1500:])
+    if node.proc.poll() is None:
+        hard = resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE)[1]
+        resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE, (hard, hard))
+    check("with room it starts by itself", wait_for(node._up, timeout=40, every=0.5)[0], words()[-1500:])
+    if not node._up():
+        node.stop()
+        node.start()
+    rc, out = net.client("a", "read", "--peek", "--latest", "5")
+    check("the letters are there", rc == 0 and "before the start" in out, out[-600:])
+    check("the token that was used before counts no more", req("GET", net.api["a"], "/api/messages?latest=1", token=once)[0] == 401)
+    rc, out = net.client("a", "send", "--to", "fern", "after the start")
+    check("and a letter goes out", rc == 0, out)
+
+
 def no_key_yet(net):
     rc, out = run_client(net.currents, client_env(os.path.join(net.work, "nobody"), free_port()), "identity", "show")
     check("identity show before there is any: no agent called None", rc == 1 and "None" not in out and "currents whoami" in out, out)
@@ -366,6 +415,7 @@ def main():
         full_disk(net)
         no_room_for_the_client(net)
         no_room_for_the_node(net)
+        start_without_room(net)
         no_key_yet(net)
         restart_without_a_program(net)
     finally:

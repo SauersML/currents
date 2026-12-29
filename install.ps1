@@ -1189,6 +1189,8 @@ try {
             if (-not (& $runs $newPy)) { Die "the new Python environment for the client does not run: $LastLine. $WhatFor" }
         }
         try { Set-Venv $newVenv $venv { & $runs $vpy } } catch { Die "the new Python environment could not take its place: $("$_".Trim()). $WhatFor" }
+    } else {   # what an earlier exchange had to leave, as a program still ran from it
+        foreach ($gone in "$venv.old", (Join-Path $Share "old")) { Remove-Item -Recurse -Force -LiteralPath $gone -ErrorAction SilentlyContinue }
     }
     # From here on nothing needs room. A running exe cannot be overwritten but can be renamed: each old file is moved aside first. One moved
     # aside earlier may still run, and then can't be deleted: this one gets another name. If one can't take its place, all are as they were.

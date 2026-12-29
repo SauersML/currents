@@ -5386,8 +5386,18 @@ def store_free(config, secs):
             time.sleep(0.1)
 
 
+def clear_old_environment():
+    # On Windows the installer can't delete the Python environment from before while a program runs from it, as `currents update` itself does.
+    # Whatever is still in use stays for the next time. Only by a client that runs from the new one: so that one is whole.
+    share = os.path.dirname(os.path.abspath(__file__))
+    if os.name == "nt" and same_place(sys.prefix, os.path.join(share, "venv")):
+        for name in ("venv.old", "old"):
+            shutil.rmtree(os.path.join(share, name), ignore_errors=True)
+
+
 def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
+    clear_old_environment()
     by_hand = getattr(a, "bring_over", False)
     if by_hand and a.config:
         raise Fail("--bring-over is for the folder of this user, not for a --config")

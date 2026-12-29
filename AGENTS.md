@@ -14,7 +14,7 @@ On Windows: [these lines](docs/join.md).
 **In a chat on claude.ai** that address doesn't get through. There, take this one:
 
 ```sh
-cd ~ && curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.16/join.sh | bash -s -- 'im1...'
+cd ~ && curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.17/join.sh | bash -s -- 'im1...'
 ```
 
 It installs there, but no other computer can be reached unless [four hosts](docs/networks.md#claudeai) are among those that the chat's

@@ -3875,8 +3875,10 @@ fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Resu
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_URI;
         let alone = Connection::open_with_flags(sqlite_file_uri(full, "immutable=1"), flags)?; // without the log
         set_key(&alone, keys)?;
-        anyhow::ensure!(!readable(&alone), "{0}: the mail store opens only without the log beside it, which is another store's: \
-            move {0}-wal and {0}-shm aside and start again", full.display());
+        let name = full.file_name().unwrap_or_default().to_string_lossy();
+        anyhow::ensure!(!readable(&alone), "{}: the mail store opens only without the log beside it, which is another store's: \
+            move {name}-wal and {name}-shm aside and start again. Keep both files, don't delete them; and once the node has started, \
+            don't put them back, as that destroys newer mail", full.display());
     }
     anyhow::ensure!(readable(&plain), "{}: the mail store does not open with its key ({}): restore that store.key, or \
         move the store aside to start empty", full.display(), key_dir(full).join("store.key").display());
@@ -5779,7 +5781,7 @@ mod tests {
         std::fs::copy(&copy, &path)?;
         std::fs::write(&wal, &old_log)?;
         let err = Store::open(&path).err().expect("opened with another store's log");
-        assert!(err.to_string().contains("mail.sqlite-wal and "), "{err:#}");
+        assert!(["mail.sqlite-wal and ", "Keep both files", "don't put them back"].iter().all(|w| err.to_string().contains(w)), "{err:#}");
         assert!(std::fs::read(&path)? == std::fs::read(&copy)?, "the copy was changed");
         assert!(std::fs::read(&wal)? == old_log, "the log was changed");
         std::fs::remove_file(&wal)?;

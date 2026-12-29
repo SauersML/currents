@@ -5995,13 +5995,18 @@ mod tests {
 
     /// Whoever is told that the log is another store's moves it aside, and the newest letters with it.
     #[test]
-    fn only_a_log_of_another_key_is_called_another_stores() -> Result<()> {
+    fn only_a_log_of_another_key_is_called_another_stores() {
         use rusqlite::ffi;
         let failed = |code| not_of_this_key(&rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
         assert!(failed(ffi::SQLITE_NOTADB));
         for code in [ffi::SQLITE_FULL, 4874, ffi::SQLITE_PERM, ffi::SQLITE_READONLY, ffi::SQLITE_CANTOPEN, 266, ffi::SQLITE_IOERR, ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED] {
             assert!(!failed(code), "{code}"); // 4874: no room for the -shm; 266: the disk can't read
         }
+    }
+
+    /// The same with a real store.
+    #[test]
+    fn a_store_that_is_held_or_forbidden_is_not_said_to_have_another_stores_log() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("currents-log-{}", std::process::id()));
         crate::private_fs::create_dir(&dir)?;
         let path = plain_absolute(&dir.join("mail.sqlite"))?;

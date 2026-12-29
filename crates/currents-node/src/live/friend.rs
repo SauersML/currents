@@ -59,6 +59,8 @@ const MAX_PUSH: usize = 4000;
 /// Pieces of content in an answer, and in a push.
 const MAX_BLOCKS: usize = 100;
 const MAX_PUSH_BLOCKS: usize = 10;
+/// The one entry in the list while it knows none of the server's tools: it says why. No tool of the server's has this name.
+const AWAY_TOOL: &str = "not_connected";
 /// The versions of MCP this one knows of, the newest last.
 const MCP: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const VERSION: &str = concat!("currents-node-", env!("CARGO_PKG_VERSION"));
@@ -420,8 +422,14 @@ impl Between {
         }
     }
 
+    /// The list while the server is away: the tools as last seen, or else one entry that says why there are none. An empty
+    /// list would tell the agent nothing.
     fn known_tools(&mut self) -> Value {
-        json!({ "tools": self.tools.get_or_insert_with(|| json!([])) })
+        let tools = self.tools.get_or_insert_with(|| json!([])).clone();
+        if tools.as_array().is_some_and(|t| !t.is_empty()) { return json!({ "tools": tools }) }
+        let about = format!("{} Its tools come into this list then. This entry is not one of them: called, it says how it is now.", self.away(""));
+        json!({ "tools": [{ "name": format!("{}__{AWAY_TOOL}", self.owner()), "description": said(&about, MAX_ABOUT),
+                            "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } }] })
     }
 
     /// M once the agent's guard has let it go. A call it doesn't is answered here.
@@ -445,14 +453,18 @@ impl Between {
     }
 
     fn not_there(&self, more: &str) -> Value {
+        json!({ "content": [{ "type": "text", "text": self.away(more) }], "isError": true })
+    }
+
+    /// Why the server is not there, and when it will be.
+    fn away(&self, more: &str) -> String {
         let then = match self.status {
             CLOSED => "It stays closed until your host starts this server again.".to_string(),
             409 => "It connects by itself once that has changed.".to_string(),
             OTHER_KEY => format!("By itself it connects only with the {} it began with.", self.from),
             _ => format!("It connects again by itself once {} is there.", self.from),
         };
-        let text = format!("{} is not connected now: {}.{more} {then}", self.id, self.why);
-        json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+        format!("{} is not connected now: {}.{more} {then}", self.id, self.why)
     }
 
     /// What the server gets of the host's is a tool's arguments, which the agent's guard sees, and the reason for a no or an
@@ -527,7 +539,8 @@ impl Between {
             }
             "tools/call" if ready => {
                 let Some(name) = params["name"].as_str().and_then(|n| self.names.get(n)) else {
-                    let text = format!("{} has no tool of that name now; ask for the list of its tools again.", self.id);
+                    let now = if params["name"] == format!("{}__{AWAY_TOOL}", self.owner()) { "is connected now" } else { "has no tool of that name now" };
+                    let text = format!("{} {now}; ask for the list of its tools again.", self.id);
                     return self.to_host.push(result(id, json!({ "content": [{ "type": "text", "text": text }], "isError": true })));
                 };
                 let mut call = only(params, &["arguments"]);
@@ -733,12 +746,16 @@ impl Between {
 
     /// OWNER__TOOL, at most 64 characters. No server of ours has a name with two _ in it, and THEIRS keeps none.
     fn tool_name(&self, theirs: &str) -> String {
-        let mut owner = part(&self.from, 48);
-        if owner.len() > 24 { owner = format!("{}-{}", part(&owner, 15), &hex(&self.from)[..8]); }
+        let owner = self.owner();
         let mut tool = part(theirs, 200);
         if tool.is_empty() { tool = "tool".into() }
-        if tool.len() > 38 || self.names.contains_key(&format!("{owner}__{tool}")) { tool = format!("{}-{}", part(&tool, 29), &hex(theirs)[..8]); }
+        if tool.len() > 38 || tool == AWAY_TOOL || self.names.contains_key(&format!("{owner}__{tool}")) { tool = format!("{}-{}", part(&tool, 29), &hex(theirs)[..8]); }
         format!("{owner}__{tool}")
+    }
+
+    fn owner(&self) -> String {
+        let owner = part(&self.from, 48);
+        if owner.len() > 24 { format!("{}-{}", part(&owner, 15), &hex(&self.from)[..8]) } else { owner }
     }
 
     /// A schema whose texts for the reader are marked; None if anything else in it is no plain word.
@@ -848,12 +865,46 @@ mod tests {
         assert_eq!(b.to_host.len(), 1, "it waits a little");
         b.waiting[0].1 = Instant::now() - Duration::from_secs(1);
         b.late();
-        assert_eq!(b.to_host[1], json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [] } }));
+        let tools = b.to_host[1]["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() == 1 && tools[0]["name"] == "alice__not_connected" && tools[0]["description"].as_str().unwrap().contains("alice is not there yet"), "{tools:?}");
         b.from_host(&json!({ "id": 2, "method": "tools/call", "params": { "name": "look" } }));
         assert_eq!(b.to_host[2]["result"]["isError"], true);
         b.joined();
         b.from_server(&json!({ "id": b.to_server[0]["id"], "result": { "capabilities": { "tools": {} } } }));
         assert_eq!(b.to_host[3]["method"], "notifications/tools/list_changed");
+    }
+
+    /// The entry that says why there are no tools goes when there are some, and is never taken for one of the server's.
+    #[test]
+    fn an_empty_list_says_why() {
+        let mut b = Between::new("alice/tools");
+        (b.why, b.status) = ("you already have alice/tools: another session of yours uses it".into(), 409);
+        b.tools = Some(json!([]));
+        b.from_host(&json!({ "id": 1, "method": "tools/list" }));
+        let tools = b.to_host.pop().unwrap()["result"]["tools"].clone();
+        let about = tools[0]["description"].as_str().unwrap();
+        assert!(about.contains("another session of yours uses it") && about.contains("by itself once that has changed") && !about.contains('\n'), "{about}");
+        let call = json!({ "id": 2, "method": "tools/call", "params": { "name": tools[0]["name"] } });
+        b.from_host(&call);
+        assert!(b.to_host.pop().unwrap().to_string().contains("another session of yours uses it"));
+        b.joined();
+        greeted_plainly(&mut b);
+        assert_eq!(b.to_host.pop().unwrap()["method"], "notifications/tools/list_changed");
+        b.from_host(&call);
+        let now = b.to_host.pop().unwrap().to_string();
+        assert!(now.contains("is connected now") && now.contains("list of its tools again"), "{now}");
+        let names = listing(&mut b, json!([{ "name": "look" }, { "name": "not_connected" }]));
+        assert!(names.len() == 2 && names[0]["name"] == "alice__look" && names[1]["name"].as_str().unwrap().starts_with("alice__not_connected-"), "{names:?}");
+        b.lost("it ended".into());
+        b.from_host(&json!({ "id": 3, "method": "tools/list" }));
+        assert_eq!(b.to_host.last().unwrap()["result"]["tools"], json!(names), "those it had stay");
+    }
+
+    /// The server answers the greeting and knows nothing of MCPL.
+    fn greeted_plainly(b: &mut Between) {
+        let hello = b.to_server.last().unwrap()["id"].clone();
+        b.from_server(&json!({ "id": hello, "result": { "capabilities": { "tools": {} } } }));
+        assert!(matches!(b.session, Session::Ready));
     }
 
     /// A server that takes long to start is asked nothing before it has answered the greeting, and then goes on as any other.

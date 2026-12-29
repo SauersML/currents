@@ -185,8 +185,10 @@ def main():
 
         for some, jobs in (([n for n in names if n not in ALONE], a.jobs), ([n for n in names if n in ALONE], 1)):
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-                plays = [pool.submit(one, n) for n in longest_first(some)]
+                plays = []
                 try:
+                    for n in longest_first(some):
+                        plays.append(pool.submit(one, n))
                     for fut in concurrent.futures.as_completed(plays):
                         name, rc, out, start = fut.result()
                         sys.stdout.flush()

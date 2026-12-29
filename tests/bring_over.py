@@ -730,7 +730,7 @@ def held_by_others(h):
     if WINDOWS:
         # A file that a program has open, and a program that stands in the folder, as a terminal does.
         def reads():
-            return subprocess.Popen([sys.executable, "-c", "import sys\nf = open(sys.argv[1])\nprint('there', flush=True)\nsys.stdin.read()", os.path.join(h.old, "nodes.json")],
+            return subprocess.Popen([sys.executable, "-c", "import os, sys\nf = open(sys.argv[1])\nprint(os.getpid(), flush=True)\nsys.stdin.read()", os.path.join(h.old, "nodes.json")],
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         def stands():
             return subprocess.Popen([sys.executable, "-c", "import sys\nprint('there', flush=True)\nsys.stdin.read()"], cwd=h.old,
@@ -739,10 +739,10 @@ def held_by_others(h):
             h.fresh()
             p = program()
             try:
-                p.stdout.readline()
-                if program is reads:
+                said = p.stdout.readline().strip()
+                if program is reads:  # by the number it says itself: a venv's python.exe only starts the real one
                     named = holders([os.path.join(h.old, "nodes.json")])
-                    check("the program that has the file open is named", any(x.startswith("%d " % p.pid) for x in named), named)
+                    check("the program that has the file open is named", said.isdigit() and any(x.startswith(said + " ") for x in named), (said, named))
                 rc, out = h.cl("restart")
                 check("%s: said with the reason, and everything is as it was" % what, rc == 0 and "could not be brought over: " in out and "still has a file" in out
                       and "Everything is as it was, and the node runs" in out, out[-500:])

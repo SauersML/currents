@@ -54,7 +54,7 @@ case "$os/$arch" in
     *) die "no prebuilt binary for $os/$arch; build from source: cargo build --locked --release -p currents-node" ;;
 esac
 
-tmp=$(mktemp -d)
+tmp=$(mktemp -d) || die "no folder for the downloads could be made in ${TMPDIR:-/tmp}; the line before this one says why. If that disk is full, make some room (200 MB are enough), then run the same again"
 case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
 full_disk() {   # the folder on whose disk there is no room for one more MB; false if there is
     local at no
@@ -63,16 +63,17 @@ full_disk() {   # the folder on whose disk there is no room for one more MB; fal
         no=""
         { head -c 1048576 /dev/zero >"$at/.room"; } 2>/dev/null || no=1
         rm -f "$at/.room"
-        if [ -n "$no" ]; then if [ "$at" = "$tmp" ]; then at="${tmp%/*}"; fi; echo "$at"; return; fi
+        # `return 0`, not `return`: in a trap that would be the status from before it.
+        if [ -n "$no" ]; then if [ "$at" = "$tmp" ]; then at="${tmp%/*}"; fi; echo "$at"; return 0; fi
     done
     return 1
 }
-cut_off() { ! full_disk >/dev/null || exit 1; }   # what came is wrong only for want of room: tidy says that, and nothing else is said
+cut_off() { ! full_disk >/dev/null || exit 77; }   # what came is wrong only for want of room: tidy says that by the 77, also when what was cut off is gone again
 tidy() {   # also what is still downloading, when another part has failed
     local rc=$? pid at
     for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
     # What failed can have had other words for it, or none: on a full disk also the file with the reason is empty.
-    if [ "$rc" != 0 ] && at=$(full_disk); then printf 'currents install: there is no room left on the disk with %s. Make some (200 MB are enough), then run the same again\n' "$at" >&2; fi
+    if [ "$rc" != 0 ] && { at=$(full_disk) || { [ "$rc" = 77 ] && at="${staged:+$SHARE}" && at="${at:-${tmp%/*}}"; }; }; then printf 'currents install: there is no room left on the disk with %s. Make some (200 MB are enough), then run the same again\n' "$at" >&2; fi
     rm -rf "$tmp" ${staged:+"$staged" "$new_node" "$new_command"}
 }
 staged="" new_node="" new_command=""   # where the new programs lie until all of them are whole; not the user's variables: tidy deletes these
@@ -98,9 +99,9 @@ begin() {
     printf -v "pid_$name" %s "$!"
 }
 finish() {
-    local pid="pid_$1"
+    local pid="pid_$1" rc
     step "$2"
-    wait "${!pid}" || { cat "$tmp/$1.said" >&2; [ -z "${3:-}" ] || printf 'currents install: %s\n' "$3" >&2; exit 1; }
+    wait "${!pid}" || { rc=$?; cat "$tmp/$1.said" >&2; [ -z "${3:-}" ] || printf 'currents install: %s\n' "$3" >&2; [ "$rc" = 77 ] || rc=1; exit "$rc"; }
 }
 
 no_download() { cut_off; die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
@@ -1060,7 +1061,7 @@ cp "$tmp/$PROGRAM" "$new_node" && chmod 755 "$new_node" || die "the program coul
 # Waited for at once: what follows needs it, and without it the programs that are here stay in use.
 begin own own_python
 finish own "making the client's Python environment" "the installed programs were not changed"
-compile_client "$staged" || die "the client could not be written to $SHARE. $unchanged"
+compile_client "$staged" || { printf 'currents install: %s\n' "the client could not be written to $SHARE. $unchanged" >&2; exit 77; }
 # From here on nothing needs room. Rename over the old binary: a running node keeps its open copy.
 mv -f "$new_node" "$BIN_DIR/currents-node"
 [ ! -f "$staged/index.js" ] || mv -f "$staged/index.js" "$SHARE/opencode-currents/index.js"

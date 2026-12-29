@@ -174,7 +174,7 @@ def play(dist, script, work, disk):
     other = os.path.join(disk, "tmp")
     os.mkdir(other)
     code, said = install(FROM, dist)
-    leave(0)
+    leave(2 * MB)
     code, said = install(FROM, second, TEMP=other, TMP=other, TMPDIR=other)
     enough = re.search(r"\((\d+) MB are enough\)", re.sub(r"\s+", " ", said))
     check("it says how much is enough", code != 0 and enough, said[-1500:])

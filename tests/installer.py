@@ -78,7 +78,7 @@ def shell(base, work):
         assert m, start
         return m[0] + "\n"
     head = ("set -euo pipefail\nFROM='' REPO=x TAG=v1 base='%s' tmp=\"$1\"\nmkdir -p \"$tmp\"\ndie() { echo \"error: $*\" >&2; exit 1; }\n" % base
-            + part(r"CURL=", r"") .split("\n")[0] + "\n" + part(r"tidy\(\)", r"trap tidy EXIT") + part(r"step\(\)", r"get_program\(\)").rpartition("\nif [ -n \"$FROM\" ]")[0] + "\n")
+            + part(r"CURL=", r"") .split("\n")[0] + "\n" + part(r"full_disk\(\)", r"trap tidy EXIT") + part(r"step\(\)", r"get_program\(\)").rpartition("\nif [ -n \"$FROM\" ]")[0] + "\n")
 
     def run(name, body, **env):
         folder = os.path.join(work, name)
@@ -141,6 +141,14 @@ def shell(base, work):
     left = [line for line in subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, text=True).stdout.splitlines() if mark in line and "curl" in line]
     check("when one part fails, what still downloads ends with it", rc != 0 and not left and took < 20, (rc, took, left, out))
 
+    # On a full disk the reason of what failed is often lost, too: said at the end.
+    rc, out, _ = run("j", "trap '' XFSZ\nulimit -f 100\nhead -c 900000 /dev/zero >\"$tmp/program\" 2>/dev/null || die 'the wrong sum'")
+    check("where there is no room, that is said", rc != 0 and "no room left on the disk with %s." % work in out, out)
+    rc, out, _ = run("k", "trap '' XFSZ\nulimit -f 100\nhead -c 900000 /dev/zero >\"$tmp/program\" 2>/dev/null || true\nlisted() { echo another; }\nsum() { echo one; }\n%s\nright_sum program" % part(r"right_sum\(\)", r"\}"))
+    check("a file that was cut off by that isn't called a wrong one", rc != 0 and "no room left on the disk with %s." % work in out and "mismatch" not in out, out)
+    rc, out, _ = run("l", "die 'the wrong sum'")
+    check("and only there", rc != 0 and "wrong sum" in out and "no room" not in out, out)
+
     # The packages' files: one fails, and the others don't go on.
     fetch = part(r"own_index\(\)", r"\}") + part(r"unpack_packages\(\)", r"\}")
     fake = "py=lists\nlists() { printf '%%s\\n' '%s/missing-2' '%s/%s-b'; }\n" % (base, base, mark)
@@ -159,12 +167,11 @@ def compiled_once(work, script):
     with open(os.path.join(share, "venv", "bin", "python"), "w") as f:
         f.write("#!/bin/sh\nexec '%s' \"$@\"\n" % sys.executable)
     os.chmod(f.name, 0o755)
-    part = re.search(r'(?ms)^start=.*?^EOF\nchmod 755 "\$tmp/command"\nput .*?\n', script)
+    part = re.search(r'(?ms)^start=.*?^EOF\nchmod 755 "\$new_command"\n', script)
     keep = re.search(r"(?ms)^compile_client\(\) \{.*?^\}\n", script)
-    put = re.search(r"(?m)^put\(\) \{.*\n", script)
-    if not (part and keep and put):
+    if not (part and keep):
         return check("the command `currents` runs a client that is compiled once", False, "install.sh compiles nothing")
-    text_ = "set -euo pipefail\nSHARE='%s' BIN_DIR='%s' venv='%s' tmp='%s'\n" % (share, bins, os.path.join(share, "venv"), work) + put[0] + keep[0] + part[0] + "compile_client\n"
+    text_ = "set -euo pipefail\nSHARE='%s' BIN_DIR='%s' venv='%s'\nnew_command=\"$BIN_DIR/currents\"\n" % (share, bins, os.path.join(share, "venv")) + keep[0] + part[0] + "compile_client \"$SHARE\"\n"
 
     def write(what):
         with open(client, "w") as f:
@@ -194,6 +201,12 @@ def compiled_once(work, script):
     write("ten")
     check("a folder that can't be written to stops nothing", says().startswith("ten "), says())
     os.chmod(kept, 0o700)
+    # No room for all of it: Python writes a part and says nothing (`ulimit -f` does to a file what a full disk does).
+    with open(client, "w") as f:
+        f.write("print('big')\nmany = %r\n" % ["leaf %d" % n for n in range(40000)])
+    p = subprocess.run(["bash", "-c", "trap '' XFSZ\n(ulimit -f 100\n%s) && echo whole || echo not whole" % text_], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+    check("a compiled form that was cut off for want of room is noticed, and does not stay", "not whole" in p.stdout and not os.listdir(kept), (p.stdout, os.listdir(kept)))
+    check("and the client runs", says() == "big\n", says())
     line = re.search(r'(?m)^start="(.*)"$', script)[1]
     with open(os.path.join(REPO, "clients", "currents.py"), encoding="utf-8") as f:
         check("it is started as the hooks start it", line == "".join(re.findall(r'"(.*?)"', re.search(r"(?ms)^START = \((.*?)\)\n", f.read())[1])), line)
@@ -231,10 +244,10 @@ def old_one_answers(work, script):
     """Whatever stops the making of the client's environment, the one that is in use stays whole, and nothing of a new one is left."""
     def body(name):
         return re.search(r"(?ms)^%s\(\) \{[^\n]*\}[^\n]*\n|^%s\(\) \{.*?^\}\n" % (name, name), script)[0]
-    fn = "".join(map(body, ("tidy", "step", "begin", "finish", "need_python", "no_package", "find_python", "right_python", "make_venv", "own_python", "exchange", "new_python")))
+    fn = "".join(map(body, ("full_disk", "cut_off", "tidy", "step", "begin", "finish", "need_python", "no_package", "find_python", "right_python", "make_venv", "own_python", "exchange", "new_python")))
     tools = os.path.join(work, "without uv")
     os.mkdir(tools)
-    for name in ("bash", "sh", "rm", "mv", "cp", "cat", "cmp", "grep", "tail", "sed", "mkdir", "chmod", "sleep", "kill"):
+    for name in ("bash", "sh", "rm", "mv", "cp", "cat", "cmp", "grep", "head", "tail", "sed", "mkdir", "chmod", "sleep", "kill"):
         if shutil.which(name):
             os.symlink(shutil.which(name), os.path.join(tools, name))
 
@@ -324,17 +337,17 @@ def programs_stay(work, script):
     bins, share, tmp = (os.path.join(work, "kept", n) for n in ("bin", "share", "tmp"))
     for d in (bins, share, tmp):
         os.makedirs(d)
-    m = re.search(r"(?ms)^put\(\) \{.*?^put \"\$tmp/\$CLIENT\" .*?\n", script)
-    tidy = re.search(r"(?ms)^tidy\(\) \{.*?^\}\n.*?^trap tidy EXIT\n", script)
+    m = re.search(r'(?ms)^mkdir -p "\$BIN_DIR" "\$SHARE"\n.*?^rm -rf "\$staged"\n(?=# The mail tools)', script)
+    tidy = re.search(r"(?ms)^full_disk\(\) \{.*?^trap tidy EXIT\n", script)
     for name, new, limit, want in (("a program that doesn't run here", "exit 1", "", "stays"), ("a disk that is full", "exit 0", "ulimit -f 1\n", "stays"), ("a program that runs", "exit 0", "", "goes")):
         for folder, text in ((bins, "old"), (tmp, "#!/bin/sh\n%s\n%s" % (new, "# long\n" * 1000))):
             with open(os.path.join(folder, "currents-node"), "w") as f:
                 f.write(text)
         for folder, text in ((share, "old"), (tmp, "new " * 1000)):
-            for file in ("currents.py", "requirements.txt"):
+            for file in ("currents.py", "requirements.txt", "check_release.py"):
                 with open(os.path.join(folder, file), "w") as f:
                     f.write(text)
-        p = subprocess.run(["bash", "-c", "set -euo pipefail\nBIN_DIR='%s' SHARE='%s' tmp='%s' PROGRAM=currents-node CLIENT=currents.py REPO=x\ndie() { echo \"error: $*\" >&2; exit 1; }\nbegin() { :; }\nfinish() { :; }\n%s%s%s"
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\nBIN_DIR='%s' SHARE='%s' tmp='%s' PROGRAM=currents-node CLIENT=currents.py REPO=x PI=none OPENCODE=none venv=none\ndie() { echo \"error: $*\" >&2; exit 1; }\nbegin() { :; }\nfinish() { :; }\ncompile_client() { :; }\n%s%s%s"
                             % (bins, share, tmp, limit, tidy[0].replace('rm -rf "$tmp"', "rm -rf"), m[0])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         now = [open(os.path.join(d, f)).read() == "old" for d, f in ((bins, "currents-node"), (share, "currents.py"), (share, "requirements.txt"))]
         left = [f for d in (bins, share) for f in os.listdir(d) if "new" in f]

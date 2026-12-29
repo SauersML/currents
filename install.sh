@@ -56,12 +56,22 @@ esac
 
 tmp=$(mktemp -d)
 case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
-tidy() {   # also what is still downloading, when another part has failed
-    local pid
-    for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
-    rm -rf "$tmp" ${new_node:+"$new_node"}
+full_disk() {   # the folder on whose disk there is no room for one more MB; false if there is
+    local at
+    for at in "$tmp" ${staged:+"$staged"}; do
+        if [ -d "$at" ] && ! { head -c 1048576 /dev/zero >"$at/room"; } 2>/dev/null; then echo "${at%/*}"; return; fi
+    done
+    return 1
 }
-new_node=""   # not one of the user's environment: tidy deletes it
+cut_off() { ! full_disk >/dev/null || exit 1; }   # what came is wrong only for want of room: tidy says that, and nothing else is said
+tidy() {   # also what is still downloading, when another part has failed
+    local rc=$? pid at
+    for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
+    # What failed can have had other words for it, or none: on a full disk also the file with the reason is empty.
+    if [ "$rc" != 0 ] && at=$(full_disk); then printf 'currents install: there is no room left on the disk with %s. Make some, then run the same again\n' "$at" >&2; fi
+    rm -rf "$tmp" ${staged:+"$staged" "$new_node" "$new_command"}
+}
+staged="" new_node="" new_command=""   # where the new programs lie until all of them are whole; not the user's variables: tidy deletes these
 trap tidy EXIT
 
 # Python, pip and uv take modules and settings from the current folder, which may be anybody's repository: all is done in
@@ -89,7 +99,7 @@ finish() {
     wait "${!pid}" || { cat "$tmp/$1.said" >&2; [ -z "${3:-}" ] || printf 'currents install: %s\n' "$3" >&2; exit 1; }
 }
 
-no_download() { die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
+no_download() { cut_off; die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
 get() {  # release files, into $tmp
     local f one
     for f in "$@"; do
@@ -167,6 +177,7 @@ need_python() {  # why there is no Python for the client, and what helps
 }
 
 no_package() {
+    cut_off
     die "could not get the Python package 'cryptography' from pypi.org: $(grep -v '^ *$' "$tmp/pip.log" | tail -n 1 | sed 's/^ *//'). ${WHAT_FOR}Behind a company proxy: set HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (PIP_INDEX_URL, for uv UV_INDEX_URL)"
 }
 
@@ -924,7 +935,7 @@ right_sum() {
     local want
     want=$(listed "$1")
     [ -n "$want" ] || die "SHA256SUMS has no line for $1"
-    [ "$(sum "$tmp/$1")" = "$want" ] || die "checksum mismatch for $1: refusing to install"
+    [ "$(sum "$tmp/$1")" = "$want" ] || { cut_off; die "checksum mismatch for $1: refusing to install"; }
 }
 for f in "${FILES[@]}"; do right_sum "$f"; done
 say "  checksums match SHA256SUMS"
@@ -997,58 +1008,80 @@ new_python() {
         && mv "$tmp/packages"/* "$lib/"
 }
 compile_client() {
-    # Its compiled form, in a folder that only the user can write to, and with the hash of the client that it is of: Python looks at that
-    # at each start, so a client that has changed is never run in its old form. Without it Python makes one itself.
-    rm -rf "$SHARE/__pycache__"
-    (umask 077; mkdir -p "$SHARE/__pycache__") && chmod 700 "$SHARE/__pycache__" || return 0
-    "$venv/bin/python" -I -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)' \
-        "$SHARE/currents.py" >/dev/null 2>&1 || true
+    # The compiled form of the client in folder $1, which will be the one in $SHARE. In a folder that only the user can write to, and with the
+    # hash of the client that it is of: Python looks at that at each start, so a client that has changed is never run in its old form.
+    # Without it Python makes one itself.
+    # On a full disk Python writes half of it and says nothing, and no command would run then: so it is read again. False if it isn't whole.
+    local at="$1"
+    rm -rf "$at/__pycache__"
+    (umask 077; mkdir -p "$at/__pycache__") && chmod 700 "$at/__pycache__" || return 0
+    "$venv/bin/python" -I -B -c 'import marshal, os, py_compile, sys
+try:
+    made = py_compile.compile(sys.argv[1], dfile=sys.argv[2], invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+except OSError as e:
+    sys.exit(int(e.errno in (27, 28, 69, 122)))
+if made:
+    try:
+        with open(made, "rb") as f:
+            f.seek(16)
+            marshal.load(f)
+    except (EOFError, ValueError, TypeError):
+        os.unlink(made)
+        sys.exit(1)' "$at/currents.py" "$SHARE/currents.py" >/dev/null 2>&1
 }
 put() { cp "$1" "$2.new" && mv -f "$2.new" "$2" || { rm -f "$2.new"; die "$2 could not be written"; }; }   # whole or not at all, as on a full disk
 mkdir -p "$BIN_DIR" "$SHARE"
+# All that needs room is written beside what is there, and takes its place only when the last of it is whole: on a full disk the
+# programs that are here go on.
+unchanged="The installed programs were not changed"
+staged="$SHARE/.new" new_node="$BIN_DIR/.currents-node.new" new_command="$BIN_DIR/.currents.new"
+rm -rf "$staged"
+mkdir "$staged" && cp "$tmp/requirements.txt" "$staged/" && cp "$tmp/$CLIENT" "$staged/currents.py" \
+    && cp "$tmp/check_release.py" "$staged/" || die "the client could not be written to $SHARE. $unchanged"   # `currents update` checks the next release's installer with it before that runs
+[ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$staged/" || die "$PI could not be written to $SHARE. $unchanged"
+if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
+    mkdir -p "$SHARE/opencode-currents" && cp "$tmp/$OPENCODE" "$staged/index.js" || die "$OPENCODE could not be written to $SHARE. $unchanged"
+fi
+# As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
+start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
+cat > "$new_command" <<EOF || die "the command could not be written to $BIN_DIR. $unchanged"
+#!/bin/sh
+# Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
+PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
+EOF
+chmod 755 "$new_command"
 # The program has to run here before it takes the place of the one that does.
-new_node="$BIN_DIR/.currents-node.new"
-cp "$tmp/$PROGRAM" "$new_node" && chmod 755 "$new_node" || die "the program could not be written to $BIN_DIR. The installed programs were not changed"
+cp "$tmp/$PROGRAM" "$new_node" && chmod 755 "$new_node" || die "the program could not be written to $BIN_DIR. $unchanged"
 "$new_node" --version || die "this release's currents-node does not run on this system (the lines before this one say why), so the installed programs were not changed. On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 # Waited for at once: what follows needs it, and without it the programs that are here stay in use.
 begin own own_python
 finish own "making the client's Python environment" "the installed programs were not changed"
-# Rename over the old binary: a running node keeps its open copy.
+compile_client "$staged" || die "the client could not be written to $SHARE. $unchanged"
+# From here on nothing needs room. Rename over the old binary: a running node keeps its open copy.
 mv -f "$new_node" "$BIN_DIR/currents-node"
-put "$tmp/requirements.txt" "$SHARE/requirements.txt"
-put "$tmp/$CLIENT" "$SHARE/currents.py"
-put "$tmp/check_release.py" "$SHARE/check_release.py"   # `currents update` checks the next release's installer with it before that runs
-[ ! -f "$tmp/$PI" ] || put "$tmp/$PI" "$SHARE/$PI"
-if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
-    mkdir -p "$SHARE/opencode-currents"
-    put "$tmp/$OPENCODE" "$SHARE/opencode-currents/index.js"
-fi
+[ ! -f "$staged/index.js" ] || mv -f "$staged/index.js" "$SHARE/opencode-currents/index.js"
+rm -rf "$SHARE/__pycache__"
+[ ! -d "$staged/__pycache__" ] || mv "$staged/__pycache__" "$SHARE/"
+mv -f "$staged"/* "$SHARE/"
+mv -f "$new_command" "$BIN_DIR/currents"
+rm -rf "$staged"
 # The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's. The file
 # is kept, and comes back with a version whose client has no mail tools (--tag, to go back).
 was=currents_mcp.py
 if [ -e "$SHARE/$was" ]; then
     if grep -q 'add_parser("mcp"' "$SHARE/currents.py"; then
         grep -q 'sys.argv\[1:\] + \["mcp"\]' "$SHARE/$was" || cp "$SHARE/$was" "$SHARE/$was.before"
-        cat >"$SHARE/$was" <<'EOF'
+        cat >"$tmp/$was" <<'EOF'
 import os, runpy, sys
 client = os.path.join(os.path.dirname(os.path.abspath(__file__)), "currents.py")
 sys.argv = [client] + sys.argv[1:] + ["mcp"]
 runpy.run_path(client, run_name="__main__")
 EOF
+        put "$tmp/$was" "$SHARE/$was"
     elif [ -e "$SHARE/$was.before" ]; then
         mv -f "$SHARE/$was.before" "$SHARE/$was"
     fi
 fi
-
-# As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
-start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
-cat > "$tmp/command" <<EOF
-#!/bin/sh
-# Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
-PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
-EOF
-chmod 755 "$tmp/command"
-put "$tmp/command" "$BIN_DIR/currents"
 
 # The old commands, as other names of these two: only where something from before the new name is, or a version from then is
 # installed. A link or a script of the user's own under such a name stays theirs.
@@ -1070,7 +1103,6 @@ else
     ln -sf currents "$f.new" && mv -f "$f.new" "$f"
 fi
 
-compile_client
 # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
 # `currents update` shows of all this only the lines that begin with "currents: ".
 if [ -d "$HOME/.local/share/islandmail" ] && grep -q '"old-paths"' "$SHARE/currents.py"; then

@@ -104,4 +104,16 @@ bash "$repo/install.sh" --from "$dist" >/dev/null
 "$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run on a new computer"
 [ -z "$(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')" ] || fail "a new computer has the old name: $(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')"
 
+# A disk that fills up while the programs are written: the ones that are there go on, and say so. (`ulimit -f` cuts a file off as a full disk does.)
+mkdir "$W/small-tools"
+printf '#!/bin/sh\ncase "$*" in *share/currents*) ulimit -f 1000 ;; esac\nexec "%s" "$@"\n' "$(command -v cp)" >"$W/small-tools/cp"
+chmod 755 "$W/small-tools/cp"
+was=$(programs)
+! said=$(PATH="$W/small-tools:$PATH" bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer ends well without room for the client: $said"
+case "$said" in *"The installed programs were not changed"*) ;; *) fail "the installer without room does not say what is left: $said" ;; esac
+[ "$(programs)" = "$was" ] || fail "the installer without room changed a program: $(programs)"
+"$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run after an installer without room"
+bash "$repo/install.sh" --from "$dist" >/dev/null
+"$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run after the next installer"
+
 echo "ok: an install under the old name upgrades in place"

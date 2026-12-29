@@ -1698,7 +1698,7 @@ def a_file_in_use():
 
         def write(to, *args, **more):
             if off and to == im.notify_state_path():
-                raise PermissionError(im.IN_USE % to)
+                raise im.InUse(im.IN_USE % to)
             return real(to, *args, **more)
         im.write_private = write
 
@@ -1717,8 +1717,12 @@ def a_file_in_use():
                 raise AssertionError("it went through")
             except im.Fail as e:
                 assert "another program has %s open" % im.notify_state_path() in str(e) and ".currents-" not in str(e), e
-            off.clear()
+                again = "Run the same command again in a moment: it %s by itself" % ("puts the entries in" if args else "takes the entries out")
+                assert 0 < str(e).find(again) < str(e).lower().find("by hand"), e
             assert read() == before, (before, read())
+            # A file with nothing to change isn't spoken of, as nothing has to be written for it.
+            assert im.change_settings(os.path.join(d, "other.json"), "moss", im.antigravity_entries) is False
+            off.clear()
         for was in (None, b'{\n  "model": "opus"\n}\n', b'{"model": "opus",\r\n "hooks": {}}'):
             if was is None:
                 assert read() is None
@@ -2467,7 +2471,7 @@ def settings_held():
                 if times == 3 and (said or "notify hook" not in now or '"theme": "dark"' not in now):
                     wrong.append("%s: %s" % (name, said or now))
                 if times > 3 and (now != was or "was left as it is" not in said or not re.search("another program has (it|%s) open" % re.escape(path), said)
-                                  or "ry again" not in said):
+                                  or "Run the same command again in a moment: it puts the entries in by itself" not in said):
                     wrong.append("%s: %s" % (name, said or now))
                 if not 0 < sum(slept) < 11:
                     wrong.append("%s: waited %.1f s" % (name, sum(slept)))

@@ -6,6 +6,7 @@ and an empty one. Real nodes and the real client on loopback.
   python3 tests/turns.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import json
 import os
 import re
 import shutil
@@ -54,7 +55,8 @@ def main():
         os.makedirs(at(who), exist_ok=True)
         if words[0] in ("join", "start"):
             api, udp = ports.setdefault(who, (free_port(), free_port(socket.SOCK_DGRAM)))
-            words += ("--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp, "--no-notify", "--no-autostart")
+            words += ("--api", "127.0.0.1:%d" % api, "--no-notify", "--no-autostart")
+            words += () if who == "reed" else ("--listen", "127.0.0.1:%d" % udp)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}
         env.update(HOME=at(who), USERPROFILE=at(who), CURRENTS_DIR=at(who, ".currents"), PATH=bins + os.pathsep + env["PATH"])
         env.update(CLIENT=a.currents, NOBODY=nobody, **more)
@@ -107,6 +109,28 @@ def main():
         check("read shows none twice", not again, again)
         check("no command took more than %d s" % LIMIT, slowest[0] < LIMIT, slowest[0])
         print("the slowest took %.0f s" % slowest[0])
+
+        # Reed has no address that anybody knows, and is at another port each time, as behind a router that gives a new one: moss's node asks
+        # for the letter on the connection that reed's has just opened.
+        rc, out, _ = go("moss", "invite", "--name", "reed")
+        rc, out, _ = go("reed", "join", re.search("im1[A-Za-z0-9]{20,}", out)[0])
+        check("reed joins", rc == 0 and "joined as reed" in out, out)
+        wrong, times = [], []
+        for n in range(5):
+            time.sleep(2)
+            end("reed")
+            config = at("reed", ".currents", "node", "config.json")
+            with open(config) as f:
+                cfg = json.load(f)
+            cfg["iroh_port"] = free_port(socket.SOCK_DGRAM)
+            with open(config, "w") as f:
+                json.dump(cfg, f)
+            rc, out, took = go("reed", "send", "--to", "moss", "from reed, number %d." % n)
+            times.append(took)
+            if rc or "delivered to moss's computer" not in out:
+                wrong.append("%d, %.1f s: %s" % (n, took, out))
+        print("letters from another port each time took %s s" % ", ".join("%.1f" % t for t in times))
+        check("each letter from another port arrives while send waits", not wrong, "\n".join(wrong)[-3000:])
 
         go("moss", "send", "--to", "fern", "the last one for now.")
         rc, out, _ = go("fern", "read", CURRENTS_EPHEMERAL="1")

@@ -439,7 +439,7 @@ class World:
         self.tn, self.im, self.story, self.work = tn, tn.client_module(), story, work
         self.im.time = Clock()
         self.bin, self.currents, self.old, self.shim = a.bin, a.currents, a.old, a.shim
-        self.lock, self.told, self.falls = threading.Lock(), [], []
+        self.lock, self.told, self.falls, self.slow = threading.Lock(), [], [], []
         self.hosts = [Host(self, i, d) for i, d in enumerate(story["hosts"])]
         self.home = {n: h for h in self.hosts for n in h.agents}
         self.letters, self.currents_made, self.member, self.rules, self.moves = {}, {}, {}, [], []
@@ -1639,6 +1639,12 @@ except OSError:
 """
 
 
+# How long the command for a new live connection may take until it says that it is open: as long as it waits for its node itself. Beside
+# fifty other commands that began at the same moment, one on an Intel Mac was still loading Python's own files after 31 s.
+OPENS_IN = 90
+OPENS_SLOWLY = 30  # after that it is told, also of a world where nothing fell
+
+
 class End:
     """One end of a live connection: the command, what goes in (GIVEN writes it), what came out, and what it said."""
 
@@ -1748,13 +1754,17 @@ class Talk:
             return self.again(began)
         gives = {"to": (True, False), "from": (False, True), "with": (True, True)}[s["way"]]
         x = End(w, self.a, "open", self.name, "--" + s["way"], self.b, given=self.lines("a") if gives[0] else None)
-        if not x.says("is open"):
+        opened, took = x.says("is open", OPENS_IN), time.time() - began
+        if opened and took > OPENS_SLOWLY:
+            w.slow.append("#%d, %s and %s (%s): open only after %.1f s" % (s["id"], self.a, self.b, s["way"], took))
+            w.say("  SLOW: " + w.slow[-1])
+        if not opened:
             if x.t and x.p.returncode == 0 or not x.t:
-                self.fall("a live end waits for ever" if not x.t else "a live end is told wrong", "open: %s" % x.said)
+                self.fall("a live end waits for ever" if not x.t else "a live end is told wrong", "open, after %.1f s: %s" % (took, x.said))
             x.kill()
             if self.calm(began):
-                self.fall("no live connection", "open: %s" % x.said)
-            return w.say("  %s: not opened: %s" % (self.name, x.said))
+                self.fall("no live connection", "open, after %.1f s: %s" % (took, x.said))
+            return w.say("  %s: not opened after %.1f s: %s" % (self.name, took, x.said))
         self.strangers(began)
         ends = self.join(x, gives[1], began)
         if ends:
@@ -2151,7 +2161,7 @@ def live(story, a, work):
                 w.once_more()
     finally:
         w.close()
-    return {"seed": story["seed"], "falls": w.falls, "told": w.told, "secs": round(time.time() - w.began, 1), "steps": len(story["steps"]),
+    return {"seed": story["seed"], "falls": w.falls, "told": w.told, "slow": w.slow, "secs": round(time.time() - w.began, 1), "steps": len(story["steps"]),
             "letters": len([1 for l in w.letters.values() if l["out"] == "yes"]), "sure": sum(w.rights(l, n) == "must" for l in w.letters.values() for n in w.home),
             "mb": max([m for h in w.hosts for m in h.rss] or [0]), "calms": len(w.calms), "wakes": sum(len(x.said) for x in w.wakes.values())}
 
@@ -2383,6 +2393,7 @@ def main():
                                           "; ".join("%s: %s" % (k, t.splitlines()[0]) for k, t in r["falls"][:4]) or "nothing", r["secs"]))
             sys.exit(1 if failed else 0)
         seeds = HALVES[a.half] if a.half else range(a.seed, a.seed + a.worlds)
+        printed, a.keep = not a.keep, a.keep or a.workdir  # in a round of the suites a fallen world's logs are kept with those of the others
         with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
             def play(seed):
                 if a.minutes and time.time() - began > a.minutes * 60:
@@ -2397,7 +2408,9 @@ def main():
                 say("%s world %s: %s steps, %s letters, %s sure to arrive, %s wakes, %s MB, %s s" % ("FAIL" if r["falls"] else "PASS", r["seed"], *[r.get(k, "?") for k in ("steps", "letters", "sure", "wakes", "mb", "secs")]))
                 for k, t in r["falls"][:8]:
                     say("     %s: %s" % (k, t.replace("\n", "\n       ")[:900]))
-                if r["falls"] and not a.keep:
+                for t in r.get("slow", []):
+                    say("     slow: " + t)
+                if r["falls"] and printed:
                     say(tell(world(r["seed"], a.kind, a.big, old)) + "\n" + "\n".join(r["told"]))
         say("%d worlds, %d fell, %.0f s" % (n, failed, time.time() - began))
     finally:

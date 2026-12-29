@@ -180,7 +180,8 @@ def main():
         if rc:
             sys.exit("v0.4.4's %s can't be fetched: %s" % (f, said))
     # That installer by itself takes the newest release, which from v0.5.14 on has no files under the old name. join.sh keeps what is installed.
-    rc, said = out("bash", os.path.join(KEPT, "install.sh"), "--tag", "v0.4.4")
+    # It takes the newest cryptography, which an Intel Mac would have to compile (from 49 on): the ready-made one.
+    rc, said = out("bash", os.path.join(KEPT, "install.sh"), "--tag", "v0.4.4", PIP_ONLY_BINARY="cryptography")
     if not check("v0.4.4's install.sh installs v0.4.4", rc == 0 and out(os.path.join(BIN, "islandmail-node"), "--version")[1].split()[1:2] == ["0.4.4"], said[-1500:]):
         sys.exit(1)
     rc, said = out("bash", os.path.join(KEPT, "join.sh"), "--start", "moss", "--no-test", "--ref", "v0.4.4")

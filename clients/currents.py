@@ -1162,9 +1162,9 @@ def no_trust_file(config=None):
             return Fail("the trust file %s is missing or damaged, so nothing was changed. If you have a copy of it, put that back" % path)
         if not os.access(path, os.W_OK):
             return Fail("this user may not write the trust file %s, so nothing was changed" % path)
-    if config:
+    if config or at_own_address(default_config()):
         node_info()  # it may be off, or another program is in its place: then this says so
-        return Fail("%s is not the config of the node at %s, so nothing was changed" % (config, MAIL))
+        return Fail("%s is not the config of the node at %s, so nothing was changed" % (config or default_config(), MAIL))
     return Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
 
 

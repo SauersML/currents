@@ -85,9 +85,17 @@ def main():
         line = next((l for l in cl("check")[1].splitlines() if l.startswith("program ")), "")
         check("check: nor in its lines", "to do" not in line and "install" not in line and "set up by hand" in line, line)
 
+        # The usual place has its config after all.
+        usual = os.path.join(net.dir("a"), "node", "config.json")
+        os.makedirs(os.path.dirname(usual), exist_ok=True)
+        shutil.copyfile(config["a"], usual)
+        rc, out = cl("allow", "birch.", url=False)
+        check("in the usual place it needs no --config", rc == 0 and out.startswith("already allowed"), out)
         net.nodes["a"].stop()
-        rc, out = cl("allow", "birch.", "--config", config["a"])
-        check("with the node off, that is what allow says", rc == 1 and "is not the config" not in out and "cannot reach" in out, out)
+        for what, args in {"allow --config": ("allow", "birch.", "--config", config["a"]), "allow": ("allow", "birch."),
+                           "allow --to": ("allow", "fern", "--to", "heron"), "allow --guests": ("allow", "--guests"), "remove": ("remove", "birch")}.items():
+            rc, out = cl(*args, url=False)
+            check("with the node off, that is what it says: " + what, rc == 1 and "cannot reach" in out and "--config" not in out and "is not the config" not in out, out)
     finally:
         net.stop()
     report(work)

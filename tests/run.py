@@ -8,6 +8,14 @@ Each suite has its own folders and free ports, so --jobs N runs N suites at once
 timers); a suite's output is printed whole when it ends. --part 1/2 and --part 2/2 on two machines are all of them.
 --passed notes the suites that passed, and --complete reads such notes (SYSTEM.partK) of all machines: each suite has to have
 passed on each system exactly once. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
+
+Not here, so a round of this file alone says nothing of them:
+- Only in system.yml, as they install into the home of the user, need a build's files or the system's own start at login: back_and_forth,
+  command_exe (Windows), join_time, move_released, old_install.sh, printed_commands, real_login, real_login_windows, signed_install, broken_off
+  on Windows, and the extensions' pi_extension.mjs and opencode_plugin.mjs. release_signature is there, in build.yml and in audit.yml.
+- Only in build.yml: codex_wakes, connectome_host, draft_release, interop, old_name, old_release_node, pi_releases.
+- In a workflow of their own: agent_programs, first_steps.sh, uninstall_steps, friend_server, network_lab, sandbox, signed_trial, walk.
+- In none, only by hand: other_disk (Linux, with sudo), removed, two_machines.
 """
 import argparse
 import collections
@@ -22,7 +30,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
-          "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "open_joins:1", "open_joins:2", "trust_held", "tool_calls", "put_out", "trust_lock", "first_hour", "what_helps", "newcomer", "join_sh", "installer", "hub_current", "added", "late_current", "late_keys", "late_writer", "places", "same_name:1", "same_name:2", "same_name:3", "exchange", "agy_program", "hooks", "hook_requests", "no_way", "privacy", "notify",
+          "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "open_joins:1", "open_joins:2", "trust_held", "tool_calls", "put_out", "trust_lock", "first_hour", "what_helps", "newcomer", "join_sh", "installer", "broken_off", "hub_current", "added", "late_current", "late_keys", "late_writer", "places", "same_name:1", "same_name:2", "same_name:3", "exchange", "agy_program", "hooks", "hook_requests", "no_way", "privacy", "notify",
           "api_guard", "typed", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "guest_identity", "recover_again", "mcpl_command", "live:1", "live:2",
           "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "lives:1", "lives:2", "lives:3", "lives:4", "invite_batch", "power_cut", "odd_input", "local_only", "private_files", "goes_wrong", "many_agents", "proxy_refuses", "own_first", "turns", "notices", "old_word", "bring_over"]
 
@@ -34,7 +42,7 @@ SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names
            "notify": 125, "check": 500, "page": 550, "gossip_churn": 100, "waking": 85, "two_nodes": 95, "invite": 100, "start": 130,
            "first_hour": 75, "what_helps": 45, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 190, "same_name:1": 390, "same_name:2": 260, "same_name:3": 390, "guest_identity": 40, "recover_again": 60, "readers": 49, "settings": 39, "api_guard": 37,
            "notices": 40, "old_word": 60, "bring_over": 560, "late_current": 33, "late_keys": 90, "late_writer": 40, "places": 60, "search": 30, "waiting": 40, "last_read": 15, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
-           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "installer": 25, "typed": 30, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
+           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "installer": 25, "broken_off": 120, "typed": 30, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
 
 
 # What measures how long a browser takes gets the machine for itself on a Mac: GitHub's have 4 processors, and four suites at once keep them busy.

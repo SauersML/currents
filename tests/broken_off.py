@@ -3,9 +3,16 @@
 the next run must repair it by itself. The installer is ended before each step of the exchange, one after the other. The run after
 it takes a release with a real signature (from GitHub), because only then the client's environment is used for checking one.
 
-  python3 tests/broken_off.py DIST      DIST: a build's files, as for --from. For a computer that is thrown away afterwards (CI)
+  python3 tests/broken_off.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]      as tests/run.py plays it
+  python3 tests/broken_off.py DIST      DIST: a build's files, as for --from
+
+It needs the network: that release, and the packages from pypi.org. All of it is in a home of its own; no node runs and nothing starts at
+login. Only on Windows the installer writes the user's own Path, too: there tests/run.py leaves it out, and system.yml plays it with DIST, on
+a computer that is thrown away afterwards.
 """
+import argparse
 import glob
+import hashlib
 import os
 import platform
 import re
@@ -22,11 +29,14 @@ ENDED = 77
 SIGNED = "https://github.com/SauersML/currents/releases/download/v0.5.9/"
 
 
-def signed_release(to):
+def asset():
     if WINDOWS:
-        node = "currents-node-x86_64-windows.exe"
-    else:
-        node = "currents-node-%s-%s" % ("aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64", "macos" if sys.platform == "darwin" else "linux")
+        return "currents-node-x86_64-windows.exe"
+    return "currents-node-%s-%s" % ("aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64", "macos" if sys.platform == "darwin" else "linux")
+
+
+def signed_release(to):
+    node = asset()
     os.mkdir(to)
     for name in ("SHA256SUMS", "release.sigstore.json", node, "currents.py", "pi-currents.ts", "opencode-currents.js", "requirements.txt"):
         for left in (3, 2, 1, 0):
@@ -38,6 +48,22 @@ def signed_release(to):
                 if not left:
                     raise
                 time.sleep(5)
+    return to
+
+
+def dist_of(node, client, to):
+    """The files of a release, for --from, with the program NODE."""
+    os.mkdir(to)
+    clients = os.path.join(REPO, "clients")
+    for file, name in ((node, asset()), (client, "currents.py"), (os.path.join(clients, "requirements.txt"), "requirements.txt"),
+                       (os.path.join(clients, "pi-currents.ts"), "pi-currents.ts"), (os.path.join(clients, "opencode-currents", "index.js"), "opencode-currents.js")):
+        shutil.copyfile(file, os.path.join(to, name))
+    sums = []
+    for name in sorted(os.listdir(to)):
+        with open(os.path.join(to, name), "rb") as f:
+            sums.append("%s  %s\n" % (hashlib.sha256(f.read()).hexdigest(), name))
+    with open(os.path.join(to, "SHA256SUMS"), "w", newline="\n") as f:
+        f.writelines(sums)
     return to
 
 
@@ -71,8 +97,21 @@ def with_steps(text):
 
 
 def main():
-    dist = os.path.abspath(sys.argv[1])
-    work = tempfile.mkdtemp(prefix="broken off ")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dist", nargs="?")
+    ap.add_argument("--bin")
+    ap.add_argument("--currents", default=os.path.join(REPO, "clients", "currents.py"))
+    ap.add_argument("--workdir")
+    a = ap.parse_args()
+    if bool(a.dist) == bool(a.bin):
+        ap.error("DIST or --bin")
+    if a.bin and WINDOWS:
+        print("not played here: on Windows the installer writes the user's own Path. system.yml plays it, on a computer that is thrown away")
+        return 0
+    if a.workdir:
+        os.makedirs(a.workdir, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="broken off ", dir=os.path.abspath(a.workdir) if a.workdir else None)
+    dist = os.path.abspath(a.dist) if a.dist else dist_of(a.bin, a.currents, os.path.join(work, "dist"))
     home = os.path.join(work, "home")
     os.mkdir(home)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL", "PIP_", "UV_", "XDG_"))}

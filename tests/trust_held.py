@@ -52,16 +52,16 @@ def main():
     try:
         rc, out = cl("hub", "start", "fern", "--no-relay", *fresh("hub"))
         if not check("the first computer", rc == 0, out[-400:]):
-            return
+            return report(work)
         invites = {}
         for h in early + late:
             rc, out = cl("hub", "invite", "--name", h)
             invites[h] = (re.search(r"im1[\w-]+", out) or [""])[0]
         if not check("an invite for each", all(invites.values()), out[-300:]):
-            return
+            return report(work)
         got = [join(h) for h in early]
         if not check("four are in before", all(rc == 0 for rc, _ in got), str([o[-300:] for rc, o in got if rc])):
-            return
+            return report(work)
         threads = [threading.Thread(target=reader, daemon=True) for _ in range(2)]
         for t in threads:
             t.start()

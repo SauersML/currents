@@ -18,6 +18,7 @@ import sys
 import tempfile
 
 import alone  # noqa: F401  a home of the tests' own
+import suite_end
 
 WINDOWS = os.name == "nt"
 CONVERSATION = "9f3d2477-6e92-44fd-b702-627847ae3d62"
@@ -293,6 +294,7 @@ def main():
     if not a.workdir and not failed:
         shutil.rmtree(work, ignore_errors=True)
     print("%d failed%s" % (len(failed), ": " + "; ".join(failed) if failed else ""))
+    suite_end.reached()
     sys.exit(1 if failed else 0)
 
 

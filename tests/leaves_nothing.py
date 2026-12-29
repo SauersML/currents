@@ -112,7 +112,7 @@ def main():
         check("%s: logs, configs and small files stay" % end, p.returncode == 1 and {"moss.json", "moss.log", "long.log", "deep/notes.json", work_folder.MARK} <= set(got), str(got))
         gone = [f for f in got if f.startswith(("x/", "dist/", "profile/", "big/"))]
         check("%s: no program, installer, browser profile or large store" % end, not gone, str(gone))
-        check("%s: it says where" % end, "kept, without programs and large files: " in out and os.path.basename(folder) in out.rstrip().split("\n")[-1], out[-300:])
+        check("%s: it says where" % end, "kept, without programs and large files: " in out and os.path.basename(folder) in out.rstrip().split("\n")[-1], repr(out[-300:]))   # in one line: its own FAIL is meant
         check("%s: nothing else is in the temp folder" % end, there() == [os.path.basename(folder)], str(there()))
         kept = folder
         if end == "fail":
@@ -124,7 +124,7 @@ def main():
             p.send_signal(sig)
             out = p.communicate(timeout=90)[0].decode()
             ends(sig.name, pids)
-            check("%s: nothing is left" % sig.name, p.returncode != 0 and not os.path.exists(folder) and there() == [os.path.basename(kept)], str(there()) + out[-300:])
+            check("%s: nothing is left" % sig.name, p.returncode != 0 and not os.path.exists(folder) and there() == [os.path.basename(kept)], str(there()) + repr(out[-300:]))
         named = os.path.join(work, "named")
         p, folder, *pids = begin("wait", "--workdir", named)
         p.send_signal(signal.SIGTERM)

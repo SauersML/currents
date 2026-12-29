@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Every test: the client on its own, then each scenario on real nodes (loopback, throwaway keys and folders).
 
-  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--passed FILE] [--keep DIR] [ONLY ...]
+  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--passed FILE] [--keep DIR] [--logs DIR] [ONLY ...]
   python3 tests/run.py --complete DIR SYSTEM ...
 
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
 timers); a suite's output is printed whole when it ends. Of a suite that passed nothing stays, of one that failed what one
 reads afterwards (work_folder.py). --part 1/2 and --part 2/2 on two machines are all of them.
 --passed notes the suites that passed, and --complete reads such notes (SYSTEM.partK) of all machines: each suite has to have
-passed on each system exactly once. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
+passed on each system exactly once. A suite passed only if it ends with 0, came to its end (suite_end.py) and shows no line that begins with
+FAIL; tests/round.py plays that. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
 
 Not here, so a round of this file alone says nothing of them:
 - Only in system.yml, as they install into the home of the user, need a build's files, sudo or the system's own start at login: back_and_forth,
@@ -23,6 +24,7 @@ import argparse
 import collections
 import concurrent.futures
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -36,7 +38,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SUITES = ["client", "settings", "names", "mistakes", "waking", "open_sessions", "two_nodes", "network", "big_files", "current",
           "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "open_joins:1", "open_joins:2", "trust_held", "tool_calls", "put_out", "trust_lock", "first_hour", "what_helps", "newcomer", "join_sh", "installer", "broken_off", "hub_current", "added", "late_current", "late_keys", "late_writer", "places", "same_name:1", "same_name:2", "same_name:3", "exchange", "agy_program", "hooks", "hook_requests", "no_way", "privacy", "notify",
           "api_guard", "typed", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "guest_identity", "recover_again", "mcpl_command", "live:1", "live:2",
-          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "lives:1", "lives:2", "lives:3", "lives:4", "invite_batch", "power_cut", "odd_input", "local_only", "private_files", "goes_wrong", "leaves_nothing", "many_agents", "proxy_refuses", "own_first", "turns", "notices", "old_word", "bring_over:1", "bring_over:2"]
+          "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "lives:1", "lives:2", "lives:3", "lives:4", "invite_batch", "power_cut", "odd_input", "local_only", "private_files", "goes_wrong", "leaves_nothing", "round", "many_agents", "proxy_refuses", "own_first", "turns", "notices", "old_word", "bring_over:1", "bring_over:2"]
 
 
 # About how many seconds each takes, on an Intel Mac with four at once (v0.5.10): the longest start first, and the parts take
@@ -46,7 +48,7 @@ SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names
            "notify": 125, "check": 500, "page": 550, "gossip_churn": 100, "waking": 85, "two_nodes": 95, "invite": 100, "start": 130,
            "first_hour": 75, "what_helps": 45, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 190, "same_name:1": 390, "same_name:2": 260, "same_name:3": 390, "guest_identity": 40, "recover_again": 60, "readers": 49, "settings": 39, "api_guard": 37,
            "notices": 40, "old_word": 60, "bring_over:1": 490, "bring_over:2": 940, "late_current": 33, "late_keys": 90, "late_writer": 40, "places": 60, "search": 30, "waiting": 40, "last_read": 15, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,
-           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "leaves_nothing": 40, "installer": 25, "broken_off": 220, "typed": 30, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
+           "privacy": 6, "mcpl_command": 4, "reactions": 120, "odd_input": 110, "local_only": 25, "leaving": 110, "lives:1": 125, "lives:2": 125, "lives:3": 110, "lives:4": 80, "agy_program": 15, "hooks": 25, "hook_requests": 20, "trust_held": 40, "tool_calls": 40, "goes_wrong": 60, "leaves_nothing": 40, "round": 15, "installer": 25, "broken_off": 220, "typed": 30, "put_out": 60, "trust_lock": 30, "open_joins:1": 150, "open_joins:2": 150, "private_files": 60, "many_agents": 90, "proxy_refuses": 90, "own_first": 120, "turns": 240}
 
 
 # What measures how long a browser takes gets the machine for itself on a Mac: GitHub's have 4 processors, and four suites at once keep them busy.
@@ -95,6 +97,20 @@ def incomplete(folder, systems):
     return wrong
 
 
+def copy_logs(there, to):
+    """Each *.log in THERE, to the same place in TO. A name that begins with a dot loses it: an upload leaves hidden ones out."""
+    for folder, _, files in os.walk(there):
+        for f in files:
+            log = os.path.join(folder, f)
+            if f.endswith(".log") and os.path.isfile(log) and not os.path.islink(log):
+                at = os.path.join(to, *[x.lstrip(".") or "_" for x in os.path.relpath(log, there).split(os.sep)])
+                try:
+                    os.makedirs(os.path.dirname(at), exist_ok=True)
+                    shutil.copyfile(log, at)
+                except OSError as e:
+                    print("a log could not be kept: %s" % str(e)[:300], flush=True)
+
+
 def main():
     if sys.argv[1:2] == ["--complete"]:
         if len(sys.argv) < 4:
@@ -108,6 +124,7 @@ def main():
     ap.add_argument("--part", default="1/1", metavar="K/N", help="only the K-th of N parts of the suites")
     ap.add_argument("--passed", metavar="FILE", help="write the names of the suites that passed here")
     ap.add_argument("--keep", metavar="DIR", help="copy the folder of each suite that fails here: its nodes' logs and stores")
+    ap.add_argument("--logs", metavar="DIR", help="copy only the logs of each suite that fails here, those of hidden folders, too: no key, no store")
     ap.add_argument("only", nargs="*", help="run only these suites")
     a = ap.parse_args()
     root = work_folder.make("currents-tests-")
@@ -126,7 +143,7 @@ def main():
         return argv
 
     def report(name, rc, start):
-        print("== %s: %s in %.0f s" % (name, "ok" if rc == 0 else "FAILED (exit %d)" % rc, time.time() - start), flush=True)
+        print("== %s: %s in %.0f s" % (name, "FAILED (%s)" % rc if rc else "ok", time.time() - start), flush=True)
         there = os.path.join(root, name.replace(":", "-"))
         if rc and a.keep and os.path.isdir(there):
             to = os.path.join(a.keep, "%s-%d" % (os.path.basename(there), int(start)))
@@ -138,6 +155,8 @@ def main():
             except (OSError, shutil.Error) as e:
                 print("not all of it could be kept: %s" % str(e)[:300], flush=True)
             print("kept: %s" % to, flush=True)
+        if rc and a.logs:
+            copy_logs(there, os.path.join(a.logs, os.path.basename(there)))
         if os.path.isdir(there):
             if rc and work_folder.prune(there):
                 print("its logs and small files: %s" % there, flush=True)
@@ -146,14 +165,34 @@ def main():
 
     failed, running, over = [], set(), threading.Event()
 
-    def play(name, **kw):
-        p = subprocess.Popen(argv_of(name), **kw)
+    def play(name, show=False):
+        """Plays a suite: why it did not pass, or "", and what it said. SHOW: as it says it."""
+        end = os.path.join(root, name.replace(":", "-") + ".end")
+        p = subprocess.Popen(argv_of(name), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, CURRENTS_SUITE_END=end))
         running.add(p)
         if over.is_set():
             p.terminate()
-        out = p.communicate()[0]
+        out = []
+        for line in p.stdout:
+            out.append(line)
+            if show:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
+        p.wait()
+        p.stdout.close()
         running.discard(p)
-        return p, out
+        out, there = b"".join(out), os.path.exists(end)
+        if there:
+            try:
+                os.unlink(end)
+            except OSError:  # Windows, while a scanner holds it: the folder goes at the end anyway
+                pass
+        if p.returncode:
+            return "exit %d" % p.returncode, out
+        fail = re.search(rb"^FAIL\b[^\r\n]*", out, re.M)
+        if fail:
+            return "exit 0, but it says: %s" % fail[0].decode(errors="replace").strip()[:200], out
+        return "" if there else "exit 0, but it did not come to its end", out
 
     def end_all():
         """This run is being ended: each suite ends its nodes and goes; one that doesn't is ended in half a minute."""
@@ -168,7 +207,8 @@ def main():
         for name in names:
             start = time.time()
             try:
-                rc = play(name)[0].returncode
+                sys.stdout.flush()
+                rc = play(name, show=True)[0]
             except BaseException:
                 end_all()
                 for p in list(running):
@@ -180,13 +220,15 @@ def main():
     else:
         def one(name):
             start = time.time()
-            p, out = play(name, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            return name, p.returncode, out, start
+            rc, out = play(name)
+            return name, rc, out, start
 
         for some, jobs in (([n for n in names if n not in ALONE], a.jobs), ([n for n in names if n in ALONE], 1)):
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-                plays = [pool.submit(one, n) for n in longest_first(some)]
+                plays = []
                 try:
+                    for n in longest_first(some):
+                        plays.append(pool.submit(one, n))
                     for fut in concurrent.futures.as_completed(plays):
                         name, rc, out, start = fut.result()
                         sys.stdout.flush()

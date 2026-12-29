@@ -24,6 +24,8 @@ import tempfile
 import time
 import urllib.request
 
+import suite_end
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
 ENDED = 77
@@ -113,6 +115,7 @@ def main():
         ap.error("DIST or --bin")
     if a.bin and WINDOWS:
         print("not played here: on Windows the installer writes the user's own Path. system.yml plays it, on a computer that is thrown away")
+        suite_end.reached()
         return 0
     if a.workdir:
         os.makedirs(a.workdir, exist_ok=True)
@@ -296,6 +299,7 @@ def main():
     print("%s after that the same line installs it%s" % ("PASS" if good else "FAIL", "" if good else "\n" + said[-1500:]))
     shutil.rmtree(work, ignore_errors=True)
     print("%d failed" % failed)
+    suite_end.reached()
     return 1 if failed else 0
 
 

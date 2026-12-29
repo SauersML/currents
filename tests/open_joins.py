@@ -50,8 +50,14 @@ def play(a, work, story):
         return os.path.join(work, h, "client", "node", name)
 
     def trust(h):
-        with open(file(h, "members.json")) as f:
-            return json.load(f)
+        for left in range(99, -1, -1):
+            try:
+                with open(file(h, "members.json")) as f:
+                    return json.load(f)
+            except PermissionError:   # Windows, while the node puts the next one in its place
+                if not left:
+                    raise
+                time.sleep(.02)
 
     def edit(h, change):
         t = trust(h)

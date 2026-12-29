@@ -18,7 +18,7 @@ import stat
 import subprocess
 import sys
 
-from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, free_port, not_played, report, run_client, suite_args, wait_for
 
 WINDOWS = os.name == "nt"
 
@@ -77,7 +77,7 @@ def main():
     if "--played" in sys.argv:
         sys.argv.remove("--played")
     elif WINDOWS:
-        report(suite_args("currents")[1])
+        not_played("on Windows it has a step of its own in system.yml", suite_args("currents")[1])
     old_bin, old_client = option("--old-bin"), option("--old-client")
     a, work = suite_args("currents")
     im = client_module()

@@ -107,7 +107,7 @@ def main():
     try:
         rc, out = cl("start", "fern", "--no-relay", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp, "--no-notify")
         if not check("the first computer", rc == 0, out[-400:]):
-            return
+            return report(work)
         for when in ("before", "after"):
             for joins in (1, 2, 3):
                 name = "guest%s%d" % (when, joins)

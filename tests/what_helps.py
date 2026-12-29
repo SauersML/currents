@@ -100,7 +100,7 @@ def main():
         # The first computer.
         rc, out = start("a", "start", "fern", "--no-relay")
         if not check("the first computer", rc == 0, out[-400:]):
-            return
+            return report(work)
         says("no text", cl("a", "send", "--to", "fern"), "there is no text in it")
         says("no such file to send", cl("a", "send", "--to", "fern", "--file", "nofile", "hi"), "there is no file nofile")
         says("a folder to send", cl("a", "send", "--to", "fern", "--file", work, "hi"), work, *(["is a folder"] if posix else []))
@@ -154,7 +154,7 @@ def main():
         says("an own invite", cl("a", "join", invite, "--bin", a.bin), "made on this computer")
         rc, out = start("b", "join", invite)
         if not check("the second computer", rc == 0, out[-400:]):
-            return
+            return report(work)
         wait_for(lambda: "bob" in cl("a", "who")[1], timeout=60)
         cl("a", "current", "add", "garden", "bob")
         wait_for(lambda: "fern/garden" in cl("b", "list")[1], timeout=60)

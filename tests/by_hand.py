@@ -85,9 +85,27 @@ def main():
         line = next((l for l in cl("check")[1].splitlines() if l.startswith("program ")), "")
         check("check: nor in its lines", "to do" not in line and "install" not in line and "set up by hand" in line, line)
 
-        # The usual place has its config after all.
+        # The usual place has the config of another node than CURRENTS_URL names: no command changes who is let in there.
+        rc, out = cl("invite", "--name", "sage", "--config", config["c"])
+        check("an invite of the other node, with its config named", rc == 0 and "im1" in out, out[-300:])
+        invite = re.search(r"im1[\w-]+", out)[0]
         usual = os.path.join(net.dir("a"), "node", "config.json")
         os.makedirs(os.path.dirname(usual), exist_ok=True)
+        shutil.copyfile(config["c"], usual)
+        rows = lambda: (trust("a"), trust("c"), cl("invite", "list", "--config", config["a"]), cl("invite", "list", "--config", config["c"]))
+        before = rows()
+        check("the invite is open", "sage" in before[3][1], str(before[2:]))
+        for args in (("allow", "fern."), ("allow", "--guests"), ("allow", "--guests", "--yes"), ("allow", "fern", "--to", "heron"), ("remove", "fern"),
+                     ("invite", "--name", "zoe"), ("invite", "list"), ("invite", "revoke", "sage"), ("accept", "imr1abc"), ("exchange", "fern"),
+                     ("join", invite, "--bin", a.bin, "--no-notify"), ("join", "--put-aside", invite, "--bin", a.bin, "--no-notify")):
+            rc, out = cl(*args)
+            check("CURRENTS_URL names another node than the usual config: %s refuses" % " ".join(x for x in args[:3] if x not in (invite, "--bin")),
+                  rc == 1 and ("CURRENTS_URL names the node" in out and "--config" in out or args[0] == "exchange" and "matching config" in out), out)
+        check("and nothing was changed at either", rows() == before, str(rows()[2:]))
+        rc, out = cl("invite", "revoke", "sage", "--config", config["c"])
+        check("a config that is named counts", rc == 0 and "revoked 1" in out, out)
+
+        # And then its own.
         shutil.copyfile(config["a"], usual)
         rc, out = cl("allow", "birch.", url=False)
         check("in the usual place it needs no --config", rc == 0 and out.startswith("already allowed"), out)

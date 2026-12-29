@@ -1150,6 +1150,7 @@ def prefix_free(prefix):
 
 def no_trust_file(config=None):
     # Why _trust_file has none, as far as this computer's own files tell; else that the node's files are elsewhere, and how to name them.
+    one_node(config)
     if config or env_var("URL") is None or os.path.exists(default_config()):
         path = node_config(config)[3]
         try:
@@ -1604,7 +1605,7 @@ def allow_to(name, to, config=None):
 
 def allow_guests(a):
     # The same for everybody who joined with an invite: first the list, then with --yes the change.
-    if (a.config or not os.path.exists(default_config())) and not _trust_file(a.config):
+    if not os.path.exists(default_config()) if not a.config else env_var("URL") is not None and not at_own_address(a.config):
         raise no_trust_file(a.config)
     got = owner_step("widen", a.config, "allow" if a.yes else "list", {"do": "allow" if a.yes else "list"}, path="invites/widen")["guests"]
     can = [g["name"] for g in got if g["state"] == "can"]
@@ -4081,6 +4082,25 @@ def use_node(cfg):
     MAIL = checked_node_url("http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:"))
 
 
+def one_node(config):
+    # Before a change with the config in the usual place, as no CONFIG was named: CURRENTS_URL may name another node than that one, and nobody
+    # said that it is meant.
+    global MAIL
+    url, usual = env_var("URL"), default_config()
+    if config or url is None or not os.path.exists(usual):
+        return
+    saved, MAIL = MAIL, checked_node_url(url.rstrip("/"))
+    try:
+        if at_own_address(usual):
+            return
+        there = known_nodes().get(MAIL) or node_key()  # it may be the same one, by another address
+        if there != "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(None)[2]))):
+            raise Fail("CURRENTS_URL names the node at %s, and the config in the usual place (%s) is another node's, so nothing was changed. For "
+                       "the first, name its config with --config; for the other, run this without CURRENTS_URL" % (MAIL, usual))
+    finally:
+        MAIL = saved
+
+
 def read_node_seed(path):
     fd = os.open(path, _IDENT_OPEN)
     with os.fdopen(fd) as f:
@@ -4095,6 +4115,7 @@ def read_node_seed(path):
 
 def node_seed(config):
     # (config, node seed, node key) of the node CONFIG runs, checked against the node answering at its api_listen.
+    one_node(config)
     _, cfg, seed_file, _ = node_config(config)
     use_node(cfg)
     seed = read_node_seed(seed_file)
@@ -4919,6 +4940,7 @@ def make_invite(ident, name, current=None, config=None, ttl=0, key="", full=Fals
     # Needs the node's config and key file (default ~/.currents/node/config.json); Fail when they are not here.
     global MAIL
     saved = MAIL
+    one_node(config)
     try:
         _, cfg, _, _ = node_config(config)
         use_node(cfg)
@@ -5020,6 +5042,7 @@ def invited_into(ident, a):
         return None
     global MAIL
     saved = MAIL
+    one_node(a.config)
     try:
         use_node(node_config(a.config)[1])
         return current_to_invite(ident, a.current)
@@ -8043,6 +8066,7 @@ def for_this_key(inv, config, a):
 
 
 def cmd_join(a):
+    one_node(a.config)
     config = os.path.abspath(a.config or default_config())
     if a.put_back:
         with joining():

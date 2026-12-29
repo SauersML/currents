@@ -183,7 +183,10 @@ def main():
         running.discard(p)
         out, there = b"".join(out), os.path.exists(end)
         if there:
-            os.unlink(end)
+            try:
+                os.unlink(end)
+            except OSError:  # Windows, while a scanner holds it: the folder goes at the end anyway
+                pass
         if p.returncode:
             return "exit %d" % p.returncode, out
         fail = re.search(rb"^FAIL\b[^\r\n]*", out, re.M)

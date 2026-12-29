@@ -57,19 +57,31 @@ const PAUSE: Duration = Duration::from_secs(30);
 /// program waits for the room and then starts anew. Returns if it cannot.
 pub async fn once_there_is_room(e: &anyhow::Error, folder: &std::path::Path) {
     tracing::error!("this node can't start: the disk is full, or this user or program has reached its limit. The mail in {} is left as it is. \
-                     Make some room, and the node starts by itself ({e:#})", folder.display());
-    loop {
-        tokio::time::sleep(LOOK).await;
-        if crate::store::room_in(folder).is_ok() { break; }
-    }
-    tracing::warn!("there is room again: starting");
-    again(count());
+                     Make some room, and the node starts by itself. If it is a limit on this program (ulimit -f): currents restart ({e:#})", folder.display());
+    let tried = std::env::var(TRIED).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    tokio::time::sleep(before_next(tried)).await;
+    while crate::store::still_no_room(folder) { tokio::time::sleep(LOOK).await; }
+    tracing::warn!("starting again, as the disk has some room now");
+    again_after(count(), tried.saturating_add(1));
 }
 
 const LOOK: Duration = Duration::from_secs(10);
 
+/// How many starts in a row found too little room, although there was some.
+const TRIED: &str = "CURRENTS_NO_ROOM";
+
+/// A start that needs much room, as with a new index on a large store, does its whole work each time before it fails: so it is tried
+/// less and less often, every five minutes at last.
+fn before_next(tried: u32) -> Duration {
+    LOOK * (1 << tried.min(5))
+}
+
 /// Replaces this program by a new one, the `n`th in a row.
 fn again(n: u32) {
+    again_after(n, 0);
+}
+
+fn again_after(n: u32, tried: u32) {
     let mut args = std::env::args_os();
     let first = args.next();
     let rest: Vec<OsString> = args.collect();
@@ -78,7 +90,7 @@ fn again(n: u32) {
     let running = cfg!(target_os = "linux").then(|| OsString::from("/proc/self/exe"));
     for program in first.into_iter().chain(std::env::current_exe().ok().map(OsString::from)).chain(running) {
         let mut c = Command::new(&program);
-        c.args(&rest).env(AFTER, n.to_string());
+        c.args(&rest).env(AFTER, n.to_string()).env(TRIED, tried.to_string());
         let e = replace(c);
         say(move || tracing::error!("starting {} anew failed: {e}", program.to_string_lossy()));
     }
@@ -114,6 +126,11 @@ fn replace(mut c: Command) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_that_needs_much_room_is_tried_less_and_less_often() {
+        assert_eq!([0, 1, 2, 5, 99].map(|n| before_next(n).as_secs()), [10, 20, 40, 320, 320]);
+    }
 
     /// This test starts itself again: that program reads and writes an encrypted store in eight threads and ends meanwhile. The
     /// store then opens as it is, without a repair, with all that was said to be written, and nothing written by half.

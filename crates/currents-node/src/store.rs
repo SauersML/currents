@@ -719,7 +719,14 @@ pub fn room_in(folder: &Path) -> std::io::Result<()> {
 /// where it can't make its files, so then the folder is asked.
 pub fn no_room_to_start(e: &anyhow::Error, folder: &Path) -> bool {
     let of_the_store = || e.chain().any(|c| c.is::<rusqlite::Error>());
-    no_room(e) || of_the_store() && room_in(folder).is_err_and(|e| no_room(&e.into()))
+    no_room(e) || of_the_store() && still_no_room(folder)
+}
+
+/// Whether FOLDER has no room. If it isn't there, as it couldn't be made or was taken away, the one it belongs in is asked. Any other error
+/// isn't one that room mends, so then the answer is no.
+pub fn still_no_room(folder: &Path) -> bool {
+    let there = folder.ancestors().find(|f| f.is_dir()).unwrap_or(folder);
+    room_in(there).is_err_and(|e| no_room(&e.into()))
 }
 
 pub struct Store {
@@ -5966,6 +5973,19 @@ mod tests {
         ends.join().unwrap();
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Else a node would wait for ever where its folder couldn't be made, or was taken away.
+    #[test]
+    fn a_folder_that_is_not_there_does_not_count_as_a_full_disk() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("currents-room-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        assert!(room_in(&dir.join("a/b")).is_err() && !still_no_room(&dir.join("a/b")));
+        let failed = |e: std::io::Error| no_room_to_start(&anyhow::Error::from(e), &dir);
+        assert!(failed(std::io::ErrorKind::StorageFull.into()) && !failed(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0, "what was tried is gone");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     /// A program started while the store is open has a copy of the lock's descriptor until it runs: the store is closed here, and still taken.

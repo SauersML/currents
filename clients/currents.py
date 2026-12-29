@@ -5522,8 +5522,9 @@ def known_node(config):
 
 def restart_node(a, config):
     file, service, pids = known_node(config)
-    if not room_to_start(config):
-        if pids and not node_up(5):  # it waits for room
+    answers = bool(pids) and node_up(5)
+    if not room_to_start(config, 1 << 20 if answers else 64 << 10):  # with less than that the new one might have to wait
+        if pids and not answers:  # it waits for room
             raise Fail(NO_START + BY_ITSELF)
         raise Fail(NO_START + ". " + ("So the one that runs was left as it is, and what is here can be read. " if pids else "")
                    + "Make some room, then: currents restart")
@@ -5601,6 +5602,7 @@ def restart_node(a, config):
         exe = exe or program()
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
+    look = until - 55
     while not (gone(0) and node_up(5)):
         if started and started.poll() is not None:
             with open(log, encoding="utf-8", errors="replace") as f:
@@ -5615,6 +5617,10 @@ def restart_node(a, config):
             # --api is an option of join and start, and none of restart.
             why = why.replace("--api 127.0.0.1:PORT, or \"api_listen\" in its config", "\"api_listen\" in %s" % config)
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
+        if time.monotonic() > look:
+            look += 10
+            if not room_to_start(config, 1 << 20):
+                raise Fail(NO_START + BY_ITSELF)
         if time.monotonic() > until:
             raise Fail("the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)

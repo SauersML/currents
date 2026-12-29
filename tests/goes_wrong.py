@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -300,6 +301,28 @@ def no_room_for_the_node(net):
         print("the log's end:\n" + f.read()[-2500:])
 
 
+def taken_away(net, limited):
+    """The folder of a node that waits for room is taken away: that is no full disk, so it starts anew instead of waiting for ever."""
+    import resource
+    lone = Network(net.nodes["a"].bin, os.path.join(net.work, "lone"), {"c": ["reed"]}, 2, net.currents)
+    node, config = lone.nodes["c"], os.path.join(lone.work, "c.json")
+    with open(config, "w") as f:
+        json.dump(node.cfg, f)
+    said = []
+    node.proc = subprocess.Popen([node.bin, "run", config], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limited)
+    threading.Thread(target=lambda: said.extend(iter(node.proc.stdout.readline, b"")), daemon=True).start()
+    try:
+        waits = wait_for(lambda: b"starts by itself" in b"".join(said) or node.proc.poll() is not None, timeout=30, every=0.2)[0]
+        check("a node without a store finds no room, and waits", waits and node.proc.poll() is None, b"".join(said)[-1500:])
+        if node.proc.poll() is None:
+            shutil.rmtree(node.cfg["data_dir"])
+            hard = resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE)[1]
+            resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE, (hard, hard))
+            check("its folder is gone meanwhile: with room it starts all the same", wait_for(node._up, timeout=40, every=0.5)[0], b"".join(said)[-1500:])
+    finally:
+        node.stop()
+
+
 def start_without_room(net):
     """A node is started while nothing can be written: it is said, nothing is stopped or lost for it, and it starts once there is room."""
     if os.name == "nt":
@@ -307,18 +330,20 @@ def start_without_room(net):
     import resource
     node, config = net.nodes["a"], os.path.join(net.work, "a.json")
 
-    def limited():
-        resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+    def limited(size=0):
+        resource.setrlimit(resource.RLIMIT_FSIZE, (size, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
 
-    def restart():
+    def restart(size=0):
         p = subprocess.run([sys.executable, net.currents, "restart", "--config", config, "--bin", node.bin], env=net.env("a"), cwd=net.work,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, preexec_fn=limited)
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, preexec_fn=lambda: limited(size))
         return p.returncode, p.stdout.decode(errors="replace")
     net.client("b", "send", "--to", "moss", "before the start")
     wait_for(lambda: "before the start" in net.client("a", "read", "--peek", "--latest", "5")[1], timeout=60, every=1)
     rc, out = restart()
     check("restart without room: it says so", rc == 1 and "disk is full" in out and "Traceback" not in out, out[-800:])
     check("and the node that runs is left, and read", node.proc.poll() is None and "before the start" in net.client("a", "read", "--peek", "--latest", "5")[1])
+    rc, out = restart(512 << 10)
+    check("restart with less room than a node may need: the one that runs is left, too", rc == 1 and "disk is full" in out and node.proc.poll() is None, out[-800:])
     once = net.token("a")
     check("a token is used", req("GET", net.api["a"], "/api/messages?latest=1", token=once)[0] == 200)
     node.stop()
@@ -327,6 +352,7 @@ def start_without_room(net):
     if not sys.platform.startswith("linux"):
         check("node a starts again", node.start())
         return  # elsewhere nobody can give the room back to a program that runs
+    taken_away(net, limited)
     said = []
     node.proc = subprocess.Popen([node.bin, "run", config], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limited)
     threading.Thread(target=lambda: said.extend(iter(node.proc.stdout.readline, b"")), daemon=True).start()

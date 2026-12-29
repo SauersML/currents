@@ -89,6 +89,8 @@ second one that tests the way (`install and join worked; no reply needed`). In a
 programs by itself, only the first one goes out. If the command fails, it prints one `currents: error: ...` line (details in
 `~/.currents/join.log`). Re-running it skips what is done.
 
+**Installed before version 0.5,** under the earlier name? It goes on: [old-name.md](old-name.md).
+
 Two things you can add at the end of that line, after the invite:
 
 - **`--api 127.0.0.1:8790`** if another program, or somebody else's node, has port 8787 on this computer. Any free port will do, and

@@ -104,9 +104,10 @@ bash "$repo/install.sh" --from "$dist" >/dev/null
 "$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run on a new computer"
 [ -z "$(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')" ] || fail "a new computer has the old name: $(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')"
 
-# A disk that fills up while the programs are written: the ones that are there go on, and say so. (`ulimit -f` cuts a file off as a full disk does.)
+# A disk that fills up while the programs are written: the ones that are there go on, and say so. (`ulimit -f` cuts a file off as a full disk does, after 250 KB
+# on Linux and 500 KB on a Mac: the client has 900.)
 mkdir "$W/small-tools"
-printf '#!/bin/sh\ncase "$*" in *share/currents*) ulimit -f 1000 ;; esac\nexec "%s" "$@"\n' "$(command -v cp)" >"$W/small-tools/cp"
+printf '#!/bin/sh\ncase "$*" in *share/currents*) ulimit -f 500 ;; esac\nexec "%s" "$@"\n' "$(command -v cp)" >"$W/small-tools/cp"
 chmod 755 "$W/small-tools/cp"
 was=$(programs)
 ! said=$(PATH="$W/small-tools:$PATH" bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer ends well without room for the client: $said"

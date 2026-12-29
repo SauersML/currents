@@ -73,16 +73,27 @@ case "$("$bin/currents-node" --version)" in "islandmail-node 0.4.4") ;; *) fail 
 case "$(ISLANDMAIL_URL="http://127.0.0.1:$api" "$bin/islandmail" --as moss read --latest 9)" in *"the kettle sings"*) ;; *) fail "v0.4.4 does not read the mail" ;; esac
 stop
 
-# The client's Python environment is made beside the rest. Where that takes long, the old paths wait for it.
+# Where the client's Python environment can't be made, the old programs go on as they are; where that takes long, the old paths wait for it.
 export HOME="$W/slow"
 mkdir "$HOME" "$W/slow-tools"
 share="$HOME/.local/share"
 bash "$W/old-install.sh" --tag v0.4.4 >/dev/null
-for tool in mv uv python3; do
-    real=$(command -v "$tool") || continue
-    printf '#!/bin/sh\ncase "$*" in *share/currents/venv*) sleep 4 ;; esac\nexec "%s" "$@"\n' "$real" >"$W/slow-tools/$tool"
-    chmod 755 "$W/slow-tools/$tool"
-done
+tools() {  # mv, uv and python3 that do $1 before they touch the environment
+    local tool real
+    for tool in mv uv python3; do
+        real=$(PATH="${PATH#"$W/slow-tools:"}" command -v "$tool") || continue
+        printf '#!/bin/sh\ncase "$*" in *share/currents/venv*) %s ;; esac\nexec "%s" "$@"\n' "$1" "$real" >"$W/slow-tools/$tool"
+        chmod 755 "$W/slow-tools/$tool"
+    done
+}
+programs() { (cd "$HOME/.local" && find bin share/islandmail share/currents \( -name venv -o -name __pycache__ \) -prune -o -type f -exec cksum {} + 2>/dev/null | sort; find bin -type l -exec ls -l {} +); }
+tools 'echo "no room" >&2; exit 1'
+was=$(programs)
+! said=$(PATH="$W/slow-tools:$PATH" bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer ends well without an environment: $said"
+case "$said" in *"the installed programs were not changed"*) ;; *) fail "the installer without an environment does not say what is left: $said" ;; esac
+[ "$(programs)" = "$was" ] || fail "the installer without an environment changed a program: $(programs)"
+"$HOME/.local/bin/islandmail" --help >/dev/null || fail "the old command does not run after an installer without an environment"
+tools 'sleep 4'
 said=$(PATH="$W/slow-tools:$PATH" bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer with a slow environment: $said"
 leads "the installer with a slow environment"
 

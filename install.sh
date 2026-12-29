@@ -71,8 +71,8 @@ cd "$tmp"
 unset PYTHONPATH PYTHONHOME PIP_REQUIREMENT PIP_CONSTRAINT PIP_EDITABLE PIP_TARGET PIP_PREFIX PIP_ROOT PIP_USER PIP_PYTHON \
     UV_WORKING_DIR UV_WORKING_DIRECTORY UV_PROJECT UV_CONSTRAINT UV_OVERRIDE UV_BUILD_CONSTRAINT UV_EXCLUDE UV_NO_VERIFY_HASHES
 
-# What can go on side by side does: `begin NAME COMMAND...`, then `finish NAME "what it is"`, which waits for it, and stops here with
-# what it said if it failed. join.sh reads from the file CURRENTS_STEP what is being waited for, and where the downloads are.
+# What can go on side by side does: `begin NAME COMMAND...`, then `finish NAME "what it is" ["what else to say if it failed"]`, which
+# waits for it, and stops here with what it said if it failed. Nothing uses what it makes before that. join.sh reads from the file CURRENTS_STEP what is being waited for, and where the downloads are.
 step() { [ -z "${CURRENTS_STEP:-}" ] || printf '%s\t%s\n' "$1" "$tmp" >"$CURRENTS_STEP"; }
 begin() {
     local name=$1
@@ -85,7 +85,7 @@ begin() {
 finish() {
     local pid="pid_$1"
     step "$2"
-    wait "${!pid}" || { cat "$tmp/$1.said" >&2; exit 1; }
+    wait "${!pid}" || { cat "$tmp/$1.said" >&2; [ -z "${3:-}" ] || printf 'currents install: %s\n' "$3" >&2; exit 1; }
 }
 
 no_download() { die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
@@ -973,7 +973,9 @@ compile_client() {
         "$SHARE/currents.py" >/dev/null 2>&1 || true
 }
 mkdir -p "$BIN_DIR" "$SHARE"
+# Waited for at once: what follows needs it, and without it the programs that are here stay in use.
 begin own own_python
+finish own "making the client's Python environment" "the installed programs were not changed"
 # Rename over the old binary: a running node keeps its open copy.
 cp "$tmp/$PROGRAM" "$BIN_DIR/.currents-node.new"
 chmod 755 "$BIN_DIR/.currents-node.new"
@@ -1033,10 +1035,9 @@ else
 fi
 
 "$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
-finish own "making the client's Python environment"
 compile_client
-# Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version. Not before the client's
-# Python is there. `currents update` shows of all this only the lines that begin with "currents: ".
+# Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
+# `currents update` shows of all this only the lines that begin with "currents: ".
 if [ -d "$HOME/.local/share/islandmail" ] && grep -q '"old-paths"' "$SHARE/currents.py"; then
     why=$("$venv/bin/python" -I "$SHARE/currents.py" old-paths 2>&1) || { why=${why##*$'\n'}
         why="currents: the programs under the old name could not be led to the new ones (${why#currents: }). Once more: currents restart"; }

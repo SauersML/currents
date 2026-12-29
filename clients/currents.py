@@ -5661,7 +5661,7 @@ def restart_node(a, config):
             with open(log, encoding="utf-8", errors="replace") as f:
                 why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
             user = re.search(r"already in use by process (\d+) ", why)
-            port = re.search(r"\bport \d+ is taken by .*?(?=\. For this node|$)", why)
+            port = re.search(r"\bport \d+ is taken by .*?(?=\. (?:For this node|This computer may)|$)", why)
             # The one that was just ended still closes its files; and Windows frees the ports a little later, and doesn't say whose the store is.
             # Another program can have taken the port in between, perhaps for a moment only: without this nobody would start the node again.
             if (os.name == "nt" or port or user and int(user[1]) in before) and time.monotonic() < until - 45:

@@ -10,12 +10,13 @@ timers); a suite's output is printed whole when it ends. --part 1/2 and --part 2
 passed on each system exactly once. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
 
 Not here, so a round of this file alone says nothing of them:
-- Only in system.yml, as they install into the home of the user, need a build's files or the system's own start at login: back_and_forth,
-  command_exe (Windows), join_time, move_released, old_install.sh, printed_commands, real_login, real_login_windows, signed_install, broken_off
+- Only in system.yml, as they install into the home of the user, need a build's files, sudo or the system's own start at login: back_and_forth,
+  command_exe (Windows), join_time, move_released, old_install.sh, other_disk (Linux), printed_commands, real_login, real_login_windows, signed_install, broken_off
   on Windows, and the extensions' pi_extension.mjs and opencode_plugin.mjs. release_signature is there, in build.yml and in audit.yml.
 - Only in build.yml: codex_wakes, connectome_host, draft_release, interop, old_name, old_release_node, pi_releases.
 - In a workflow of their own: agent_programs, first_steps.sh, uninstall_steps, friend_server, network_lab, sandbox, signed_trial, walk.
-- In none, only by hand: other_disk (Linux, with sudo), removed, two_machines.
+- In none, only by hand: removed, and two_machines, which needs two computers.
+Before a tag a change to the installers gets a round of system.yml's installer steps on GitHub, on Windows and on Linux: nothing here shows Windows.
 """
 import argparse
 import collections

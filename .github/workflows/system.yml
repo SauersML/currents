@@ -274,6 +274,10 @@ jobs:
           for v in new installers 0.5.4 0.5.9 0.5.11 0.5.13; do
             "$RUNNER_TEMP/moved/bin/python" -u tests/move_released.py --half $v --bin "$NODE_DIR/currents-node" --currents clients/currents.py
           done
+      # The same move where the home, or the mail folder alone, is on a second disk: a small one in a file, mounted with sudo.
+      - name: Homes on another disk get this build
+        if: inputs.asset == 'x86_64-linux'
+        run: '"$RUNNER_TEMP/moved/bin/python" -u tests/other_disk.py --bin "$NODE_DIR/currents-node" --currents clients/currents.py'
       # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.
       - name: Bring an old installation over with the system's own start at login
         if: runner.os != 'Windows'

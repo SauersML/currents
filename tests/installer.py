@@ -325,7 +325,7 @@ def programs_stay(work, script):
     for d in (bins, share, tmp):
         os.makedirs(d)
     m = re.search(r"(?ms)^put\(\) \{.*?^put \"\$tmp/\$CLIENT\" .*?\n", script)
-    tidy = re.search(r"(?ms)^tidy\(\) \{.*?^\}\ntrap tidy EXIT\n", script)
+    tidy = re.search(r"(?ms)^tidy\(\) \{.*?^\}\n.*?^trap tidy EXIT\n", script)
     for name, new, limit, want in (("a program that doesn't run here", "exit 1", "", "stays"), ("a disk that is full", "exit 0", "ulimit -f 1\n", "stays"), ("a program that runs", "exit 0", "", "goes")):
         for folder, text in ((bins, "old"), (tmp, "#!/bin/sh\n%s\n%s" % (new, "# long\n" * 1000))):
             with open(os.path.join(folder, "currents-node"), "w") as f:
@@ -344,7 +344,7 @@ def programs_stay(work, script):
 def windows(base, work, exe):
     script = text_of("install.ps1").replace("$Quiet = 30 ", "$Quiet = 3 ")
     m = re.search(r"(?ms)^function Start-Download.*?^# A release file on its way", script)
-    put = re.search(r"(?ms)^function Put-Packages.*?^\}", script)
+    put = re.search(r"(?ms)^function Try-Again.*?^\}\n.*?^function Put-Packages.*?^\}", script)
     head = "$ErrorActionPreference = 'Stop'\nfunction Die([string]$m) { Write-Host \"error: $m\"; exit 1 }\n" + (m[0] if m else "") + "\n"
 
     def run(name, body):
@@ -429,12 +429,34 @@ def windows(base, work, exe):
             now = f.read()
         check("packages that don't run are taken out again, and the old ones come back", rc != 0 and "do not run" in out and now == "version = 2\n"
               and sorted(os.listdir(lib)) == ["pack", "pack-2.dist-info"] and os.path.exists(os.path.join(lib, "pack", "part.pyd")), (rc, out, now, os.listdir(lib)))
+        # One of the new files is held open for good: all others come back, and what can't is kept and named.
+        shutil.rmtree(new, ignore_errors=True)
+        os.makedirs(os.path.join(new, "pack"))
+        for f, text in (("__init__.py", "version = 4\n"), ("part.pyd", "new")):
+            with open(os.path.join(new, "pack", f), "w") as g:
+                g.write(text)
+        rc, out = run("d3", "$Share = '%s'\n%s\nPut-Packages '%s' '%s' { $script:held = [IO.File]::Open('%s', 'Open', 'Read', 'None'); $false }\nWrite-Host 'put'" % (
+            share, put[0] if put else "", new, lib, os.path.join(lib, "pack", "__init__.py")))
+        with open(os.path.join(lib, "pack", "part.pyd"), "rb") as g:
+            back = g.read()[-1:]
+        kept = [open(os.path.join(at_, f), "rb").read() for at_, _, files in os.walk(os.path.join(share, "old")) for f in files]
+        check("what can't be put back is kept and named, and all the rest comes back", rc != 0 and "could not be put back" in re.sub(r"\s+", " ", out) and "not run" in out
+              and back == b"2" and b"version = 2\n" in [k.replace(b"\r", b"") for k in kept], (rc, out, back, kept[:3]))
     finally:
         holder.stdin.close()
         holder.wait()
+    rc, out = run("again", "%s\n$script:n = 0\n$a = Try-Again { $script:n++; if ($script:n -lt 4) { throw 'busy' } }\n$b = Try-Again { throw 'busy' }\nWrite-Host \"$a $b $script:n\"" % re.search(r"(?ms)^function Try-Again.*?^\}", script)[0])
+    check("what is in the way for a moment is tried again", "True False 4" in out, (rc, out))
+
+    # `irm | iex` runs in the user's own session: a variable of theirs with a name that the clean-up knows.
+    theirs = os.path.join(work, "theirs")
+    os.makedirs(theirs)
+    os.makedirs(os.path.join(work, "nothing here"))
+    rc, out = run("vars", "$ready = $newVenv = '%s'\n& ([scriptblock]::Create([IO.File]::ReadAllText('%s'))) -From '%s'" % (theirs, os.path.join(REPO, "install.ps1"), os.path.join(work, "nothing here")))
+    check("an installation that ends early deletes nothing that the user's own variables name", rc != 0 and os.path.isdir(theirs), (rc, out))
 
     # The client's environment: a new one takes its place, or everything is as it was. With and without a program that runs from it.
-    change = move + "".join(re.search(r"(?ms)^function %s\b.*?^\}\n" % n, script)[0] for n in ("No-Package", "Find-Program", "Find-Python", "No-Python", "New-Venv", "Put-Packages", "Set-Venv"))
+    change = move + "".join(re.search(r"(?ms)^function %s\b.*?^\}\n" % n, script)[0] for n in ("No-Package", "Find-Program", "Find-Python", "No-Python", "New-Venv", "Try-Again", "Put-Packages", "Set-Venv"))
 
     def environment(folder, version):
         subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", folder], check=True, timeout=120)
@@ -519,6 +541,14 @@ def mixed_packages(work):
     def file(folder, *path):
         return os.path.join(folder, *path)
     check("whole packages are taken for whole", says(was) == 0)
+    # What Python writes later, and lines without a hash, as pip writes them for that.
+    os.makedirs(os.path.join(was, "cryptography", "__pycache__"))
+    for text, name in ((b"compiled", "utils.cpython-39.pyc"), (b"cache", "cache.tmp")):
+        with open(os.path.join(was, "cryptography", "__pycache__", name), "wb") as f:
+            f.write(text)
+    with open(os.path.join(was, info, "RECORD"), "a") as f:
+        f.write("cryptography/__pycache__/utils.cpython-39.pyc,,\ncryptography/__pycache__/gone.cpython-39.pyc,,\n%s/REQUESTED,,\n" % info)
+    check("they stay whole when Python has written its own files there", says(was) == 0)
     for n, (what, change) in enumerate((
             ("a file of another version, of the same length", lambda f: open(file(f, "cryptography", "utils.py"), "r+").write("~")),
             ("a file is missing", lambda f: os.unlink(file(f, "cryptography", "x509", "name.py"))),
@@ -538,6 +568,13 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         half_an_environment(work)
         mixed_packages(work)
+        if not WINDOWS:
+            theirs = os.path.join(work, "theirs")
+            os.makedirs(theirs)
+            os.makedirs(os.path.join(work, "home"))
+            p = subprocess.run(["bash", os.path.join(REPO, "install.sh"), "--from", os.path.join(work, "nothing here")], env=dict(os.environ, HOME=os.path.join(work, "home"), new_node=theirs),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            check("install.sh that ends early deletes nothing that the user's own variables name", p.returncode != 0 and os.path.isdir(theirs), (p.returncode, p.stderr[-300:]))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Files)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

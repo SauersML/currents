@@ -167,12 +167,19 @@ function Start-Beside([string]$exe, [string[]]$rest, [string]$name) {
 }
 function Wait-Beside($p) { $p.WaitForExit(); $p.ExitCode }
 
+# True once $do has run; false when it failed for three seconds, as while a virus scanner has a new file open.
+function Try-Again([scriptblock]$do) {
+    for ($tries = 0; ; $tries++) {
+        try { [void](& $do); return $true } catch { if ($tries -ge 9) { return $false } }
+        Start-Sleep -Milliseconds 300
+    }
+}
 # The packages in the folder $from into the environment at $lib, in place of those there. Windows deletes no file that a program has open, as
-# `currents update` has, but lets it be moved: all that was there goes into $Share\old, and comes back if anything fails or $right isn't true.
+# `currents update` has, but lets it be moved: all that was there goes into a folder in $Share\old, and comes back if anything fails or
+# $right isn't true. What can't come back stays there, and the error names it.
 function Put-Packages([string]$from, [string]$lib, [scriptblock]$right = { $true }) {
-    $aside = Join-Path $Share "old"
+    $aside = Join-Path (Join-Path $Share "old") ([guid]::NewGuid())
     New-Item -ItemType Directory -Force -Path $aside | Out-Null
-    Get-ChildItem -LiteralPath $aside | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     $new = @(Get-ChildItem -LiteralPath $from)
     $was = @($new | ForEach-Object { if ($_.Name -match '^(.+)-[^-]+\.dist-info$') { "$($Matches[1])-*.dist-info" } else { $_.Name } })
     $moved = New-Object System.Collections.ArrayList   # each with where it is now and where it was
@@ -192,20 +199,24 @@ function Put-Packages([string]$from, [string]$lib, [scriptblock]$right = { $true
         }
         if (-not (& $right)) { throw "the new Python packages do not run" }
     } catch {
-        $why = $_
-        for ($i = $moved.Count - 1; $i -ge 0; $i--) {
-            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $moved[$i][1]) | Out-Null
-            Move-Item -LiteralPath $moved[$i][0] -Destination $moved[$i][1] -Force
-        }
+        $why = "$_".Trim()
+        $left = @(for ($i = $moved.Count - 1; $i -ge 0; $i--) {
+            $now, $before = $moved[$i]
+            $done = Try-Again {
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $before) | Out-Null
+                Move-Item -LiteralPath $now -Destination $before -Force -ErrorAction Stop
+            }
+            if (-not $done) { "$now (it was $before)" }
+        })
+        if ($left) { throw "$why. And these could not be put back, so Currents may not start until you run the same line again: $($left -join ', ')" }
         throw $why
     }
-    Get-ChildItem -LiteralPath $aside | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath (Join-Path $Share "old") | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 }
 # The environment $new takes the place of $venv. Windows moves no folder in which a program runs, as `currents update` does: then only the
 # packages change places, which fit, as $new is of the same Python.
 function Set-Venv([string]$new, [string]$venv, [scriptblock]$right) {
     $old = "$venv.old"
-    Remove-Item -Recurse -Force -LiteralPath (Join-Path $Share "old") -ErrorAction SilentlyContinue   # of one that was cut off
     if (Test-Path -LiteralPath $venv) {
         Remove-Item -Recurse -Force -LiteralPath $old -ErrorAction SilentlyContinue
         try { [IO.Directory]::Move($venv, $old) } catch {
@@ -217,14 +228,15 @@ function Set-Venv([string]$new, [string]$venv, [scriptblock]$right) {
         [IO.Directory]::Move($new, $venv)
         if (-not (& $right)) { throw "the new Python environment does not run" }
     } catch {
-        $why = $_
-        if (Test-Path -LiteralPath $old) {
-            Remove-Item -Recurse -Force -LiteralPath $venv -ErrorAction SilentlyContinue
-            [IO.Directory]::Move($old, $venv)
+        $why = "$_".Trim()
+        if (Test-Path -LiteralPath $old) {   # moved aside, as a file that a program has open can't be deleted
+            if (-not (Try-Again { if (Test-Path -LiteralPath $venv) { [IO.Directory]::Move($venv, $new) }; [IO.Directory]::Move($old, $venv) })) {
+                throw "$why. And the old one could not be put back, so Currents may not start until you run the same line again: it is $old"
+            }
         }
         throw $why
     }
-    Remove-Item -Recurse -Force -LiteralPath $old -ErrorAction SilentlyContinue
+    foreach ($gone in $old, (Join-Path $Share "old")) { Remove-Item -Recurse -Force -LiteralPath $gone -ErrorAction SilentlyContinue }   # and of one that was cut off
 }
 
 # The packages' own files, fetched without pip.
@@ -895,6 +907,7 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 # $tmp. Of the variables for them only those stay that say how to reach a package index, not those that change what is installed.
 if ($From) { $From = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($From) }
 $kept = @{}
+$ready = $newVenv = $null   # deleted at the end: never what a variable of this name holds in the user's own session (irm | iex)
 Push-Location -LiteralPath $tmp
 $coming = @{}
 try {
@@ -1108,17 +1121,19 @@ try {
         throw
     }
     & $clear  # nothing stays of a program that doesn't run
-    Again { Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force }
     # Beside it first: whole or not at all, as on a full disk.
-    Again { Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py.new") -Force }
-    Again { Move-Item -LiteralPath (Join-Path $Share "currents.py.new") -Destination (Join-Path $Share "currents.py") -Force }
-    # `currents update` checks the next release's installer with it before that runs.
-    Again { [IO.File]::WriteAllText((Join-Path $Share "check_release.py"), $CheckRelease) }
-    if ($sums.ContainsKey($pi)) { Again { Copy-Item (Join-Path $tmp $pi) $Share -Force } }
+    $put = { param($from, $to)
+        Again { Copy-Item -LiteralPath $from -Destination "$to.new" -Force }
+        Again { Move-Item -LiteralPath "$to.new" -Destination $to -Force }
+    }
+    & $put (Join-Path $tmp "requirements.txt") (Join-Path $Share "requirements.txt")
+    & $put (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py")
+    & $put (Join-Path $tmp "check_release.py") (Join-Path $Share "check_release.py")   # `currents update` checks the next release's installer with it before that runs
+    if ($sums.ContainsKey($pi)) { & $put (Join-Path $tmp $pi) (Join-Path $Share $pi) }
     if ($sums.ContainsKey($opencode)) {  # OpenCode takes a plugin as a folder
         $folder = Join-Path $Share "opencode-currents"
         New-Item -ItemType Directory -Force -Path $folder | Out-Null
-        Again { Copy-Item (Join-Path $tmp $opencode) (Join-Path $folder "index.js") -Force }
+        & $put (Join-Path $tmp $opencode) (Join-Path $folder "index.js")
     }
 
     # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.

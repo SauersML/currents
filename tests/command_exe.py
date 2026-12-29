@@ -199,6 +199,12 @@ def main():
     def nothing_there():   # the old ones are moved away, the new ones not there yet
         for n in os.listdir(lib):
             shutil.rmtree(os.path.join(lib, n)) if os.path.isdir(os.path.join(lib, n)) else os.unlink(os.path.join(lib, n))
+    # It is used, and Python writes files of its own: with the same line again it stays the same environment.
+    run([python, "-I", "-c", "import cffi, compileall, cryptography.x509, sys; compileall.compile_dir(sys.argv[1], quiet=1)", os.path.join(lib, "cryptography")])
+    with open(os.path.join(share, "venv", "mark"), "w"):
+        pass
+    install("this build once more", ours, "-From", dist)
+    check("an environment that is whole stays", os.path.exists(os.path.join(share, "venv", "mark")), os.listdir(os.path.join(share, "venv")))
     for what, mix in (("half of the files", mix_files), ("one package", mix_packages), ("no package", nothing_there)):
         def whole():
             return run([python, "-I", "-B", os.path.join(REPO, "clients", "get_packages.py"), "there"])[0] == 0

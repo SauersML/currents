@@ -61,6 +61,7 @@ tidy() {   # also what is still downloading, when another part has failed
     for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
     rm -rf "$tmp" ${new_node:+"$new_node"}
 }
+new_node=""   # not one of the user's environment: tidy deletes it
 trap tidy EXIT
 
 # Python, pip and uv take modules and settings from the current folder, which may be anybody's repository: all is done in
@@ -982,6 +983,7 @@ c = ctypes.CDLL(None)
 sys.exit(1 if (c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)) else 0)' "$1" "$2" 2>/dev/null || return 0
     trap '' INT TERM HUP   # not between the two
     rm -rf "$2.old"
+    [ ! -e "$2.old" ] || return 1   # else the old one would go into it
     mv "$2" "$2.old" || return 1
     mv "$1" "$2" || { rm -rf "$2"; mv "$2.old" "$2"; return 1; }
     rm -rf "$2.old"

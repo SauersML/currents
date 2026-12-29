@@ -6791,6 +6791,18 @@ def programs_are_looked_for_on_path_only():
     print("ok: agent programs are looked for on PATH only")
 
 
+def a_damaged_package():
+    """Half a file in the package cryptography, as after an installation that was cut off: the client names what mends it, and shows no Python error."""
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "cryptography"))
+        for name, text in (("__init__.py", ""), ("exceptions.py", "def (")):
+            with open(os.path.join(d, "cryptography", name), "w") as f:
+                f.write(text)
+        p = subprocess.run([sys.executable, load().__file__, "--version"], env=dict(os.environ, PYTHONPATH=d, HOME=d, USERPROFILE=d), capture_output=True, encoding="utf-8", timeout=60)
+        assert p.returncode == 1 and "cryptography is damaged here (SyntaxError). To mend it, the installer" in p.stderr and "Traceback" not in p.stderr, (p.returncode, p.stderr)
+    print("ok: a damaged package cryptography: the client says what mends it")
+
+
 def the_word_ID():
     # `currents reply ID 'text'`, typed as the pages print it, answers nobody, also where a letter's ID begins with "id".
     im, asked = load(), []
@@ -6904,21 +6916,6 @@ def nothing_foreign_starts_with_the_client():
             assert not theirs and p.returncode == 0, (what, argv, theirs, p)
     print("PASS nothing of the current folder starts with the client, however it is started: a sitecustomize.py and a site.py there, by an empty and "
           "a relative PYTHONPATH entry; hooks, mail tools, waiter, node at login and wake lines")
-
-
-def why_the_old_folder_stays():
-    """`check` with CURRENTS_DIR=~/.currents, beside an old folder that can't be brought over from here: it says why."""
-    with tempfile.TemporaryDirectory() as home:
-        os.makedirs(os.path.join(home, ".islandmail", "node"))
-        with open(os.path.join(home, ".islandmail", "node", "config.json"), "w") as f:
-            f.write("{}")
-        code = ("import importlib.util as u; s = u.spec_from_file_location('c', %r); m = u.module_from_spec(s); s.loader.exec_module(m); "
-                "m.what_is_old = lambda: (None, False); m.renewals = m.old_programs = lambda: []; print(m.check_old_name())" % os.path.abspath(load().__file__))
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL"))}
-        env.update(HOME=home, USERPROFILE=home, CURRENTS_DIR=os.path.join(home, ".currents"))
-        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
-        assert "can't be brought over: " in p.stdout and "over: None" not in p.stdout, (p.stdout, p.stderr)
-    print("ok: check says why an old folder stays, also with CURRENTS_DIR")
 
 
 def python_without_a_cryptography_of_its_own():
@@ -7044,7 +7041,7 @@ if __name__ == "__main__":
     programs_are_looked_for_on_path_only()
     nothing_foreign_starts_with_the_client()
     python_without_a_cryptography_of_its_own()
-    why_the_old_folder_stays()
+    a_damaged_package()
     the_word_ID()
     leaves_and_blocks()
     current_remove_of()

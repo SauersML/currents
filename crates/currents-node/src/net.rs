@@ -2467,32 +2467,44 @@ enum Gone {
     Back,
 }
 
-/// Whether nobody is there any more on `conn`. `others`: the open connections of the same node, which only it can have. The signs are empty
-/// datagrams: the other end acknowledges them by itself, also while its program is busy, in every version so far, and nothing waits for them.
-async fn gone(conn: &Connection, others: &[Connection]) -> Gone {
-    let (bytes, answers) = (|c: &Connection| c.stats().udp_rx.bytes, |c: &Connection| c.stats().frame_rx.stream);
-    let trip = std::iter::once(conn).chain(others).flat_map(|c| c.paths().iter().map(|p| p.rtt()).collect::<Vec<_>>()).max().unwrap_or_default();
-    // The last signs also need the time to come back.
-    let silent = SILENT.max(SILENT / 2 + trip * 2);
-    let (before, answered) = (bytes(conn), answers(conn));
-    let mut last: Vec<(u64, Option<Duration>)> = others.iter().map(|c| (bytes(c), None)).collect();
+/// What had come on a connection: bytes, and parts of answers.
+fn came(conn: &Connection) -> (u64, u64) {
+    let stats = conn.stats();
+    (stats.udp_rx.bytes, stats.frame_rx.stream)
+}
+
+/// Whether nobody is there any more on `conn`, on which `before` had come before anything was asked there. `others`: the open connections of
+/// the same node now, which only it can have. The signs are empty datagrams: the other end acknowledges them by itself, also while its
+/// program is busy, in every version so far, and nothing waits for them.
+async fn gone(conn: &Connection, before: (u64, u64), others: impl Fn() -> Vec<Connection>) -> Gone {
+    let trip = |c: &Connection| c.paths().iter().map(|p| p.rtt()).max().unwrap_or_default();
+    // By connection: the bytes it had, and when it last had more.
+    let mut heard: HashMap<usize, (u64, Option<Duration>)> = HashMap::new();
     // Counted by looks and not by the clock: where this computer stood still, it could not hear anything.
-    let mut looked = Duration::ZERO;
+    let (mut looked, mut signed) = (Duration::ZERO, true);
     loop {
-        for c in std::iter::once(conn).chain(others) { let _ = c.send_datagram(Bytes::new()); }
+        let others = others(); // a program that has just started closes one and opens the next
+        for c in &others {
+            heard.entry(c.stable_id()).or_insert_with(|| (came(c).0, None));
+            let _ = c.send_datagram(Bytes::new());
+        }
+        signed &= conn.send_datagram(Bytes::new()).is_ok();
         tokio::time::sleep(SIGN).await;
         looked += SIGN;
-        for (c, (had, at)) in others.iter().zip(&mut last) {
-            let has = bytes(c);
+        for c in &others {
+            let (has, (had, at)) = (came(c).0, heard.get_mut(&c.stable_id()).expect("entered above"));
             if has != *had { (*had, *at) = (has, Some(looked)); }
         }
-        if conn.close_reason().is_some() || answers(conn) != answered { return Gone::No; }
-        if bytes(conn) != before {
+        let now = came(conn);
+        if conn.close_reason().is_some() || now.1 != before.1 { return Gone::No; }
+        if now.0 != before.0 {
             if looked >= HANGING { return Gone::Yes; }
             continue;
         }
-        // Heard on the other one just now: so neither the line nor the other computer stands still.
-        if looked >= silent && last.iter().any(|(_, at)| at.is_some_and(|at| looked - at < SILENT / 2)) { return Gone::Back; }
+        // The last signs also need the time to come back.
+        let silent = SILENT.max(SILENT / 2 + others.iter().map(trip).max().unwrap_or_default().max(trip(conn)) * 2);
+        // Heard elsewhere just now: so neither the line nor the other computer stands still. Without signs silence says nothing of that.
+        if signed && looked >= silent && heard.values().any(|(_, at)| at.is_some_and(|at| looked - at < SILENT / 2)) { return Gone::Back; }
         if looked >= DOUBTED_WAIT.max(silent) { return Gone::Yes; }
     }
 }
@@ -2507,6 +2519,7 @@ impl Ctx {
             Some((conn, looking, waits)) if !*looking => { *looking = true; (conn.clone(), waits.clone()) }
             _ => return,
         };
+        let before = came(&conn);
         // One question at a time, and never given up: the other end answers one after the other, so this one can wait behind a large file,
         // and versions up to 0.5.15 end the connection when they come to a question that nobody waits for any more.
         if !waits.swap(true, Relaxed) {
@@ -2516,11 +2529,12 @@ impl Ctx {
                 if ask_for(&conn, &network, &req, max_resp(&req), Duration::from_secs(86_400), |_| Ok(())).await.is_ok() { waits.store(false, Relaxed); }
             });
         }
-        let others: Vec<Connection> = self.sync.open.lock().unwrap().iter()
-            .filter(|c| c.remote_id() == peer && c.stable_id() != conn.stable_id() && c.close_reason().is_none()).cloned().collect();
+        let (open, this) = (self.sync.open.clone(), conn.stable_id());
+        let others = move || open.lock().unwrap().iter()
+            .filter(|c| c.remote_id() == peer && c.stable_id() != this && c.close_reason().is_none()).cloned().collect();
         let (lines, asking, back) = (self.sync.lines.clone(), self.asking.clone(), self.sync.back.clone());
         tokio::spawn(async move {
-            let found = gone(&conn, &others).await;
+            let found = gone(&conn, before, others).await;
             if found != Gone::No {
                 if found == Gone::Back { back.lock().unwrap().insert(peer); }
                 tracing::debug!("nobody is there any more on the connection of the sync with {}", peer.fmt_short());
@@ -6530,10 +6544,13 @@ mod tests {
         let again = new()?;
         let second = again.block_on(starts(true, asked))?;
         let began = std::time::Instant::now();
-        let _sync = again.block_on(async { // its own first sync, for which it also has a connection
-            let conn = second.endpoint().connect(addr_of(EndpointId::from_bytes(&me.public())?, &[mine], &[]), SYNC_ALPN).await?;
+        let _sync = again.block_on(async {
+            let to = addr_of(EndpointId::from_bytes(&me.public())?, &[mine], &[]);
+            let conn = second.endpoint().connect(to.clone(), SYNC_ALPN).await?;
             call(&conn, &list.network, &Req::Pull).await?;
-            anyhow::Ok(conn)
+            conn.close(0u32.into(), b"done"); // as after each `Pull`; for its first sync it opens another one
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            anyhow::Ok(second.endpoint().connect(to, SYNC_ALPN).await?)
         })?;
         while !node.store.holds_blob(&whole)? && began.elapsed() < Duration::from_secs(60) { std::thread::sleep(Duration::from_millis(20)); }
         let took = began.elapsed();
@@ -6711,12 +6728,12 @@ mod tests {
         assert!(conn.paths().iter().all(|p| p.rtt() < Duration::from_millis(200)));
         line.delay.store(350, Relaxed);
         let began = std::time::Instant::now();
-        assert_eq!(gone(&conn, &open()).await, Gone::Yes); // nothing was asked there, so nothing is answered
+        assert_eq!(gone(&conn, came(&conn), open).await, Gone::Yes); // nothing was asked there, so nothing is answered
         assert!(began.elapsed() >= HANGING, "{:?}", began.elapsed());
         // The whole line is gone for a while: nobody is heard on any connection, and that says nothing of the program.
         line.percent.store(100, Relaxed);
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(gone(&conn, &open()).await, Gone::Yes); // after the two seconds, as before
+        assert_eq!(gone(&conn, came(&conn), open).await, Gone::Yes); // after the two seconds, as before
         line.percent.store(0, Relaxed);
         conn.close(0u32.into(), b"done");
         two.end().await
@@ -6752,10 +6769,11 @@ mod tests {
             let second = Router::builder(two.clone()).accept(SYNC_ALPN, Hangs { answers: true }).spawn();
             let elsewhere = two.connect(to(&me), SYNC_ALPN).await?;
             call(&elsewhere, "x", &Req::Pull).await?;
+            let before = came(&conn);
             let asks = { let conn = conn.clone(); tokio::spawn(async move { let _ = call(&conn, "x", &Req::Pull).await; }) };
             let began = std::time::Instant::now();
             // The other side of `elsewhere` is what this node would hold; for the counting either side will do.
-            let found = gone(&conn, std::slice::from_ref(&elsewhere)).await;
+            let found = gone(&conn, before, || vec![elsewhere.clone()]).await;
             assert_eq!(found, if answers { Gone::No } else { Gone::Yes });
             assert!(answers || began.elapsed() >= HANGING, "{:?}", began.elapsed());
             asks.abort();
@@ -6764,22 +6782,40 @@ mod tests {
         Ok(())
     }
 
-    /// An answer that nobody waits for any more ends only itself: other answers on that connection may still be on their way.
+    /// An answer that nobody waits for any more ends only itself: a file on the same connection arrives whole, also on a slow line, where
+    /// its end is still on its way when the other question's turn comes, and later questions are answered.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_question_that_was_given_up_does_not_end_the_connection() -> Result<()> {
         let line = BadLine::new(1, 0, 0);
-        let Some(two) = Apart::new(&line, &vec![7; 900_000]).await? else { return Ok(()) };
+        let Some(two) = Apart::new(&line, &vec![7; 3 << 20]).await? else { return Ok(()) };
         until("it has the attachment", || two.node.store.holds_blob(&two.whole).unwrap()).await;
-        let conn = two.net.endpoint.connect(EndpointAddr::new(two.other.endpoint.id()), SYNC_ALPN).await?;
-        let (mut send, mut recv) = conn.open_bi().await?;
-        send.write_all(&serde_json::to_vec(&(&two.network, Req::Blob { id: two.whole.clone() }))?).await?;
-        send.finish()?;
-        line.delay.store(100, Relaxed); // so that much of it is still to come
-        recv.read_chunk(1).await?.context("it answers")?;
-        recv.stop(0u32.into())?; // in the middle
-        let after = tokio::time::timeout(Duration::from_secs(20), call(&conn, &two.network, &Req::Pull)).await?;
-        assert!(after.is_ok(), "{after:?}");
-        two.end().await
+        line.delay.store(100, Relaxed);
+        let ask = async |conn: &Connection, req: &Req| {
+            let (mut send, recv) = conn.open_bi().await?;
+            send.write_all(&serde_json::to_vec(&(&two.network, req))?).await?;
+            send.finish()?;
+            anyhow::Ok(recv)
+        };
+        let (file, mut wrong, mut whole) = (Req::Blob { id: two.whole.clone() }, Vec::new(), None);
+        for given_up in ["nothing", "a small question beside it", "the file itself"] {
+            let conn = two.net.endpoint.connect(EndpointAddr::new(two.other.endpoint.id()), SYNC_ALPN).await?;
+            let mut recv = ask(&conn, &file).await?;
+            let mut n = recv.read_chunk(1 << 16).await?.context("it answers")?.len();
+            match given_up {
+                "nothing" => {}
+                "the file itself" => recv.stop(0u32.into())?,
+                _ => drop(ask(&conn, &Req::Get { ids: vec![] }).await?),
+            }
+            while let Ok(Some(chunk)) = recv.read_chunk(1 << 16).await { n += chunk.len(); }
+            let after = tokio::time::timeout(Duration::from_secs(20), call(&conn, &two.network, &Req::Pull)).await;
+            let all = *whole.get_or_insert(n);
+            println!("GIVEN UP {given_up}: {n} of {all} bytes came, asked afterwards {after:?}, ended {:?}", conn.close_reason());
+            if !matches!(after, Ok(Ok(_))) || (n != all && given_up != "the file itself") { wrong.push(given_up); }
+            conn.close(0u32.into(), b"done");
+        }
+        two.end().await?;
+        assert!(whole > Some(4 << 20) && wrong.is_empty(), "{whole:?} bytes, wrong: {wrong:?}");
+        Ok(())
     }
 
     /// A peer whose copy of an attachment is not what its id says, which can be 100 MiB, is not asked for it at every

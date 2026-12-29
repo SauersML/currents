@@ -380,6 +380,8 @@ pub struct Node {
     pub(crate) net_way: Mutex<crate::ways::Ways>,
     /// Why the network could not be opened the last time, for whoever waits for it (`net::why_shut`).
     pub net_fault: Mutex<Option<String>>,
+    /// How many changes of the trust file have waited for a second or more, as another program has it open (`invite::edit_trust_for`).
+    pub(crate) trust_held: std::sync::atomic::AtomicUsize,
     /// A peer can ask us to pull from itself, never to dial a third party.
     pub pull: Mutex<HashSet<PublicKey>>,
     pub(crate) pull_budget: Mutex<crate::net::PullBudget>,
@@ -629,6 +631,7 @@ impl Node {
             net_wanted: Mutex::new(None),
             net_way: Mutex::default(),
             net_fault: Mutex::new(None),
+            trust_held: Default::default(),
             pull: Mutex::new(HashSet::new()),
             pull_budget: Mutex::default(),
             pull_due: tokio::sync::Notify::new(),

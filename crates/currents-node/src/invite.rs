@@ -542,9 +542,15 @@ pub(crate) fn trust_stands_still() -> std::sync::MutexGuard<'static, ()> {
 /// Between such tries neither EDIT nor the store is kept, so that others who join wait beside this one and not behind it.
 /// The client holds a lock while it changes the file (`trust_lock`), and so does each try here: else what one of the two writes between
 /// the other's last look and its replace would be lost. A lock that is taken is waited for in the same way.
-pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+pub(crate) fn edit_trust(node: &Node, f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
     -> Result<MemberList, ApiError> {
-    let (mut changed, mut held) = (0, None);
+    edit_trust_for(node, HELD, f)
+}
+
+/// The same, but a file that is held is waited for up to `most`. After `HELD` the node says that it waits (`trust_held`).
+fn edit_trust_for(node: &Node, most: Duration, mut f: impl FnMut(&mut MemberList, &str, &rusqlite::Transaction) -> Result<(), ApiError>)
+    -> Result<MemberList, ApiError> {
+    let (mut changed, mut held, mut waits) = (0, None, None);
     while changed < 20 {
         let tried = { let _g = EDIT.lock().unwrap(); try_edit_trust(node, &mut f)? };
         match tried {
@@ -554,7 +560,8 @@ pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &
                 tracing::info!("the trust file was changed by somebody else meanwhile; doing this change again on the new one");
             }
             Edit::Held(e) => {
-                if held.get_or_insert_with(std::time::Instant::now).elapsed() >= HELD {
+                let since = held.get_or_insert_with(std::time::Instant::now).elapsed();
+                if since >= most {
                     tracing::warn!("the trust file is held by another program: {e}");
                     if e.kind() == std::io::ErrorKind::WouldBlock {
                         return Err(ApiError { retry_after: Some(1), ..ApiError::new(503,
@@ -568,14 +575,35 @@ pub(crate) fn edit_trust(node: &Node, mut f: impl FnMut(&mut MemberList, &str, &
                         "the trust file of this node is busy: another program has it open. Nothing was changed; run the same command again"
                     }) });
                 }
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                if since >= HELD && waits.is_none() {
+                    tracing::info!("the trust file is held by another program; waiting up to {} s: {e}", most.as_secs());
+                    waits = Some(Waits::on(node));
+                }
+                // Each try writes the whole new file.
+                std::thread::sleep(Duration::from_millis(if since < HELD { 20 } else { 250 }));
             }
         }
     }
     Err(ApiError { retry_after: Some(1), ..ApiError::new(503, "the trust file is being changed all the time; try again soon") })
 }
 
-const HELD: std::time::Duration = std::time::Duration::from_secs(1);
+const HELD: Duration = Duration::from_secs(1);
+/// How long a join waits for this node's own trust file. The inviting node has let it in by then, and the invite is used.
+const JOIN_HELD: Duration = Duration::from_secs(90);
+
+/// Counted in `Node::trust_held` until it is dropped.
+struct Waits<'a>(&'a Node);
+
+impl Waits<'_> {
+    fn on(node: &Node) -> Waits<'_> {
+        node.trust_held.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Waits(node)
+    }
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) { self.0.trust_held.fetch_sub(1, std::sync::atomic::Ordering::Relaxed); }
+}
 
 /// What came of one try to edit the trust file. Of the last two nothing is written or spent.
 enum Edit {
@@ -925,6 +953,10 @@ pub fn join_prepare(node: &Node, body: &Value) -> Result<JoinPlan, ApiError> {
 
 /// Second half: unless the inviting node refused, trust it and make sure this node may certify the invited name.
 pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Value, ApiError> {
+    join_finish_for(node, plan, outcome, JOIN_HELD)
+}
+
+fn join_finish_for(node: &Node, plan: JoinPlan, outcome: Outcome, most: Duration) -> Result<Value, ApiError> {
     let full = matches!(&outcome, Outcome::Answered(v) if v["current_full"] == true);
     let current = plan.inv.current.as_deref().filter(|_| !full).map(safe_current);
     // How far this clock is ahead of the inviting node's, which says its time from 0.5.6 on.
@@ -954,7 +986,7 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
     // Whoever invited, and its other sessions.
     let host = inv.from.clone().filter(|f| inv.node.covers(f)).or_else(|| inv.node.names.iter().find(|n| !n.ends_with('.')).cloned());
     let mut theirs = Value::Null;
-    let list = edit_trust(node, |list, me, db| {
+    let list = edit_trust_for(node, most, |list, me, db| {
         (added_name, suggested) = (false, Vec::new()); // of an earlier try
         if joined { db.execute("INSERT OR IGNORE INTO joined_with VALUES (?)", [b64u(&inv.nonce)]).map_err(anyhow::Error::from)?; }
         // A fresh host (this node alone on its trust file) takes the inviter's relays: it has no others and may need
@@ -991,7 +1023,12 @@ pub fn join_finish(node: &Node, plan: JoinPlan, outcome: Outcome) -> Result<Valu
             if fresh { list.relays.push(r.clone()); } else { suggested.push(r.clone()); }
         }
         Ok(())
-    })?;
+    }).map_err(|e| if (joined || already) && e.status == 503 && e.retry_after.is_some() {
+        // What `edit_trust` says is true of this computer alone.
+        ApiError { message: format!("the computer of whoever invited you has let this one in already, but this one could not write that down: its trust \
+            file {} is in use by another program. Your invite still works for this computer: run the same command again once that program is done \
+            with the file", node.opts.members_file.as_deref().unwrap_or(Path::new("")).display()), ..e }
+    } else { e })?;
     crate::net::note_relays(node, &inv.node.key, &inv.relay)?;
     if let (Some(people), Some(c)) = (&people, inv.current.as_deref()) { crate::people::from_inviter(node, &inv.node.key, c, people); }
     // Whoever uses an invite into a current wants to be in it.
@@ -2063,6 +2100,41 @@ pub(crate) mod tests {
         assert!(v["error"].as_str().is_some_and(|e| e.contains("already used")) && v.get("seq").is_none() && v.get("people").is_none(), "{v}");
         assert!(file() == before && !a.members.read().unwrap().is_node(&b.seed.public()));
         assert_eq!(answer(&a, &b, &reply_of(&b, &week(&a, "moss"), "moss"))["ok"], true, "invited again");
+    }
+
+    /// The inviting node has let this one in, and then somebody has this node's own trust file: the join waits, and says so. If that lasts
+    /// too long, it says that it is let in already, and the same invite works again.
+    #[test]
+    fn a_join_waits_for_its_own_trust_file() {
+        let (a, b) = (node_on([5u8; 32], &["alice"]), std::sync::Arc::new(node_on([5u8; 32], &[])));
+        let mut name = b.opts.members_file.clone().unwrap().into_os_string();
+        name.push(".lock");
+        let locked = || {
+            let f = std::fs::OpenOptions::new().read(true).append(true).create(true).open(&name).unwrap();
+            f.try_lock().unwrap();
+            f
+        };
+        let waits = |n: &Node| n.trust_held.load(std::sync::atomic::Ordering::Relaxed);
+        let inv = week(&a, "moss");
+        let plan = || join_prepare(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap();
+        let f = locked();
+        let e = join_finish_for(&b, plan(), Outcome::Answered(json!({ "ok": true })), Duration::from_millis(1300)).unwrap_err();
+        assert!(e.status == 503 && e.message.contains("has let this one in already") && e.message.contains("run the same command again")
+                && !e.message.contains("Nothing was changed"), "{}", e.message);
+        let e = join_finish_for(&b, plan(), Outcome::Unreachable("test".into()), HELD).unwrap_err();
+        assert!(e.status == 503 && e.message.contains("Nothing was changed"), "nobody has let it in: {}", e.message);
+        assert_eq!(waits(&b), 0);
+        let (other, next) = (b.clone(), plan());
+        let join = std::thread::spawn(move || join_finish(&other, next, Outcome::Answered(json!({ "ok": true }))).map_err(|e| e.message));
+        let began = Instant::now();
+        while waits(&b) == 0 {
+            assert!(began.elapsed() < Duration::from_secs(20) && !join.is_finished(), "it doesn't say that it waits");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        drop(f);
+        assert_eq!(join.join().unwrap().unwrap()["joined"], true);
+        assert_eq!((waits(&b), b.members.read().unwrap().nodes.len()), (0, 2));
     }
 
     /// Whether a join went through is what the inviting node has said, not what a failed try leaves here.

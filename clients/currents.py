@@ -414,9 +414,13 @@ def noted_if_room(write):
                              "Nothing is lost; the same letters may be shown again\n")
 
 
-def write_private(path, data, *, create=False, create_dirs=True, still=None):
-    # STILL is asked right before each try to replace the file at PATH, which can take a while on Windows; if it says no, the file
-    # stays as it is (Changed).
+IN_USE = ("another program has %s open, and Windows lets nobody replace it meanwhile. Try again in a moment; if it stays so, look whether "
+          "this user may write that file")
+
+
+def write_private(path, data, *, create=False, create_dirs=True, still=None, secs=5):
+    # STILL is asked right before each try to replace the file at PATH, which can take a while on Windows, up to SECS; if it says no,
+    # the file stays as it is (Changed).
     def replace():
         if still and not still():
             raise Changed(path)
@@ -443,7 +447,12 @@ def write_private(path, data, *, create=False, create_dirs=True, still=None):
                 os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
                 _while_open_elsewhere(os.replace, tmp, path)
         else:
-            _while_open_elsewhere(replace)
+            try:
+                _while_open_elsewhere(replace, secs=secs)
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                raise PermissionError(IN_USE % path) from None  # its own words name the new file beside it
     except OSError as e:
         if e.errno in NO_ROOM and not e.filename:
             raise OSError(e.errno, e.strerror, path) from None  # so that it can be said what wasn't written
@@ -455,15 +464,17 @@ def write_private(path, data, *, create=False, create_dirs=True, still=None):
             pass
 
 
-def _while_open_elsewhere(fn, *args):
+def _while_open_elsewhere(fn, *args, secs=5):
     # Windows refuses to replace or remove a file another process has open (a concurrent command reading it, or the
     # new key linked a moment ago under this temporary name). Those readers are brief: retry for a few seconds.
-    for i in range(100):
+    for i in range(secs * 20):
         try:
             return fn(*args)
         except PermissionError:
-            if os.name != "nt" or i == 99:
+            if os.name != "nt" or i == secs * 20 - 1:
                 raise
+            if i == 80 and secs > 5:
+                sys.stderr.write("currents: waiting up to %d seconds, as another program has a file of Currents open\n" % secs)
             time.sleep(0.05)
 
 
@@ -1150,11 +1161,12 @@ def no_trust_file(otherwise, config=None):
     return Fail("this node's trust file is not in the usual place (%s); %s" % (default_config(), otherwise))
 
 
-def change_trust(path, change):
+def change_trust(path, change, secs=5):
     # CHANGE(trust, this node's entry) edits the trust file at PATH, which gets a higher revision number; then wait until
     # the node goes by it (it looks every second or two). The node writes this file too (when an invite is taken), and so
     # may a person: when it isn't what was read any more, the change is made again on what is there now. Also when it was written
     # right after this, without the change. So CHANGE has to leave a trust file alone that has the change already.
+    # SECS: how long it waits, on Windows, for another program that has the file open.
     until = None
     for _ in range(50):
         with _CursorLock(path):
@@ -1167,7 +1179,7 @@ def change_trust(path, change):
             text = json.dumps(trust, indent=1)
             try:
                 # Asked last, after all that takes time: a join that the node wrote meanwhile would be gone.
-                write_private(path, text, still=lambda: read_held(path) == raw)
+                write_private(path, text, still=lambda: read_held(path) == raw, secs=secs)
             except Changed:
                 text = None
             except PermissionError:
@@ -1662,7 +1674,7 @@ def put_out(path, key, drop):
     # off the file and nobody here can ask the node. Fails otherwise: whoever puts somebody out goes by that. A node that has just written the file itself may have a number as high as ours
     # and then doesn't take ours; the next one is higher.
     for _ in range(5):
-        change_trust(path, drop)
+        change_trust(path, drop, secs=30)
         nodes = let_in_now()
         if nodes is None:
             return False
@@ -7622,6 +7634,7 @@ def join_refusal(said):
 
 NO_RELAY = "this computer reaches none of its relays"  # as the node says it (net.rs)
 JOIN_TURN = 300  # seconds for the inviting node, once reached, to get to this one
+JOIN_HELD = 90  # and then for our own node, if another program has its trust file open (invite.rs)
 
 
 def joined_before(config, invite):
@@ -7922,7 +7935,7 @@ def joining():
         lock.__enter__()
     except TimeoutError:
         sys.stderr.write("currents: another command on this computer is just joining or starting a network; waiting until it is done\n")
-        lock = _CursorLock(os.path.join(DIR, "joining"), time.time() + JOIN_TURN + 120)
+        lock = _CursorLock(os.path.join(DIR, "joining"), time.time() + JOIN_TURN + JOIN_HELD + 120)
         try:
             lock.__enter__()
         except TimeoutError:
@@ -8013,12 +8026,27 @@ def join_network(a, config, inv):
     for t in waiting if wait == a.wait else ():
         t.daemon = True
         t.start()
+    done = threading.Event()
+
+    def own_file():
+        # Whether our own node waits for its trust file: the other computer has answered then.
+        while not done.wait(2):
+            with contextlib.suppress(Fail, OSError, ValueError):
+                _node_info.pop(MAIL, None)
+                if node_info().get("trust_held") is True and not done.is_set():
+                    for t in waiting:
+                        t.cancel()
+                    sys.stderr.write("currents: the computer of whoever invited you has answered. Now this one waits, up to %d seconds, as another "
+                                     "program has its trust file open: %s\n" % (JOIN_HELD, node_config(config)[3]))
+                    return
+    if os.name == "nt":
+        threading.Thread(target=own_file, daemon=True).start()
     alike = ",".join(a.lookalike or [])
 
     def ask():
         return owner_step("join", config, a.invite.strip() + ("|lookalike=" + alike if alike else ""),
                           dict({"invite": a.invite.strip(), "wait_s": wait, "turn_s": turn}, **({"lookalike": alike} if alike else {})),
-                          timeout=turn + 45)
+                          timeout=turn + JOIN_HELD + 45)
     try:
         out = ask()
         if out.get("unreachable") == NO_RELAY and not fresh and not refused and (any(os.environ.get(n) for n in PROXIES) or note_proxy(config)):
@@ -8037,6 +8065,7 @@ def join_network(a, config, inv):
                                 "a new invite. It said:", 1)
         raise Fail(said) from None
     finally:
+        done.set()
         for t in waiting:
             t.cancel()
     n = out["inviter"]
@@ -10004,12 +10033,18 @@ def notify_state():
 
 
 def change_notify_state(change):
-    # CHANGE(state) under a lock: two sessions may turn waking on at the same time.
+    # CHANGE(state) under a lock: two sessions may turn waking on at the same time. If it changes another file, too, it returns what puts
+    # that one back, for when the state can't be written.
     os.makedirs(DIR, mode=0o700, exist_ok=True)
     with _CursorLock(notify_state_path()):
         state = notify_state()
-        change(state)
-        write_private(notify_state_path(), json.dumps(state, indent=1))
+        back = change(state)
+        try:
+            write_private(notify_state_path(), json.dumps(state, indent=1))
+        except OSError:
+            if callable(back):
+                back()
+            raise
     return state
 
 
@@ -10402,7 +10437,8 @@ def change_settings(path, name, ours, piece=None):
         if not json_same(json_rest(json_value(new), ours(name)), json_rest(value, ours(name))) \
                 or len(json_find(json_value(new), ours(name))) != len(want):
             raise ValueError("the change would touch more than our own entry")
-        if made and not json_value(new):
+        gone = made and not json_value(new)
+        if gone:
             _while_open_elsewhere(os.unlink, real)
         elif new != raw:
             write_text(path, new, newline="", was=raw)
@@ -10410,12 +10446,23 @@ def change_settings(path, name, ours, piece=None):
             notes[real] = {"made": made, "pieces": pieces, "put": put}
         else:
             notes.pop(real, None)
+        return lambda: text_back(path, None if gone else new, raw)
     try:
         change_notify_state(change)
     except (Fail, OSError, ValueError) as e:
         todo = by_hand(name, ours, piece)
         raise Fail("%s was left as it is: %s. %s" % (path, e, todo)) from None
     return bool(had)
+
+
+def text_back(path, new, raw):
+    # PATH as it was before we made NEW of RAW (None: no file). Unless somebody else has written it since.
+    if new == raw or read_raw(path) != new:
+        return
+    if raw is None:
+        _while_open_elsewhere(os.unlink, os.path.realpath(path))
+    else:
+        write_text(path, raw, newline="", was=new)
 
 
 def by_hand(name, ours, piece):
@@ -13391,6 +13438,7 @@ def renew_hooks(program, name):
                 note["pieces"] = [p.replace(json.dumps(x, ensure_ascii=False), json.dumps(line, ensure_ascii=False)) for p in note.get("pieces") or []]
             note["put"] = swapped(note.get("put") or {})
         write_text(path, new, newline="")
+        return lambda: text_back(path, new, text)
     try:
         change_notify_state(change)
     except (OSError, ValueError) as e:

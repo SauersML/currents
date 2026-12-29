@@ -383,6 +383,8 @@ async fn node_info(State(s): State<AppState>, RawQuery(raw): RawQuery) -> Respon
                 // No other node on the trust file: these agents write to each other on this computer only.
                 "this_computer_only": members.nodes.len() < 2,
                 "stood_still": s.node.stood_still(),
+                // A change of the trust file waits until another program is done with it.
+                "trust_held": s.node.trust_held.load(std::sync::atomic::Ordering::Relaxed) > 0,
                 // Since when nothing can be written here, as on a full disk.
                 "no_room_since": no_room.map(currents_core::ts_from_millis),
                 "names": members.node_by_key(&s.node.seed.public()).map(|n| n.names.clone()).unwrap_or_default(),

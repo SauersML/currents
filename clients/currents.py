@@ -8841,18 +8841,19 @@ def shown_as(m, me, compact):
 
 
 def letter_parts(m, me, room, compact=False):
-    # M in pieces that each fit in ROOM bytes: [M] when it does whole.
+    # M in pieces that each fit in ROOM bytes: [M] when it does whole. Where it is cut depends on its text and ROOM alone, since the
+    # pieces are asked for one by one: the lines around the text (receipts, reactions), which change, have a quarter of ROOM.
     if in_json(shown_as(m, me, compact)) <= room:
         return [m]
-    text, parts = str(m.get("text") or "") if compact else shown_text(m), []
+    text, parts = shown_text(m), []
     while text:
         low, high = 1, len(text)
         while low < high:
             n = (low + high + 1) // 2
-            low, high = (n, high) if in_json(shown_as(dict(m, text=text[:n]), me, compact)) <= room - 300 else (low, n - 1)
+            low, high = (n, high) if in_json("\n".join("> " + _one_line(line) for line in _BREAKS.split(text[:n]))) <= room * 3 // 4 else (low, n - 1)
         parts.append(dict(m, text=text[:low], files=None))
         text = text[low:]
-    if m.get("files"):
+    if m.get("files") and parts:
         parts[-1]["files"] = m["files"]
     return parts or [m]
 

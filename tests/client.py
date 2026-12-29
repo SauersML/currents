@@ -4302,7 +4302,7 @@ def the_refused_letter():
     im.relays_refused, im.joined_yet, im.names_of_open_invites = lambda: ([], 0), lambda ident: True, set
     this = {"names": ["wren"], "this_node": True, "reached_ago": 1, "joined_ago": 1}
     for more, says in (({}, "hasn't been reached yet"), ({"reached_ago": None, "joined_ago": None}, "hasn't been reached yet"),
-                       ({"reached_ago": None, "joined_ago": 12}, "they joined with your invite 12 s ago, and no contact with their computer is known since"),
+                       ({"reached_ago": None, "joined_ago": 12}, "they joined with your invite 12 s ago, and no contact with their computer is known since this computer's node started, or they have ended it"),
                        ({"reached_ago": 400, "joined_ago": 300}, "they joined with your invite 5 minutes ago"),
                        ({"reached_ago": 3, "joined_ago": 12}, "their computer, last reached 3 s ago, has given no key of theirs")):
         im.api = lambda ident, method, path, *a, **k: {"names": [{"name": "moss"}], "nodes": [this, {"names": ["wren"], "this_node": False, **more}, {"names": ["fern"], "this_node": False, "reached_ago": 0}]}

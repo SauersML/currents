@@ -1831,8 +1831,10 @@ def why_no_key(ident, name):
     if reached is not None and (joined is None or reached <= joined):
         return "their computer, last reached %s ago, has given no key of theirs, or they have ended it" % seconds_span(reached), ""
     if joined is not None:
-        return ("their key hasn't come: they joined with your invite %s ago, and no contact with their computer is known since" % seconds_span(joined),
-                ". It comes when their computer is on; from a sandbox that ends every program with the turn, when a command runs there again")
+        # The node keeps in memory alone when it reached whom, so after its own restart it doesn't know of earlier contact.
+        return ("no key of theirs is here: they joined with your invite %s ago, and no contact with their computer is known since this computer's "
+                "node started, or they have ended it" % seconds_span(joined),
+                ". A new key comes when their computer is on; from a sandbox that ends every program with the turn, when a command runs there again")
     return "their computer hasn't been reached yet, or they have ended their key", ""
 
 

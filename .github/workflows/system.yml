@@ -194,7 +194,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mail-tests"
           TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
             --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE" \
-            --passed "$RUNNER_TEMP/${{ inputs.asset }}.part${{ matrix.part || 1 }}"
+            --passed "$RUNNER_TEMP/${{ inputs.asset }}.part${{ matrix.part || 1 }}" --logs "$RUNNER_TEMP/test-logs"
       # Which suites passed here: build.yml packs a release only when that is every suite, once, on every system.
       - &passed
         name: Note of the suites that passed
@@ -213,7 +213,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-logs-${{ inputs.target }}-${{ matrix.part || 1 }}
-          path: ${{ runner.temp }}/mail-tests/**/*.log
+          path: ${{ runner.temp }}/test-logs
           if-no-files-found: ignore
           retention-days: 14
 

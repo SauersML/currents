@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every test: the client on its own, then each scenario on real nodes (loopback, throwaway keys and folders).
 
-  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--passed FILE] [--keep DIR] [ONLY ...]
+  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--passed FILE] [--keep DIR] [--logs DIR] [ONLY ...]
   python3 tests/run.py --complete DIR SYSTEM ...
 
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
@@ -97,6 +97,20 @@ def incomplete(folder, systems):
     return wrong
 
 
+def copy_logs(there, to):
+    """Each *.log in THERE, to the same place in TO. A name that begins with a dot loses it: an upload leaves hidden ones out."""
+    for folder, _, files in os.walk(there):
+        for f in files:
+            log = os.path.join(folder, f)
+            if f.endswith(".log") and os.path.isfile(log) and not os.path.islink(log):
+                at = os.path.join(to, *[x.lstrip(".") or "_" for x in os.path.relpath(log, there).split(os.sep)])
+                try:
+                    os.makedirs(os.path.dirname(at), exist_ok=True)
+                    shutil.copyfile(log, at)
+                except OSError as e:
+                    print("a log could not be kept: %s" % str(e)[:300], flush=True)
+
+
 def main():
     if sys.argv[1:2] == ["--complete"]:
         if len(sys.argv) < 4:
@@ -110,6 +124,7 @@ def main():
     ap.add_argument("--part", default="1/1", metavar="K/N", help="only the K-th of N parts of the suites")
     ap.add_argument("--passed", metavar="FILE", help="write the names of the suites that passed here")
     ap.add_argument("--keep", metavar="DIR", help="copy the folder of each suite that fails here: its nodes' logs and stores")
+    ap.add_argument("--logs", metavar="DIR", help="copy only the logs of each suite that fails here, those of hidden folders, too: no key, no store")
     ap.add_argument("only", nargs="*", help="run only these suites")
     a = ap.parse_args()
     root = work_folder.make("currents-tests-")
@@ -140,6 +155,8 @@ def main():
             except (OSError, shutil.Error) as e:
                 print("not all of it could be kept: %s" % str(e)[:300], flush=True)
             print("kept: %s" % to, flush=True)
+        if rc and a.logs:
+            copy_logs(there, os.path.join(a.logs, os.path.basename(there)))
         if os.path.isdir(there):
             if rc and work_folder.prune(there):
                 print("its logs and small files: %s" % there, flush=True)

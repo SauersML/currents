@@ -14,13 +14,15 @@ from two_nodes import check, report, suite_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 START = "import os, sys, two_nodes\na, work = two_nodes.suite_args('currents')\n"
+LEAVES = "for f in ('.currents/node/node.log', 'moss.log', '.currents/node/node.key'):\n    p = os.path.join(work, f)\n" \
+         "    os.makedirs(os.path.dirname(p), exist_ok=True)\n    open(p, 'w').write(f)\n"
 GOOD = {
-    "whole": START + "two_nodes.check('one', True)\ntwo_nodes.report(work)",
+    "whole": START + LEAVES + "two_nodes.check('one', True)\ntwo_nodes.report(work)",
     "not_here": START + "two_nodes.not_played('no such system', work)",
     "own_end": "import suite_end\nprint('ok: one')\nsuite_end.reached()",
 }
 BAD = {
-    "red": (START + "two_nodes.check('one', False)\ntwo_nodes.report(work)", "exit 1"),
+    "red": (START + LEAVES + "two_nodes.check('one', False)\ntwo_nodes.report(work)", "exit 1"),
     "falls": (START + "raise ValueError('fell')", "exit 1"),
     "ends": ("import os\nos._exit(5)", "exit 5"),
     "missing": (None, "exit 2"),
@@ -46,17 +48,18 @@ def main():
             f.write(text + "\n")
 
     def play(jobs, names):
-        note = os.path.join(work, "note")
-        p = subprocess.run([sys.executable, os.path.join(tests, "run.py"), "--bin", a.bin, "--jobs", str(jobs), "--passed", note, *names],
+        note, logs = os.path.join(work, "note"), os.path.join(work, "logs-%d-%d" % (jobs, len(names)))
+        p = subprocess.run([sys.executable, os.path.join(tests, "run.py"), "--bin", a.bin, "--jobs", str(jobs), "--passed", note, "--logs", logs, *names],
                            env=dict(os.environ, TMPDIR=temp, TEMP=temp, TMP=temp), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
         with open(note) as f:
-            return p.returncode, p.stdout.decode(errors="replace").replace("\r\n", "\n"), set(f.read().split())
+            kept = sorted(os.path.relpath(os.path.join(d, x), logs).replace(os.sep, "/") for d, _, files in os.walk(logs) for x in files)
+            return p.returncode, p.stdout.decode(errors="replace").replace("\r\n", "\n"), set(f.read().split()), kept
 
     def shown(name, ok, out):   # what the round inside says, only if it is needed, and never at the start of a line: this suite is read, too
         check(name, ok, "" if ok else "\n" + "\n".join("     | " + x for x in out.splitlines()[-40:]))
 
     for jobs in (1, 4):
-        rc, out, noted = play(jobs, [*GOOD, *BAD])
+        rc, out, noted, kept = play(jobs, [*GOOD, *BAD])
         said = dict(re.findall(r"^== (\w+): (.*) in \d+ s$", out, re.M))
         for name in GOOD:
             check("%s, %d at once: ok" % (name, jobs), said.get(name) == "ok" and name in noted, said.get(name))
@@ -64,8 +67,9 @@ def main():
             check("%s, %d at once: failed (%s)" % (name, jobs, why), said.get(name) == "FAILED (%s)" % why and name not in noted, said.get(name))
         shown("%d at once: the round is red and names them all" % jobs, rc == 1 and "%d suites, %d failed: " % (len(GOOD) + len(BAD), len(BAD)) in out, out)
         shown("%d at once: it shows what a suite says" % jobs, "PASS one" in out and "not played here: no such system" in out, out)
-        rc, out, noted = play(jobs, list(GOOD))
-        shown("%d at once: only good ones, and the round is green" % jobs, rc == 0 and "%d suites, 0 failed" % len(GOOD) in out and noted == set(GOOD), out)
+        check("%d at once: of the red one the logs are kept, in no hidden folder, and nothing else" % jobs, kept == ["red/currents/node/node.log", "red/moss.log"], kept)
+        rc, out, noted, kept = play(jobs, list(GOOD))
+        shown("%d at once: only good ones, and the round is green" % jobs, rc == 0 and "%d suites, 0 failed" % len(GOOD) in out and noted == set(GOOD) and not kept, out)
     report(work)
 
 

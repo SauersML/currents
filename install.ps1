@@ -32,11 +32,28 @@ function Quiet([string]$exe, [string[]]$rest) {
     $LASTEXITCODE
 }
 
+# The folder on whose disk there is no room, or nothing: by the error that was met, as what was cut off can be gone again, or by what is free now.
+function Full-Disk($met = $null) {
+    $least = $null
+    foreach ($folder in [IO.Path]::GetTempPath(), $Share) {
+        try { $free = ([IO.DriveInfo][IO.Path]::GetPathRoot($folder)).AvailableFreeSpace } catch { continue }   # none for a folder on another computer
+        if ($null -eq $least -or $free -lt $least) { $least = $free; $where = $folder }
+    }
+    $full = $null -ne $least -and $least -lt 1MB
+    for ($e = $met; $e; $e = $e.InnerException) {
+        if ($e.HResult -in -2147024784, -2147024857 -or $e.Message -match "No space left on device|os error 112") { $full = $true }
+    }
+    if ($full) { if ($null -ne $least) { $where } else { $Share } }
+}
+# Stops here; what is said is at the end of this script.
+function No-Room { throw (New-Object IO.IOException("there is no room left on the disk", -2147024784)) }
+
 # Does it, for half a minute if need be: a virus scanner, a backup or a sync program may have a file open for a moment.
 function Again([scriptblock]$do) {
     $until = (Get-Date).AddSeconds(30)
     while ($true) {
         try { & $do; return } catch {
+            for ($e = $_.Exception; $e; $e = $e.InnerException) { if ($e.HResult -in -2147024784, -2147024857) { No-Room } }
             if ((Get-Date) -gt $until) { Die "$("$_".Trim()) Run the same line again when no other program has that file open" }
             Start-Sleep -Milliseconds 500
         }
@@ -79,10 +96,12 @@ function Wait-Download($d, [string]$what) {
             $d.Here = $true
             return $true
         } catch { $why = $_.Exception }
+        $full = Full-Disk $why
         if (-not $d.Task.IsCompleted) { $d.Client.CancelAsync(); try { [void]$d.Task.Wait(2000) } catch { } }
         while ($why.InnerException -and -not ($why -is [Net.WebException] -and $why.Response)) { $why = $why.InnerException }
         Remove-Item -Force -LiteralPath $d.Part -ErrorAction SilentlyContinue
         if ($why -is [Net.WebException] -and $why.Response -and [int]$why.Response.StatusCode -eq 404) { return $false }
+        if ($full) { No-Room }
         if ($try -eq 3) { Die "could not download $($d.Url): $($why.Message). Does github.com open in a browser here? Nothing was changed" }
         Write-Host "  trying again to download $($d.Url): $($why.Message)"
         Start-Sleep -Seconds 1
@@ -1025,7 +1044,7 @@ try {
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
         # Not Get-FileHash: a Windows PowerShell that a program from PowerShell 7 started doesn't find it.
         $got = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes((Join-Path $tmp $f)))).Replace("-", "").ToLower()
-        if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
+        if ($got -ne $sums[$f]) { if (Full-Disk) { No-Room }; Die "checksum mismatch for ${f}: refusing to install" }
     }
     foreach ($f in $Files) {
         if (-not $coming.ContainsKey($f)) { Get-ReleaseFile $f } elseif (-not (Wait-ReleaseFile $f)) { Get-ReleaseFile $f }
@@ -1058,12 +1077,87 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $BinDir, $Share | Out-Null
-    # The program has to run here before it takes the place of the one that does.
+    # All that needs room is written beside what is there, and takes its place only when the last of it is whole: on a full disk the
+    # programs that are here go on.
     $WhatFor = "The installed programs were not changed. "
-    $ready = Join-Path $BinDir "currents-node.new.exe"
-    Again { Copy-Item (Join-Path $tmp $NodeAsset) $ready -Force }
-    & $ready --version
+    $program = Join-Path $tmp $NodeAsset
+    $ready = New-Object Collections.ArrayList     # the new files. Deleted at the end where they are still there
+    $changes = New-Object Collections.ArrayList   # each: the new file, its place, and how the old one is called meanwhile
+    function Add-New([string]$to, [string]$from, [string]$text, [string]$aside = "old", [string]$new = "$to.new") {
+        [void]$ready.Add($new)
+        Again { if ($from) { Copy-Item -LiteralPath $from -Destination $new -Force } else { [IO.File]::WriteAllText($new, $text) } }
+        [void]$changes.Add(@($new, $to, $aside))
+    }
+    # The program has to run here before it takes the place of the one that does.
+    $node = Join-Path $BinDir "currents-node.exe"
+    $newNode = Join-Path $BinDir "currents-node.new.exe"
+    Add-New $node $program -new $newNode
+    & $newNode --version
     if ($LASTEXITCODE -ne 0) { Die "this release's currents-node does not run here. $WhatFor" }
+    $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command: only where something from before the new name is
+    $before = $was -eq "islandmail"
+    foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
+    if ($before) { Add-New $oldNode $program }
+    Add-New (Join-Path $Share "requirements.txt") (Join-Path $tmp "requirements.txt")
+    Add-New (Join-Path $Share "currents.py") (Join-Path $tmp "$was.py")
+    Add-New (Join-Path $Share "check_release.py") (Join-Path $tmp "check_release.py")   # `currents update` checks the next release's installer with it before that runs
+    if ($sums.ContainsKey($pi)) { Add-New (Join-Path $Share $pi) (Join-Path $tmp $pi) }
+    if ($sums.ContainsKey($opencode)) {  # OpenCode takes a plugin as a folder
+        $folder = Join-Path $Share "opencode-currents"
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
+        Add-New (Join-Path $folder "index.js") (Join-Path $tmp $opencode)
+    }
+
+    # The command: currents.exe is the node's program under that name, which starts the client (client.rs). The program of an older
+    # release (-Tag) can't: there currents.cmd does it, as that release has it. Other installers use this folder, too: a program
+    # of that name that isn't ours stays as it is. The same goes for the old name, islandmail.exe, on a computer that had it.
+    $cmd = Join-Path $BinDir "currents.cmd"
+    # What is written in the program's file says which it is. It isn't started for that: v0.5.2, given a word it doesn't know, was seen to hang.
+    $has = { param($file, $words) [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($words) }
+    # $exe is there and not the installer's.
+    $foreign = {
+        $script:Ours = $true
+        if (Test-Path -LiteralPath $exe) { Again { $script:Ours = & $has $exe "currents-node keygen SEED_FILE" } }
+        -not $script:Ours
+    }
+    # One that runs, as `currents update` does, can only be renamed: to .replaced1 and so on, which go away with the next start of the new one, or here.
+    $gone = { Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).replaced*" | Remove-Item -Force -ErrorAction SilentlyContinue }
+    $exe = Join-Path $BinDir "currents.exe"
+    $starts = & $has $program "currents.exe starts the client"
+    $ours = -not (& $foreign)
+    if (-not $ours) {
+        Write-Host "note: $exe is not the installer's, so it stays as it is, and ``currents`` starts that program, not Currents. To have Currents there, move it away and install again. Until then the command is $cmd"
+    }
+    & $gone
+    if ($starts -and $ours) {
+        Add-New $exe $program -aside "replaced"
+        # Lines that name currents.cmd go on working.
+        $wrapper = "@rem For lines that name this file, installed by install.ps1. The command is currents.exe beside it.`r`n@`"%~dp0currents.exe`" %*`r`n"
+    } else {
+        # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
+        $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
+            "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
+            "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
+    }
+    Add-New $cmd -text $wrapper -aside "replaced"
+    if ($ours -and -not $starts) { [void]$changes.Add(@("", $exe, "replaced")) }   # it goes away: it would go before the .cmd
+    # The old name, only on a computer that had it. Until v0.5.13 this .cmd came to every computer: there it stays, and nothing more by that name comes.
+    $oldCmd = Join-Path $BinDir "islandmail.cmd"
+    if (-not $before -and -not (Test-Path -LiteralPath $oldCmd)) {
+    } elseif ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
+        Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
+    } else {
+        Add-New $oldCmd -text "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0$(if ($starts -and $ours) { "currents.exe" } else { "currents.cmd" })`" %*`r`n" -aside "replaced"
+    }
+    $exe = Join-Path $BinDir "islandmail.exe"
+    if ($before) {
+        if (& $foreign) { Write-Host "note: $exe is not the installer's, so it stays as it is" }
+        else {
+            & $gone
+            if (& $has $program "islandmail.exe does too") { Add-New $exe $program -aside "replaced" }
+            else { [void]$changes.Add(@("", $exe, "replaced")) }   # an older release: it would go before the .cmd, and start a node
+        }
+    }
 
     # The client's private Python environment. The one that is in use is never worked in: a new one is made beside it, looked at, and only
     # then takes its place. The packages' own files need no pip in it, which takes several seconds.
@@ -1096,45 +1190,40 @@ try {
         }
         try { Set-Venv $newVenv $venv { & $runs $vpy } } catch { Die "the new Python environment could not take its place: $("$_".Trim()). $WhatFor" }
     }
-    $WhatFor = ""
-    # A running exe cannot be overwritten but can be renamed: move the old one aside first. One moved aside earlier may
-    # still run, and then can't be deleted: this one gets another name.
-    $node = Join-Path $BinDir "currents-node.exe"
-    $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command: only where something from before the new name is
+    # From here on nothing needs room. A running exe cannot be overwritten but can be renamed: each old file is moved aside first. One moved
+    # aside earlier may still run, and then can't be deleted: this one gets another name. If one can't take its place, all are as they were.
     $clear = { foreach ($exe in $node, $oldNode) {
         Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
     } }
-    $before = $was -eq "islandmail"
-    foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
     & $clear
-    $back = @{}   # where each was moved to
+    $moved = New-Object Collections.ArrayList   # each: the place, and where the old one is now
     try {
-        foreach ($exe in $node, $oldNode) {
-            $aside = "$exe.old"
-            for ($n = 2; Test-Path -LiteralPath $aside; $n++) { $aside = "$exe.old$n" }
-            if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside }; $back[$exe] = $aside }
+        foreach ($change in $changes) {
+            $new, $to, $word = $change
+            $aside = ""
+            if (Test-Path -LiteralPath $to) {
+                for ($n = 1; $true; $n++) {
+                    $free = "$to.$word$n"
+                    Remove-Item -Force -LiteralPath $free -ErrorAction SilentlyContinue
+                    if (-not (Test-Path -LiteralPath $free)) { break }
+                }
+                Again { Move-Item -LiteralPath $to -Destination $free }
+                $aside = $free
+            }
+            [void]$moved.Add(@($to, $aside))
+            if ($new) { Again { Move-Item -LiteralPath $new -Destination $to } }
         }
-        Again { Move-Item -LiteralPath $ready -Destination $node }
-        if ($before) { Again { Copy-Item $node $oldNode } }
     } catch {
-        foreach ($exe in $back.Keys) { Move-Item -LiteralPath $back[$exe] -Destination $exe -Force -ErrorAction SilentlyContinue }
+        $moved.Reverse()
+        foreach ($m in $moved) {
+            Remove-Item -Force -LiteralPath $m[0] -ErrorAction SilentlyContinue
+            if ($m[1]) { Move-Item -LiteralPath $m[1] -Destination $m[0] -Force -ErrorAction SilentlyContinue }
+        }
         throw
     }
-    & $clear  # nothing stays of a program that doesn't run
-    # Beside it first: whole or not at all, as on a full disk.
-    $put = { param($from, $to)
-        Again { Copy-Item -LiteralPath $from -Destination "$to.new" -Force }
-        Again { Move-Item -LiteralPath "$to.new" -Destination $to -Force }
-    }
-    & $put (Join-Path $tmp "requirements.txt") (Join-Path $Share "requirements.txt")
-    & $put (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py")
-    & $put (Join-Path $tmp "check_release.py") (Join-Path $Share "check_release.py")   # `currents update` checks the next release's installer with it before that runs
-    if ($sums.ContainsKey($pi)) { & $put (Join-Path $tmp $pi) (Join-Path $Share $pi) }
-    if ($sums.ContainsKey($opencode)) {  # OpenCode takes a plugin as a folder
-        $folder = Join-Path $Share "opencode-currents"
-        New-Item -ItemType Directory -Force -Path $folder | Out-Null
-        & $put (Join-Path $tmp $opencode) (Join-Path $folder "index.js")
-    }
+    foreach ($m in $moved) { if ($m[1]) { Remove-Item -Force -LiteralPath $m[1] -ErrorAction SilentlyContinue } }   # nothing stays of a program that doesn't run
+    & $clear
+    $WhatFor = ""
 
     # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
     if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
@@ -1142,68 +1231,6 @@ try {
             # `currents update` shows only the lines that begin so.
             Write-Host "currents: the programs under the old name could not be led to the new ones ($("$LastLine" -replace '^currents: ', '')). Once more: currents restart"
         }
-    }
-
-    # The command: currents.exe is the node's program under that name, which starts the client (client.rs). The program of an older
-    # release (-Tag) can't: there currents.cmd does it, as that release has it. Other installers use this folder, too: a program
-    # of that name that isn't ours stays as it is. The same goes for the old name, islandmail.exe, on a computer that had it.
-    $cmd = Join-Path $BinDir "currents.cmd"
-    # What is written in the program's file says which it is. It isn't started for that: v0.5.2, given a word it doesn't know, was seen to hang.
-    $has = { param($file, $words) [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($words) }
-    $program = Join-Path $tmp $NodeAsset
-    # $exe is there and not the installer's.
-    $foreign = {
-        $script:Ours = $true
-        if (Test-Path -LiteralPath $exe) { Again { $script:Ours = & $has $exe "currents-node keygen SEED_FILE" } }
-        -not $script:Ours
-    }
-    # One that runs, as `currents update` does, can only be renamed. It goes away with the next start of the new one, or here.
-    $away = {
-        for ($n = 1; $true; $n++) {
-            $aside = "$exe.replaced$n"
-            Remove-Item -Force -LiteralPath $aside -ErrorAction SilentlyContinue
-            if (-not (Test-Path -LiteralPath $aside)) { break }
-        }
-        if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
-    }
-    $gone = { Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).replaced*" | Remove-Item -Force -ErrorAction SilentlyContinue }
-    $place = {
-        Again { Copy-Item -LiteralPath $program -Destination "$exe.new" -Force }
-        . $away
-        Again { Move-Item -LiteralPath "$exe.new" -Destination $exe }
-        & $gone
-    }
-    $exe = Join-Path $BinDir "currents.exe"
-    $starts = & $has $program "currents.exe starts the client"
-    $ours = -not (& $foreign)
-    if (-not $ours) {
-        Write-Host "note: $exe is not the installer's, so it stays as it is, and ``currents`` starts that program, not Currents. To have Currents there, move it away and install again. Until then the command is $cmd"
-    }
-    if ($starts -and $ours) {
-        & $place
-        # Lines that name currents.cmd go on working.
-        $wrapper = "@rem For lines that name this file, installed by install.ps1. The command is currents.exe beside it.`r`n@`"%~dp0currents.exe`" %*`r`n"
-    } else {
-        # It finds its folder by itself: cmd reads this file in the system's old code page, which garbles an accent in the home's name.
-        $wrapper = "@echo off`r`nrem Currents client, installed by install.ps1: its own Python environment, the node binary beside it on PATH.`r`n" +
-            "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
-            "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
-    }
-    Again { [IO.File]::WriteAllText($cmd, $wrapper) }
-    if ($ours -and -not $starts) { . $away; & $gone }   # it would go before the .cmd
-    # The old name, only on a computer that had it. Until v0.5.13 this .cmd came to every computer: there it stays, and nothing more by that name comes.
-    $oldCmd = Join-Path $BinDir "islandmail.cmd"
-    if (-not $before -and -not (Test-Path -LiteralPath $oldCmd)) {
-    } elseif ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
-        Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
-    } else {
-        Again { [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0$(if ($starts -and $ours) { "currents.exe" } else { "currents.cmd" })`" %*`r`n") }
-    }
-    $exe = Join-Path $BinDir "islandmail.exe"
-    if ($before) {
-        if (& $foreign) { Write-Host "note: $exe is not the installer's, so it stays as it is" }
-        elseif (& $has $program "islandmail.exe does too") { & $place }
-        else { . $away; & $gone }   # an older release: it would go before the .cmd, and start a node
     }
 
     $help = Start-Beside (Join-Path $venv "Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "--help") "help"   # beside the next, which can take a second
@@ -1266,11 +1293,16 @@ try {
         Write-Host ""
         Write-Host "An invite that comes later is no trouble: currents join takes it, and a network that nobody has used gives way."
     }
+} catch {
+    # What failed can have had other words for it.
+    $full = Full-Disk $_.Exception
+    if ($full) { Write-Host "currents install: there is no room left on the disk with $full. ${WhatFor}Make some, then run the same line again" -ForegroundColor Red }
+    throw
 } finally {
     # What still downloads when something else failed ends first: a file that is open can't be deleted.
     foreach ($d in $coming.Values) { if ($d.Client) { $d.Client.CancelAsync() } }
     foreach ($d in $coming.Values) { if ($d.Client) { try { [void]$d.Task.Wait(2000) } catch { }; $d.Client.Dispose() } }
     foreach ($n in $kept.Keys) { [Environment]::SetEnvironmentVariable($n, $kept[$n]) }  # this may be the user's own session (irm | iex)
     Pop-Location
-    foreach ($left in $tmp, $newVenv, $ready) { if ($left) { Remove-Item -Recurse -Force -LiteralPath $left -ErrorAction SilentlyContinue } }
+    foreach ($left in @($tmp, $newVenv) + @($ready)) { if ($left) { Remove-Item -Recurse -Force -LiteralPath $left -ErrorAction SilentlyContinue } }
 }

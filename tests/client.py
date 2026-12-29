@@ -3431,6 +3431,11 @@ def current_remove_of():
     assert asked.pop() == ("remove", {"current": "moss/tea", "of": "fern"}) and "not known" not in said
     said = run({"would": ["fern", "far1"], "unknown": ["far1"]}, yes=False)
     assert "\n1 of them is not known here;" in said and "elsewhere: far1\nNobody was removed yet." in said and asked.pop(), said
+    # Who has a home elsewhere, too, isn't taken out, and that is said before and after.
+    said = run({"would": ["fern"], "unknown": [], "stay": ["fern.s1"]}, yes=False)
+    assert "\n1 at home there and on another computer, too, stays in: fern.s1\nNobody was removed yet." in said and asked.pop(), said
+    said = run({"removed": ["fern"], "stay": ["fern.s1", "fern.s2"]})
+    assert said == "removed fern from moss/tea\n2 at home there and on another computer, too, stay in: fern.s1, fern.s2\n" and asked.pop(), said
     for args, says in ((({},), "is older"), (("400 name at least one member",), "is older"), (("403 only who made",), "only who made"), (({}, ["pickle"]), "either names or"), (({}, [], None), "whom?")):
         try:
             run(*args)

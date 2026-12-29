@@ -2022,6 +2022,96 @@ mod vouched_tests {
         }
     }
 
+    /// One more computer is a home of each of `names`, with the same key: a guest's, or one that the mac trusts in full.
+    fn also_at(n: &N, name: &str, names: &[String], in_full: bool) {
+        let node = Seed::generate();
+        {
+            let mut list = n.mac.members.write().unwrap();
+            list.nodes.push(currents_core::NodeEntry { name: name.into(), key: fmt_key(&node.public()), addrs: vec![], names: vec!["dana".into(), "dana.".into()] });
+            if !in_full { list.scoped.push(currents_core::ScopedNode { key: fmt_key(&node.public()), share: vec!["h.bob".into()] }); }
+        }
+        for x in [&n.mac, &n.pod] { crate::node::tests::knows(x, &[&node]); }
+        let bound = n.mac.bound_network(&n.mac.members.read().unwrap());
+        for a in names {
+            let (key, homes) = members::named(&n.mac.agents(), a).map(|a| (a.key, a.homes.len())).next().unwrap();
+            assert!(n.mac.take_cert(&currents_core::cert::Cert::issue(&node, bound.as_deref(), a, &key, &currents_core::now_ts())).unwrap());
+            assert_eq!(members::named(&n.mac.agents(), a).next().unwrap().homes.len(), homes + 1, "{a}");
+        }
+    }
+
+    /// What the makers on the mac are told of a computer that has brought in many.
+    fn told_of_places(n: &N) -> Vec<String> {
+        sync(&n.pod, &n.mac);
+        n.mac.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
+        n.mac.check_audience();
+        n.mac.store.notices(GUESTS_THREAD).unwrap().into_iter().map(|t| t.1).filter(|t| t.contains("computer has brought")).collect()
+    }
+
+    /// Somebody can have the same agents on two computers, with the same keys. `remove --of` counts these computers together, so that nobody
+    /// stays in unseen; whoever has a home elsewhere, too, stays, and that is said.
+    #[test]
+    fn whoever_is_at_home_on_two_computers_of_a_guest_is_taken_out_with_the_rest() {
+        let n = net();
+        let s = with_sessions(&n, 12);
+        let (id, _) = n.mac.new_current(&n.bob, "tea", &["dana".into(), "h.heron".into()], "", false).unwrap();
+        sync(&n.mac, &n.pod);
+        n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: s.clone() })).unwrap(); // an older node
+        sync(&n.pod, &n.mac);
+        let all: Vec<String> = std::iter::once("dana".to_string()).chain(s.iter().cloned()).collect();
+        also_at(&n, "second", &all, false);
+        also_at(&n, "third", &s[11..], false); // not one of dana's
+        let told = told_of_places(&n);
+        assert!(told.len() == 1 && told[0].contains("dana's computer has brought 11 names") && told[0].contains("all 12 of that computer, dana too"), "{told:?}");
+        let op = |yes: bool| n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "of": "dana", "yes": yes })).unwrap();
+        let (would, done) = (op(false), op(true));
+        assert_eq!((&would["would"], &would["stay"], &would["unknown"]), (&json!(all[..12]), &json!(s[11..]), &json!([])));
+        assert_eq!((&done["removed"], &done["stay"]), (&would["would"], &would["stay"]));
+        let stay = vec![s[11].clone(), "h.bob".into(), "h.heron".into()];
+        assert_eq!(members_of(&n.mac, &id), stay);
+        assert_eq!(by_date_alone(&n.mac, &id), stay, "a node before 0.5.9 sees the same");
+        let mut reaches = n.mac.current_send(&n.bob, &id, json!({ "text": "after" }), None).unwrap().reaches;
+        reaches.sort();
+        assert_eq!(reaches, [s[11].clone(), "h.heron".into()], "who gets the next letter");
+    }
+
+    /// Whoever brought them in and has left since names their computers all the same: the maker hears of it and takes them out.
+    #[test]
+    fn those_whom_somebody_brought_in_who_has_left_are_taken_out() {
+        let n = net();
+        let s = with_sessions(&n, 12);
+        let all: Vec<String> = std::iter::once("dana".to_string()).chain(s.iter().cloned()).collect();
+        also_at(&n, "second", &all, false);
+        let (id, _) = n.mac.new_current(&n.bob, "tea", &["dana".into()], "", false).unwrap();
+        sync(&n.mac, &n.pod);
+        n.pod.current_send(&n.dana, &id, json!({ "text": "added" }), Some(&Event::Add { members: s.clone() })).unwrap(); // an older node
+        n.pod.current_op(&n.dana, &json!({ "op": "leave", "current": id })).unwrap();
+        let told = told_of_places(&n);
+        assert!(told.len() == 1 && told[0].contains("dana's computer has brought 12 names") && told[0].contains("all 12 of that computer: "), "{told:?}");
+        let op = |yes: bool| n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "of": "dana", "yes": yes })).unwrap();
+        let (would, done) = (op(false), op(true));
+        assert_eq!((&would["would"], &done["removed"]), (&json!(s), &json!(s)));
+        assert_eq!(members_of(&n.mac, &id), ["h.bob"]);
+    }
+
+    /// In the first current the writer is at home on a computer of the maker's own, too, and `remove --of` refuses that one. The maker hears of
+    /// the other current all the same.
+    #[test]
+    fn one_current_without_an_answer_keeps_back_no_notice_of_another() {
+        let n = net();
+        let s = with_sessions(&n, 12);
+        let ids = ["acorn", "pond"].map(|c| n.mac.new_current(&n.bob, c, &["dana".into(), s[0].clone()], "", false).unwrap().0);
+        sync(&n.mac, &n.pod);
+        let key = members::named(&n.pod.agents(), &s[0]).next().unwrap().key;
+        let first = Caller { key: fmt_key(&key), name: s[0].clone(), sub: format!("agent:{}", s[0]), exp_ms: i64::MAX };
+        for (id, who) in ids.iter().zip([&n.dana, &first]) {
+            n.pod.current_send(who, id, json!({ "text": "added" }), Some(&Event::Add { members: s[1..].to_vec() })).unwrap(); // an older node
+        }
+        sync(&n.pod, &n.mac);
+        also_at(&n, "own", &["dana".into()], true);
+        let told = told_of_places(&n);
+        assert!(told.len() == 1 && told[0].contains("has brought 11 names into h.bob/pond"), "{told:?}");
+    }
+
     /// Somebody's own computers trust each other in full, and there is no such limit between them. Where only one of the two trusts the
     /// other so, as between an inviting computer and its guest's, it holds, whichever of them the maker is on.
     #[test]

@@ -6340,11 +6340,74 @@ def push_that_fails():
         assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
         run(target, *[no() for _ in range(5)])
         assert im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[0] is False
+        # agy's own words about a key that only a shell has: the job at login, which starts the waiters, has none.
+        key = lambda: im.Fail('agy exited 1: modelProvider is set to "gemini" in settings.json, but the GEMINI_API_KEY environment variable is '
+                              'not set. Set GEMINI_API_KEY to your Gemini API key, or remove "modelProvider" from settings.json to use the default backend.')
+        run(target, *[key() for _ in range(5)])
+        wakes, why, do = im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})
+        assert wakes is False and "without GEMINI_API_KEY" in why and "at login" in why and "next turn" in why and "modelProvider" not in why, why
+        assert do == "currents --as t.alice notify attach antigravity " + target["id"], do
+        # The line has the agy arguments of this session, and attach gets them from it whole.
+        import shlex
+        im.as_typed.__defaults__ = (False,)
+        words = ["--model", "a model", "--flag=it's"]
+        run(dict(target, args=words), *[key() for _ in range(5)])
+        lines, typed = [im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[2]], []
+        im.waiter_pid, im.notify_job = lambda *a: None, lambda: False
+        lines.append(im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[2])
+        im.waiter_pid, im.notify_job = lambda *a: 1, lambda: True
+        im.cmd_notify_attach, im.let_it_move, im.own_node, im.checked_node_url = typed.append, lambda: None, lambda: None, lambda url: url
+        before = sys.argv
+        for line in lines:
+            sys.argv = shlex.split(line)
+            im.main()
+        sys.argv = before
+        assert [(a.as_, a.harness, a.id, a.args) for a in typed] == [("t.alice", "antigravity", target["id"], words)] * 2, lines
+        run(target, True)
+        assert im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[0] is True, "over with the first that works"
         im.attached_targets = lambda: {"t.alice": dict(target, id="another-conversation")}
         assert im.wake_state("antigravity:another-conversation", "t.alice", {"names": {}, "sessions": {}})[0] is True, "attached to another since"
         got = run(codex, *[no() for _ in range(12)])
         assert all(text for _, text, _, _ in got) and got[-1][3][0] is False and got[-1][0] - got[-2][0] == 60, "Codex: the same, tried each minute"
     print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")
+
+
+def the_job_looks_twice():
+    """`notify keep` starts a waiter only when it has missed it at two looks in a row: a session that is just being attached starts its
+    own, which has what the session's shell sets, such as a key."""
+    im = load()
+
+    class Over(BaseException):
+        pass
+
+    def looks(*there):
+        # What the job starts when the waiters of THERE run at each of its looks: [(the look, the name)].
+        started, look = [], [0]
+        im.attached_targets = lambda: {"t.alice": {}, "t.bob": {}}
+        im.notify_is_off = lambda name: False
+        im.waiter_pid = lambda name, key: 1 if name in there[look[0]] else None
+        im.start_push = lambda name: started.append((look[0], name)) or types.SimpleNamespace(poll=lambda: 0)
+
+        def sleep(secs):
+            clock[0] += secs
+            look[0] += 1
+            if look[0] == len(there):
+                raise Over
+        im.time = types.SimpleNamespace(**dict(vars(time), time=lambda: clock[0], sleep=sleep))
+        try:
+            im.cmd_notify_keep(None)
+        except Over:
+            return started
+    clock, both, bob = [1000.0], ("t.alice", "t.bob"), ("t.bob",)
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        assert looks(both, bob, both, both) == [], "missed once: the session's own was on its way"
+        assert looks(bob, both, bob, both, bob, both) == [], "never twice in a row"
+        assert looks(both, bob, bob, both) == [(2, "t.alice")], "missed twice: started, and the other left alone"
+        assert looks((), (), both) == [(1, "t.alice"), (1, "t.bob")], "after a restart of the computer: all of them, at the second look"
+        with open(os.path.join(d, "notify.log"), encoding="utf-8") as f:
+            assert f.read().count("its waiter was not running; started it") == 3
+    print("ok: the job starts a waiter only when it has missed it twice in a row")
 
 
 def join_sh_sets_up_again():
@@ -6747,6 +6810,7 @@ if __name__ == "__main__":
     agy_presence_lock()
     words_for_cmd()
     push_that_fails()
+    the_job_looks_twice()
     slow_start()
     cut_off_by_the_move()
     the_old_name_is_not_said()

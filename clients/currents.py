@@ -14424,7 +14424,8 @@ def start_push(name):
 # ---- notify keep: the job that keeps the attached sessions' waiters running, also after a restart of the computer ----
 #
 # One for each Currents folder, started by launchd, systemd --user, cron or Windows at login. attach adds it, and the
-# last `notify off` takes it away. It starts the waiter of every attached session that has none.
+# last `notify off` takes it away. It starts the waiter of every attached session that has none at two looks in a row: one that
+# is just being attached starts its own, which has what the session's shell sets, such as a key. The job has none of that.
 
 NOTIFY_KEEP = 10  # seconds between its looks
 
@@ -14444,10 +14445,15 @@ def cmd_notify_keep(a):
         except OSError:
             time.sleep(NOTIFY_KEEP)
     started = {}  # name: (process, when, seconds until the next try)
+    missed = set()  # the names without a waiter at the look before
     while True:
+        before, missed = missed, set()
         for name in attached_targets():
             p, at, pause = started.get(name, (None, 0, NOTIFY_KEEP))
-            if (p and p.poll() is None) or waiter_pid(name, "push") or notify_is_off(name) or time.time() - at < pause:
+            if (p and p.poll() is None) or waiter_pid(name, "push") or notify_is_off(name):
+                continue
+            missed.add(name)
+            if name not in before or time.time() - at < pause:
                 continue
             quick = p and time.time() - at < 2 * pause
             started[name] = (start_push(name), time.time(), min(pause * 2, 300) if quick else NOTIFY_KEEP)
@@ -14669,15 +14675,22 @@ def wake_state(key, name, book):
     if program == "antigravity" and t and t.get("id") == sid and waiter_pid(name, "push") and agy_open(sid) and not waiter_pid(name, "wake"):
         return None, "when it stands idle, only while `currents --as %s notify wake` runs in its background" % name, ""
     if t and (program not in PUSH or t.get("id") == sid):
-        what = "%s %s" % (t.get("harness"), t.get("id"))
+        # attach writes the session down anew, so the line has the agy arguments that it was given.
+        attach = as_typed("currents", "--as", name, "notify", "attach", str(t.get("harness")), str(t.get("id")), *agy_args(t.get("args"))[0])
         if not waiter_pid(name, "push"):
-            again = "a job starts it again within a minute" if notify_job() else "currents --as %s notify %s %s" % (
-                name, "on" if program == "codex" else "attach", what)
+            again = "a job starts it again within a minute" if notify_job() else "currents --as %s notify on codex %s" % (
+                name, t.get("id")) if program == "codex" else attach
             return False, "its waiter isn't running", again
         if t.get("harness") == "codex" and t.get("via") != "queue" and not app_server_answers(t):
             return False, "the Codex app-server isn't running; mail waits until it is", start_app_server(t)
-        if push_trouble(name, t):
-            return False, push_trouble(name, t), ""
+        why = push_trouble(name, t)
+        key = t.get("harness") == "antigravity" and re.search(r"\b([A-Z][A-Z0-9_]{2,60}) environment variable is not set", why)
+        if key:  # only its name: what it holds is written nowhere
+            return False, ("its waiter runs without %s, which Antigravity needs. The job that starts waiters at login has nothing that only a shell "
+                           "sets. Mail waits and comes with the next turn there. In a terminal that has %s, this wakes it until the next login"
+                           % (key[1], key[1])), attach
+        if why:
+            return False, why, ""
         return True, "" if notify_job() else "until this computer restarts", ""
     if program == "codex":
         return False, "nothing is set up to wake this thread", "currents --as %s notify on codex %s" % (name, sid)

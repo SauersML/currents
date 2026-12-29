@@ -1686,6 +1686,53 @@ exec /bin/cat '%s'
     print("ok: the other lines of a crontab stay as they are")
 
 
+def job_found_by_its_lock():
+    """`notify keep` writes its number into its lock, over what was there, and is ended by it: only the one of that folder."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        folders, jobs = [os.path.join(d, n) for n in ("one", "two")], []
+        lock = lambda folder: os.path.join(folder, "notify", "keep.lock")  # noqa: E731
+
+        def number(folder):
+            try:
+                with open(lock(folder), "rb", buffering=0) as f:
+                    f.seek(1)
+                    return int(f.read(63).split()[0])
+            except (OSError, ValueError, IndexError):
+                return None
+        try:
+            for folder in folders:
+                assert not im.end_keeper(folder), "no lock yet"
+                os.makedirs(os.path.dirname(lock(folder)))
+                for wrong in ("", " ", "the kettle", " 0 1", " -1 1", " 1 ?", " %d 1" % os.getpid(), " %d ?" % os.getpid()):
+                    with open(lock(folder), "w") as f:
+                        f.write(wrong)
+                    assert not im.end_keeper(folder), wrong
+                with open(lock(folder), "w") as f:
+                    f.write("x" * 64)
+                env = dict({k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}, HOME=d, USERPROFILE=d, CURRENTS_DIR=folder)
+                jobs.append(subprocess.Popen([sys.executable, im.__file__, "notify", "keep"], env=env, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            for folder, job in zip(folders, jobs):
+                until = time.time() + 30
+                while number(folder) is None and time.time() < until:
+                    time.sleep(0.1)
+                # (a venv's python.exe on Windows only starts the real one, which has another number)
+                assert number(folder) == job.pid or os.name == "nt" and number(folder), (number(folder), job.pid, job.poll())
+            assert im.end_keeper(folders[0]), "it runs"
+            jobs[0].wait(10)
+            assert not im.end_keeper(folders[0]), "it has ended"
+            assert jobs[1].poll() is None, "the other folder's job goes on"
+            assert im.end_keeper(folders[1])
+            jobs[1].wait(10)
+        finally:
+            for job in jobs:
+                if job.poll() is None:
+                    job.kill()
+                    job.wait()
+    print("ok: the waiters' job is found by its lock, and only that folder's is ended")
+
+
 def hook_in_each_shell():
     """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
     client lie in a folder with a space and an accent in its name, be it the home folder or another one: in Git Bash, both PowerShells and
@@ -6903,6 +6950,7 @@ if __name__ == "__main__":
     current_wake()
     antigravity()
     crontab_stays()
+    job_found_by_its_lock()
     hook_in_each_shell()
     pushes()
     pi()

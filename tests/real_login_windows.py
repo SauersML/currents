@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """`currents restart` on Windows brings over an installation that v0.4.4's and then a later release's own installers have made in this user's
-own home: with its two entries in the Run key (the node, and the job that keeps waiters running) and an attached session that a letter
+own home: with its two entries in the Run key (the node, and the job that keeps waiters running) and two attached sessions that a letter
 wakes. Killed at every step, and then finished by the next restart, or by what Windows starts at the next login. After each all mail is
-there, one node runs, a letter still wakes the session, the old commands and paths work, and both entries start what they should.
+there, one node runs, a letter still wakes each session, the old commands and paths work, and both entries start what they should. At the
+end docs/uninstall.md is followed while the job runs, and nothing is left.
 
   python tests/real_login_windows.py DIST [--after v0.5.9] [--all]
 DIST: a release's files, as the build lays them out; --after: the later release (default: v0.5.8); --all: both ways after each step
@@ -32,7 +33,7 @@ CLAUDE = os.path.join(HOME, ".claude")
 WOKEN = os.path.join(KEPT, "woken.txt")
 STEPS = ["planned", "prepared", "stopped", "renamed", "moved", "config", "login", "started", "cleaning", "done"]
 BACK = ["back", "back-stopped", "back-login", "back-config", "back-unlinked", "back-moved", "back-done"]
-THREAD = "0199a0b1-0000-7000-8000-0000000000a1"
+THREADS = {"moss": "0199a0b1-0000-7000-8000-0000000000a1", "moss.fern": "0199a0b1-0000-7000-8000-0000000000a2"}
 NODE, JOB = "org.currents.node", "org.currents.notify"
 FAILED = []
 AFTER = sys.argv[sys.argv.index("--after") + 1] if "--after" in sys.argv else "v0.5.8"  # one from v0.5.6 on, which has `restart`
@@ -148,7 +149,7 @@ def fresh():
     with open(os.path.join(KEPT, "entries.json")) as f:
         entries(json.load(f))
     login()
-    check("the old one runs", waited(lambda: cl("--take", "--as", "moss", "whoami")[0] == 0, 90) and waited(lambda: running(WAITERS)[0], 60), entries())
+    check("the old one runs", waited(lambda: cl("--take", "--as", "moss", "whoami")[0] == 0, 90) and waited(lambda: len(running(WAITERS)[0]) == len(THREADS), 60), entries())
 
 
 count = [0]
@@ -169,17 +170,51 @@ def works(what, new, extra=(), programs=None):
     run = entries()
     ok = check("%s: both entries lead to the %s name" % (what, ("old", "new")[programs]), sorted(run) == [NODE, JOB]
                and all(("islandmail" in v) != programs for v in run.values()), run) and ok
-    ok = check("%s: the job that keeps waiters runs, once, and its waiter" % what,
-               waited(lambda: len(running(JOBS)[0]) == 1 and len(running(WAITERS)[0]) == 1, 60), (running(JOBS), running(WAITERS))) and ok
+    ok = check("%s: the job that keeps waiters runs, once, and a waiter for each session" % what,
+               waited(lambda: len(running(JOBS)[0]) == 1 and len(running(WAITERS)[0]) == len(THREADS), 60), (running(JOBS), running(WAITERS))) and ok
     with open(os.path.join(CLAUDE, "settings.json"), encoding="utf-8") as f:
         settings = f.read()
     ok = check("%s: Claude Code's hooks lead to the %s name" % (what, ("old", "new")[programs]), "notify hook" in settings and '"opus"' in settings
                and ("share/islandmail/" in settings) != programs, settings) and ok
     count[0] += 1
-    before = os.path.getsize(WOKEN) if os.path.exists(WOKEN) else 0
-    rc, sent = cl("--as", "moss.tea", "send", "--to", "moss", "wake %d" % count[0])
-    ok = check("%s: a letter wakes the session" % what, rc == 0 and waited(lambda: os.path.exists(WOKEN) and os.path.getsize(WOKEN) > before, 60), sent) and ok
+    for name, thread in THREADS.items():
+        before = woken(thread)
+        rc, sent = cl("--as", "moss.tea", "send", "--to", name, "wake %d" % count[0])
+        ok = check("%s: a letter wakes %s's session" % (what, name), rc == 0 and waited(lambda: woken(thread) > before, 60), sent) and ok
     return ok
+
+
+def woken(thread):
+    # How often the stand-in for codex was started for THREAD.
+    if not os.path.exists(WOKEN):
+        return 0
+    with open(WOKEN, encoding="utf-8", errors="replace") as f:
+        return f.read().count(thread)
+
+
+def page(name, after):
+    # The lines of the first PowerShell block behind AFTER in docs/NAME.
+    with open(os.path.join(REPO, "docs", name), encoding="utf-8") as f:
+        return [x for x in f.read().split(after)[1].split("```powershell")[1].split("```")[0].splitlines() if x.strip()]
+
+
+def uninstalled():
+    """docs/uninstall.md, as somebody follows it who has two sessions attached and the job running."""
+    fresh()
+    rc, said = cl("restart")
+    check("before it is taken off: brought over, and the job runs", rc == 0 and waited(lambda: len(running(JOBS)[0]) == 1, 60), said)
+    rc, said = cl("setup", "--remove")
+    check("setup --remove", rc == 0, said)
+    check("the job's entry is gone, and the job and the waiters have ended", waited(lambda: not running(JOBS)[1] and not running(WAITERS)[1], 30) and JOB not in entries(),
+          (running(JOBS), running(WAITERS), entries()))
+    for line in page("uninstall.md", "## 2."):
+        rc, said = cl(*line.split()[1:])
+        check(line, rc == 0, said)
+    for lines in (page("uninstall.md", "## 3."), page("uninstall.md", "## 4.")):
+        rc, said = powershell("$ErrorActionPreference = 'Stop'; " + "; ".join(lines))
+        check("the page's lines: %s" % lines[-1], rc == 0, said)
+    check("no folder, no programs and no entry are left", not os.path.isdir(NEW) and not os.path.exists(os.path.join(SHARE, "currents")) and not entries(),
+          (os.listdir(HOME), entries()))
 
 
 def old_commands(what):
@@ -222,11 +257,13 @@ def main():
     os.makedirs(CLAUDE, exist_ok=True)
     with open(os.path.join(CLAUDE, "settings.json"), "w") as f:
         f.write('{"model": "opus"}')
-    for args in (("restart",), ("autostart",), ("--as", "moss", "notify", "install"), ("--as", "moss", "notify", "attach", "--queue", "--codex", codex, "codex", THREAD)):
+    for name in ("moss.tea", "moss.fern"):
+        rc, said = cl("--as", name, "whoami")
+        check("%s has a name" % name, rc == 0, said)
+    for args in (("restart",), ("autostart",), ("--as", "moss", "notify", "install"),
+                 *(("--as", name, "notify", "attach", "--queue", "--codex", codex, "codex", thread) for name, thread in THREADS.items())):
         rc, said = cl(*args)
         check("%s: currents %s" % (AFTER, " ".join(args[:4])), rc == 0, said[-1500:])
-    rc, said = cl("--as", "moss.tea", "whoami")
-    check("a second session has a name", rc == 0, said)
     waited(lambda: os.path.isdir(os.path.join(OLD, "notify")), 20)
     stop()
     copy(OLD, os.path.join(KEPT, "folder"))
@@ -316,6 +353,7 @@ def main():
             works(what, True, [text] if sent else [])
             if not sent:
                 check("%s: the letter that was refused did not go out" % what, text not in cl("--as", "moss.tea", "read", "--latest", "50")[1])
+    uninstalled()
     stop()
     print("\n%d failed" % len(FAILED))
     for f in FAILED:

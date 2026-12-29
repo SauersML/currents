@@ -4324,7 +4324,9 @@ def spawn_node(exe, config, env=None):
     with contextlib.suppress(OSError):
         os.unlink(stopped_file(config))
     with open(os.path.join(folder, "node.log"), "ab") as log:
+        began = log.seek(0, os.SEEK_END)
         proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
+    proc.log_began = began  # what the log says before that is of an earlier one
     # Over what is there: without room the number of the one before stays, so that it is still known who starts it, and the node notes its
     # own as soon as it answers.
     fd = os.open(os.path.join(folder, "node.pid"), os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
@@ -4336,6 +4338,20 @@ def spawn_node(exe, config, env=None):
     finally:
         os.close(fd)
     return proc
+
+
+def why_ended(proc, config):
+    # Why the node PROC of CONFIG has ended, in its own words; one that crashed or was killed says nothing, so then how it ended.
+    with open(os.path.join(os.path.dirname(config), "node.log"), "rb") as f:
+        f.seek(proc.log_began)
+        said = "\n" + f.read().decode("utf-8", "replace")
+    error = said.rpartition("\nError: ")
+    if error[1]:
+        return " ".join(error[2][-2000:].split())[:400]
+    code = proc.returncode
+    how = "signal %d" % -code if code < 0 else "exit code %s" % (code if code < 1 << 16 else "0x%08X" % code)  # as Windows names a crash
+    fault = re.search(r"internal error, please report it: (.*)", said)
+    return "%s (%s)" % (fault[0].strip()[:400] if fault else "it gave no reason", how)
 
 
 def setting_up(config):
@@ -4483,9 +4499,7 @@ def start_node(exe, config):
             if found_no_room(config, before_it):  # what the node waits for
                 raise Fail(NO_START + BY_ITSELF)
         if proc.poll() is not None:
-            with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
-                why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
-            raise NodeStopped(why)
+            raise NodeStopped(why_ended(proc, config))
         if own_node_up(config):
             return proc.pid
         time.sleep(0.03)
@@ -5707,8 +5721,7 @@ def restart_node(a, config):
     look = until - 55
     while not (gone(0) and own_node_up(config)):
         if started and started.poll() is not None:
-            with open(log, encoding="utf-8", errors="replace") as f:
-                why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
+            why = why_ended(started, config)
             user = re.search(r"already in use by process (\d+) ", why)
             port = re.search(r"\bport \d+ is taken by .*?(?=\. (?:For this node|This computer may)|$)", why)
             # The one that was just ended still closes its files; and Windows frees the ports a little later, and doesn't say whose the store is.
@@ -6352,7 +6365,9 @@ def start_moved(m, exe, back=False):
         elif proc and now - began < 15:  # the one before still closes its files or its port
             time.sleep(2)
             proc = start()
-        elif now - seen > (0 if proc or len(all_ - there) >= 3 else 25):
+        elif proc:
+            raise Fail("the node stopped at start: " + why_ended(proc, config))
+        elif now - seen > (0 if len(all_ - there) >= 3 else 25):
             with open(os.path.join(os.path.dirname(config), "node.log"), encoding="utf-8", errors="replace") as f:
                 raise Fail("the node stopped at start: %s" % " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400])
         if now - began > look:

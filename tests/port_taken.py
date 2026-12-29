@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """`currents restart` where nothing else starts the node, and another program answers on its port from the moment on in which the old node
-is gone. Free again soon, the node runs; taken for good, the command says by whom. Any other reason to stop is said at once.
+is gone. Free again soon, the node runs; taken for good, the command says by whom. Any other reason to stop is said at once. And where the
+other program is a node too, neither `restart` nor a command that starts the node takes it for this computer's.
 
   python3 tests/port_taken.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import json
 import os
 import re
+import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -54,6 +58,18 @@ class StandIn:
     def end(self):
         self.over = True
         self.thread.join()
+
+
+FIRST_THEIRS = """import os, socket, subprocess, sys, time
+node, config, note, port = %r, %r, %r, %d
+if sys.argv[1] == "run" and not os.path.exists(note):
+    p = subprocess.Popen([node, "run", config], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    with open(note, "w") as f:
+        f.write(str(p.pid))
+    while p.poll() is None and socket.socket().connect_ex(("127.0.0.1", port)):
+        time.sleep(.05)
+os.execv(node, [node, *sys.argv[1:]])
+"""
 
 
 def main():
@@ -109,6 +125,7 @@ def main():
             rc, out, took = r.end()
             check("another program has the port %s: restart tries again, and the node runs" % what, seen and other.since and refused() > was and rc == 0 and "the node runs again" in out and runs(),
                   (seen, refused() - was, rc, out, took))
+            check("  the line about it comes only if the second try fails too", "Trying again" not in out or refused() - was > 1, (refused() - was, out))
             if rc:
                 cl("restart", "--bin", a.bin)
         check("  it says by whom the port is taken, and for how long it tries", len(says.findall(out)) == 1, out)
@@ -138,6 +155,79 @@ def main():
             f.write(was)
         rc, out, _ = cl("restart", "--bin", a.bin)
         check("  and mended, the node runs", rc == 0 and runs(), out)
+
+        # The other program is the node of somebody else's home here, and answers as nodes do. A script that `restart` takes for the node
+        # program begins it first: that is the moment in between. Not on Windows, where a script can't stand in for a program.
+        if not WINDOWS:
+            theirs = os.path.join(work, "theirs")
+            os.makedirs(os.path.join(theirs, "home"))
+            their_port = free_port()
+            their_env = client_env(os.path.join(theirs, "client"), their_port, HOME=os.path.join(theirs, "home"), PYTHONUTF8="1")
+            rc, out = run_client(a.currents, their_env, "start", "bob", "--no-relay", "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % their_port,
+                                 "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM), timeout=150)
+            check("another home has a node", rc == 0, out)
+            run_client(a.currents, their_env, "stop", timeout=150)
+            config = os.path.join(theirs, "client", "node", "config.json")
+            with open(config) as f:
+                c = json.load(f)
+            c["api_listen"] = "127.0.0.1:%d" % api
+            with open(config, "w") as f:
+                json.dump(c, f)
+            note, first = os.path.join(theirs, "pid"), os.path.join(work, "currents-node")
+            with open(first, "w") as f:
+                f.write("#!/bin/sh\nexec %s - \"$@\" <<'END'\n" % shlex.quote(sys.executable) + FIRST_THEIRS % (a.bin, config, note, api) + "END\n")
+            os.chmod(first, 0o755)
+
+            def free():
+                with socket.socket() as s:
+                    return s.connect_ex(("127.0.0.1", api)) != 0
+
+            def end_theirs():
+                if os.path.exists(note):
+                    with open(note) as f:
+                        os.kill(int(f.read()), signal.SIGTERM)
+                    os.unlink(note)
+                    wait_for(free, timeout=30)
+            whose = r"end the other node that answers at 127\.0\.0\.1:%d%s, or give .*\"api_listen\" in .*The key there is ed25519:\S{12}, this computer's node has ed25519:\S{12} and doesn't run"
+            try:
+                rc, out, took = cl("restart", "--bin", first)
+                check("another home's node took the port: restart says what to do and whose node answers, and not that this one runs",
+                      rc == 1 and "runs again" not in out and re.search(whose % (api, r" \(process \d+\)"), out), (rc, took, out))
+                rc, out, took = cl("restart", "--bin", a.bin)
+                check("  and so does the next one, which changes nothing", rc == 1 and re.search(whose % (api, ""), out) and "Nothing was changed" in out, (rc, took, out))
+            finally:
+                end_theirs()
+            rc, out, _ = cl("restart", "--bin", a.bin)
+            check("  the other one has ended: this one runs", rc == 0 and runs(), out)
+
+            # Its key with so much space before it that this client, which reads the first 200 characters, finds none; the node does.
+            with open(os.path.join(folder, "node", "config.json")) as f:
+                seed = os.path.join(folder, "node", json.load(f)["node_key_file"])
+            with open(seed) as f:
+                key = f.read()
+            with open(seed, "w") as f:
+                f.write(" " * 200 + key)
+            rc, out, _ = cl("restart", "--bin", a.bin)
+            with open(seed, "w") as f:
+                f.write(key)
+            check("its own key can't be read: restart says that it could not be compared", rc == 0 and "the node runs again" in out and "could not be compared" in out, (rc, out))
+
+            # A command that finds the node gone starts it, and theirs takes the port in between.
+            with open(os.path.join(folder, "node", "node.pid")) as f:
+                os.kill(int(f.read().split()[0]), signal.SIGKILL)
+            wait_for(free, timeout=30)
+            tool = dict(env, CURRENTS_TOOLS="1", PATH=work + os.pathsep + env["PATH"])
+            send = ("--as", "alice", "send", "--to", "alice", "a kettle")
+            try:
+                rc, out = run_client(a.currents, tool, *send, timeout=150)
+                check("a command starts the node and theirs takes the port: it doesn't say that it started this one", rc == 1 and "started this computer's node" not in out
+                      and ("is taken by" in out or "says its key is" in out), (rc, out))
+                rc, out = run_client(a.currents, tool, *send, timeout=150)
+                check("  nor does the next one send anything to theirs", rc == 1 and "says its key is" in out, (rc, out))
+            finally:
+                end_theirs()
+            rc, out = run_client(a.currents, dict(tool, PATH=os.path.dirname(a.bin) + os.pathsep + env["PATH"]), *send, timeout=150)
+            check("  the other one has ended: the next command starts this one, and sends", rc == 0 and "started this computer's node" in out, (rc, out))
     finally:
         cl("stop")
     report(work)

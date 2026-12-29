@@ -2702,6 +2702,34 @@ def known_nodes_path():
     return os.path.join(DIR, "nodes.json")
 
 
+def whose_node(config):
+    # (key of the node that answers at MAIL, key of CONFIG's), None for what can't be read. By what the node says its key is: that it has it
+    # is asked for before anything is sent (node_info).
+    there = own = None
+    with contextlib.suppress(Fail, OSError, AttributeError):
+        there = http("GET", MAIL + "/api/node", timeout=5).get("node")
+    with contextlib.suppress(Fail, OSError, ValueError):
+        own = "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(config)[2])))
+    return there, own
+
+
+def own_node_up(config):
+    # Whether the node that answers is CONFIG's. Another one can have its port, as that of somebody else on this computer.
+    there, own = whose_node(config)
+    return bool(there) and own in (None, there)
+
+
+def others_node(config, why=""):
+    # What to do about another node that answers in place of CONFIG's, and the two keys, short; "" if there is none. WHY: what our node said
+    # when it ended, with the number of the process that has the port.
+    there, own = whose_node(config)
+    if not there or own in (None, there):
+        return ""
+    process = re.search(r"\(process \d+\)", why)
+    return "end the other node that answers at %s%s, or give this computer's node a port of its own (\"api_listen\" in %s). The key there is %s, this computer's node has %s and doesn't run" % (
+        urllib.parse.urlsplit(MAIL).netloc, process and " " + process[0] or "", config, _name(there)[:20], own[:20])
+
+
 def known_nodes():
     # URL -> the key of the node this client saw there first.
     try:
@@ -4440,7 +4468,7 @@ def start_node(exe, config):
             with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
                 why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
             raise NodeStopped(why)
-        if node_up(5):
+        if own_node_up(config):
             return proc.pid
         time.sleep(0.03)
     raise Fail("the node did not answer within a minute, and goes on starting: run the same command again. If that says the "
@@ -5573,6 +5601,9 @@ def known_node(config):
     file = service_file(config)
     service = os.path.splitext(os.path.basename(file))[0] if file else None
     pids = node_processes(config)
+    other = "" if pids else others_node(config)
+    if other:
+        raise Fail(other + ". Nothing was changed")
     if node_up(5) and not pids and not service:
         raise Fail("the node runs, and it is not clear how it was started; stop it there and start it again. Nothing was changed")
     return file, service, pids
@@ -5656,7 +5687,7 @@ def restart_node(a, config):
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
     look = until - 55
-    while not (gone(0) and node_up(5)):
+    while not (gone(0) and own_node_up(config)):
         if started and started.poll() is not None:
             with open(log, encoding="utf-8", errors="replace") as f:
                 why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
@@ -5675,15 +5706,21 @@ def restart_node(a, config):
             why = why.replace("member list is not valid", "the trust file %s is not valid" % node_config(config)[3])
             # --api is an option of join and start, and none of restart.
             why = why.replace("--api 127.0.0.1:PORT, or \"api_listen\" in its config", "\"api_listen\" in %s" % config)
+            other = others_node(config, why)
+            if other:
+                raise Fail("%s. Then run this again (log: %s)" % (other, log))
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
         if time.monotonic() > look:
             look += 10
             if found_no_room(config, before_it):
                 raise Fail(NO_START + BY_ITSELF)
         if time.monotonic() > until:
-            raise Fail("the node did not answer within a minute; see %s" % log)
+            other = others_node(config)
+            raise Fail("%s (log: %s)" % (other, log) if other else "the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
     print("the node runs again")
+    if whose_node(config)[1] is None:
+        sys.stderr.write("currents: this node's own key can't be read here, so it could not be compared with the one of the node that answers\n")
 
 
 # ---- from before the new name: Currents was called islandmail until 0.5. `currents restart` brings what is here under that name

@@ -6435,10 +6435,9 @@ mod tests {
         Ok(())
     }
 
-    /// A guest whose word is still waiting: taken off the trust file, its connection is closed; trusted in full by now, it stays open. Neither is
-    /// asked on it.
+    /// A guest whose word is still waiting: taken off the trust file, its connection is closed; trusted in full by now, it stays open.
     #[tokio::test(flavor = "multi_thread")]
-    async fn who_is_no_guest_any_more_is_not_asked_on_its_own_connection() -> Result<()> {
+    async fn a_guests_own_connection_is_closed_only_if_it_is_no_node_any_more() -> Result<()> {
         for off in [false, true] {
             let (a, c) = (Seed::generate(), Seed::generate());
             let mut list = on_loopback(&[&c, &a], "dana");

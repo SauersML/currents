@@ -423,7 +423,7 @@ impl Between {
     }
 
     /// The list while the server is away: the tools as last seen, or else one entry that says why there are none. An empty
-    /// list would tell the agent nothing. Its words are this node's own.
+    /// list would tell the agent nothing.
     fn known_tools(&mut self) -> Value {
         let tools = self.tools.get_or_insert_with(|| json!([])).clone();
         if tools.as_array().is_some_and(|t| !t.is_empty()) { return json!({ "tools": tools }) }

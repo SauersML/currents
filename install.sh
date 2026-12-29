@@ -57,9 +57,13 @@ esac
 tmp=$(mktemp -d)
 case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
 full_disk() {   # the folder on whose disk there is no room for one more MB; false if there is
-    local at
-    for at in "$tmp" ${staged:+"$staged"}; do
-        if [ -d "$at" ] && ! { head -c 1048576 /dev/zero >"$at/room"; } 2>/dev/null; then echo "${at%/*}"; return; fi
+    local at no
+    for at in "$tmp" ${staged:+"$SHARE"}; do
+        [ -w "$at" ] || continue   # that is another reason
+        no=""
+        { head -c 1048576 /dev/zero >"$at/.room"; } 2>/dev/null || no=1
+        rm -f "$at/.room"
+        if [ -n "$no" ]; then if [ "$at" = "$tmp" ]; then at="${tmp%/*}"; fi; echo "$at"; return; fi
     done
     return 1
 }

@@ -185,12 +185,12 @@ im.main()
 FILLS = r'''
 import importlib.util, resource, sys
 s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
-step = sys.argv[2]
+step, _, size = sys.argv[2].partition(":")
 del sys.argv[1:3]
 real = im.move_step
 def fills(name):
     real(name)
-    if name == step: resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+    if name == step: resource.setrlimit(resource.RLIMIT_FSIZE, (int(size or 0), resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
 im.move_step = fills
 if step == "begin": fills(step)
 im.main()
@@ -285,7 +285,7 @@ class Home:
         wait_for(self.set_aside, timeout=30)  # Windows lets go of a node's files a little after it has ended
         check("%s, %s: nothing runs in it" % (version, by), os.path.isdir(self.kept) and not self.running(), self.running())
 
-    def cl(self, *args, broken=None, fills=None, **env):
+    def cl(self, *args, broken=None, fills=None, timeout=400, **env):
         head = ["-c", BROKEN, self.a.currents, *map(str, broken)] if broken else ["-c", FILLS, self.a.currents, fills] if fills else [self.a.currents]
         env = {k: v for k, v in dict(self.env, **env).items() if v is not None}
         p = subprocess.run([sys.executable, *head, *args], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -790,6 +790,37 @@ def no_room_at_all(h):
         rc, out = h.cl("restart")
         check(what + ": with room the next restart does it", rc == 0, out[-800:])
         h.whole(what + ": all of it is there")
+
+
+def too_little_room(h):
+    """There is some room, but less than a start needs."""
+    # Enough for the few small files of the move, and not for what a node may need: the one that answers isn't stopped for that.
+    h.fresh()
+    was = h.running()
+    rc, out = h.cl("restart", fills="begin:%d" % (512 << 10))
+    check("little room before the move: the node that runs is left", rc == 1 and "disk is full" in out and "can be read" in out and h.running() == was, (rc, out[-800:], was, h.running()))
+    h.whole("little room before the move: all of it is there", folder=h.old)
+    # A start that needs much room, as with a new index, gives it back when it fails: then a small file fits, and only the node's word tells.
+    folder = os.path.join(h.work, "waits")
+    os.makedirs(folder, exist_ok=True)
+    waits = os.path.join(folder, "currents-node")
+    with open(waits, "w") as f:
+        f.write("#!%s\nimport os, sys, time\nif sys.argv[1:2] != ['run']: os.execv(%r, [%r] + sys.argv[1:])\n"
+                "print(\"ERROR this node can't start: the disk is full, or this user or program has reached its limit.\", flush=True)\ntime.sleep(900)\n" % (sys.executable, h.a.bin, h.a.bin))
+    os.chmod(waits, 0o755)
+    for what in ("the move", "a restart"):
+        began = time.monotonic()
+        try:
+            rc, out = h.cl("restart", "--bin", waits, timeout=100)
+        except subprocess.TimeoutExpired:
+            rc, out = None, "nothing for 100 s"
+        check("a node that needs more room than there is, at %s: said within a minute" % what, rc == 1 and "disk is full" in out and "at once: currents restart" in out
+              and time.monotonic() - began < 60, (rc, out[-1200:], time.monotonic() - began))
+        real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
+        check("a node that needs more room than there is, at %s: one folder" % what, len(real) == 1 and (rc is None or real == [h.old if what == "the move" else h.new]), real)
+        rc, out = h.cl("restart", "--bin", h.a.bin)
+        check("a node that needs more room than there is, at %s: the next restart does it" % what, rc == 0, out[-800:])
+        h.whole("a node that needs more room than there is, at %s: all of it is there" % what)
 
 
 def held_by_others(h):
@@ -1328,6 +1359,7 @@ def main():
         if not WINDOWS:
             h.stop_all()
             no_room_at_all(homes[1])
+            too_little_room(homes[1])
             homes[1].stop_all()
         held_by_others(h)
         no_note(h)

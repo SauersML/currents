@@ -4425,6 +4425,19 @@ def another_with_the_nodes_number():
     print("ok: whatever has the number of the node that ended is not taken for it, also when it ends just then")
 
 
+def a_letter_with_a_large_file():
+    # Where the node may end with the command: the letter is there, and `send` says when a file over 1 MB goes over.
+    im = load()
+    im.may_end_soon, im._woke, im.check_refused = lambda: True, False, lambda: None
+    im.sync_now = lambda *a, **k: dict(peers=1, fetched=1, gave=1, relay="none")
+    for size, said in ((100_000, False), (5_000_000, True)):
+        im.message, err = lambda ident, i: {"receipts": [{"to": "moss", "delivered": 1}], "files": [{"id": "x", "size": size}]}, io.StringIO()
+        with contextlib.redirect_stderr(err):
+            im.until_there({"name": "fern"}, {"id": "k3vq7d2a"})
+        assert ("only while this computer's node runs" in err.getvalue()) == said and "delivered to moss's computer" in err.getvalue(), err.getvalue()
+    print("ok: a send with a file over 1 MB says when that goes over")
+
+
 def the_nodes_line():
     # What the node's command line is, and what only names its config.
     im = load()
@@ -7041,6 +7054,7 @@ if __name__ == "__main__":
     first_letter_wakes()
     another_with_the_nodes_number()
     the_nodes_line()
+    a_letter_with_a_large_file()
     the_refused_letter()
     nothing_wakes_a_shell()
     hosted_mail()

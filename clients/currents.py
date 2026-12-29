@@ -3408,13 +3408,16 @@ def until_there(ident, m):
     try:
         while time.monotonic() - began < (25 if _woke else 10):
             got = sync_now(ident, 1, tell=False)
-            rs = message(ident, m["id"]).get("receipts") or []
+            it = message(ident, m["id"])
+            rs = it.get("receipts") or []
             if not rs:  # to oneself, or open to everybody: nobody's word is awaited
                 return
             if all(x.get("delivered") for x in rs):
                 away = [x["to"] for x in rs]
                 _delivered = m["id"]
                 sys.stderr.write("currents: delivered to %s\n" % ("%s's computer" % _name(away[0]) if len(away) == 1 else "the computers of " + name_list(away)))
+                if any((f.get("size") or 0) > 1 << 20 for f in it.get("files") or []):
+                    sys.stderr.write("currents: that is the letter. A file over 1 MB may be fetched only once somebody opens it there, and only while this computer's node runs\n")
                 return
             if got is not None:
                 if not got["peers"]:

@@ -495,9 +495,49 @@ def half_an_environment(work):
         check("%s: an environment with half of its packages isn't used for the check, a whole one is" % name, whole_one and not half, (code, whole_one, half))
 
 
+def mixed_packages(work):
+    # Stopped in the middle, as by a power cut: the versions can be right and the files not. Then it isn't taken for whole.
+    from importlib import metadata
+    was = os.path.join(work, "whole")
+    for name in ("cryptography", "cffi", "typing_extensions"):
+        try:
+            files = metadata.files(name)
+        except metadata.PackageNotFoundError:
+            continue
+        for f in files:
+            if ".." not in f.parts and "__pycache__" not in f.parts:
+                os.makedirs(os.path.dirname(os.path.join(was, *f.parts)), exist_ok=True)
+                shutil.copyfile(f.locate(), os.path.join(was, *f.parts))
+    info = next(n for n in os.listdir(was) if n.startswith("cryptography-"))
+    version = metadata.version("cryptography")
+
+    def says(folder):
+        script = os.path.join(REPO, "clients", "get_packages.py")
+        code = "import sys, runpy; m = runpy.run_path(%r); sys.exit(m['main']('whole') or not m['there']([('cryptography-%s-x', '')]))" % (script, version)
+        return subprocess.run([sys.executable, "-S", "-B", "-c", code], env=dict(os.environ, PYTHONPATH=folder), cwd=work, timeout=60).returncode
+
+    def file(folder, *path):
+        return os.path.join(folder, *path)
+    check("whole packages are taken for whole", says(was) == 0)
+    for n, (what, change) in enumerate((
+            ("a file of another version, of the same length", lambda f: open(file(f, "cryptography", "utils.py"), "r+").write("~")),
+            ("a file is missing", lambda f: os.unlink(file(f, "cryptography", "x509", "name.py"))),
+            ("a file is empty", lambda f: open(file(f, "cryptography", "fernet.py"), "w").close()),
+            ("the list of another version beside it", lambda f: (shutil.copytree(file(f, info), file(f, "cryptography-1.0.dist-info")),
+                                                                    open(file(f, "cryptography-1.0.dist-info", "METADATA"), "w").write("Metadata-Version: 2.1\nName: cryptography\nVersion: 1.0\n"))),
+            ("its list is empty", lambda f: open(file(f, info, "RECORD"), "w").close()),
+            ("its list is missing", lambda f: shutil.rmtree(file(f, info))),
+            ("cffi is missing", lambda f: shutil.rmtree(file(f, "cffi"))))):
+        folder = os.path.join(work, "mixed %d" % n)
+        shutil.copytree(was, folder)
+        change(folder)
+        check("mixed packages aren't taken for whole: %s" % what, says(folder) == 1)
+
+
 def main():
     with tempfile.TemporaryDirectory() as work:
         half_an_environment(work)
+        mixed_packages(work)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Files)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

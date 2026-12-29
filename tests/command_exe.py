@@ -178,6 +178,38 @@ def main():
         starts("again", NEW)
         check("nothing is left of the way there and back", there() == NEW, there())
 
+    # Stopped in the middle of the exchange of the packages, as by a power cut: some of another version, some of this one. The same line again mends it.
+    lib, python = os.path.join(share, "venv", "Lib", "site-packages"), os.path.join(share, "venv", "Scripts", "python.exe")
+    older = os.path.join(work, "older")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--only-binary", ":all:", "--target", older, "cryptography==48.0.1"], check=True, timeout=300)
+
+    def mix_files():   # the versions are right, half of the files aren't
+        for n in ("__init__.py", "utils.py", "fernet.py"):
+            shutil.copyfile(os.path.join(older, "cryptography", n), os.path.join(lib, "cryptography", n))
+
+    def mix_packages():   # cryptography of the other version, cffi of this one, and what was moved aside
+        for n in os.listdir(lib):
+            if n.startswith("cryptography"):
+                shutil.rmtree(os.path.join(lib, n))
+        for n in os.listdir(older):
+            if n.startswith("cryptography"):
+                shutil.copytree(os.path.join(older, n), os.path.join(lib, n))
+        os.makedirs(os.path.join(share, "old"), exist_ok=True)
+
+    def nothing_there():   # the old ones are moved away, the new ones not there yet
+        for n in os.listdir(lib):
+            shutil.rmtree(os.path.join(lib, n)) if os.path.isdir(os.path.join(lib, n)) else os.unlink(os.path.join(lib, n))
+    for what, mix in (("half of the files", mix_files), ("one package", mix_packages), ("no package", nothing_there)):
+        def whole():
+            return run([python, "-I", "-B", os.path.join(REPO, "clients", "get_packages.py"), "there"])[0] == 0
+        before = whole()
+        mix()
+        check("stopped in the middle, %s: seen as not whole" % what, before and not whole(), before)
+        install("stopped in the middle, %s: the same line again" % what, ours, "-From", dist)
+        check("  the packages are whole again", whole(), sorted(os.listdir(lib)))
+        check("  and nothing is left beside them", not [n for n in ("old", "venv.old", "venv.new") if os.path.exists(os.path.join(share, n))], os.listdir(share))
+        starts("  after it", NEW)
+
     os.rename(os.path.join(share, "currents.py"), os.path.join(work, "aside.py"))
     code, said = run([path("currents.exe"), "whoami"])
     check("without currents.py it says to install again", code == 1 and "Install again" in said, (code, said))

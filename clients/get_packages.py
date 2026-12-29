@@ -3,13 +3,16 @@
     python get_packages.py list              the address of each file that this Python needs, a line each
     python get_packages.py unpack FROM TO    those files, downloaded into the folder FROM, checked and unpacked into TO
     python get_packages.py fetch TO          both: downloads them itself, for Windows
-    python get_packages.py there             whether this Python has these versions already
+    python get_packages.py there             whether this Python has these versions already, each file as it was published
+    python get_packages.py whole             the same for whatever versions it has
 
 Exit code 3: there is no file here for this Python or system, so pip or uv has to find one. install.sh and install.ps1 carry a
 copy of this file; .github/pin_requirements.py writes FILES from clients/requirements.txt. Each line there is a file's name and
 its BLAKE2b-256, which is also its address, so that what is unpacked is exactly the file that was written down here.
 pycparser is left out: cffi needs it for reading C, which the client doesn't do.
 """
+import base64
+import csv
 import hashlib
 import io
 import os
@@ -140,15 +143,33 @@ def fetch(files, to):
 
 
 def there(files):
+    """Whether this Python has the packages FILES, whole. After an exchange that was cut off, as by a power cut, the versions can be right
+    and the files of two versions, or missing: so each file is compared with the hash in its package's own list."""
     from importlib import metadata
     try:
         import cryptography.hazmat.bindings._rust  # noqa: F401 - whether it loads
-        return all(metadata.version(name.split("-")[0]) == name.split("-")[1] for name, _ in files)
-    except (ImportError, metadata.PackageNotFoundError):
+        for name, _ in files:
+            package, version = name.split("-")[:2]
+            found = list(metadata.distributions(name=package))
+            versions = {d.version for d in found}
+            if len(versions) != 1 or version not in ("any", *versions):
+                return False
+            # Its list, read here: Python's own reading of it leaves out files that are missing. Commands beside python aren't needed.
+            listed = [(row[0], *row[1].split("=", 1)) for row in csv.reader(found[0].read_text("RECORD").splitlines()) if row[1] and not row[0].startswith("..")]
+            if not listed:
+                return False
+            for path, kind, value in listed:
+                with open(found[0].locate_file(path), "rb") as f:
+                    if base64.urlsafe_b64encode(hashlib.new(kind, f.read()).digest()).rstrip(b"=").decode() != value:
+                        return False
+        return True
+    except Exception:  # whatever half a package leads to
         return False
 
 
 def main(what, *folders):
+    if what == "whole":
+        return 0 if there([("cryptography-any", ""), ("cffi-any", "")]) else 1
     files = needed()
     if files is None:
         return 3

@@ -5753,6 +5753,10 @@ def why_it_stays():
     old, new = old_and_new()
     if not os.path.isdir(old) or arrived(old, new) or os.path.realpath(DIR) != os.path.realpath(old):
         return None
+    return why_no_plan(old)
+
+
+def why_no_plan(old):
     if of_others(old):
         return "~/%s belongs to another user" % OLD_FOLDER
     if os.name != "nt":
@@ -6649,7 +6653,7 @@ def check_old_name():
     if plan or renewals() or old_programs():
         return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
     if os.path.isdir(old) and not arrived(old, new):
-        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over: %s" % why_it_stays(), None
+        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over: %s" % why_no_plan(old), None
     return None
 
 

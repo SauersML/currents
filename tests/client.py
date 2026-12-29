@@ -6906,6 +6906,21 @@ def nothing_foreign_starts_with_the_client():
           "a relative PYTHONPATH entry; hooks, mail tools, waiter, node at login and wake lines")
 
 
+def why_the_old_folder_stays():
+    """`check` with CURRENTS_DIR=~/.currents, beside an old folder that can't be brought over from here: it says why."""
+    with tempfile.TemporaryDirectory() as home:
+        os.makedirs(os.path.join(home, ".islandmail", "node"))
+        with open(os.path.join(home, ".islandmail", "node", "config.json"), "w") as f:
+            f.write("{}")
+        code = ("import importlib.util as u; s = u.spec_from_file_location('c', %r); m = u.module_from_spec(s); s.loader.exec_module(m); "
+                "m.what_is_old = lambda: (None, False); m.renewals = m.old_programs = lambda: []; print(m.check_old_name())" % os.path.abspath(load().__file__))
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS", "ISLANDMAIL"))}
+        env.update(HOME=home, USERPROFILE=home, CURRENTS_DIR=os.path.join(home, ".currents"))
+        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+        assert "can't be brought over: " in p.stdout and "over: None" not in p.stdout, (p.stdout, p.stderr)
+    print("ok: check says why an old folder stays, also with CURRENTS_DIR")
+
+
 def python_without_a_cryptography_of_its_own():
     """A Python that finds cryptography only by PYTHONPATH or in the user's own folder finds none with -I: its lines stay as they
     were, and work, and setting up says so. With -I the client says what helps."""
@@ -7029,6 +7044,7 @@ if __name__ == "__main__":
     programs_are_looked_for_on_path_only()
     nothing_foreign_starts_with_the_client()
     python_without_a_cryptography_of_its_own()
+    why_the_old_folder_stays()
     the_word_ID()
     leaves_and_blocks()
     current_remove_of()

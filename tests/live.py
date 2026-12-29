@@ -719,6 +719,9 @@ def main():
         out = looks(two)
         check("another one hears why it can't, and that it is its own agent's doing", "another session of yours uses it" in out
               and "once alice is there" not in out, out)
+        listed = two.ask("tools/list", {}).get("tools", [])
+        check("and its list of tools says so too", [t["name"] for t in listed] == ["alice__not_connected"]
+              and "another session of yours uses it" in listed[0]["description"], listed)
         more = [host("b", "bob", "alice/desk") for _ in range(2)]
         fifth = live("b", "bob", stdout=subprocess.DEVNULL, command=("mcpl", "alice/desk"))
         check("one too many is refused in words", ended(fifth) == 1 and "4 sessions of yours" in str(fifth.said), str(fifth.said))
@@ -727,6 +730,8 @@ def main():
             h.p.stdin.close()
         got, t = wait_for(lambda: "seen" in looks(two), timeout=60, every=1)
         check("once the first has closed, the next one has it", got, "%.0fs" % t)
+        listed = [t["name"] for t in two.ask("tools/list", {}).get("tools", [])]
+        check("and its list has the server's tools alone", listed == ["alice__look"], listed)
         two.p.stdin.close()
         x.kill()
 

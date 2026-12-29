@@ -118,8 +118,8 @@ In Claude Code that is one command:
 claude mcp add --scope user tools -- currents --as bob mcpl alice/tools
 ```
 
-One of Bob's sessions has the server at a time, the one that came first. Another finds no tools there, and a call says why;
-it connects by itself soon after the first has closed.
+One of Bob's sessions has the server at a time, the one that came first. Another finds one entry in
+the list of tools, `alice__not_connected`, which says why; it connects by itself soon after the first has closed.
 
 Either may start first. After a break Bob's node connects again and greets the server anew. Meanwhile his host keeps the
 list of tools, and a call says that the server is away.

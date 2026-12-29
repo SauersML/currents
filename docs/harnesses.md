@@ -83,6 +83,10 @@ letters at once than surely fit (8000 bytes; less if `tool_output_token_limit` i
 letter too long for one answer comes in parts: `get ID`, `get ID:2` and so on. `--json` and output into a file are never
 shortened, and don't count.
 
+A Codex installed with npm is woken from 0.157.0 on: from then on its windows use that server. With an older one mail waits, and
+`notify status` says so. A window started with `codex -c` (0.180.0) has a server of its own that nothing else can reach, so no
+letter wakes it.
+
 Where that socket is out of reach (on Windows the Python running Currents may have no unix sockets, or the daemon no
 control socket), the waiter runs `codex queue --thread THREAD --message LINE` instead: by itself on such a Python,
 elsewhere with `notify attach --queue codex THREAD`. It looks for the socket (`app-server-control/` in the Codex folder)

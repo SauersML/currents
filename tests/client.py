@@ -6484,6 +6484,35 @@ def words_for_cmd():
     print("ok: what cmd.exe gets for agy and codex holds nothing that it would act on")
 
 
+def codex_too_old():
+    """A Codex that no letter wakes: notify status and check name the version that does, and no command that doesn't help."""
+    im = load()
+    sid = "01a25dcd-a1e5-75c1-a484-ed97acb445f4"
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        os.mkdir(os.path.join(d, "notify"))
+        target = {"harness": "codex", "id": sid, "home": os.path.join(d, "codex")}
+        im.attached_targets, im.waiter_pid, im.notify_job = lambda: {"t.alice": target}, lambda *a: 1, lambda: True
+        im.app_server_answers, im.codex_program, im.nothing_wakes = lambda t: False, lambda t: "/x/codex", lambda: False
+        im.own_name = lambda *a: "t.alice"
+        book = {"names": {}, "sessions": {}, "main": None}
+        said = [b""]
+        im.subprocess = types.SimpleNamespace(**dict(vars(subprocess), run=lambda *a, **k: types.SimpleNamespace(stdout=said[0], returncode=0)))
+        for version, old in ((b"codex-cli 0.155.1\n", True), (b"codex-cli 0.156.1", True), (b"codex-cli 0.157.0\n", False), (b"codex-cli 0.180.0\n", False), (b"?", False)):
+            said[0] = version
+            wakes, why, do = im.wake_state("codex:" + sid, "t.alice", book)
+            assert wakes is False and ("from 0.157.0 on" in why) == old and ("daemon start" in do) == (not old), (version, why, do)
+            kind, text, do = im.check_waking(book, "codex:" + sid)
+            assert kind == "wrong" and ("from 0.157.0 on" in text) == old and (do == "npm install -g @openai/codex@latest") == old, (version, text, do)
+        said[0] = b"codex-cli 0.147.0\n"
+        os.makedirs(os.path.join(target["home"], "packages", "standalone", "current"))
+        assert "daemon start" in im.wake_state("codex:" + sid, "t.alice", book)[2], "the standalone install can start the server"
+        im.app_server_answers = lambda t: True
+        im.push_failing("t.alice", target, 3, "Codex thread/resume: thread %s already has an active writer" % sid)
+        assert "codex -c" in im.wake_state("codex:" + sid, "t.alice", book)[1]
+    print("ok: a Codex that no letter wakes is said to be one, and from which version on they do")
+
+
 def push_that_fails():
     """A push that fails again and again: agy gets our line in place of the text, the pauses grow, `notify status` says why it
     fails, and all of that ends with the first push that works. Nothing is lost: each try has the same letters."""
@@ -7008,6 +7037,7 @@ if __name__ == "__main__":
     hooks_start_soon()
     agy_presence_lock()
     words_for_cmd()
+    codex_too_old()
     push_that_fails()
     the_job_looks_twice()
     slow_start()

@@ -7308,13 +7308,15 @@ def check_waking(book, key):
     if key:
         main = book["main"]
         name = own_name(book, key) or (main if main and not held_by_other(book, main, key) else "-")
-        wakes, _, do = wake_state(key, name, book)
+        wakes, why, do = wake_state(key, name, book)
         if wakes is False and notify_is_off(name):
             return "note", "it was turned off for this session. To turn it on", "currents notify on"
         if wakes is not False:
             return "good", "new mail wakes this session" + ("" if wakes else " when its turn ends"), None
         if not do:
             return "note", "not now: the session's program isn't running, and mail waits until it is", None
+        if key.startswith("codex:") and do.startswith("update Codex"):
+            return "wrong", "new mail doesn't wake this session: " + why, do.split(": ", 1)[1]
         if "watch --mine" in do:
             return "note", "nothing can wake this program from outside. In the session, let this run in the background", "currents watch --mine --until"
         if taken_out():
@@ -15112,6 +15114,10 @@ def wake_state(key, name, book):
                 name, t.get("id")) if program == "codex" else attach
             return False, "its waiter isn't running", again
         if t.get("harness") == "codex" and t.get("via") != "queue" and not app_server_answers(t):
+            old = old_codex(t)
+            if old:
+                return False, "this Codex is %s, and letters wake Codex from %s on; mail waits" % (
+                    ".".join(map(str, old)), ".".join(map(str, CODEX_WAKES))), "update Codex, with npm: npm install -g @openai/codex@latest"
             return False, "the Codex app-server isn't running; mail waits until it is", start_app_server(t)
         why = push_trouble(name, t)
         key = t.get("harness") == "antigravity" and re.search(r"\b([A-Z][A-Z0-9_]{2,60}) environment variable is not set", why)
@@ -15119,6 +15125,8 @@ def wake_state(key, name, book):
             return False, ("its waiter runs without %s, which Antigravity needs. The job that starts waiters at login has nothing that only a shell "
                            "sets. Mail waits and comes with the next turn there. In a terminal that has %s, this wakes it until the next login"
                            % (key[1], key[1])), attach
+        if program == "codex" and "already has an active writer" in why:
+            return False, "its window runs without Codex's background server, as one started with `codex -c` does, so nothing else can reach it; mail waits", ""
         if why:
             return False, why, ""
         return True, turn_wait(name, t) or ("" if notify_job() else "until this computer restarts"), ""
@@ -15189,6 +15197,24 @@ def app_server_answers(target):
         return True
     except OSError:
         return False
+
+
+CODEX_WAKES = (0, 157, 0)  # the first Codex from npm whose open window a letter wakes (tried from 0.147.0 to 0.180.0): its windows use a background server
+
+
+def old_codex(target):
+    # The version of a Codex too old to be woken, else None: also for the standalone install, which can start that server in older
+    # versions, and where the version can't be told.
+    home = os.path.expanduser(target.get("home") or "~/.codex")
+    if os.path.lexists(os.path.join(home, "packages", "standalone", "current")):
+        return None
+    try:
+        r = subprocess.run([codex_program(target), "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+    except (Fail, OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(rb"codex-cli (\d+)\.(\d+)\.(\d+)", r.stdout)
+    version = tuple(map(int, m.groups())) if m else CODEX_WAKES
+    return version if version < CODEX_WAKES else None
 
 
 def start_app_server(target):

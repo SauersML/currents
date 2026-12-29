@@ -259,6 +259,7 @@ def main():
     os.environ["OPENCODE_CONFIG_DIR"] = os.path.join(work, "opencode-of-setup")
     os.environ.pop("CLAUDECODE", None)
     im.claude_dir = lambda: os.path.join(work, "no-claude-here")
+    on_path, im.program_on_path = im.program_on_path, lambda name, *a, **k: None if name == "claude" else on_path(name, *a, **k)  # whoever runs this may have it
     which, im.shutil.which = im.shutil.which, lambda program, *_, **__: "/x/" + program if program not in ("claude", "currents-node") else None
     tools, toml = os.path.join(agy, "mcp_config.json"), os.path.join(os.environ["CODEX_HOME"], "config.toml")
 
@@ -477,7 +478,7 @@ def main():
           and "Gemini CLI: found, but not set up in full: %s was left as it is" % gemini in told and '"mcpServers"' in told and "--harness gemini" in told, told)
     check("  and the others are set up all the same", ours(agy_file) == 3 and "Pi: set up; " in told, told)
     setup(remove=True)
-    im.shutil.which = which
+    im.shutil.which, im.program_on_path = which, on_path
     if os.name != "nt":
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "join.sh"), encoding="utf-8") as f:
             by_hand = f.read().partition("\nby_hand() {")[2].partition("\n}\n")[0]

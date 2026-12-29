@@ -786,7 +786,9 @@ function fillRow(b, r) {
   if (r.id === S.cur) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current');
   b.replaceChildren(...kids);
 }
+let listDue = false;
 function renderList() {
+  if (press) { if (!listDue) { listDue = true; press.then(() => { listDue = false; renderList(); }); } return; }  // once, when it is over
   const q = findEl.value.trim().toLowerCase(), who = norm(whoEl.value);
   const match = S.currents.filter(r => (!q || fullName(r).toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
     && (!who || people(r).some(p => norm(p) === who)));

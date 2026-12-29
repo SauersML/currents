@@ -6313,7 +6313,7 @@ def go_forward(m, exe):
     global DIR
     stop_for_move(m)
     move_step("stopped")
-    keeper = m["folder"] and stop_keeper()
+    keeper = m["folder"] and stop_keeper(m["old"], m["new"])
     if m["folder"] and not moved(m):
         with store_held(moving_config(m)):
             move_step("held")
@@ -6346,7 +6346,7 @@ def go_back(m, exe, start=True, stop=True):
     move_step("back-login")
     config_over(m, back=True)
     move_step("back-config")
-    keeper = m["folder"] and stop_keeper()
+    keeper = m["folder"] and stop_keeper(m["old"], m["new"])
     if m["folder"]:
         if moved(m):
             if os.name != "nt" and os.path.islink(m["old"]) and os.environ.get("CURRENTS_TEST_KILL_AT") != "back-unlinked" \
@@ -6374,11 +6374,32 @@ def go_back(m, exe, start=True, stop=True):
             start_keeper()
 
 
-def stop_keeper():
+def end_keeper(folder):
+    # Ends the job that keeps waiters running for FOLDER, by the number that it wrote into its lock. True when it ran.
+    try:
+        with open(os.path.join(folder, "notify", "keep.lock"), "rb", buffering=0) as f:
+            f.seek(1)  # Windows lets nobody read the byte that is locked
+            pid, began = f.read(63).decode().split()
+        pid = int(pid)
+    except (OSError, ValueError):
+        return False
+    here = lambda: proc_start(pid).replace(" ", "_") == began  # noqa: E731
+    if began == "?" or not here():
+        return False
+    signal_node(pid, proc_start(pid), signal.SIGTERM)
+    until = time.monotonic() + 5
+    while here() and time.monotonic() < until:
+        time.sleep(0.05)
+    return True
+
+
+def stop_keeper(*folders):
     # On Windows: the job that keeps waiters running has a file in the folder open. True when it is to be started again: it ran, or
     # it is set up, and a move that was cut off had ended it. Else no session would be woken until the next login.
     if os.name != "nt":
         return False
+    by_number = [end_keeper(d) for d in folders]
+    # One of a version before 0.5.15 wrote no number, nor does one that waits for the lock.
     said = _quiet(powershell(), "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
                   "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }", errors="replace").stdout
     ended = False
@@ -6388,7 +6409,7 @@ def stop_keeper():
             with contextlib.suppress(OSError):
                 os.kill(int(pid), signal.SIGTERM)
                 ended = True
-    return ended or notify_job()
+    return ended or any(by_number) or notify_job()
 
 
 def start_keeper():
@@ -14604,7 +14625,7 @@ NOTIFY_KEEP = 10  # seconds between its looks
 
 def cmd_notify_keep(a):
     os.makedirs(os.path.join(DIR, "notify"), mode=0o700, exist_ok=True)
-    lock = open(os.path.join(DIR, "notify", "keep.lock"), "a+")
+    lock = os.fdopen(os.open(os.path.join(DIR, "notify", "keep.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+b", buffering=0)
     while True:  # one at a time: a second one waits for the first to end
         try:
             if os.name == "nt":
@@ -14616,6 +14637,9 @@ def cmd_notify_keep(a):
             break
         except OSError:
             time.sleep(NOTIFY_KEEP)
+    with contextlib.suppress(OSError):  # who has it, for end_keeper: always as long, so that nothing of an earlier one is left
+        lock.seek(0)
+        lock.write((" %d %s" % (os.getpid(), proc_start(os.getpid()).replace(" ", "_"))).ljust(64).encode())
     started = {}  # name: (process, when, seconds until the next try)
     missed = set()  # the names without a waiter at the look before
     while True:
@@ -14780,6 +14804,8 @@ def _without_job(table, label):
 
 def remove_notify_job():
     label, path = job_paths()
+    if label and os.name == "nt":
+        end_keeper(DIR)  # else it runs until the next logoff, and neither the folder nor the programs can be deleted
     if not label or not notify_job():
         return
     if os.name == "nt":

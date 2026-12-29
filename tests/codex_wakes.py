@@ -111,6 +111,11 @@ class Model(BaseHTTPRequestHandler):
                 if m:  # THIS is the letter with the line: its id is above it
                     ids = re.findall(r"^\W*(\w{8}) (?:\S+Z .*)?from alice\.writer ", said[:m.start()], re.M)
                     call = m[1], m[2].replace("THIS", ids[-1] if ids else "THIS")
+        # Our line in a turn that runs stands before the output of the call that ran then.
+        left = [b for i in items if i.get("role") == "user" for b in IN_A_TURN.findall(words(i.get("content")))
+                if not any(b in str(j.get("input") or j.get("arguments") or "") for j in items)]
+        if left and not call:
+            call = "read", json.dumps({"batch": left[0]})
         text = words([i.get("content") if "content" in i else i.get("output") for i in items])
         asked.append({"thread": self.headers.get("thread-id"), "text": text})
         if not self.path.endswith("/responses"):
@@ -138,6 +143,8 @@ class Model(BaseHTTPRequestHandler):
 
 
 READ_WITH = re.compile(r"^\[Currents\] \d+ new messages? for \S+; not shown here\. Read \w+ with the tool read of the MCP server currents, batch ([0-9a-f]{16})$", re.M)
+IN_A_TURN = re.compile(r"^\[Currents\] \d+ new messages? for \S+, from [^;\n]+; not shown here\. No hurry\. Read \w+ with the tool read of the MCP server currents, "
+                       r"batch ([0-9a-f]{16})\. Tell your user from whom\.$", re.M)
 READ_BY = re.compile(r"^\[Currents\] .* with: (.+ read --batch [0-9a-f]{16})$", re.M)
 ids = {}  # of the letters sent here, by their word
 
@@ -310,8 +317,29 @@ def wakes(dist, off):
         word, start = letter(other)
         check("a thread opened anew is woken before it has used a mail tool", until(lambda: second in threads_with(word), 60), two.shown()[-900:])
     else:
+        in_a_turn(one, first, letter)
         server_away(one, first, letter)
     answers(one, first, letter)
+
+
+def in_a_turn(one, first, letter):
+    """A letter while a command of the session runs: the command runs to its end, the agent fetches the letter, and it comes once."""
+    end = "end-" + uuid.uuid4().hex[:12]
+    n = len(asked)
+    one.write(('CALL shell {"cmd": "sleep 12; echo %s", "yield_time_ms": 25000}' % end.replace("-", "''-")).encode())
+    time.sleep(0.5)
+    one.write(b"\r")
+    until(lambda: len(asked) > n, 30)
+    time.sleep(3)
+    word, start = letter("alice")
+    came = until(lambda: next((a["text"] for a in asked[n:] if a["thread"] == first and end in a["text"]), None), 60)
+    check("a letter during a command: the command is not handed back, and ends", came and "Script running with cell ID" not in came.rsplit("CALL shell", 1)[-1],
+          (came or one.shown())[-900:])
+    check("the turn has our line by then, and nothing of the letter", came and len(IN_A_TURN.findall(came)) == 1 and word not in came, (came or "")[-900:])
+    check("the agent fetches the letter with its tool", until(lambda: threads_with(word), 30) == {first}, one.shown()[-900:])
+    time.sleep(10)
+    last = [a["text"] for a in asked if a["thread"] == first][-1]
+    check("and it comes once", last.count("> " + word) == 1, last[-900:])
 
 
 def server_away(one, first, letter):

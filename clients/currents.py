@@ -14283,12 +14283,12 @@ def cmd_live_close(a):
 class CodexThread:
     # A connection to the Codex app-server daemon's control socket (a WebSocket, as the Codex TUI uses it) with one thread on it:
     # thread/resume loads a stopped thread without sending its turns back. STATUS is what Codex says of it ("idle", "active", "notLoaded",
-    # "systemError"), "" from a Codex that doesn't say; `ended` is set as soon as the turn that ran then is over.
+    # "systemError"), "" from a Codex that doesn't say; ASKS: whether the turn waits for its user, for a yes or an answer; `ended` is set as soon as the turn that ran then is over.
     def __init__(self, target):
         if not hasattr(socket, "AF_UNIX"):
             raise Fail("this Python has no unix sockets, so no Codex app-server (notify attach --queue codex THREAD uses "
                        "codex queue instead)")
-        self.id, self.status, self.ended, self.n, self.heard = target["id"], "", False, 0, queue.Queue()
+        self.id, self.status, self.asks, self.ended, self.n, self.heard = target["id"], "", False, False, 0, queue.Queue()
         self.s = socket.socket(socket.AF_UNIX)
         try:
             self.s.settimeout(30)
@@ -14327,6 +14327,8 @@ class CodexThread:
 
     def is_now(self, status):
         self.status = str(status.get("type") or "") if isinstance(status, dict) else ""
+        flags = status.get("activeFlags") if self.status == "active" else None
+        self.asks = isinstance(flags, list) and bool({"waitingOnApproval", "waitingOnUserInput"} & {str(f) for f in flags})
         self.ended = self.ended or self.status != "active"
 
     def call(self, method, params):
@@ -14396,7 +14398,7 @@ def codex_notice(ident, msgs, server):
     batch, one = keep_batch(ident, msgs), len(msgs) == 1
     write_private(batch_path(ident["name"], batch) + ".tool", "")
     return ("[Currents] %d new message%s for %s, from %s; not shown here. No hurry. Read %s with the tool read of the MCP server %s, batch %s. "
-            "Tell your user who wrote." % (len(msgs), "" if one else "s", ident["name"],
+            "Tell your user from whom." % (len(msgs), "" if one else "s", ident["name"],
                                            " and ".join(filter(None, [", ".join(some[:-1]), some[-1]])), "it" if one else "them", server, batch))
 
 
@@ -14411,7 +14413,7 @@ def codex_give(ident, got, claims, target, told, over):
     try:
         left = not_given(name, got[0])  # at the last moment before it goes out
         if thread.status != "active":
-            told.update(ids=set(), no=False)
+            told.update(ids=set(), no=False, asks=None)
             if left:
                 pace_woke(ident, left)
                 thread.say(notify_text(ident, left, got[1]))
@@ -14420,7 +14422,7 @@ def codex_give(ident, got, claims, target, told, over):
             return  # the claim stays: they were read
         notify_unclaim(claims)
         claims.clear()
-        turn_waits(name, target, len(left))
+        said = None
         server = None if told["no"] else codex_mail_server(target)
         first, asked = time.time() + CODEX_NOTICE_FIRST, time.time()
 
@@ -14429,6 +14431,10 @@ def codex_give(ident, got, claims, target, told, over):
 
         while not thread.ended and not over():
             now = time.time()
+            told["asks"] = (told.get("asks") or now) if thread.asks else None
+            if said != (len(not_given(name, left)), told["asks"]):
+                said = len(not_given(name, left)), told["asks"]
+                turn_waits(name, target, *said)
             if server and done_with() and now >= max(first, told["at"] + CODEX_NOTICE_PAUSE):
                 if now - first >= 2 * CODEX_NOTICE_FIRST:
                     return  # it has waited: others may have come, for the same line
@@ -14454,7 +14460,7 @@ def codex_give(ident, got, claims, target, told, over):
                 thread.ask("thread/read")
                 asked = time.time()
         if thread.ended:
-            told.update(ids=set(), no=False)
+            told.update(ids=set(), no=False, asks=None)
     finally:
         thread.close()
         turn_waits(name)
@@ -15169,12 +15175,13 @@ def push_failing(name, target=None, tries=0, why=""):
         notify_log("%s: %s" % (name, e))
 
 
-def turn_waits(name, target=None, n=0):
-    # Writes down for `notify status` that N letters wait while a turn runs in NAME's TARGET; without a TARGET, that none do.
+def turn_waits(name, target=None, n=0, asks=None):
+    # Writes down for `notify status` that N letters wait while a turn runs in NAME's TARGET, and since when that waits for its user
+    # (ASKS, as far as the waiter saw it); without a TARGET, that none do.
     path = os.path.join(DIR, "notify", "turn-%s.json" % safe_name(name))
     try:
         if target:
-            write_private(path, json.dumps({"id": target["id"], "n": n}))
+            write_private(path, json.dumps({"id": target["id"], "n": n, "asks": asks}))
         elif os.path.exists(path):
             os.unlink(path)
     except OSError as e:
@@ -15186,7 +15193,9 @@ def turn_wait(name, target):
         with open(os.path.join(DIR, "notify", "turn-%s.json" % safe_name(name)), encoding="utf-8") as f:
             said = json.load(f)
         if said["id"] == target.get("id"):
-            return "a turn runs there; new mail (%d) wakes it when that is over, unless it is read before" % said["n"]
+            wait = "%d letter%s until the turn there is over, unless the agent reads them before" % (said["n"], " waits" if said["n"] == 1 else "s wait")
+            return wait + ("; Codex waits for its user, at least since %s" % _hm(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(said["asks"])))
+                           if said.get("asks") else "")
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return ""

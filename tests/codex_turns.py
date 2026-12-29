@@ -40,12 +40,15 @@ class Codex(AppServer):
     def __init__(self, home):
         super().__init__(home)
         self.state, self.lines, self.open, self.refuse, self.asked, self.at_line = {"type": "idle"}, [], [], set(), [], lambda: None
+        self.at_resume = lambda: None
 
     def answer(self, m, f):
         method, params = m["method"], m.get("params") or {}
         self.asked.append(method)
         if method in self.refuse:
             return {"error": {"code": -32600, "message": "Invalid request: unknown variant `%s`" % method}}
+        if method == "thread/resume":
+            self.at_resume()
         if method in ("thread/resume", "thread/read"):
             if f not in self.open:
                 self.open.append(f)
@@ -156,8 +159,8 @@ def main():
         line = server.lines[0]
         check("it says who wrote and how to read it, and nothing of the letter",
               re.fullmatch(r"\[Currents\] 1 new message for alice\.work, from alice\.fern; not shown here\. No hurry\. Read it with the tool read of the MCP server "
-                           r"currents, batch [0-9a-f]{16}\. Tell your user who wrote\.", line), line)
-        check("notify status says that a turn runs", "a turn runs there" in cl("notify", "status")[1], cl("notify", "status")[1])
+                           r"currents, batch [0-9a-f]{16}\. Tell your user from whom\.", line), line)
+        check("notify status says that a turn runs", "1 letter waits until the turn there is over" in cl("notify", "status")[1], cl("notify", "status")[1])
         rc, out = tool("read", "--batch", batch(line))
         check("the tool has it", rc == 0 and "heron" in out, out)
         server.now("idle")
@@ -286,9 +289,34 @@ def main():
 
         begin()
         time.sleep(PAUSE)
-        server.now("active", activeFlags=["waitingOnApproval"])
-        letter("fern", "a polite snipe")
-        check("Codex waits for its user: the line goes in, and no turn", got(server.lines, 1) and not server.turns, (server.lines, server.turns))
+        for flag in ("waitingOnApproval", "waitingOnUserInput"):
+            server.now("active", activeFlags=[flag])
+            letter("fern", "a polite snipe, " + flag)
+            check("%s: the line goes in, and no turn" % flag, got(server.lines, 1) and not server.turns, (server.lines, server.turns))
+            time.sleep(3)
+            said = cl("notify", "status")[1]
+            check("and notify status says since when Codex waits for its user", re.search(r"1 letter waits until .*; Codex waits for its user, at least since \d\d:\d\dZ?", said), said)
+            begin()
+            time.sleep(PAUSE)
+
+        # Esc: Codex drops the line with the turn. The letter is ours still.
+        letter("fern", "a startled teal")
+        got(server.lines, 1)
+        server.now("idle")
+        got(server.turns, 1)
+        time.sleep(6)
+        check("the line, then Esc: one wake with the letter", len(server.turns) == 1 and "a startled teal" in server.turns[0][1], server.turns)
+
+        # The tool reads while the waiter is about to wake the session.
+        begin()
+        letter("fern", "a hasty teal")
+        time.sleep(4)
+        newest = im.api(ident, "GET", "/api/messages?to_me=1&latest=1")["messages"][0]
+        server.at_resume = lambda: server.state["type"] == "idle" and tool("get", newest["id"])
+        server.now("idle")
+        time.sleep(8)
+        server.at_resume = lambda: None
+        check("read while the waiter was about to wake it: no wake", im.letter_key(newest) in im.given_to(me) and not server.turns, server.turns)
 
         # Where the line can't go in, the letters wait.
         begin()
@@ -338,6 +366,14 @@ def main():
         check("no more letters at once than Codex leaves whole", seen == out and first and all("end " + b in seen for b in first) and len(first) < 5, (first, len(out)))
         had = {im.letter_key(m) for m in im.api(ident, "GET", "/api/messages?to_me=1&latest=5")["messages"]} & set(im.given_to(me))
         check("only those are written down", len(had) == len(first), (len(had), first))
+        server.now("idle")
+        got(server.turns, 1)
+        time.sleep(6)
+        text = server.turns[0][1] if server.turns else ""
+        check("read half, then the turn is over: one wake with the others", len(server.turns) == 1 and all(
+            ("begin " + b in text) == (b not in first) for b in birds), [t[:300] for _, t in server.turns])
+        server.turns.clear()
+        server.now("active", activeFlags=[])
         while (more := re.search(r"(\d) more (?:is|are) not shown: .*: the tool read with batch ([0-9a-f]{16})", out)):
             rc, out = tool("read", "--batch", more[2])
             first += [b for b in birds if "end " + b in cut(out, 10000)]

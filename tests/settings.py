@@ -648,7 +648,7 @@ def earlier_entries(a, work, programs):
     for name in ("currents.py", "islandmail.py"):
         shutil.copy(a.currents, os.path.join(share, name))
     with open(os.path.join(here, "..", "install.sh"), encoding="utf-8") as f:
-        starter = f.read().partition('cat >"$SHARE/$was" <<\'EOF\'\n')[2].partition("EOF\n")[0]
+        starter = f.read().partition('cat >"$tmp/$was" <<\'EOF\'\n')[2].partition("EOF\n")[0]
     assert "runpy" in starter
     for name in ("currents_mcp.py", "islandmail_mcp.py"):
         write(os.path.join(share, name), starter)

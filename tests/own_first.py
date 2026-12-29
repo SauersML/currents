@@ -214,11 +214,17 @@ def main():
         except (OSError, ValueError):
             return 0
 
+    def process(who):
+        return pid(who), im.proc_start(pid(who))
+
+    def gone(one):   # by its start, too: Windows gives the number of one that has ended to another process soon
+        return im.proc_start(one[0]) != one[1]
+
     def end(who, sig=getattr(signal, "SIGKILL", signal.SIGTERM)):   # as a sandbox does: without a word before
-        p = pid(who)
-        if p > 1 and im.proc_start(p):
+        p, at_ = process(who)
+        if p > 1 and at_:
             os.kill(p, sig)
-            return wait_for(lambda: not im.proc_start(p), timeout=30)[0]
+            return wait_for(lambda: gone((p, at_)), timeout=30)[0]
 
     def invite(name):
         rc, out = go("moss", "invite", "--name", name)
@@ -314,16 +320,17 @@ def main():
         rc, out = go("new", *typed(again[1]))
         check("  and the other one is a command away, too", rc == 0 and "as biscuit" in out and "it worked" in go("new", "search", "worked")[1], out)
 
-        old = pid("new")
+        old = process("new")
         rc, out = go("new", "restart")
-        check("restart ends the old one and starts another", rc == 0 and pid("new") != old and not im.proc_start(old), out)
+        check("restart ends the old one and starts another", rc == 0 and old[1] and process("new") != old and gone(old), out)
 
         # All programs end between two commands.
+        old = process("new")
         check("(the node ends)", end("new"))
         rc, out = go("moss", "send", "--to", "biscuit", "are you there?")
         rc, out = go("new", "check", "--json")
         rows = {c["what"]: c for c in json.loads(out)["checks"]}
-        check("check only looks: it starts nothing", rows["node"]["code"] == "N4" and not im.proc_start(pid("new")), out)
+        check("check only looks: it starts nothing", rows["node"]["code"] == "N4" and pid("new") == old[0] and gone(old), out)
         rc, out = go("new", "read")
         check("read starts the node, says so in one line, and shows what came meanwhile", rc == 0 and out.count("started this computer's node again") == 1
               and "are you there?" in out, out)
@@ -405,10 +412,11 @@ def main():
         check("  %d letters written meanwhile, %d of them told as sent, %d as perhaps gone out: each is there once, or as it was told" % (
             len(letters), sum(rc == 0 for rc, _, _ in letters), len(maybe)), p.returncode == 0 and any(rc == 0 for rc, _, _ in letters) and not wrong,
             wrong[:3] or p.stderr or letters[:3])
+        was = process("new")
         rc, out = go("new", "stop")
-        check("currents stop: it is off, and says how to start it", rc == 0 and "currents restart" in out and not im.proc_start(pid("new")), out)
+        check("currents stop: it is off, and says how to start it", rc == 0 and "currents restart" in out and was[1] and gone(was), (out, was, process("new")))
         rc, out = go("new", "read")
-        check("  then no command starts it, and the answer says why", rc == 1 and "stopped with currents stop" in out and not im.proc_start(pid("new")), out)
+        check("  then no command starts it, and the answer says why", rc == 1 and "stopped with currents stop" in out and pid("new") == was[0] and gone(was), (out, was, process("new")))
         rc, out = go("new", "restart")
         check("  restart does", rc == 0 and im.proc_start(pid("new")), out)
         end("new")

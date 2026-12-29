@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
 WINDOWS = os.name == "nt"
 
@@ -154,6 +154,29 @@ def main():
             f.write(was.replace(b'"seq"', b'"sEq"'))
         rc, out, took = cl("restart", "--bin", a.bin)
         check("a trust file that isn't valid is said, and not taken for the port", rc == 1 and "stopped at start" in out and "Trying again" not in out, (rc, took, out))
+
+        # One that ends without a word, as after a crash: how it ended is said, and not the reason of the one before, which still stands in the
+        # log. Python stands in for it, which finds no file "run" and ends with 2.
+        im = client_module()
+        try:
+            im.start_node(sys.executable, os.path.join(folder, "node", "config.json"))
+            said = "it started"
+        except im.NodeStopped as e:
+            said = str(e)
+        check("a node that gives no reason: its exit code is said, and no older reason", said.startswith("it gave no reason (exit code 2); the last in its log: ")
+              and "sEq" not in said, said)
+        if not WINDOWS:
+            silent = os.path.join(work, "silent-node")
+            for how, words in (("kill -9 $$", "it gave no reason (signal 9)"), ("exit 101", "it gave no reason (exit code 101)"),
+                               # What the system says of a program that it can't run, and an internal error, whose second line says what it was.
+                               ("echo 'libc.so.6: version GLIBC_9 not found'; exit 1", "it gave no reason (exit code 1); the last in its log: libc.so.6: version GLIBC_9 not found"),
+                               ("printf 'ERROR internal error, please report it: panicked at a.rs:1:2:\\nout of bounds\\n'; exit 101",
+                                "internal error, please report it: panicked at a.rs:1:2: out of bounds (exit code 101)")):
+                with open(silent, "w") as f:
+                    f.write("#!/bin/sh\n[ \"$1\" = run ] || exec %s \"$@\"\n%s\n" % (shlex.quote(a.bin), how))
+                os.chmod(silent, 0o755)
+                rc, out, _ = cl("restart", "--bin", silent)
+                check("  restart says it, too: %s" % words, rc == 1 and "the node stopped at start: %s. Run this again" % words in out, (rc, out))
         with open(trust, "wb") as f:
             f.write(was)
         rc, out, _ = cl("restart", "--bin", a.bin)

@@ -202,6 +202,29 @@ im.main()
 '''
 
 
+def holders(files):
+    # The programs that have one of FILES open, as Windows' Restart Manager names them. It knows files only, no folders.
+    import ctypes
+    from ctypes import wintypes
+
+    class Info(ctypes.Structure):
+        _fields_ = [("pid", wintypes.DWORD), ("start", wintypes.FILETIME), ("app", wintypes.WCHAR * 256), ("service", wintypes.WCHAR * 64),
+                    ("type", ctypes.c_int), ("status", wintypes.ULONG), ("session", wintypes.DWORD), ("restartable", wintypes.BOOL)]
+    if not files:
+        return []
+    rm, session = ctypes.WinDLL("rstrtmgr"), wintypes.DWORD()
+    rc = rm.RmStartSession(ctypes.byref(session), 0, ctypes.create_unicode_buffer(33))
+    if rc:
+        return ["not known: error %d" % rc]
+    try:
+        needed, n, reason, found = wintypes.UINT(), wintypes.UINT(64), wintypes.DWORD(), (Info * 64)()
+        rc = (rm.RmRegisterResources(session, len(files), (wintypes.LPCWSTR * len(files))(*files), 0, None, 0, None)
+              or rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(n), found, ctypes.byref(reason)))
+        return ["not known: error %d" % rc] if rc else ["%d %s %s" % (x.pid, x.app, x.service) for x in found[:n.value]]
+    finally:
+        rm.RmEndSession(session)
+
+
 def plain(path):
     # Whether PATH itself is a folder, and no link or junction; the way to it may have one.
     return os.path.realpath(path) == os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
@@ -361,14 +384,21 @@ class Home:
             self.run_old()
 
     def held(self):
-        # What can't be removed, and the programs that may hold it: on Windows a file or a folder that a program has open stays.
-        left = [os.path.join(d, f) for d, ds, fs in os.walk(self.dir) for f in fs or ([] if ds else [""])]
+        # What can't be removed and why, the programs that Windows names for the files, and all that runs.
+        left = [os.path.join(d, f) for d, ds, fs in os.walk(self.dir) for f in fs or ([] if ds else [""])][:20]
         if not WINDOWS:
-            return left[:20]
-        said = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'python|-node|currents|cmd|bash' } | "
-                               "ForEach-Object { \"$($_.ProcessId) of $($_.ParentProcessId) since $($_.CreationDate): $($_.CommandLine)\" }"],
+            return left
+        why = []
+        for path in left:
+            try:
+                (os.rmdir if os.path.isdir(path) else os.unlink)(path)
+                why.append("%s: went now" % path)
+            except OSError as e:
+                why.append("%s: %s" % (path, e))
+        said = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { if ($_.Name -match 'python|-node|currents|cmd|bash') "
+                               "{ \"$($_.ProcessId) of $($_.ParentProcessId) since $($_.CreationDate): $($_.CommandLine)\" } else { \"$($_.ProcessId) $($_.Name)\" } }"],
                               capture_output=True, text=True, errors="replace").stdout
-        return left[:20], said.splitlines()
+        return why, holders([x for x in left if os.path.isfile(x)]), said.splitlines()
 
     @staticmethod
     def gone(path):
@@ -698,12 +728,30 @@ def goes_wrong(h):
 def held_by_others(h):
     h.fresh()
     if WINDOWS:
-        with open(os.path.join(h.old, "nodes.json")):
+        # A file that a program has open, and a program that stands in the folder, as a terminal does.
+        def reads():
+            return subprocess.Popen([sys.executable, "-c", "import sys\nf = open(sys.argv[1])\nprint('there', flush=True)\nsys.stdin.read()", os.path.join(h.old, "nodes.json")],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        def stands():
+            return subprocess.Popen([sys.executable, "-c", "import sys\nprint('there', flush=True)\nsys.stdin.read()"], cwd=h.old,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        for what, program in (("a file of the folder is open", reads), ("a program stands in the folder", stands)):
+            h.fresh()
+            p = program()
+            try:
+                p.stdout.readline()
+                if program is reads:
+                    named = holders([os.path.join(h.old, "nodes.json")])
+                    check("the program that has the file open is named", any(x.startswith("%d " % p.pid) for x in named), named)
+                rc, out = h.cl("restart")
+                check("%s: said with the reason, and everything is as it was" % what, rc == 0 and "could not be brought over: " in out and "still has a file" in out
+                      and "Everything is as it was, and the node runs" in out, out[-500:])
+                h.whole("%s: the node runs, and all of it is there" % what, folder=h.old)
+            finally:
+                p.communicate("", timeout=30)
             rc, out = h.cl("restart")
-        check("a file of the folder is open: said, and everything is as it was", rc == 0 and "still has a file" in out and "Everything is as it was" in out, out[-500:])
-        h.whole("a file was open: all of it is there", folder=h.old)
-        h.cl("restart")
-        h.whole("the file is closed: the next restart brings it over")
+            check("%s no more: the next restart says that it is done" % what, rc == 0 and "is now under Currents" in out, out[-500:])
+            h.whole("%s no more: the next restart brings it over" % what)
         return
     # A node that hangs: it takes no signal but the last one.
     os.kill(h.running()[0], signal.SIGSTOP)

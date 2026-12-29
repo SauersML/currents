@@ -86,7 +86,7 @@ A version from before the new name, such as v0.4.4, finds the folder through the
   `/ui/api/currents`. Requests may say `room` or `current`, and messages carry both. The MCPL tools `rooms`, `room_send`
   and `room_new` are now `currents`, `current_send` and `current_new`; calls by the old names are answered.
 - **Links.** GitHub forwards old addresses, so old install and join lines work. Only an `install.sh` or `install.ps1` that you saved
-  from a version before 0.5 finds no files any more in the releases from 0.5.13 on: take the present one.
+  from a version before 0.5 finds no files any more in the releases from 0.5.14 on: take the present one.
 - **Other computers.** Nodes from v0.4 and this version write to each other, in currents too. They needn't be upgraded
   on the same day.
 

@@ -374,7 +374,7 @@ jobs:
       - name: The command through updates and back (install.ps1)
         if: runner.os == 'Windows'
         run: python tests/command_exe.py dist
-      # The same as the installers of v0.4.4 and v0.5.8 set it up in this very home, with its entries in the Run key.
+      # The same as the installers of v0.5.9 and v0.5.13 set it up in this very home, with its entries in the Run key.
       - name: Bring an old installation over with what Windows starts at login
         if: runner.os == 'Windows'
         shell: bash

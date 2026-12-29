@@ -1702,7 +1702,7 @@ def job_found_by_its_lock():
                 return None
         try:
             for folder in folders:
-                assert not im.end_keeper(folder), "no lock yet"
+                assert not im.end_keeper(folder) and not im.keeper_runs(folder), "no lock yet"
                 os.makedirs(os.path.dirname(lock(folder)))
                 for wrong in ("", " ", "the kettle", " 0 1", " -1 1", " 1 ?", " %d 1" % os.getpid(), " %d ?" % os.getpid()):
                     with open(lock(folder), "w") as f:
@@ -1719,9 +1719,10 @@ def job_found_by_its_lock():
                     time.sleep(0.1)
                 # (a venv's python.exe on Windows only starts the real one, which has another number)
                 assert number(folder) == job.pid or os.name == "nt" and number(folder), (number(folder), job.pid, job.poll())
+            assert im.keeper_runs(folders[0]) and im.keeper_runs(folders[1]), "each has its lock"
             assert im.end_keeper(folders[0]), "it runs"
             jobs[0].wait(10)
-            assert not im.end_keeper(folders[0]), "it has ended"
+            assert not im.end_keeper(folders[0]) and not im.keeper_runs(folders[0]), "it has ended"
             assert jobs[1].poll() is None, "the other folder's job goes on"
             assert im.end_keeper(folders[1])
             jobs[1].wait(10)

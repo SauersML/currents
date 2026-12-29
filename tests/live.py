@@ -83,6 +83,9 @@ class Host:
         return wait_for(find, timeout=timeout, every=0.02)[0]
 
 
+SLOW_START = 90  # seconds for a command to start and join on a busy computer: on an Intel Mac one took 31 s to its first word
+
+
 def main():
     a, work = suite_args("currents", half=0)
     net = Network(a.bin, work, {"a": ["alice"], "b": ["bob", "carol"], "m": ["bob"]}, 3, a.currents,
@@ -167,7 +170,7 @@ def main():
         y = live("b", "bob", "join", "alice/again", "--again", "--", sys.executable, "-c", hello)
         says(y, "trying again until it is there")
         x = live("a", "alice", "open", "again", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
-        check("with --again the one who joins may be there first", says(x, "> hello")[0] and says(y, "> hello")[0], "%r %r" % (x.said, y.said))
+        check("with --again the one who joins may be there first", says(x, "> hello", SLOW_START)[0] and says(y, "> hello", SLOW_START)[0], "%r %r" % (x.said, y.said))
         mails = net.client("b", "--as", "bob", "read", "--latest", "50")[1].count("live join alice/again")
         net.nodes["b"].stop()
         net.nodes["b"].start()
@@ -183,7 +186,9 @@ def main():
                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=net.env("b"), cwd=work))
         x = live("a", "alice", "open", "server", "--with", "bob", "--again", "--", sys.executable, "-c", hello)
         serve()
-        says(x, "connected with bob")
+        # Only then does his node stop: a command that began late would join after that, and the second one would find the place taken.
+        there, t = says(x, "connected with bob", SLOW_START)
+        check("a host's server joins", there, "%.1fs %r" % (t, x.said))
         net.nodes["b"].stop()
         net.nodes["b"].start()
         serve()

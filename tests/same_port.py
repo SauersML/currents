@@ -86,9 +86,15 @@ def main():
         wait_for(lambda: not held(first[0]), timeout=30)
         taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         taken.bind(("", first[0]))
-        arrived, out = letter("reed", "from another port.")
+        rc, out = go("reed", "restart", "--bin", a.bin)
+        quick = ["from another port, %d." % n for n in range(3)]   # in quick succession, right after the start
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            sent = list(pool.map(lambda text: go("reed", "send", "--to", "moss", text), quick))
+        got, took = wait_for(lambda: all(go("moss", "read", "--to-me", "--peek", "--latest", "50")[1].count(t) == 1 for t in quick), timeout=SOON, every=.2)
+        print("  three from another port: %s" % ("with moss after %.1f s" % took if got else "not all with moss after %d s" % SOON))
+        arrived, out = rc == 0 and got and not any(r for r, _ in sent), "%s %s" % (out, sent)
         now = ports("reed")
-        check("another program has the port: the node runs at another one, and the letter arrives", arrived and now and now[0] not in (0, first[0]) and held(now[0]), (first, now, out))
+        check("another program has the port: the node runs at another one, and three letters at once arrive", arrived and now and now[0] not in (0, first[0]) and held(now[0]), (first, now, out))
         taken.close()
         taken = None
         kill("reed")

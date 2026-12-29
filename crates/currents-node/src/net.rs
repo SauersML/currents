@@ -1085,7 +1085,7 @@ impl Lines {
 
 /// The connection on which a guest's node said last that it has something, by peer. The guest's node opened it, so it is there now, also
 /// where this node knows no address any more that leads to it, as after its program was ended without a word and runs again. If it is the
-/// one that it keeps (`Lines`), it answers on it. Each is tried once.
+/// one that it keeps (`Lines`), it answers on it. Each is tried once, for `SAID_ON_WAIT` in all.
 #[derive(Debug, Clone, Default)]
 struct SaidOn(Arc<std::sync::Mutex<HashMap<EndpointId, Connection>>>, Arc<tokio::sync::Notify>);
 
@@ -1104,6 +1104,14 @@ impl SaidOn {
             if let Some(conn) = self.0.lock().unwrap().remove(peer).filter(|c| c.close_reason().is_none()) { return conn; }
             more.await;
         }
+    }
+
+    /// Whether CONN's peer is still a guest here, and may be asked on it: it may have been taken off the trust file since it spoke, and then the
+    /// connection is closed, or be trusted in full by now, and then it is dialled like any other.
+    fn still_guest(node: &Node, conn: &Connection) -> bool {
+        let (members, peer) = (node.members.read().unwrap(), conn.remote_id());
+        if !members.is_node(peer.as_bytes()) { conn.close(403u32.into(), b"not a member node"); }
+        members.is_node(peer.as_bytes()) && members.is_scoped(peer.as_bytes())
     }
 
     fn end(&self, conn: &Connection) {
@@ -2253,8 +2261,9 @@ const WHOLE_EVERY: Duration = Duration::from_secs(600);
 const LINE_WAIT: Duration = Duration::from_secs(10);
 /// The same where the peer has just spoken on another connection. One that is only slow gets another connection, and loses nothing.
 const DOUBTED_WAIT: Duration = Duration::from_secs(2);
-/// On how many of a guest's own connections one sync asks (`SaidOn`), so that one that opens more and more of them doesn't hold it up.
-const SAID_ON_TRIES: usize = 2;
+/// How long one sync waits in all for answers on a guest's own connections (`SaidOn`), so that one that opens more and more of them doesn't
+/// hold it up: the dialling stands still meanwhile. One that the guest has closed again costs next to nothing of it.
+const SAID_ON_WAIT: Duration = Duration::from_secs(4);
 
 /// Attachments a peer did not have, or had damaged: when it was asked last, and how long it is not asked again: 30 s,
 /// then each time twice as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for
@@ -2649,21 +2658,21 @@ impl Ctx {
                 let dialling = Dialling(self.dialling.clone(), peer);
                 let connect = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN));
                 tokio::pin!(connect);
-                let mut tries = SAID_ON_TRIES;
+                let mut left = SAID_ON_WAIT;
                 loop {
                     tokio::select! {
                         biased;
-                        // A guest that has just spoken is asked there. If it doesn't answer on it, the dialling goes on.
-                        conn = self.sync.said_on.take(&peer), if tries > 0 => {
-                            tries -= 1;
-                            // It may have been taken off the trust file since it spoke.
-                            if !node.members.read().unwrap().is_scoped(peer.as_bytes()) { conn.close(403u32.into(), b"not a member node"); continue; }
+                        // A guest that has just spoken is asked there first. If it doesn't answer on it, the dialling begins or goes on.
+                        conn = self.sync.said_on.take(&peer), if !left.is_zero() => {
+                            if !SaidOn::still_guest(node, &conn) { continue; }
                             asks.on(&conn);
                             let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
-                            if let Ok(Ok(trust)) = tokio::time::timeout(DOUBTED_WAIT, call(&conn, &network, &ask)).await {
+                            let began = std::time::Instant::now();
+                            if let Ok(Ok(trust)) = tokio::time::timeout(left.min(DOUBTED_WAIT), call(&conn, &network, &ask)).await {
                                 drop(dialling);
                                 break (conn, trust, had);
                             }
+                            left = left.saturating_sub(began.elapsed());
                         }
                         conn = &mut connect => {
                             let conn = conn.context("connect timed out")??;
@@ -3439,7 +3448,8 @@ fn keep_ports(node: &Node, endpoint: &Endpoint) {
     }
 }
 
-/// `fresh`: at any free port, as the one of last time may be what doesn't work.
+/// `fresh`: at any free port, as the one of last time may be what doesn't work. Only within one run: a program that starts anew tries the
+/// ports of last time first, also after a fault, for whoever still sends there.
 async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound, fresh: bool) -> Result<Net> {
     let ip = cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
     let build = |v4: u16, v6: u16| -> Result<iroh::endpoint::Builder> {
@@ -6384,7 +6394,7 @@ mod tests {
     }
 
     /// A guest that opens one connection after another, says on each that it has something, and answers no question there: the inviting
-    /// node dials it all the same, after `SAID_ON_TRIES` of them.
+    /// node dials it all the same, after `SAID_ON_WAIT`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_guest_that_answers_on_none_of_its_connections_is_dialled() -> Result<()> {
         let (a, c) = (Seed::generate(), Seed::generate());
@@ -6422,6 +6432,37 @@ mod tests {
         speaks.abort();
         net.shutdown().await?;
         router.shutdown().await?;
+        Ok(())
+    }
+
+    /// A guest whose word is still waiting: taken off the trust file, its connection is closed; trusted in full by now, it stays open. Neither is
+    /// asked on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn who_is_no_guest_any_more_is_not_asked_on_its_own_connection() -> Result<()> {
+        for off in [false, true] {
+            let (a, c) = (Seed::generate(), Seed::generate());
+            let mut list = on_loopback(&[&c, &a], "dana");
+            list.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into()] }];
+            let at_a = list.nodes.iter().find(|n| n.key == fmt_key(&a.public())).unwrap().addrs[0].parse::<SocketAddr>()?;
+            let (node, net) = running(stopped(std::slice::from_ref(&list), std::slice::from_ref(&a), &[])?).await?.pop().unwrap();
+            let guest = endpoint_builder(false, false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
+                .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+            let to = EndpointAddr::new(EndpointId::from_bytes(&a.public())?).with_ip_addr(at_a);
+            let theirs = guest.connect(to, SYNC_ALPN).await?;
+            until("the node has the connection", || !net.sync.open.lock().unwrap().is_empty()).await;
+            let conn = net.sync.open.lock().unwrap().last().unwrap().clone();
+            assert!(SaidOn::still_guest(&node, &conn) && conn.close_reason().is_none());
+            {
+                let mut members = node.members.write().unwrap();
+                members.scoped.clear();
+                if off { members.nodes.retain(|n| n.key != fmt_key(&c.public())); }
+            }
+            assert!(!SaidOn::still_guest(&node, &conn));
+            assert_eq!(conn.close_reason().is_some(), off, "off the trust file: {off}");
+            drop(theirs);
+            guest.close().await;
+            net.shutdown().await?;
+        }
         Ok(())
     }
 

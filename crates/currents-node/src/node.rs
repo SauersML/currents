@@ -397,6 +397,8 @@ pub struct Node {
     /// Changes from a peer that opened and don't count here, each with when that was first seen (`put_back`).
     pub(crate) looked_at: Mutex<HashMap<(PublicKey, String), i64>>,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// Peers whose sync with this node ends with their question for receipts, which says that it is through: none with receipts off at either end.
+    pub(crate) says_end: Mutex<HashSet<PublicKey>>,
     /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
     pub nudge: tokio::sync::Notify,
     /// When each of them last took such a hint.
@@ -651,6 +653,7 @@ impl Node {
             own_key_given: Default::default(),
             looked_at: Default::default(),
             accepts_pull: Mutex::new(HashSet::new()),
+            says_end: Mutex::new(HashSet::new()),
             nudge: tokio::sync::Notify::new(),
             pull_heard: Mutex::new(HashMap::new()),
             fetched: Mutex::new(HashMap::new()),

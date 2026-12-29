@@ -423,6 +423,7 @@ class Home:
         return not os.path.lexists(path)
 
     def run_old(self):
+        p = None
         if self.by == "launchd":
             subprocess.run(["launchctl", "bootstrap", "gui/1", self.file], env=self.env, check=True)
         elif self.by == "systemd":
@@ -436,7 +437,13 @@ class Home:
                 f.write("%d\n" % p.pid)
         up, _ = wait_for(lambda: self.cl("--as", "moss", "whoami")[0] == 0, timeout=60, every=0.5)
         if not up:
-            check("the old node runs", False, self.cl("--as", "moss", "whoami")[1])
+            said = self.cl("--as", "moss", "whoami")[1]
+            try:
+                with open(os.path.join(self.old, "node", "node.log"), encoding="utf-8", errors="replace") as f:
+                    log = f.read()[-3000:]
+            except OSError as e:
+                log = str(e)
+            check("the old node runs", False, "%s; ended with %s, running %s; its log: %s" % (said, p and p.poll(), self.running(), log))
 
     def running(self):
         # The processes that run a node of this home.

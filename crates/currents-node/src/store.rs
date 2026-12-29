@@ -6011,8 +6011,8 @@ mod tests {
     fn a_store_that_is_held_or_forbidden_is_not_said_to_have_another_stores_log() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("currents-log-{}", std::process::id()));
         crate::private_fs::create_dir(&dir)?;
+        drop(Store::open(&dir.join("mail.sqlite"))?);
         let path = plain_absolute(&dir.join("mail.sqlite"))?;
-        drop(Store::open(&path)?);
         let keys = StoreKeys::load(&path)?;
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
         let said = || format!("{:#}", open_keyed(&path, flags, &keys).err().expect("opened"));

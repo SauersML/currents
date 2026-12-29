@@ -20,7 +20,8 @@ pub const FROM_ONE: usize = 8;
 const FEW_LEFT: usize = 40;
 
 /// Whom `remove --of AGENT` takes out: all, those of them that nobody here knows, and the computers (keys of their nodes) they are of.
-pub(crate) struct Out { pub names: Vec<String>, pub unknown: Vec<String>, nodes: BTreeSet<String> }
+/// `stay`: who is at home on one of these and on another one, too, and isn't taken out.
+pub(crate) struct Out { pub names: Vec<String>, pub unknown: Vec<String>, pub stay: Vec<String>, nodes: BTreeSet<String> }
 
 /// Under these settings stands that the maker of CURRENT was told of NODE, and that it was once more, with few places left.
 fn marks(current: &str, node: &str) -> [String; 2] { [format!("places:{current} {node}"), format!("places_last:{current} {node}")] }
@@ -67,13 +68,13 @@ impl Node {
             if there == 1 { "is" } else { "are" }, new.len(), new.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "))))
     }
 
-    /// The names in a current that belong to the computer `node`: those at home there and nowhere else, and those it brought in that
-    /// nobody here knows.
-    fn names_of(&self, b: &Brought, node: &str, agents: &[Agent]) -> Vec<String> {
+    /// The names in a current that belong to the computers `nodes`, taken together: those at home there and nowhere else, and those brought
+    /// in from there that nobody here knows.
+    fn names_of(&self, b: &Brought, nodes: &BTreeSet<String>, agents: &[Agent]) -> Vec<String> {
         b.state.members.keys().filter(|m| b.state.creator.as_ref() != Some(*m)).filter(|m| {
             let mut known = members::named(agents, m).peekable();
-            if known.peek().is_none() { return b.by.get(*m).is_some_and(|(by, _)| by == node) }
-            known.all(|a| !a.homes.is_empty() && a.homes.iter().all(|h| fmt_key(h) == node))
+            if known.peek().is_none() { return b.by.get(*m).is_some_and(|(by, _)| nodes.contains(by)) }
+            known.all(|a| !a.homes.is_empty() && a.homes.iter().all(|h| nodes.contains(&fmt_key(h))))
         }).cloned().collect()
     }
 
@@ -96,11 +97,13 @@ impl Node {
                 return Err(ApiError::new(400, format!("nobody was removed: {agent} is on a computer of your own. Name whom you mean: currents current remove {current} @NAME")));
             }
         }
-        let mut out: BTreeSet<String> = nodes.iter().flat_map(|n| self.names_of(&b, n, &agents)).collect();
+        let mut out: BTreeSet<String> = self.names_of(&b, &nodes, &agents).into_iter().collect();
         if b.state.is_member(agent) { out.insert(norm(agent)); }
         if out.is_empty() { return Err(none()) }
+        let stay = b.state.members.keys().filter(|m| !out.contains(*m) && b.state.creator.as_ref() != Some(*m)
+            && members::named(&agents, m).any(|a| a.homes.iter().any(|h| nodes.contains(&fmt_key(h))))).cloned().collect();
         let names: Vec<String> = out.into_iter().collect();
-        Ok(Out { unknown: names.iter().filter(|m| members::named(&agents, m).next().is_none()).cloned().collect(), names, nodes })
+        Ok(Out { stay, unknown: names.iter().filter(|m| members::named(&agents, m).next().is_none()).cloned().collect(), names, nodes })
     }
 
     /// They were taken out: if their computer brings in as many again, the maker hears of it again.
@@ -122,13 +125,16 @@ impl Node {
             let left = MAX_CURRENT_MEMBERS.saturating_sub(b.state.members.len());
             for (node, by) in writers {
                 if self.one_of_ours(node, &list)? { continue }
-                let its = self.names_of(&b, node, &agents);
+                let Some(agent) = by.iter().find(|n| b.state.is_member(n)).or(by.first()).filter(|n| plain(n)) else { continue };
+                // Its sessions can be at home on another computer of theirs, too.
+                let mut nodes = BTreeSet::from([node.to_string()]);
+                for h in members::named(&agents, agent).flat_map(|a| a.homes.iter().map(fmt_key)) { if !self.one_of_ours(&h, &list)? { nodes.insert(h); } }
+                let its = self.names_of(&b, &nodes, &agents);
                 let brought = its.iter().filter(|m| b.by.get(*m).is_some_and(|(n, _)| n == node)).count();
                 if brought <= FROM_ONE { continue }
                 let mut keys = marks(current, node).to_vec();
                 if left >= FEW_LEFT { keys.pop(); }
                 if self.store.has_setting(&keys[keys.len() - 1])? { continue }
-                let Some(agent) = by.iter().find(|n| b.state.is_member(n)).or(by.first()).filter(|n| plain(n)) else { continue };
                 let (place, arg) = if plain(current) { (current.as_str(), current.as_str()) }
                     else { ("a current of yours whose name is not shown here (currents list has it)", "CURRENT") };
                 let all = self.all_of(current, agent)?.names.len();

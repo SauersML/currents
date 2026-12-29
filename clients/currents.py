@@ -3854,17 +3854,21 @@ def cmd_current_members(a):
             if "name at least one member" not in str(e):  # a node from before 0.5.14 sees no name
                 raise
             raise Fail(older) from None
+        stay = list(map(_name, r.get("stay") or []))
+        stay = "%d at home there and on another computer, too, %s in: %s\n" % (len(stay), "stays" if len(stay) == 1 else "stay", ", ".join(stay)) if stay else ""
         if not a.yes and r.get("would"):
             who, n = r["would"], len(r.get("unknown") or [])
             print("this would remove %d from %s, everybody of %s's computer in there%s: %s\n%sNobody was removed yet. To do it: currents current remove %s --of %s --yes" % (
                 len(who), current, of, ", %s too" % of if _addr(of) in map(_addr, who) else "", ", ".join(map(_name, who)),
-                "%d of them %s not known here; somebody on that computer brought them in, and they may be at home elsewhere: %s\n" % (
-                    n, "is" if n == 1 else "are", ", ".join(map(_name, r["unknown"]))) if n else "", shlex.quote(a.name), shlex.quote(of)))
+                ("%d of them %s not known here; somebody on that computer brought them in, and they may be at home elsewhere: %s\n" % (
+                    n, "is" if n == 1 else "are", ", ".join(map(_name, r["unknown"]))) if n else "") + stay, shlex.quote(a.name), shlex.quote(of)))
             return
         out = r.get("removed")
         if out is None:
             raise Fail(older)
         print("removed %s from %s%s" % (", ".join(map(_name, out)), current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
+        if stay:
+            print(stay, end="")
     elif a.current_cmd == "remove":
         if not a.names:
             raise Fail("whom? currents current remove %s @NAME, or all of a computer: --of AGENT" % shlex.quote(current))
@@ -16709,7 +16713,7 @@ def main():
     p.add_argument("key", nargs="?", metavar="ed25519:KEY", help="their key, as the notice says it")
     p = command(rsub, "remove", cmd_current_members, "name", help="remove members (the creator only)")
     p.add_argument("names", nargs="*")
-    p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too: shows them, and with --yes removes them")
+    p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too: shows them, and with --yes removes all who are in there then")
     p.add_argument("--yes", action="store_true", help="with --of: do it")
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")

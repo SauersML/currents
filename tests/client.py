@@ -4211,14 +4211,14 @@ def still_starting():
             s.bind(("127.0.0.1", 0))
             at = "127.0.0.1:%d" % s.getsockname()[1]
         # A program in the node's place: refused for 2 s, then silent, and after 4 s the first answer.
-        with open(os.path.join(d, "node.py"), "w") as f:
-            f.write("import http.server, sys, time\n"
+        with open(os.path.join(d, "currents-node"), "w") as f:
+            f.write("import http.server, os, time\n"
                     "class H(http.server.BaseHTTPRequestHandler):\n"
                     "    def do_GET(self):\n"
                     "        self.send_response(200); self.send_header('Content-Length', '13'); self.end_headers(); self.wfile.write(b'{\"node\": \"x\"}')\n"
                     "    def log_message(self, *a): pass\n"
                     "time.sleep(2)\n"
-                    "s = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
+                    "s = http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), H)\n"
                     "time.sleep(2)\n"
                     "s.serve_forever()\n")
         config = os.path.join(d, "config.json")
@@ -4244,7 +4244,7 @@ def still_starting():
                 im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", put_aside=False, put_back=None, reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
-        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])
+        p = subprocess.Popen([sys.executable, os.path.join(d, "currents-node"), "run", config], env=dict(os.environ, PORT=at.rpartition(":")[2]))
         try:
             with open(os.path.join(d, "node.pid"), "w") as f:
                 f.write("%d\n" % p.pid)
@@ -4380,6 +4380,55 @@ def another_with_the_nodes_number():
             assert im.runs_node(config) is False, "a thread that ended is taken for the node"
             thread.join()
     print("ok: whatever has the number of the node that ended is not taken for it, also when it ends just then")
+
+
+def the_nodes_line():
+    # What the node's command line is, and what only names its config.
+    im = load()
+    if os.name == "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        td = os.path.realpath(td)
+        config, link = os.path.join(td, "a home", "node", "config.json"), os.path.join(td, "link")
+        os.makedirs(os.path.dirname(config))
+        os.symlink(os.path.join(td, "a home"), link)
+        with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
+            f.write("4711\n")
+        im.proc_start, line = lambda pid: "7", [""]
+        im.command_lines = lambda pids=None: {4711: line[0]}
+        for line[0], runs in (("/home/me/.local/bin/currents-node run " + config, True), ("currents-node run " + config, True),
+                              ("/home/me/.local/bin/islandmail-node run " + config, True), ("/usr/bin/qemu-x86_64 /b/currents-node run " + config, True),
+                              ("/b/currents-node-x86_64-linux run " + config, True), ("/b/currents-node run " + os.path.join(link, "node", "config.json"), True),
+                              ("vi " + config, False), ("python3 currents.py check --config " + config, False), ("/b/currents-node pubkey " + config, False),
+                              ("/b/currents-node run " + config + ".old", False), ("/b/currents-node run /other/config.json", False), ("/b/my-currents-node run " + config, False)):
+            assert im.runs_node(config) is runs and im.may_return(config) is runs and im.node_processes(config) == [4711] * runs, line
+    print("ok: the node is known by its whole command line, not by any that names its config")
+
+
+def the_refused_letter():
+    # A letter to somebody who is let in and whose key is missing: the refusal says no more than what is known, and what helps.
+    im = load()
+    im.KEY_WAIT, im._trust_file = 0, lambda: (None, {"nodes": [{"names": ["wren"]}]})
+    im.relays_refused, im.joined_yet, im.names_of_open_invites = lambda: ([], 0), lambda ident: True, set
+    im.api = lambda ident, method, path, *a, **k: {"names": [{"name": "moss"}]}
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            im.check_known({"name": "moss"}, ["wren"])
+        raise AssertionError("a letter without a key went out")
+    except im.Fail as e:
+        assert str(e) == ("wren's key isn't here: it hasn't come yet, or they have ended it. Nothing was sent. Try again in a minute; if it stays so, "
+                          "ask them to run: currents check. Without a relay, exchange keys first with currents exchange wren"), str(e)
+    print("ok: a letter refused for want of a key says what helps, and no more than is known")
+
+
+def nothing_wakes_a_shell():
+    # `check` in an ordinary shell says that nothing wakes it, whatever else is woken here, and what waits in it.
+    im = load()
+    im.nothing_wakes, im.wake_rows, im.taken_out = lambda: False, lambda book: rows, lambda: False
+    for rows in ([], [("moss", "k", True, "", "")], [("moss", "k", True, "", ""), ("fern", "j", True, "", "")]):
+        _, says, do = im.check_waking({}, None)
+        assert "nothing wakes this shell" in says and do == "currents watch --mine --until", (rows, says, do)
+    print("ok: check says that nothing wakes an ordinary shell")
 
 
 def first_letter_wakes():
@@ -4711,6 +4760,11 @@ def restarting():
             with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
                 f.write("%d\n" % os.getpid())
             os.unlink(unit)
+            if os.name != "nt":
+                assert im.may_return(config) is False, "another program has the number of the node that ended"
+                said, took = fails()
+                assert "cannot reach" in said and took < 15, (said, took)
+            im.runs_node = lambda c: True
             assert im.may_return(config) is True
         finally:
             im.os.path.expanduser = home
@@ -6930,6 +6984,9 @@ if __name__ == "__main__":
     what_to_type()
     first_letter_wakes()
     another_with_the_nodes_number()
+    the_nodes_line()
+    the_refused_letter()
+    nothing_wakes_a_shell()
     hosted_mail()
     restarting()
     one_line_per_command()

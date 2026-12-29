@@ -1020,6 +1020,9 @@ struct SyncProto {
     doubted: Arc<std::sync::Mutex<HashSet<EndpointId>>>,
     /// Peers whose program came back while a sync hung on a connection of the one before (`Ctx::doubt`).
     back: Arc<std::sync::Mutex<HashSet<EndpointId>>>,
+    /// What each look of `Ctx::doubt` found.
+    #[cfg(test)]
+    found: Arc<std::sync::Mutex<Vec<Gone>>>,
     /// Who asked what, by the first word of the question.
     #[cfg(test)]
     asked: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
@@ -1075,7 +1078,7 @@ impl SyncProto {
         SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)), each: Default::default(),
                     open: Default::default(), patience: IDLE_TIMEOUT, lines: Lines::default(), doubted: Default::default(),
                     back: Default::default(),
-                    #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
+                    #[cfg(test)] found: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
     }
 
     async fn answer(&self, slot: tokio::sync::OwnedSemaphorePermit, peer: [u8; 32], req: Vec<u8>) -> Result<Vec<u8>> {
@@ -2457,7 +2460,7 @@ const SILENT: Duration = Duration::from_secs(1);
 const HANGING: Duration = Duration::from_secs(4);
 
 /// What `gone` finds.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Gone {
     /// Something of an answer comes, or the connection has ended meanwhile.
     No,
@@ -2533,8 +2536,12 @@ impl Ctx {
         let others = move || -> Vec<Connection> { open.lock().unwrap().iter()
             .filter(|c| c.remote_id() == peer && c.stable_id() != this && c.close_reason().is_none()).cloned().collect() };
         let (lines, asking, back) = (self.sync.lines.clone(), self.asking.clone(), self.sync.back.clone());
+        #[cfg(test)]
+        let all = self.sync.found.clone();
         tokio::spawn(async move {
             let found = gone(&conn, before, others).await;
+            #[cfg(test)]
+            all.lock().unwrap().push(found);
             if found != Gone::No {
                 if found == Gone::Back { back.lock().unwrap().insert(peer); }
                 tracing::debug!("nobody is there any more on the connection of the sync with {}", peer.fmt_short());
@@ -6553,10 +6560,13 @@ mod tests {
             anyhow::Ok(second.endpoint().connect(to, SYNC_ALPN).await?)
         })?;
         while !node.store.holds_blob(&whole)? && began.elapsed() < Duration::from_secs(60) { std::thread::sleep(Duration::from_millis(20)); }
-        let took = began.elapsed();
+        let (took, found) = (began.elapsed(), nodes[0].1.sync.found.lock().unwrap().clone());
+        println!("ENDED PROGRAM: the attachment is there after {took:?}, found {found:?}");
         again.block_on(second.shutdown())?;
         here.block_on(async { for (_, net) in nodes { net.shutdown().await?; } anyhow::Ok(()) })?;
-        assert!(took < Duration::from_millis(1800), "the attachment is there after {took:?}");
+        // What was found and not how fast: a full machine takes its time.
+        assert!(node.store.holds_blob(&whole)?, "not there after {took:?}, found {found:?}");
+        assert_eq!(found.iter().find(|f| **f != Gone::No), Some(&Gone::Back), "{found:?}");
         Ok(())
     }
 

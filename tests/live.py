@@ -192,7 +192,7 @@ def main():
         net.nodes["b"].stop()
         net.nodes["b"].start()
         serve()
-        back, t = wait_for(lambda: x.said.count("connected with bob") == 2, timeout=unsaid + 40)
+        back, t = wait_for(lambda: x.said.count("connected with bob") == 2, timeout=unsaid + SLOW_START)
         check("a host's server comes back after the host's node restarts", back, "%.1fs %r" % (t, x.said))
         code, out = net.client("b", "--as", "bob", "mcpl", "alice/no such name")
         check("a name that cannot be is refused at once", code == 1 and "name is 1 to 40" in out, "%s %s" % (code, out))

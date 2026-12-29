@@ -884,7 +884,7 @@ class World:
         # When all is over nothing of a live connection is left, and nobody else ever had a line of it.
         if self.plant == "live left":
             who = self.hosts[0].name
-            End(self, who, "open", "left", "--with", next(n for n in self.home if n != who)).says("is open")
+            End(self, who, "open", "left", "--with", next(n for n in self.home if n != who)).says("is open", OPENS_IN)
         for n in [n for n in self.home if self.usable(n)] if self.talks else []:
             rows = lambda: (self.api(n, "GET", "/api/live")[1].get("connections"))  # noqa: E731,B023
             ok, _ = self.tn.wait_for(lambda: not rows(), timeout=15)  # noqa: B023

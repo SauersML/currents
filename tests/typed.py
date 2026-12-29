@@ -78,6 +78,12 @@ def main():
             if way == "cmd" and what in ("several lines", "a backslash at the end") or way == "PowerShell 5.1" and what in ("nothing", "a backslash at the end"):
                 continue
             one("%s, %s" % (way, what), start, text)
+    old = os.path.join(folder, "islandmail.exe")  # the old name, where it was: the same program (install.ps1)
+    shutil.copy(exe, old)
+    one("by the old name, signs", lambda t: subprocess.run([old, "send", t], env=env), "https://example.org/?a=1&b=2 100% <a|b>^ %PATH%")
+    if ps7:
+        one("by the old name from PowerShell 7, a link", lambda t: subprocess.run([ps7, "-NoProfile", "-Command", "islandmail send '%s'; exit $LASTEXITCODE" % t], env=env),
+            "https://example.org/?a=1&b=2")
     code = subprocess.run([exe, "-"], env=env, input="gr\u00fc\u00dfe\n".encode()).returncode
     said = json.load(open(got))
     check("what is piped in arrives", code == 7 and said["args"] == ["-"] and said["stdin"] is not None, said)

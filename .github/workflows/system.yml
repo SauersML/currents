@@ -282,7 +282,7 @@ jobs:
         run: '"$RUNNER_TEMP/moved/bin/python" -u tests/other_disk.py --bin "$NODE_DIR/currents-node" --currents clients/currents.py'
       - name: An update on a disk that fills up (install.sh)
         if: inputs.asset == 'x86_64-linux'
-        run: python3 -u tests/full_disk.py dist
+        run: '"$RUNNER_TEMP/moved/bin/python" -u tests/full_disk.py dist'   # it loads the client, whose packages are there
       # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.
       - name: Bring an old installation over with the system's own start at login
         if: runner.os != 'Windows'

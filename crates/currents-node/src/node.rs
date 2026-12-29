@@ -2575,7 +2575,7 @@ impl Node {
                 let out = of.map(|agent| self.all_of(current, agent)).transpose()?;
                 let members = out.as_ref().map_or(members, |o| o.names.clone());
                 // Whoever asks sees first whom that takes out.
-                if let Some(o) = out.as_ref().filter(|_| v["yes"] != true) { return Ok(json!({ "would": members, "unknown": o.unknown })); }
+                if let Some(o) = out.as_ref().filter(|_| v["yes"] != true) { return Ok(json!({ "would": members, "unknown": o.unknown, "stay": o.stay })); }
                 for some in members.chunks(currents_core::current::MAX_CURRENT_MEMBERS) {
                     let text = of.map_or_else(|| format!("removed {at}"), |a| format!("removed {} of the computer of @{}", some.len(), a.trim_start_matches('@')));
                     self.current_send(who, current, json!({ "text": text }), Some(&Event::Remove { members: some.to_vec() }))?;
@@ -2585,7 +2585,7 @@ impl Node {
                 if let Some(o) = &out {
                     // They are out: that is what counts for whoever asked.
                     if let Err(e) = self.places_again(current, o) { tracing::warn!("places in {current}: {}", e.message); }
-                    done["removed"] = json!(members);
+                    (done["removed"], done["stay"]) = (json!(members), json!(o.stay));
                 }
                 Ok(done)
             }

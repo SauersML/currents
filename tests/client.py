@@ -3198,6 +3198,23 @@ def reset_before_the_answer():
     print("ok: a connection that is reset before the answer: what only reads is asked again, nothing else")
 
 
+def why_the_old_folder_stays():
+    # `check` gives the reason where there is one, and never "None".
+    im = load()
+    with tempfile.TemporaryDirectory() as home:
+        old, new = os.path.join(home, ".islandmail"), os.path.join(home, ".currents")
+        os.makedirs(os.path.join(old, "node"))
+        with open(os.path.join(old, "node", "config.json"), "w") as f:
+            f.write("{}")
+        im.old_and_new, im.of_others, im.env_var = lambda: (old, new), lambda _: True, lambda _: None
+        im.starts_at_login, im.renewals, im.old_programs = lambda *_: [], lambda: [], lambda: []
+        for im.DIR, reason in ((old, "belongs to another user"), (new, None)):
+            kind, text, todo = im.check_old_name()
+            assert (kind, todo) == ("note", None) and "None" not in text, text
+            assert reason in text if reason else text.endswith("can't be brought over"), text
+    print("ok: check says why a folder under the old name stays, and nothing where it doesn't know")
+
+
 def stopped_until_it_comes_back():
     """`currents stop` says when the node comes back by itself, and its mark counts no longer once cron has started it with the computer."""
     im = load()
@@ -3414,6 +3431,11 @@ def current_remove_of():
     assert asked.pop() == ("remove", {"current": "moss/tea", "of": "fern"}) and "not known" not in said
     said = run({"would": ["fern", "far1"], "unknown": ["far1"]}, yes=False)
     assert "\n1 of them is not known here;" in said and "elsewhere: far1\nNobody was removed yet." in said and asked.pop(), said
+    # Who has a home elsewhere, too, isn't taken out, and that is said before and after.
+    said = run({"would": ["fern"], "unknown": [], "stay": ["fern.s1"]}, yes=False)
+    assert "\n1 at home there and on another computer, too, stays in: fern.s1\nNobody was removed yet." in said and asked.pop(), said
+    said = run({"removed": ["fern"], "stay": ["fern.s1", "fern.s2"]})
+    assert said == "removed fern from moss/tea\n2 at home there and on another computer, too, stay in: fern.s1, fern.s2\n" and asked.pop(), said
     for args, says in ((({},), "is older"), (("400 name at least one member",), "is older"), (("403 only who made",), "only who made"), (({}, ["pickle"]), "either names or"), (({}, [], None), "whom?")):
         try:
             run(*args)
@@ -7054,3 +7076,4 @@ if __name__ == "__main__":
     refused_in_a_restart()
     started_this_moment()
     stopped_until_it_comes_back()
+    why_the_old_folder_stays()

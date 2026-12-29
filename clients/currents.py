@@ -4259,7 +4259,7 @@ def spawn_node(exe, config, env=None):
         proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
     # Over what is there: without room the number of the one before stays, so that it is still known who starts it, and the node notes its
     # own as soon as it answers.
-    fd = os.open(os.path.join(folder, "node.pid"), os.O_WRONLY | os.O_CREAT, 0o666)
+    fd = os.open(os.path.join(folder, "node.pid"), os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
     try:
         os.ftruncate(fd, os.write(fd, b"%d\n" % proc.pid))
     except OSError as e:

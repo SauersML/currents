@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """currents.py with no node: PASETO vectors, identity files, send notes, the node proof, show() framing, watch
 reconnects. Run: python3 tests/client.py"""
-import alone  # noqa: F401 - first: a home folder of its own
+import alone  # first: a home folder of its own
 from in_time import in_time
 import argparse
 import ast
@@ -41,7 +41,7 @@ def load():
     spec.loader.exec_module(im)
     im._isolated[sys.executable] = True  # so that nothing is asked where a test stands in for subprocess
     im.found_proxy, im.system_proxy = im.system_proxy, lambda: None  # what this computer's settings say is nobody's business here
-    return im
+    return alone.nobody_there(im)
 
 
 SEED = bytes.fromhex("b4cbfb43df4ce210727d953e4a713307fa19bb7d9f85041438d9e11b942a3774")

@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 
-from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, free_port, open_again, report, run_client, suite_args, wait_for
 
 
 class Tools:
@@ -133,7 +133,7 @@ def main():
         rc, out = cl("b", "join", invite, "--no-notify", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
         check("bob joins with alice's invite", rc == 0, out)
 
-        with open(os.path.join(folder("a"), "node", "members.json")) as f:
+        with open_again(os.path.join(folder("a"), "node", "members.json")) as f:
             mine = json.load(f)["nodes"][0]["names"]
         check("the first computer has names for more sessions from the beginning", mine == ["alice", "alice."], mine)
 

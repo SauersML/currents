@@ -14,7 +14,7 @@ import signal
 import socket
 import time
 
-from two_nodes import check, client_env, free_port, report, run, run_client, suite_args, wait_for
+from two_nodes import check, client_env, free_port, open_again, report, run, run_client, suite_args, wait_for
 
 
 def main():
@@ -68,7 +68,7 @@ def main():
     trust = os.path.join(folder("moss"), "node", "members.json")
 
     def edit_trust(change, trust=trust):
-        with open(trust) as f:
+        with open_again(trust) as f:
             t = json.load(f)
         change(t)
         t["seq"] += 1
@@ -78,7 +78,7 @@ def main():
         time.sleep(4)
 
     def share():
-        with open(trust) as f:
+        with open_again(trust) as f:
             return [s.get("share") for s in json.load(f).get("scoped", [])]
 
     def invite(who, *more):
@@ -203,12 +203,12 @@ def main():
             got, t = wait_for(lambda: cl(who, "current", "send", "moss/den", "%s in the den" % who)[0] == 0, timeout=90, every=2)
             check("%s posts there" % who, got, "%.0fs" % t)
             arrives("moss", "%s in the den" % who)
-        with open(trust) as f:
+        with open_again(trust) as f:
             before = f.read()
         for name in ("moss", "nobody", "biscuit.tests"):
             rc, out = cl("moss", "remove", name)
             check("remove %s changes nothing" % name, rc == 1 and "nothing was changed" in out, out[-300:])
-        with open(trust) as f:
+        with open_again(trust) as f:
             check("the trust file is as it was", f.read() == before)
         rc, out = cl("moss", "remove", "biscuit")
         check("moss removes biscuit", rc == 0 and out.startswith("removed the computer of biscuit") and "moss/den" in out, out[-500:])
@@ -217,7 +217,7 @@ def main():
         check("the other invite is open", rc == 0 and out.startswith("plum") and "biscuit" not in out, out[-300:])
         rc, out = setup("biscuit", "join", old["biscuit"])
         check("biscuit doesn't join with the invite from before", rc != 0 and "revoked" in out, out[-500:])
-        with open(trust) as f:
+        with open_again(trust) as f:
             now = json.load(f)
         check("biscuit is off the trust file, juniper is not", "biscuit" not in json.dumps(now) and "juniper" in json.dumps(now), json.dumps(now)[-400:])
         rc, out = cl("moss", "current", "info", "moss/den")

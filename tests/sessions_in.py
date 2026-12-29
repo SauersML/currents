@@ -9,7 +9,7 @@ import os
 import socket
 import time
 
-from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, free_port, open_again, report, run_client, suite_args, wait_for
 
 
 def main():
@@ -34,12 +34,12 @@ def main():
         return out, next((w for w in out.split() if w.startswith("im1")), "")
 
     def names(host, one):
-        with open(os.path.join(work, host, "client", "node", "members.json")) as f:
+        with open_again(os.path.join(work, host, "client", "node", "members.json")) as f:
             return next((n["names"] for n in json.load(f)["nodes"] if one in n["names"]), None)
 
     def edit_trust(change):
         path = os.path.join(work, "moss", "client", "node", "members.json")
-        with open(path) as f:
+        with open_again(path) as f:
             t = json.load(f)
         change(t)
         t["seq"] += 1

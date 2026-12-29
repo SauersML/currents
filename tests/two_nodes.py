@@ -144,6 +144,18 @@ def wait_for(fn, timeout=20, every=0.2):
     return None, time.time() - t0
 
 
+def open_again(path, mode="r", secs=5):
+    """open() for a file that a running node replaces, as its trust file: in that instant Windows refuses it to everybody else."""
+    until = time.monotonic() + secs
+    while True:
+        try:
+            return open(path, mode)
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() > until:
+                raise
+        time.sleep(0.01)
+
+
 class Node:
     def __init__(self, bin_, work, name, cfg, env=None):
         self.bin, self.work, self.name, self.cfg, self.env = bin_, work, name, cfg, env or {}

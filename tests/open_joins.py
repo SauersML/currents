@@ -21,7 +21,7 @@ import subprocess
 import threading
 import time
 
-from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, free_port, open_again, report, run_client, suite_args, wait_for
 
 SECRET = {"plan": "a secret of the plan", "yard": "a secret of the yard"}
 
@@ -50,7 +50,7 @@ def play(a, work, story):
         return os.path.join(work, h, "client", "node", name)
 
     def trust(h):
-        with open(file(h, "members.json")) as f:
+        with open_again(file(h, "members.json")) as f:
             return json.load(f)
 
     def edit(h, change):

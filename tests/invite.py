@@ -20,7 +20,7 @@ import sys
 import time
 
 from in_time import within
-from two_nodes import Node, check, client_module, free_port, report, run, suite_args, wait_for
+from two_nodes import Node, check, client_module, free_port, open_again, report, run, suite_args, wait_for
 
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -117,11 +117,11 @@ def main():
                   "--listen", "127.0.0.1:%d" % udp, "--wait", str(wait), *extra)
 
     def trust_of(host):
-        with open(os.path.join(work, host, "node", "members.json")) as f:
+        with open_again(os.path.join(work, host, "node", "members.json")) as f:
             return json.load(f)
 
     def a_trust_now():
-        with open(a_trust) as f:
+        with open_again(a_trust) as f:
             return json.load(f)
 
     def pid(host):

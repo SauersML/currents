@@ -742,7 +742,7 @@ mod tests {
         // Every place in the node's code that may write to another computer, or to a file or program here. live.rs: the ask and the
         // answers when somebody joins, and what a held end puts in (`checked_write`) or a program does (`no_raw_live`). net.rs: ids,
         // days and keys to ask by, sealed letters, the calls of people.rs (its `What`: a card and an ask have words), the reply to
-        // an invite, and gossip of sealed letters and certificates. relay_tls.rs: a look at a relay's certificate, with a key made for that
+        // an invite, gossip of sealed letters and certificates, and empty datagrams (`gone`). relay_tls.rs: a look at a relay's certificate, with a key made for that
         // alone. port.rs: this node's own address on this computer, to see whether anybody listens there (one of the two writes nothing).
         // ways.rs: what iroh asks of this network's web proxy, the same with a relay's name written as lists of hosts have it.
         // client.rs: currents.exe on Windows starts the client, with what was typed. The others write here (invite.rs: the trust file, and how its lock is opened).
@@ -766,6 +766,7 @@ mod tests {
             ("net.rs", ".connect(", 5),
             ("net.rs", ".write(", 1),
             ("net.rs", "open_bi()", 3),
+            ("net.rs", "send_datagram", 1),
             ("net.rs", "write_all(", 5),
             ("port.rs", "Command::new(", 3),
             ("port.rs", "TcpStream::connect", 2),
@@ -780,7 +781,7 @@ mod tests {
             ("ways.rs", "write_all(", 2),
         ];
         let (src, mut found, mut folders) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), Vec::new(), vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")]);
-        let what: std::collections::BTreeSet<&str> = known.iter().map(|k| k.1).chain([".write_chunk", "open_uni()", "send_datagram"]).collect();
+        let what: std::collections::BTreeSet<&str> = known.iter().map(|k| k.1).chain([".write_chunk", "open_uni()"]).collect();
         while let Some(d) = folders.pop() {
             for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
                 if p.is_dir() { folders.push(p); continue }

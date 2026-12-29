@@ -3649,9 +3649,20 @@ def options_without_words():
             got, said = run(*argv)
             if got or own not in said or ": currents %s\n" % as_text not in said or ": currents %s\n" % as_option not in said:
                 wrong.append("a part is missing in the pattern: %s: %s" % (argv, said))
-        got, said = run(*moss, "--file=x")
-        if own in said:
-            wrong.append("no pattern is needed: %s" % said)
+        for odd in ("a b", "$HOME", "`id`", 'say "hi"', "it's", "%PATH%", "hi!", "a^b", "a&b", "a|b", "<a>", "a;b", "a\nb", "a\rb", "C:\\dir\\", "(a)", "a#b", "*"):
+            for argv in ([*moss, "--file=" + odd], [*moss, "--thread", odd, "--file=x"], ["send", "--to", odd, "--file=x"], ["--as", odd, *moss, "--file=x"]):
+                got, said = run(*argv)
+                if got or odd in said or own not in said:
+                    wrong.append("not plain, and yet in a line to copy: %s: %s" % (argv, said))
+        # Plain values: the line for the option, read back, has exactly what was typed, also as whom.
+        for before in ([], ["--as", "fern"], ["--as=fern", "--take"]):
+            for given, kept in ((["--file=/home/moss/a-b_c.pdf"], {"file": ["/home/moss/a-b_c.pdf"]}), (["--thread=t1", "--file=x"], {"thread": "t1", "file": ["x"]}),
+                                (["--thread", "t1", "--file=C:\\dir\\x.pdf", "--file", "y=z"], {"thread": "t1", "file": ["C:\\dir\\x.pdf", "y=z"]})):
+                for to in ("moss", "moss@home.example", "moss,fern", "ops."):
+                    said = run(*before, "send", "--to", to, *given)[1]
+                    line = shlex.split(said.partition("If it is an option: currents ")[2].partition("\n")[0])
+                    if own in said or line[:len(before)] != before or run(*line)[0] != dict(kept, to=to):
+                        wrong.append("read back, it is something else: %s %s %s: %s" % (before, to, given, said))
         for argv in ([*moss, "--to=eve"], [*moss, "--to", "eve", "hi"], ["send", "--to=moss", "--to=eve", "hi"], [*moss, "--t=eve", "hi"],
                      [*moss, "--thread", "a", "--thread=b", "hi"]):
             got, said = run(*argv)

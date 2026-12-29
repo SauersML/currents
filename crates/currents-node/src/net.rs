@@ -1532,6 +1532,12 @@ async fn call_within(conn: &Connection, network: &str, req: &Req, most: usize) -
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+/// Whether a question failed because the connection did, and not for what the answer was.
+fn line_broke(e: &anyhow::Error) -> bool {
+    use iroh::endpoint::{ConnectionError, ReadError, WriteError};
+    e.is::<tokio::time::error::Elapsed>() || e.is::<ConnectionError>() || e.is::<ReadError>() || e.is::<WriteError>()
+}
+
 /// Asks, and gives `take` the answer as it comes, at most `most` bytes.
 async fn ask(conn: &Connection, network: &str, req: &Req, most: usize, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     let (mut send, mut recv) = tokio::time::timeout(IDLE_TIMEOUT, conn.open_bi()).await??;
@@ -2173,8 +2179,14 @@ impl Lacking {
         self.0.get(id).is_none_or(|(at, wait, asked)| cap > *asked || now.duration_since(*at) >= *wait)
     }
 
-    fn missed(&mut self, id: String, cap: usize, now: std::time::Instant) {
-        let wait = self.0.get(&id).map_or(Duration::from_secs(30), |(_, w, _)| (*w * 2).min(Self::LONGEST));
+    fn missed(&mut self, id: String, cap: usize, now: std::time::Instant) { self.again(id, cap, now, Duration::from_secs(30)); }
+
+    /// The line broke, as when the other node ends with its command: that says nothing of what the peer has. Asked for again after a
+    /// second, then each time twice as long.
+    fn broke(&mut self, id: String, cap: usize, now: std::time::Instant) { self.again(id, cap, now, Duration::from_secs(1)); }
+
+    fn again(&mut self, id: String, cap: usize, now: std::time::Instant, least: Duration) {
+        let wait = self.0.get(&id).map_or(least, |(_, w, _)| (*w * 2).clamp(least, Self::LONGEST));
         self.0.insert(id, (now, wait, cap));
     }
 
@@ -2811,6 +2823,7 @@ impl Ctx {
         }
         // Attachments: blobs our envelopes name that we lack. The id is the hash, so any peer can supply a copy.
         let blob_after = &mut kept.blob;
+        let mut from_the_first = blob_after.is_empty();
         loop {
             let pending = block_in_place(|| node.store.missing_blobs(blob_after, IDS_PER_GET))?;
             let last_page = pending.len() < IDS_PER_GET;
@@ -2829,8 +2842,9 @@ impl Ctx {
                 };
                 let most = 4 * cap.div_ceil(3) + (1 << 20);
                 let answer = call_within(&conn, &network, &Req::Blob { id: id.clone() }, most).await;
-                if answer.is_err() { // larger than its letter says, or the line broke
-                    kept.lacking.missed(id.clone(), cap, std::time::Instant::now());
+                if let Err(e) = &answer { // the line broke, or it is larger than its letter says
+                    let now = std::time::Instant::now();
+                    if line_broke(e) { kept.lacking.broke(id.clone(), cap, now) } else { kept.lacking.missed(id.clone(), cap, now) }
                 }
                 let Some(b64) = answer?.blob else {
                     kept.lacking.missed(id, cap, std::time::Instant::now());
@@ -2852,6 +2866,7 @@ impl Ctx {
             }
             if last_page {
                 blob_after.clear();
+                if !std::mem::replace(&mut from_the_first, true) { continue; } // those before the one it went on from
                 kept.lacking.tidy(std::time::Instant::now());
                 break;
             }
@@ -6311,6 +6326,70 @@ mod tests {
         assert!(!lacking.due("a", 100, last) && lacking.due("a", 101, last), "it may be larger than was thought");
         lacking.tidy(start + Duration::from_secs(5 * 86_400));
         assert!(lacking.0.is_empty());
+        // One whose fetch breaks off each time: soon again at first, and less and less often, too.
+        let (mut lacking, mut asked) = (Lacking::default(), Vec::new());
+        for s in 0..3 * 86_400 {
+            let now = start + Duration::from_secs(s);
+            if lacking.due("a", 100, now) {
+                asked.push(s);
+                lacking.broke("a".into(), 100, now);
+            }
+        }
+        assert_eq!((&asked[..6], asked.len()), (&[0, 1, 3, 7, 15, 31][..], 19), "{asked:?}");
+        // Then the peer says that it hasn't got it.
+        let (mut lacking, now) = (Lacking::default(), start);
+        lacking.broke("a".into(), 100, now);
+        lacking.missed("a".into(), 100, now);
+        assert!(!lacking.due("a", 100, now + Duration::from_secs(29)) && lacking.due("a", 100, now + Duration::from_secs(30)));
+    }
+
+    /// The other node ends in the middle of an attachment, twice, as one in a sandbox does with each command: the attachment is there soon
+    /// after the node is back, and not only half a minute and a sync later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attachment_whose_fetch_broke_off_is_asked_for_again_soon() -> Result<()> {
+        const WHOLE: [u8; 40] = [7; 40];
+        /// Breaks the connection at the first two questions for an attachment.
+        #[derive(Debug)]
+        struct Peer(AtomicU64);
+        impl ProtocolHandler for Peer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let blob = matches!(req, Req::Blob { .. }).then(|| currents_core::b64u(&WHOLE));
+                    if blob.is_some() && self.0.fetch_add(1, Relaxed) < 2 {
+                        send.write_all(b"{\"blob\":\"").await.map_err(AcceptError::from_err)?;
+                        conn.close(0u32.into(), b"ends");
+                        return Ok(());
+                    }
+                    let resp = Resp { blob, ..Default::default() };
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (me, other) = (Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&me, &other], "olga");
+        let addr = list.nodes[1].addrs[0].clone();
+        let nodes = stopped(std::slice::from_ref(&list), std::slice::from_ref(&me), &[])?;
+        let node = nodes[0].0.clone();
+        let whole = blake3::hash(&WHOLE).to_hex().to_string();
+        node.store.conn().execute("INSERT INTO pending_blobs VALUES (?1)", [&whole])?;
+        let peer = endpoint_builder(false, false).bind_addr(addr.parse::<SocketAddrV4>()?)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(other.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, Peer(AtomicU64::new(0))).spawn();
+        let nodes = running(nodes).await?;
+        let began = std::time::Instant::now();
+        while !node.store.holds_blob(&whole)? {
+            assert!(began.elapsed() < Duration::from_secs(25), "not there after {:?}", began.elapsed());
+            node.pull.lock().unwrap().insert(other.public()); // as when the peer says that it is back
+            node.pull_due.notify_one();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        for (_, net) in nodes { net.shutdown().await?; }
+        router.shutdown().await?;
+        Ok(())
     }
 
     /// A peer whose copy of an attachment is not what its id says, which can be 100 MiB, is not asked for it at every

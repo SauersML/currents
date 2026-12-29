@@ -108,7 +108,9 @@ def main():
     def play_back():
         # moss.b reads none of its mail, so all its notices stay unread.
         pond, mine = "moss.b/pond", sessions["fern"]
-        unread = "SELECT m.text FROM messages m WHERE m.thread = 'readers' AND m.readers = ',moss.b,' AND EXISTS (SELECT 1 FROM notice_about a WHERE a.id = m.id AND a.told = 0)"
+        # A release before 0.5.6 has no notice_about: its notices stand in messages alone.
+        unread = ("SELECT m.text FROM messages m WHERE m.thread = 'readers' AND m.readers = ',moss.b,' AND m.text LIKE 'Who can read your mail grew%' "
+                  "AND NOT EXISTS (SELECT 1 FROM notice_about a WHERE a.id = m.id AND a.told != 0)")
 
         def restart(bin_, what):
             net.nodes["moss"].stop()

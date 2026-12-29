@@ -1686,6 +1686,53 @@ exec /bin/cat '%s'
     print("ok: the other lines of a crontab stay as they are")
 
 
+def job_found_by_its_lock():
+    """`notify keep` writes its number into its lock, over what was there, and is ended by it: only the one of that folder."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        folders, jobs = [os.path.join(d, n) for n in ("one", "two")], []
+        lock = lambda folder: os.path.join(folder, "notify", "keep.lock")  # noqa: E731
+
+        def number(folder):
+            try:
+                with open(lock(folder), "rb", buffering=0) as f:
+                    f.seek(1)
+                    return int(f.read(63).split()[0])
+            except (OSError, ValueError, IndexError):
+                return None
+        try:
+            for folder in folders:
+                assert not im.end_keeper(folder), "no lock yet"
+                os.makedirs(os.path.dirname(lock(folder)))
+                for wrong in ("", " ", "the kettle", " 0 1", " -1 1", " 1 ?", " %d 1" % os.getpid(), " %d ?" % os.getpid()):
+                    with open(lock(folder), "w") as f:
+                        f.write(wrong)
+                    assert not im.end_keeper(folder), wrong
+                with open(lock(folder), "w") as f:
+                    f.write("x" * 64)
+                env = dict({k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}, HOME=d, USERPROFILE=d, CURRENTS_DIR=folder)
+                jobs.append(subprocess.Popen([sys.executable, im.__file__, "notify", "keep"], env=env, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            for folder, job in zip(folders, jobs):
+                until = time.time() + 30
+                while number(folder) is None and time.time() < until:
+                    time.sleep(0.1)
+                # (a venv's python.exe on Windows only starts the real one, which has another number)
+                assert number(folder) == job.pid or os.name == "nt" and number(folder), (number(folder), job.pid, job.poll())
+            assert im.end_keeper(folders[0]), "it runs"
+            jobs[0].wait(10)
+            assert not im.end_keeper(folders[0]), "it has ended"
+            assert jobs[1].poll() is None, "the other folder's job goes on"
+            assert im.end_keeper(folders[1])
+            jobs[1].wait(10)
+        finally:
+            for job in jobs:
+                if job.poll() is None:
+                    job.kill()
+                    job.wait()
+    print("ok: the waiters' job is found by its lock, and only that folder's is ended")
+
+
 def hook_in_each_shell():
     """Windows: the command of Claude Code's hooks starts the client, with an address and a folder of one's own, too, when Python and the
     client lie in a folder with a space and an accent in its name, be it the home folder or another one: in Git Bash, both PowerShells and
@@ -3687,6 +3734,16 @@ def options_without_words(windows=False):
                 got, said = run(*argv)
                 if got or odd in said or own not in said:
                     wrong.append("not plain, and yet in a line to copy: %s: %s" % (argv, said))
+        for before in (["--a=fern"], ["--a", "send"], ["--ta", "--as", "fern"]):  # shortened, before the command
+            said = run(*before, *moss, "--file=x")[1]
+            if ": %s\n" % im.as_typed("currents", *before, *moss, "--file", "x") not in said:
+                wrong.append("shortened before the command: %s: %s" % (before, said))
+            said = run(*before, *moss, "--file=a b")[1]
+            if "--as YOUR-NAME send --to NAME --file PATH\n" not in said or ("--take" in said) != (before[0] == "--ta"):
+                wrong.append("shortened before the command, not plain: %s: %s" % (before, said))
+        for before in (["--as", "fern"], ["--a=fern"], ["--a", "fern"], ["--t", "--a", "room"]):  # and `room` is `current` behind it
+            if im.present_words([*before, "room", "send"]) != [*before, "current", "send"]:
+                wrong.append("shortened before `room`: %s" % (before,))
         # Plain values: the line for the option, read back, has exactly what was typed, also as whom.
         for before in ([], ["--as", "fern"], ["--as=fern", "--take"]):
             for given, kept in ((["--file=/home/moss/a-b_c.pdf"], {"file": ["/home/moss/a-b_c.pdf"]}), (["--thread=t1", "--file=x"], {"thread": "t1", "file": ["x"]}),
@@ -4413,6 +4470,19 @@ def another_with_the_nodes_number():
             assert im.runs_node(config) is False, "a thread that ended is taken for the node"
             thread.join()
     print("ok: whatever has the number of the node that ended is not taken for it, also when it ends just then")
+
+
+def a_letter_with_a_large_file():
+    # Where the node may end with the command: the letter is there, and `send` says when a file over 1 MB goes over.
+    im = load()
+    im.may_end_soon, im._woke, im.check_refused = lambda: True, False, lambda: None
+    im.sync_now = lambda *a, **k: dict(peers=1, fetched=1, gave=1, relay="none")
+    for size, said in ((100_000, False), (5_000_000, True)):
+        im.message, err = lambda ident, i: {"receipts": [{"to": "moss", "delivered": 1}], "files": [{"id": "x", "size": size}]}, io.StringIO()
+        with contextlib.redirect_stderr(err):
+            im.until_there({"name": "fern"}, {"id": "k3vq7d2a"})
+        assert ("only while this computer's node runs" in err.getvalue()) == said and "delivered to moss's computer" in err.getvalue(), err.getvalue()
+    print("ok: a send with a file over 1 MB says when that goes over")
 
 
 def the_nodes_line():
@@ -6853,6 +6923,18 @@ def programs_are_looked_for_on_path_only():
     print("ok: agent programs are looked for on PATH only")
 
 
+def a_damaged_package():
+    """Half a file in the package cryptography, as after an installation that was cut off: the client names what mends it, and shows no Python error."""
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "cryptography"))
+        for name, text in (("__init__.py", ""), ("exceptions.py", "def (")):
+            with open(os.path.join(d, "cryptography", name), "w") as f:
+                f.write(text)
+        p = subprocess.run([sys.executable, load().__file__, "--version"], env=dict(os.environ, PYTHONPATH=d, HOME=d, USERPROFILE=d), capture_output=True, encoding="utf-8", timeout=60)
+        assert p.returncode == 1 and "cryptography is damaged here (SyntaxError). To mend it, the installer" in p.stderr and "Traceback" not in p.stderr, (p.returncode, p.stderr)
+    print("ok: a damaged package cryptography: the client says what mends it")
+
+
 def the_word_ID():
     # `currents reply ID 'text'`, typed as the pages print it, answers nobody, also where a letter's ID begins with "id".
     im, asked = load(), []
@@ -7020,6 +7102,7 @@ if __name__ == "__main__":
     current_wake()
     antigravity()
     crontab_stays()
+    job_found_by_its_lock()
     hook_in_each_shell()
     pushes()
     pi()
@@ -7049,6 +7132,7 @@ if __name__ == "__main__":
     first_letter_wakes()
     another_with_the_nodes_number()
     the_nodes_line()
+    a_letter_with_a_large_file()
     the_refused_letter()
     nothing_wakes_a_shell()
     hosted_mail()
@@ -7093,6 +7177,7 @@ if __name__ == "__main__":
     programs_are_looked_for_on_path_only()
     nothing_foreign_starts_with_the_client()
     python_without_a_cryptography_of_its_own()
+    a_damaged_package()
     the_word_ID()
     leaves_and_blocks()
     current_remove_of()

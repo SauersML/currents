@@ -13,6 +13,9 @@ A build runs in parts, each on a machine of its own. It is green only when the p
 on each system. When GitHub has no machine for a job of a tag's build, `again.yml` starts that job again. A test that failed is never started
 again by itself.
 
+A run leaves nothing in the temp folder when it passes or when you end it. One that fails leaves its logs, configs and small stores there and
+prints where; a later run removes them after a day, if nothing uses them (`tests/work_folder.py`).
+
 On your own computer: see [Tests in the README](../README.md#tests). The signed trial and the lab run on GitHub's computers only, as
 they install into the home they are in and change the network.
 

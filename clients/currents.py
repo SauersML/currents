@@ -112,7 +112,7 @@ if __name__ == "__main__":
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.14"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.15"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -132,6 +132,8 @@ except ImportError:
         sys.exit("currents: this Python has no package cryptography of its own (one in your user folder or on PYTHONPATH isn't read here). To mend it, " + NO_PACKAGE)
     sys.exit("currents: this file alone lacks the Python package cryptography. The installer brings all it needs, without a build: "
              "https://github.com/SauersML/currents#install (or for this file alone: python3 -m pip install cryptography)")
+except Exception as e:  # half a package, or files of two versions, as when the computer went off during an installation
+    sys.exit("currents: the Python package cryptography is damaged here (%s). To mend it, " % type(e).__name__ + NO_PACKAGE)
 
 
 _isolated = {}  # python: whether it finds cryptography with -I
@@ -2367,6 +2369,7 @@ def when_back(ask, reads=False):
 
 _woke = ""  # "started" by this command, then "settled" once it has looked for the others
 _tried = None  # when this program last started the node, or tried
+_no_start = None  # why that failed: a command asks the node more than once, and the first answer may be passed over
 
 
 def wake_own_node():
@@ -2374,19 +2377,23 @@ def wake_own_node():
     # (`currents stop`) and nothing else starts it again: after a restart of the computer, or in a sandbox that ends all programs after
     # each answer. True: it runs. The mail tools and hosted sessions name the address themselves (CURRENTS_URL); anyone else who does looks after
     # that node.
-    global _woke, _tried
+    global _woke, _tried, _no_start
     config = default_config()
+    if STARTS_NODE and _no_start and _tried is not None and time.monotonic() - _tried < 30:
+        raise Fail(_no_start)
     if not STARTS_NODE or _tried is not None and time.monotonic() - _tried < 30 or not has_config(config) or not started_pid(config) \
             or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or is_stopped(config) \
             or half_moved(config):  # a move, also one that was cut off: `restart` ends it, and a node with half of it would make a second folder
         return False
     if runs_node(config) or service_file(config):
+        if not room_to_start(config, 1 << 20):
+            raise Fail(NO_START + BY_ITSELF)
         return False
     try:
         exe = node_exe(None)
     except Fail:
         return False  # then the refusal itself is said
-    _tried = time.monotonic()
+    _tried, _no_start = time.monotonic(), None
     if _until is not None:
         start_for_later(exe, config)
         return False
@@ -2397,7 +2404,11 @@ def wake_own_node():
             try:
                 pid = start_node(exe, config)
             except NodeStopped as e:
-                raise Fail("this computer's node wasn't running, and it stops at start: %s. More: currents check" % e) from None
+                _no_start = "this computer's node wasn't running, and it stops at start: %s. More: currents check" % e
+                raise Fail(_no_start) from None
+            except Fail as e:
+                _no_start = str(e)
+                raise
             _woke = "started"
             write_private(woken_file(config), "%d\n" % pid)
             sys.stderr.write("currents: started this computer's node again\n")
@@ -2412,7 +2423,7 @@ def start_for_later(exe, config):
         return
     with contextlib.suppress(Fail, OSError):
         with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time() + 0.2):  # held: somebody is starting it
-            if not is_stopped(config) and not half_moved(config) and not runs_node(config) and store_free(config, 0):
+            if not is_stopped(config) and not half_moved(config) and not runs_node(config) and store_free(config, 0) and room_to_start(config):
                 write_private(woken_file(config), "%d\n" % spawn_node(exe, config).pid)
 
 
@@ -3397,13 +3408,16 @@ def until_there(ident, m):
     try:
         while time.monotonic() - began < (25 if _woke else 10):
             got = sync_now(ident, 1, tell=False)
-            rs = message(ident, m["id"]).get("receipts") or []
+            it = message(ident, m["id"])
+            rs = it.get("receipts") or []
             if not rs:  # to oneself, or open to everybody: nobody's word is awaited
                 return
             if all(x.get("delivered") for x in rs):
                 away = [x["to"] for x in rs]
                 _delivered = m["id"]
                 sys.stderr.write("currents: delivered to %s\n" % ("%s's computer" % _name(away[0]) if len(away) == 1 else "the computers of " + name_list(away)))
+                if any((f.get("size") or 0) > 1 << 20 for f in it.get("files") or []):
+                    sys.stderr.write("currents: that is the letter. A file over 1 MB may be fetched only once somebody opens it there, and only while this computer's node runs\n")
                 return
             if got is not None:
                 if not got["peers"]:
@@ -4201,6 +4215,8 @@ def came_up(config):
         may = may_return(config) if may is None else may
         if time.monotonic() - began >= (60 if runs_node(config) else REFUSED_WAIT if may else 0):
             return False
+        if time.monotonic() - began > 5 and not room_to_start(config, 1 << 20):
+            raise Fail(NO_START + BY_ITSELF)
         time.sleep(0.2)
     return True
 
@@ -4263,8 +4279,16 @@ def spawn_node(exe, config, env=None):
         os.unlink(stopped_file(config))
     with open(os.path.join(folder, "node.log"), "ab") as log:
         proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
-    with open(os.path.join(folder, "node.pid"), "w") as f:
-        f.write("%d\n" % proc.pid)
+    # Over what is there: without room the number of the one before stays, so that it is still known who starts it, and the node notes its
+    # own as soon as it answers.
+    fd = os.open(os.path.join(folder, "node.pid"), os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        os.ftruncate(fd, os.write(fd, b"%d\n" % proc.pid))
+    except OSError as e:
+        if e.errno not in NO_ROOM:
+            raise
+    finally:
+        os.close(fd)
     return proc
 
 
@@ -4340,15 +4364,78 @@ def make_room(config):
     return True
 
 
+NO_START = "this computer's disk is full, or this user has no room left on it, and without room the node can't start. The mail that is here is left as it is"
+
+
+BY_ITSELF = ". Make some room, and it starts by itself, after some minutes at most. To try at once: currents restart"
+
+
+def room_to_start(config, size=64 << 10):
+    # Whether the node of CONFIG finds room for its first files. Tried with a file: the free space says nothing of a quota or a limit.
+    folder = os.path.dirname(config)
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, Fail):
+        data = os.path.join(folder, node_config(config)[1].get("data_dir") or "")
+        folder = data if os.path.isdir(data) else folder
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".currents-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\1" * size)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        return e.errno not in NO_ROOM  # anything else the node says itself
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp:
+                os.unlink(tmp)
+    return True
+
+
+def waits_for_room(config):
+    # What the node of CONFIG left in its data folder when it began to wait for room, else None; each wait leaves another. A start that
+    # needs much can find too little and leave enough for a small file, and its log is elsewhere where systemd starts it.
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, Fail):
+        with open(os.path.join(os.path.dirname(config), node_config(config)[1]["data_dir"], "waits-for-room"), "rb") as f:
+            return f.read()
+    return None
+
+
+def found_no_room(config, before):
+    # Whether the node waits for room since BEFORE was read (waits_for_room), or there is less than one may need.
+    return waits_for_room(config) not in (None, before) or not room_to_start(config, 1 << 20)
+
+
+def left_without_room(config, pids):
+    # Before a restart stops anything: Fail if the new node might find no room. PIDS: the node that runs.
+    answers = bool(pids) and node_up(5)
+    if room_to_start(config, 1 << 20 if answers else 64 << 10):  # with less than that the new one might have to wait
+        return
+    if pids and not answers:  # it waits for room
+        raise Fail(NO_START + BY_ITSELF)
+    raise Fail(NO_START + ". " + ("So the one that runs was left as it is, and what is here can be read. " if pids else "")
+               + "Make some room, then: currents restart")
+
+
 def start_node(exe, config):
     # Starts the node of CONFIG and waits until it answers. Fail: it stopped (then nothing is noted as running), or takes longer.
     folder = os.path.dirname(config)
     if half_moved(config):  # with half of a move it would make a second folder
         raise Fail(MOVING if moving() else CUT_OFF)
+    if not room_to_start(config):  # nor one that waits for room at each command: its number couldn't be noted
+        if node_processes(config):
+            raise Fail(NO_START + BY_ITSELF)
+        raise NodeStopped(NO_START + ". Make some room first")
+    before_it = waits_for_room(config)
     proc = spawn_node(exe, config)
     just_starting()
     until = time.monotonic() + 60
+    look = until - 55
     while time.monotonic() < until:
+        if proc.poll() is None and time.monotonic() > look:
+            look += 10
+            if found_no_room(config, before_it):  # what the node waits for
+                raise Fail(NO_START + BY_ITSELF)
         if proc.poll() is not None:
             with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
                 why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
@@ -5384,8 +5471,18 @@ def store_free(config, secs):
             time.sleep(0.1)
 
 
+def clear_old_environment():
+    # On Windows the installer can't delete the Python environment from before while a program runs from it, as `currents update` itself does.
+    # Whatever is still in use stays for the next time. Only by a client that runs from the new one: so that one is whole.
+    share = os.path.dirname(os.path.abspath(__file__))
+    if os.name == "nt" and same_place(sys.prefix, os.path.join(share, "venv")):
+        for name in ("venv.old", "old"):
+            shutil.rmtree(os.path.join(share, name), ignore_errors=True)
+
+
 def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
+    clear_old_environment()
     by_hand = getattr(a, "bring_over", False)
     if by_hand and a.config:
         raise Fail("--bring-over is for the folder of this user, not for a --config")
@@ -5401,7 +5498,7 @@ def cmd_restart(a):
         sys.stderr.write("currents: what is here under the old name stays for now: %s. The next `currents restart` where you are logged in brings it over\n" % NO_SYSTEMD)
         old = None
     if old and (by_hand or not alone):  # not under that lock, which is a file in the folder that moves
-        known_node(config)
+        left_without_room(config, known_node(config)[2])
         note_proxy(config)
         if by_hand:
             for name in ("CURRENTS_DIR", "ISLANDMAIL_DIR"):
@@ -5483,6 +5580,7 @@ def known_node(config):
 
 def restart_node(a, config):
     file, service, pids = known_node(config)
+    left_without_room(config, pids)
     note_proxy(config)
     before = {p: proc_start(p) for p in pids}
     by, held = None, None
@@ -5545,7 +5643,7 @@ def restart_node(a, config):
     stop(by_hand)
     if by and by_hand and gone(15, by_hand) and of_service not in pids:
         store_free(config, 15)
-    log, started = os.path.join(os.path.dirname(config), "node.log"), None
+    log, started, before_it = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config)
     if not (by and by()):
         stop(pids)
         if not gone(15):  # one that hangs
@@ -5557,6 +5655,7 @@ def restart_node(a, config):
         exe = exe or program()
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
+    look = until - 55
     while not (gone(0) and node_up(5)):
         if started and started.poll() is not None:
             with open(log, encoding="utf-8", errors="replace") as f:
@@ -5571,6 +5670,10 @@ def restart_node(a, config):
             # --api is an option of join and start, and none of restart.
             why = why.replace("--api 127.0.0.1:PORT, or \"api_listen\" in its config", "\"api_listen\" in %s" % config)
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
+        if time.monotonic() > look:
+            look += 10
+            if found_no_room(config, before_it):
+                raise Fail(NO_START + BY_ITSELF)
         if time.monotonic() > until:
             raise Fail("the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
@@ -6156,6 +6259,7 @@ def start_moved(m, exe, back=False):
     # Starts the node as it was started before, and waits until this very node answers. A large store may take minutes at its first
     # start with a new version: as long as its program runs, that is no failure.
     config, by_service, proc = moving_config(m), False, None
+    before_it = waits_for_room(config)
     use_node(node_config(config)[1])
     for s in m["starts"]:
         path = start_file(m, s, back)[0] if s["from"] else None
@@ -6176,7 +6280,7 @@ def start_moved(m, exe, back=False):
         return spawn_node(program, config, dict(kept.get("env", {}), **os.environ))
     if not by_service:
         proc = start()
-    began, seen, told, all_ = time.monotonic(), time.monotonic(), False, set()
+    began, seen, told, all_, look = time.monotonic(), time.monotonic(), False, set(), 5
     while not node_up(5):
         now = time.monotonic()
         there = set() if proc else set(node_processes(config))
@@ -6190,6 +6294,10 @@ def start_moved(m, exe, back=False):
         elif now - seen > (0 if proc or len(all_ - there) >= 3 else 25):
             with open(os.path.join(os.path.dirname(config), "node.log"), encoding="utf-8", errors="replace") as f:
                 raise Fail("the node stopped at start: %s" % " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400])
+        if now - began > look:
+            look += 10
+            if found_no_room(config, before_it):  # it waits for that
+                raise Fail(NO_START + BY_ITSELF)
         if now - began > 60 and not told:
             told = True
             sys.stderr.write("currents: the node is still starting; with much mail this can take minutes\n")
@@ -6205,7 +6313,7 @@ def go_forward(m, exe):
     global DIR
     stop_for_move(m)
     move_step("stopped")
-    keeper = m["folder"] and stop_keeper()
+    keeper = m["folder"] and stop_keeper(m["old"], m["new"])
     if m["folder"] and not moved(m):
         with store_held(moving_config(m)):
             move_step("held")
@@ -6238,7 +6346,7 @@ def go_back(m, exe, start=True, stop=True):
     move_step("back-login")
     config_over(m, back=True)
     move_step("back-config")
-    keeper = m["folder"] and stop_keeper()
+    keeper = m["folder"] and stop_keeper(m["old"], m["new"])
     if m["folder"]:
         if moved(m):
             if os.name != "nt" and os.path.islink(m["old"]) and os.environ.get("CURRENTS_TEST_KILL_AT") != "back-unlinked" \
@@ -6266,11 +6374,32 @@ def go_back(m, exe, start=True, stop=True):
             start_keeper()
 
 
-def stop_keeper():
+def end_keeper(folder):
+    # Ends the job that keeps waiters running for FOLDER, by the number that it wrote into its lock. True when it ran.
+    try:
+        with open(os.path.join(folder, "notify", "keep.lock"), "rb", buffering=0) as f:
+            f.seek(1)  # Windows lets nobody read the byte that is locked
+            pid, began = f.read(63).decode().split()
+        pid = int(pid)
+    except (OSError, ValueError):
+        return False
+    here = lambda: proc_start(pid).replace(" ", "_") == began  # noqa: E731
+    if began == "?" or not here():
+        return False
+    signal_node(pid, proc_start(pid), signal.SIGTERM)
+    until = time.monotonic() + 5
+    while here() and time.monotonic() < until:
+        time.sleep(0.05)
+    return True
+
+
+def stop_keeper(*folders):
     # On Windows: the job that keeps waiters running has a file in the folder open. True when it is to be started again: it ran, or
     # it is set up, and a move that was cut off had ended it. Else no session would be woken until the next login.
     if os.name != "nt":
         return False
+    by_number = [end_keeper(d) for d in folders]
+    # One of a version before 0.5.15 wrote no number, nor does one that waits for the lock.
     said = _quiet(powershell(), "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
                   "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }", errors="replace").stdout
     ended = False
@@ -6280,7 +6409,7 @@ def stop_keeper():
             with contextlib.suppress(OSError):
                 os.kill(int(pid), signal.SIGTERM)
                 ended = True
-    return ended or notify_job()
+    return ended or any(by_number) or notify_job()
 
 
 def start_keeper():
@@ -13500,7 +13629,8 @@ PI_EXTENSIONS = (  # the hash of the file of each release, for telling whether s
     "2c930344cd117529111b81963c4a5ecb0581463f1c8f8a8508ec36b9e0330f3a",  # 0.5.6 to 0.5.8
     "f2311f5da8be0aace47694761e8d3c5d9ae207492ff6948768b4028cc5ffa909",  # 0.5.9
     "594470863508d6a490ff9f6d1976e3187e641e678a2f4062938c750216b37bfb",  # 0.5.10
-    "4bbce4c1ed6dfeff32a264ad8ce14751d9225080bf89345f09e596b94891dc43")  # 0.5.11
+    "4bbce4c1ed6dfeff32a264ad8ce14751d9225080bf89345f09e596b94891dc43",  # 0.5.11 to 0.5.13
+    "e54375e151ebc1eb07e54eee48e03e8200bd58abb4bfcf358e09ff1d928673f8")  # 0.5.14
 
 
 def pi_changed(ext, code):
@@ -14887,7 +15017,7 @@ NOTIFY_KEEP = 10  # seconds between its looks
 
 def cmd_notify_keep(a):
     os.makedirs(os.path.join(DIR, "notify"), mode=0o700, exist_ok=True)
-    lock = open(os.path.join(DIR, "notify", "keep.lock"), "a+")
+    lock = os.fdopen(os.open(os.path.join(DIR, "notify", "keep.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+b", buffering=0)
     while True:  # one at a time: a second one waits for the first to end
         try:
             if os.name == "nt":
@@ -14899,6 +15029,9 @@ def cmd_notify_keep(a):
             break
         except OSError:
             time.sleep(NOTIFY_KEEP)
+    with contextlib.suppress(OSError):  # who has it, for end_keeper: always as long, so that nothing of an earlier one is left
+        lock.seek(0)
+        lock.write((" %d %s" % (os.getpid(), proc_start(os.getpid()).replace(" ", "_"))).ljust(64).encode())
     started = {}  # name: (process, when, seconds until the next try)
     missed = set()  # the names without a waiter at the look before
     while True:
@@ -15063,6 +15196,8 @@ def _without_job(table, label):
 
 def remove_notify_job():
     label, path = job_paths()
+    if label and os.name == "nt":
+        end_keeper(DIR)  # else it runs until the next logoff, and neither the folder nor the programs can be deleted
     if not label or not notify_job():
         return
     if os.name == "nt":
@@ -16804,7 +16939,7 @@ def without_words(before, words, a):
     # The line is there to be copied: with what was typed if all of it is plain, else as a pattern with a place for each part of it.
     plain = all(re.fullmatch(r"[\w:\\/.,@=~+-]{0,199}[\w:/.,@=~+-]", w) for w in before + words)
     if not plain:
-        before = [w for x in before for w in (["--as", "YOUR-NAME"] if x.startswith("--as") else [x] if x == "--take" else [])]
+        before = [w for x in before for w in (["--as", "YOUR-NAME"] if x.startswith("--a") else ["--take"] if x.startswith("--t") else [])]
         place = {"to": "NAME", "thread": "THREAD", "file": "PATH"}
         parts = [(d, ["ID"] if d == "id" else ["--" + d] if d not in place else ["--%s=%s" % (d, place[d])] if dash and d != "to" else
                   ["--" + d, place[d]]) for d, _ in parts]
@@ -16831,9 +16966,9 @@ def help_text():
 
 
 def without_options(argv):
-    # ARGV from the command on: without --take and --as NAME, which stand before it in any order.
-    while argv[:1] and (argv[0] in ("--take", "--as") or argv[0].startswith("--as=")):
-        argv = argv[2 if argv[0] == "--as" else 1:]
+    # ARGV from the command on: without --take and --as NAME, which stand before it in any order, also shortened as argparse takes them.
+    while argv[:1] and re.fullmatch(r"--(as?(=.*)?|t(a(ke?)?)?)", argv[0], re.S):
+        argv = argv[2 if argv[0] in ("--a", "--as") else 1:]
     return argv
 
 

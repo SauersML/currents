@@ -175,9 +175,15 @@ def main():
     if os.path.lexists(KEPT):
         shutil.rmtree(KEPT)
     os.makedirs(KEPT)
-    rc, said = out("curl", "-fsSL", "--retry", "3", "-o", os.path.join(KEPT, "join.sh"), "https://github.com/SauersML/currents/releases/download/v0.4.4/join.sh")
-    if rc:
-        sys.exit("v0.4.4's join.sh can't be fetched: " + said)
+    for f in ("install.sh", "join.sh"):
+        rc, said = out("curl", "-fsSL", "--retry", "3", "-o", os.path.join(KEPT, f), "https://github.com/SauersML/currents/releases/download/v0.4.4/" + f)
+        if rc:
+            sys.exit("v0.4.4's %s can't be fetched: %s" % (f, said))
+    # That installer by itself takes the newest release, which from v0.5.14 on has no files under the old name. join.sh keeps what is installed.
+    # It takes the newest cryptography, which an Intel Mac would have to compile (from 49 on): the ready-made one.
+    rc, said = out("bash", os.path.join(KEPT, "install.sh"), "--tag", "v0.4.4", PIP_ONLY_BINARY="cryptography")
+    if not check("v0.4.4's install.sh installs v0.4.4", rc == 0 and out(os.path.join(BIN, "islandmail-node"), "--version")[1].split()[1:2] == ["0.4.4"], said[-1500:]):
+        sys.exit(1)
     rc, said = out("bash", os.path.join(KEPT, "join.sh"), "--start", "moss", "--no-test", "--ref", "v0.4.4")
     if not check("v0.4.4's join.sh sets it up, with %s" % by.kind, rc == 0 and by.on(0), said[-1500:]):
         sys.exit(1)

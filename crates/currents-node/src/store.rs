@@ -707,6 +707,28 @@ pub(crate) fn no_room(e: &anyhow::Error) -> bool {
     })
 }
 
+/// Writes a file of the size of ROOM in FOLDER and removes it: only that shows a quota or a limit, too.
+pub fn room_in(folder: &Path) -> std::io::Result<()> {
+    let path = folder.join("room.tmp");
+    let wrote = std::fs::write(&path, vec![1u8; ROOM]);
+    let _ = std::fs::remove_file(&path);
+    wrote
+}
+
+/// Whether a start failed with E because there is no room in FOLDER. SQLite calls it "unable to open database file" or a plain I/O error
+/// where it can't make its files, so then the folder is asked.
+pub fn no_room_to_start(e: &anyhow::Error, folder: &Path) -> bool {
+    let of_the_store = || e.chain().any(|c| c.is::<rusqlite::Error>());
+    no_room(e) || of_the_store() && still_no_room(folder)
+}
+
+/// Whether FOLDER has no room. If it isn't there, as it couldn't be made or was taken away, the one it belongs in is asked. Any other error
+/// isn't one that room mends, so then the answer is no.
+pub fn still_no_room(folder: &Path) -> bool {
+    let there = folder.ancestors().find(|f| f.is_dir()).unwrap_or(folder);
+    room_in(there).is_err_and(|e| no_room(&e.into()))
+}
+
 pub struct Store {
     /// For methods that only read (`read`): in WAL mode a read sees the last commit, and neither waits for a write nor
     /// holds one up. Dropped before the writer, which then folds the WAL into the store as it closes.
@@ -2422,14 +2444,9 @@ impl Store {
         None
     }
 
-    /// Writes a file of the size of ROOM beside the store, and the tokens that are only in memory.
+    /// Whether there is room beside the store; then the tokens that are only in memory are written.
     fn try_room(&self) -> Result<()> {
-        if let Some(folder) = self.wal.parent() {
-            let path = folder.join("room.tmp");
-            let wrote = std::fs::write(&path, vec![1u8; ROOM]);
-            let _ = std::fs::remove_file(&path);
-            wrote?;
-        }
+        if let Some(folder) = self.wal.parent() { room_in(folder)?; }
         self.write_tokens_down()
     }
 
@@ -3811,8 +3828,18 @@ fn missing_indexes(db: &Connection) -> Result<Vec<&'static str>> {
     Ok(missing)
 }
 
+fn first_read(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+}
+
 fn readable(db: &Connection) -> bool {
-    db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0)).is_ok()
+    first_read(db).is_ok()
+}
+
+/// Whether a first read failed with E as pages could be read and aren't of this key: a wrong key, or the log of another store. No room, no
+/// rights, a read error of the disk or a store that another program holds say nothing of either.
+fn not_of_this_key(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase)
 }
 
 /// The store opened under its key (SQLCipher: pages, WAL and journal encrypted). A store from a build before this one
@@ -3826,22 +3853,32 @@ fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Resu
         db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         Ok(db)
     };
+    // Only then may anybody be told to move the log aside: the newest letters are in it.
+    let of_the_key = |e: rusqlite::Error| -> Result<()> {
+        if not_of_this_key(&e) { Ok(()) } else { Err(e).with_context(|| format!("{}: the mail store can't be read now", full.display())) }
+    };
     // Not tried on a store in the clear: it can only fail there, and SQLCipher logs three errors for it.
     if in_the_clear(full) != Some(true) {
         let db = open()?;
         set_key(&db, keys)?;
-        if readable(&db) {
-            db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-            return Ok(db);
+        match first_read(&db) {
+            Ok(_) => {
+                db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+                return Ok(db);
+            }
+            Err(e) => of_the_key(e)?,
         }
     }
     let plain = open()?;
-    if !readable(&plain) {
+    if let Err(e) = first_read(&plain) {
+        of_the_key(e)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_URI;
         let alone = Connection::open_with_flags(sqlite_file_uri(full, "immutable=1"), flags)?; // without the log
         set_key(&alone, keys)?;
-        anyhow::ensure!(!readable(&alone), "{0}: the mail store opens only without the log beside it, which is another store's: \
-            move {0}-wal and {0}-shm aside and start again", full.display());
+        let name = full.file_name().unwrap_or_default().to_string_lossy();
+        anyhow::ensure!(!readable(&alone), "{}: the mail store opens only without the log beside it, which is another store's: \
+            move {name}-wal and {name}-shm aside and start again. Keep both files, don't delete them; and once the node has started, \
+            don't put them back, as that destroys newer mail", full.display());
     }
     anyhow::ensure!(readable(&plain), "{}: the mail store does not open with its key ({}): restore that store.key, or \
         move the store aside to start empty", full.display(), key_dir(full).join("store.key").display());
@@ -5744,7 +5781,7 @@ mod tests {
         std::fs::copy(&copy, &path)?;
         std::fs::write(&wal, &old_log)?;
         let err = Store::open(&path).err().expect("opened with another store's log");
-        assert!(err.to_string().contains("mail.sqlite-wal and "), "{err:#}");
+        assert!(["mail.sqlite-wal and ", "Keep both files", "don't put them back"].iter().all(|w| err.to_string().contains(w)), "{err:#}");
         assert!(std::fs::read(&path)? == std::fs::read(&copy)?, "the copy was changed");
         assert!(std::fs::read(&wal)? == old_log, "the log was changed");
         std::fs::remove_file(&wal)?;
@@ -5956,6 +5993,62 @@ mod tests {
         ends.join().unwrap();
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Whoever is told that the log is another store's moves it aside, and the newest letters with it.
+    #[test]
+    fn only_a_log_of_another_key_is_called_another_stores() {
+        use rusqlite::ffi;
+        let failed = |code| not_of_this_key(&rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+        assert!(failed(ffi::SQLITE_NOTADB));
+        for code in [ffi::SQLITE_FULL, 4874, ffi::SQLITE_PERM, ffi::SQLITE_READONLY, ffi::SQLITE_CANTOPEN, 266, ffi::SQLITE_IOERR, ffi::SQLITE_BUSY, ffi::SQLITE_LOCKED] {
+            assert!(!failed(code), "{code}"); // 4874: no room for the -shm; 266: the disk can't read
+        }
+    }
+
+    /// The same with a real store.
+    #[test]
+    fn a_store_that_is_held_or_forbidden_is_not_said_to_have_another_stores_log() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("currents-log-{}", std::process::id()));
+        crate::private_fs::create_dir(&dir)?;
+        drop(Store::open(&dir.join("mail.sqlite"))?);
+        let path = plain_absolute(&dir.join("mail.sqlite"))?;
+        let keys = StoreKeys::load(&path)?;
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE;
+        let said = || format!("{:#}", open_keyed(&path, flags, &keys).err().expect("opened"));
+        let holds = Connection::open_with_flags(&path, flags)?;
+        set_key(&holds, &keys)?;
+        holds.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE written_by_another_program(x)")?;
+        let held = said();
+        assert!(held.contains("can't be read now") && held.contains("locked") && !held.contains("aside"), "{held}");
+        drop(holds);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["-wal", "-shm"] { let _ = std::fs::remove_file(dir.join(format!("mail.sqlite{suffix}"))); }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))?;
+            if std::fs::write(dir.join("root"), b"").is_err() { // root may write all the same
+                let no_rights = said();
+                assert!(no_rights.contains("can't be read now") && !no_rights.contains("aside"), "{no_rights}");
+            }
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        drop(open_keyed(&path, flags, &keys)?);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Else a node would wait for ever where its folder couldn't be made, or was taken away.
+    #[test]
+    fn a_folder_that_is_not_there_does_not_count_as_a_full_disk() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("currents-room-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        assert!(room_in(&dir.join("a/b")).is_err() && !still_no_room(&dir.join("a/b")));
+        let failed = |e: std::io::Error| no_room_to_start(&anyhow::Error::from(e), &dir);
+        assert!(failed(std::io::ErrorKind::StorageFull.into()) && !failed(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 0, "what was tried is gone");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     /// A program started while the store is open has a copy of the lock's descriptor until it runs: the store is closed here, and still taken.

@@ -31,6 +31,9 @@ async fn start() -> Result<()> {
         Some("run") if args.len() == 2 => {
             let config = Path::new(&args[1]);
             let done = run(config).await;
+            if let (Err(e), Ok(cfg)) = (&done, config::Config::load(config)) {
+                if store::no_room_to_start(e, &cfg.data_dir) { restart::once_there_is_room(e, &cfg.data_dir).await; }
+            }
             if let (Err(e), true) = (&done, restart::count() > 0 && config.exists()) { restart::after_failed_start(e).await; }
             return done;
         }
@@ -203,6 +206,7 @@ async fn run(path: &Path) -> Result<()> {
     );
     // The port is free, so no node runs with this config. The one before may still be closing its files.
     let mut store = store::Store::open(&cfg.data_dir.join("mail.sqlite"))?;
+    restart::found_room(&cfg.data_dir);
     store.set_cache_mb(cfg.cache_mb)?;
     if let Some(rules) = &cfg.withhold {
         store.set_withhold(rules)?;

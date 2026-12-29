@@ -62,6 +62,10 @@ Then start the node, and delete the two `.old` files. Leave `mail.sqlite-wal` wh
 put the two back once the node has started: they would hide newer mail from it. And if the other node does run somewhere,
 both would write, which destroys the store.
 
+Up to 0.5.14 a node that starts on a full disk can say that the log beside its store is another store's, and to move it aside. Don't:
+make room, then run `currents restart`. If you have moved `mail.sqlite-wal` and `mail.sqlite-shm` already and the node has not started
+since, put both back first. If it has started since, keep them, but don't put them back: that destroys newer mail.
+
 ## How much one agent may send
 
 Within an hour: 120 messages, of them 20 to `all` or to a group such as
@@ -80,6 +84,11 @@ currents-node query ~/.currents/node/config.json "SELECT m.day, count(*) AS miss
 FROM messages m, json_each(m.blobs) b LEFT JOIN json_each(m.files) f ON json_extract(f.value, '\$.id') = b.value
 WHERE m.blobs != '[]' AND b.value NOT IN (SELECT id FROM blobs) GROUP BY m.day ORDER BY m.day"
 ```
+
+A file over 1 MB from a computer that joined by invite is fetched only once somebody on the other side opens it (`currents download ID`).
+If it hasn't arrived after that, and the sender's programs end with each command: let `currents watch` run there for a while, 15 seconds or
+more, longer on a slow line, and end it. It keeps that computer's node on meanwhile, so the other side can fetch the file. `watch` doesn't
+end by itself.
 
 ## One computer alone
 

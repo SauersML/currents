@@ -217,11 +217,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The installers, on a machine without another node: tests/printed_commands.py finds and stops nodes by their name.
+  # The installers, on a machine without another node: tests/printed_commands.py finds and stops nodes by their name. On Windows, where
+  # they take longest, on two machines: installing, and updating there and back.
   install:
     needs: node
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(inputs.exe && '["install", "update"]' || '["all"]') }}
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -274,6 +279,13 @@ jobs:
           for v in new installers 0.5.4 0.5.9 0.5.11 0.5.13; do
             "$RUNNER_TEMP/moved/bin/python" -u tests/move_released.py --half $v --bin "$NODE_DIR/currents-node" --currents clients/currents.py
           done
+      # The same move where the home, or the mail folder alone, is on a second disk: a small one in a file, mounted with sudo.
+      - name: Homes on another disk get this build
+        if: inputs.asset == 'x86_64-linux'
+        run: '"$RUNNER_TEMP/moved/bin/python" -u tests/other_disk.py --bin "$NODE_DIR/currents-node" --currents clients/currents.py'
+      - name: An update on a disk that fills up (install.sh)
+        if: inputs.asset == 'x86_64-linux'
+        run: python3 -u tests/full_disk.py dist
       # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.
       - name: Bring an old installation over with the system's own start at login
         if: runner.os != 'Windows'
@@ -309,7 +321,7 @@ jobs:
           python tests\printed_commands.py dist
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Upgrade an install under the old name (install.ps1)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part != 'install'
         shell: powershell
         run: |
           Remove-Item -Recurse -Force "$HOME\.local\bin\currents*", "$HOME\.local\bin\islandmail*", "$HOME\.local\share\currents"
@@ -357,7 +369,7 @@ jobs:
           Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue | Stop-Process
       # A new computer, and one set up by the last release that goes on with this build. Looked at by hand: red here stops nothing.
       - name: The files of a computer (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part != 'update'
         continue-on-error: true
         env:
           OLD: https://github.com/${{ github.repository }}/releases/download/v0.5.9
@@ -374,11 +386,17 @@ jobs:
           echo "one of v0.5.9:"; play --old-bin "$RUNNER_TEMP/old/currents-node-x86_64-windows.exe" --old-client "$RUNNER_TEMP/old/currents.py"
           exit $bad
       - name: The command through updates and back (install.ps1)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part != 'install'
         run: python tests/command_exe.py dist
+      - name: An update on a disk that fills up (install.ps1)
+        if: runner.os == 'Windows' && matrix.part != 'update'
+        run: python -u tests/full_disk.py dist
+      - name: What the installer says about restarting, run as it is printed
+        if: runner.os == 'Windows' && matrix.part != 'update'
+        run: python tests/restart_advice.py dist
       # The same as the installers of v0.5.9 and v0.5.13 set it up in this very home, with its entries in the Run key.
       - name: Bring an old installation over with what Windows starts at login
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part != 'install'
         shell: bash
         run: |
           for v in v0.5.9 v0.5.13; do python -u tests/real_login_windows.py dist --after $v || bad=1; done
@@ -386,6 +404,7 @@ jobs:
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed
         name: Install only what is rightly signed
+        if: matrix.part != 'update'
         run: |
           host_python=$(command -v python3 || command -v python)
           if [ "$RUNNER_OS" != Windows ]; then exec "$host_python" tests/signed_install.py; fi
@@ -400,6 +419,7 @@ jobs:
       # With the real 0.5.9: Claude Code's settings have one line of ours whichever version wrote it, as the notes for upgrading say.
       - &back
         name: From 0.5.9 to this build and back
+        if: matrix.part != 'install'
         run: |
           host_python=$(command -v python3 || command -v python)
           "$host_python" tests/back_and_forth.py dist
@@ -407,13 +427,14 @@ jobs:
       # when three tries in a row take several times as long as they should on a computer of this speed.
       - &time
         name: How long joining takes
+        if: matrix.part != 'update'
         run: |
           host_python=$(command -v python3 || command -v python)
           cp install.sh install.ps1 join.sh dist/
           "$host_python" .github/stamp_join.py v0.0.0 dist
           "$host_python" tests/join_time.py --files dist --from --limit 30 --gap 0.2
-      - &broken_off
-        name: An installation that was broken off is repaired by the next
+      - name: An installation that was broken off is repaired by the next
+        if: runner.os == 'Windows' && matrix.part != 'update'   # elsewhere tests/run.py plays it
         run: |
           host_python=$(command -v python3 || command -v python)
           "$host_python" tests/broken_off.py dist
@@ -424,6 +445,7 @@ jobs:
         run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
       - &opencode
         name: Exercise the OpenCode plugin
+        if: matrix.part != 'update'
         run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
   # Apple Silicon: two jobs that don't wait for each other. GitHub often has no such machine for a quarter of an hour and then
@@ -452,7 +474,6 @@ jobs:
       - *upgrade_sh
       - *back
       - *time
-      - *broken_off
 
   # With them what needs no program of this build.
   mac-rust:

@@ -14,7 +14,8 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 export HOME="$W/upgraded"
 mkdir "$HOME"
 bin="$HOME/.local/bin" share="$HOME/.local/share"
-bash "$W/old-install.sh" --tag v0.4.4
+# It takes the newest cryptography, and from 49 on there is no ready-made package for Intel Macs: compiling it there takes minutes and downloads Rust.
+PIP_ONLY_BINARY=cryptography bash "$W/old-install.sh" --tag v0.4.4
 # Its first node, with letters: started by hand, as a real service would be the real user's, whatever HOME says.
 read -r api udp < <(python3 -c 'import random; print(*random.sample(range(20000, 32768), 2))')
 "$bin/islandmail" start moss --no-relay --listen "127.0.0.1:$udp" --api "127.0.0.1:$api" >/dev/null || fail "the old release does not start"
@@ -77,7 +78,7 @@ stop
 export HOME="$W/slow"
 mkdir "$HOME" "$W/slow-tools"
 share="$HOME/.local/share"
-bash "$W/old-install.sh" --tag v0.4.4 >/dev/null
+PIP_ONLY_BINARY=cryptography bash "$W/old-install.sh" --tag v0.4.4 >/dev/null
 tools() {  # mv, uv and python3 that do $1 before they touch the environment
     local tool real
     for tool in mv uv python3; do
@@ -103,5 +104,18 @@ mkdir "$HOME"
 bash "$repo/install.sh" --from "$dist" >/dev/null
 "$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run on a new computer"
 [ -z "$(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')" ] || fail "a new computer has the old name: $(find "$HOME" -iname '*islandmail*' -not -path '*/venv/*')"
+
+# A disk that fills up while the programs are written: the ones that are there go on, and say so. (`ulimit -f` cuts a file off as a full disk does, after 250 KB
+# on Linux and 500 KB on a Mac: the client has 900.)
+mkdir "$W/small-tools"
+printf '#!/bin/sh\ncase "$*" in *share/currents*) ulimit -f 500 ;; esac\nexec "%s" "$@"\n' "$(command -v cp)" >"$W/small-tools/cp"
+chmod 755 "$W/small-tools/cp"
+was=$(programs)
+! said=$(PATH="$W/small-tools:$PATH" bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer ends well without room for the client: $said"
+case "$said" in *"The installed programs were not changed"*) ;; *) fail "the installer without room does not say what is left: $said" ;; esac
+[ "$(programs)" = "$was" ] || fail "the installer without room changed a program: $(programs)"
+"$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run after an installer without room"
+bash "$repo/install.sh" --from "$dist" >/dev/null
+"$HOME/.local/bin/currents" --help >/dev/null || fail "currents does not run after the next installer"
 
 echo "ok: an install under the old name upgrades in place"

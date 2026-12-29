@@ -16,7 +16,19 @@ again by itself.
 A run leaves nothing in the temp folder when it passes or when you end it. One that fails leaves its logs, configs and small stores there and
 prints where; a later run removes them after a day, if nothing uses them (`tests/work_folder.py`).
 
-On your own computer: see [Tests in the README](../README.md#tests). The signed trial and the lab run on GitHub's computers only, as
+On your own computer, with what [a build](node.md#run-a-node-by-hand) needs:
+
+```sh
+cargo test --workspace --locked
+cargo build --locked -p currents-node
+python -m pip install -r clients/requirements.txt
+python -m pip install websockets
+python tests/run.py --bin target/debug/currents-node
+```
+
+`tests/two_machines.py` measures live connections and mail between two real machines.
+
+The signed trial and the lab run on GitHub's computers only, as
 they install into the home they are in and change the network.
 
 ## When the version is raised

@@ -1296,7 +1296,7 @@ try {
 } catch {
     # What failed can have had other words for it.
     $full = Full-Disk $_.Exception
-    if ($full) { Write-Host "currents install: there is no room left on the disk with $full. ${WhatFor}Make some, then run the same line again" -ForegroundColor Red }
+    if ($full) { Write-Host "currents install: there is no room left on the disk with $full. ${WhatFor}Make some (300 MB are enough), then run the same line again" -ForegroundColor Red }
     throw
 } finally {
     # What still downloads when something else failed ends first: a file that is open can't be deleted.

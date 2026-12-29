@@ -145,9 +145,22 @@ def play(dist, script, work, disk):
         check("%s, then room: the same line again installs it" % what, code == 0 and files() == new and not broken(), said[-1500:])
     check("it was stopped for want of room, and once it wasn't", 0 < stopped < 9, stopped)
 
-    # The temporary folder is on the full disk: the downloads are cut off.
+    # The temporary folder is on the full disk, too. What it says is enough is enough, also where everything has to be made anew.
     other = os.path.join(disk, "tmp")
     os.mkdir(other)
+    code, said = install("-From", dist)
+    leave(0)
+    code, said = install("-From", second, TEMP=other, TMP=other)
+    enough = re.search(r"\((\d+) MB are enough\)", re.sub(r"\s+", " ", said))
+    check("it says how much is enough", code != 0 and enough, said[-1500:])
+    make_room()
+    shutil.rmtree(os.path.join(share, "venv"))
+    free = leave(int(enough[1]) * MB if enough else 0)
+    code, said = install("-From", second, TEMP=other, TMP=other)
+    check("and that is enough: %.1f MB free" % (free / MB), code == 0 and files() == new and not broken(), said[-1500:])
+    make_room()
+
+    # The downloads are cut off.
     was = files()
     for what, room, options in (("copied", 2 * MB, ("-From", second)), ("downloaded", 2 * MB, ("-Tag", "v0.5.13"))):
         leave(room)

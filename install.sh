@@ -68,7 +68,7 @@ tidy() {   # also what is still downloading, when another part has failed
     local rc=$? pid at
     for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
     # What failed can have had other words for it, or none: on a full disk also the file with the reason is empty.
-    if [ "$rc" != 0 ] && at=$(full_disk); then printf 'currents install: there is no room left on the disk with %s. Make some, then run the same again\n' "$at" >&2; fi
+    if [ "$rc" != 0 ] && at=$(full_disk); then printf 'currents install: there is no room left on the disk with %s. Make some (200 MB are enough), then run the same again\n' "$at" >&2; fi
     rm -rf "$tmp" ${staged:+"$staged" "$new_node" "$new_command"}
 }
 staged="" new_node="" new_command=""   # where the new programs lie until all of them are whole; not the user's variables: tidy deletes these

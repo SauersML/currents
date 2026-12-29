@@ -156,7 +156,7 @@ def main():
         f.write("no")
     os.utime(os.path.join(stays["with a mark that can't be read"], work_folder.MARK), (old, old))
     used = leave("currents-used")
-    reader = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open('in/a.log'); print(1, flush=True); time.sleep(300)"], cwd=used, stdout=subprocess.PIPE)
+    reader = subprocess.Popen([sys.executable, "-c", "import sys; f = open('in/a.log'); print(1, flush=True); sys.stdin.read()"], cwd=used, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     reader.stdout.readline()
     if not WINDOWS:
         outside = os.path.join(work, "outside")
@@ -174,7 +174,7 @@ def main():
     check("one that a process uses stays", reader.poll() is None and os.path.exists(os.path.join(used, "in", "a.log")))
     if not WINDOWS:
         check("where a link leads, nothing is removed", os.path.exists(os.path.join(outside, "a.log")) and os.path.exists(os.path.join(temp, "elsewhere", "in", "a.log")))
-    reader.kill()
+    reader.stdin.close()   # not kill: in a venv on Windows that ends only the program that started it, and it holds the folder a moment longer
     reader.wait()
     gone = work_folder.sweep(temp)
     check("and goes once nobody uses it", [os.path.basename(x) for x in gone] == ["currents-used"], str(gone))

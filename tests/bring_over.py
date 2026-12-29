@@ -729,6 +729,8 @@ def no_room_at_all(h):
     check("no room from the middle on: said within a minute", time.monotonic() - began < 60, time.monotonic() - began)
     real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
     check("no room from the middle on: one folder, and one node at most, that waits", len(real) == 1 and len(h.running()) <= 1 and not set(was) & set(h.running()), (real, was, h.running()))
+    left = [f for f in os.listdir(h.dir) if f.startswith(".currents-moving")]
+    check("no room from the middle on: it went back whole, and no note of a move is left", real == [h.old] and not left, (real, left))
     for args in (("restart",), ("--as", "moss", "whoami")):
         rc, out = h.cl(*args, fills="begin")
         check("still no room: %s says so, and not that it runs" % args[-1], rc == 1 and "disk is full" in out and "can be read" not in out and "Traceback" not in out, out[-800:])
@@ -736,6 +738,19 @@ def no_room_at_all(h):
     rc, out = h.cl("restart")
     check("with room again the next restart does it", rc == 0, out[-800:])
     h.whole("no room from the middle on: all of it is there")
+    for step in ("back", "back-stopped", "back-config", "back-unlinked", "back-moved", "cleaning"):
+        what = "no room, and the way back is cut off when %s" % step
+        h.fresh()
+        rc, out = h.cl("restart", fills="moved", CURRENTS_TEST_KILL_AT=step)
+        real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
+        line = h.old_line()
+        check(what + ": one folder, and check names the way", rc == 9 and len(real) == 1 and len(h.running()) <= 1
+              and (step == "cleaning" or line and line["do"] == "currents restart"), (rc, out[-400:], real, h.running(), line))
+        rc, out = h.cl("restart", fills="begin")
+        check(what + ": still no room, and it says so", rc == 1 and "disk is full" in out and "Traceback" not in out, out[-800:])
+        rc, out = h.cl("restart")
+        check(what + ": with room the next restart does it", rc == 0, out[-800:])
+        h.whole(what + ": all of it is there")
 
 
 def held_by_others(h):

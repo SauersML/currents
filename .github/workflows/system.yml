@@ -304,10 +304,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "$HOME\.local\bin\currents.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          # A computer that never had the old name has the program once (#270), and the word that an old inviter tells people to type.
-          if (Test-Path "$HOME\.local\bin\islandmail-node.exe") { throw "a new computer has the program twice" }
-          & "$HOME\.local\bin\islandmail.cmd" join --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "islandmail join does not run" }
+          # A computer that never had the old name has the program once (#270), and nothing by the old name, also after three installs.
+          if (Get-ChildItem "$HOME\.local\bin\islandmail*") { throw "a new computer got the old name" }
           python tests\printed_commands.py dist
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Upgrade an install under the old name (install.ps1)

@@ -82,8 +82,6 @@ Remove-Item "$HOME\.local\bin\currents.exe*", "$HOME\.local\bin\currents.cmd", "
 Remove-Item -Recurse "$HOME\.local\share\currents"
 ```
 
-If Windows refuses one of these lines because access is denied, restart the computer and run that line again.
-
 What else can be there from before version 0.5.14, by the name Currents had once: [the page about it](old-name.md#uninstalling).
 
 The installer may also have put `~/.local/bin` on your PATH: on macOS and Linux with a line under `# Added by the

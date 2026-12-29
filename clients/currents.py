@@ -2382,6 +2382,8 @@ def wake_own_node():
             or half_moved(config):  # a move, also one that was cut off: `restart` ends it, and a node with half of it would make a second folder
         return False
     if runs_node(config) or service_file(config):
+        if not room_to_start(config, 1 << 20):
+            raise Fail(NO_START + BY_ITSELF)
         return False
     try:
         exe = node_exe(None)
@@ -4191,6 +4193,8 @@ def came_up(config):
         may = may_return(config) if may is None else may
         if time.monotonic() - began >= (60 if runs_node(config) else REFUSED_WAIT if may else 0):
             return False
+        if time.monotonic() - began > 5 and not room_to_start(config, 1 << 20):
+            raise Fail(NO_START + BY_ITSELF)
         time.sleep(0.2)
     return True
 
@@ -4253,8 +4257,16 @@ def spawn_node(exe, config, env=None):
         os.unlink(stopped_file(config))
     with open(os.path.join(folder, "node.log"), "ab") as log:
         proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
-    with open(os.path.join(folder, "node.pid"), "w") as f:
-        f.write("%d\n" % proc.pid)
+    # Over what is there: without room the number of the one before stays, so that it is still known who starts it, and the node notes its
+    # own as soon as it answers.
+    fd = os.open(os.path.join(folder, "node.pid"), os.O_WRONLY | os.O_CREAT, 0o666)
+    try:
+        os.ftruncate(fd, os.write(fd, b"%d\n" % proc.pid))
+    except OSError as e:
+        if e.errno not in NO_ROOM:
+            raise
+    finally:
+        os.close(fd)
     return proc
 
 
@@ -4333,6 +4345,9 @@ def make_room(config):
 NO_START = "this computer's disk is full, or this user has no room left on it, and without room the node can't start. The mail that is here is left as it is"
 
 
+BY_ITSELF = ". Make some room, and it starts by itself"
+
+
 def room_to_start(config, size=64 << 10):
     # Whether the node of CONFIG finds room for its first files. Tried with a file: the free space says nothing of a quota or a limit.
     folder = os.path.dirname(config)
@@ -4370,7 +4385,7 @@ def start_node(exe, config):
         if proc.poll() is None and time.monotonic() > look:
             look += 10
             if not room_to_start(config, 1 << 20):  # what the node waits for
-                raise Fail(NO_START + ". Make some room, and it starts by itself")
+                raise Fail(NO_START + BY_ITSELF)
         if proc.poll() is not None:
             with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
                 why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
@@ -5508,6 +5523,8 @@ def known_node(config):
 def restart_node(a, config):
     file, service, pids = known_node(config)
     if not room_to_start(config):
+        if pids and not node_up(5):  # it waits for room
+            raise Fail(NO_START + BY_ITSELF)
         raise Fail(NO_START + ". " + ("So the one that runs was left as it is, and what is here can be read. " if pids else "")
                    + "Make some room, then: currents restart")
     note_proxy(config)
@@ -6188,7 +6205,7 @@ def start_moved(m, exe, back=False):
         return spawn_node(program, config, dict(kept.get("env", {}), **os.environ))
     if not by_service:
         proc = start()
-    began, seen, told, all_ = time.monotonic(), time.monotonic(), False, set()
+    began, seen, told, all_, look = time.monotonic(), time.monotonic(), False, set(), 5
     while not node_up(5):
         now = time.monotonic()
         there = set() if proc else set(node_processes(config))
@@ -6202,6 +6219,10 @@ def start_moved(m, exe, back=False):
         elif now - seen > (0 if proc or len(all_ - there) >= 3 else 25):
             with open(os.path.join(os.path.dirname(config), "node.log"), encoding="utf-8", errors="replace") as f:
                 raise Fail("the node stopped at start: %s" % " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400])
+        if now - began > look:
+            look += 10
+            if not room_to_start(config, 1 << 20):  # it waits for that
+                raise Fail(NO_START + BY_ITSELF)
         if now - began > 60 and not told:
             told = True
             sys.stderr.write("currents: the node is still starting; with much mail this can take minutes\n")

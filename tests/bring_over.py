@@ -181,6 +181,20 @@ im.move_step = slow
 if fails == "fails": im.start_moved = fail
 im.main()
 '''
+# From the step STEP on nothing can be written any more, by this program and by the node it starts, as on a disk that fills up.
+FILLS = r'''
+import importlib.util, resource, sys
+s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
+step = sys.argv[2]
+del sys.argv[1:3]
+real = im.move_step
+def fills(name):
+    real(name)
+    if name == step: resource.setrlimit(resource.RLIMIT_FSIZE, (0, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+im.move_step = fills
+if step == "begin": fills(step)
+im.main()
+'''
 # Holds the lock under which a node is set up.
 HOLD = r'''
 import importlib.util, sys, time
@@ -248,8 +262,8 @@ class Home:
         wait_for(self.set_aside, timeout=30)  # Windows lets go of a node's files a little after it has ended
         check("%s, %s: nothing runs in it" % (version, by), os.path.isdir(self.kept) and not self.running(), self.running())
 
-    def cl(self, *args, broken=None, **env):
-        head = ["-c", BROKEN, self.a.currents, *map(str, broken)] if broken else [self.a.currents]
+    def cl(self, *args, broken=None, fills=None, **env):
+        head = ["-c", BROKEN, self.a.currents, *map(str, broken)] if broken else ["-c", FILLS, self.a.currents, fills] if fills else [self.a.currents]
         p = subprocess.run([sys.executable, *head, *args], env=dict(self.env, **env), capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=400, cwd=self.work, stdin=subprocess.DEVNULL)
         return p.returncode, (p.stdout + p.stderr).strip()
@@ -693,6 +707,35 @@ def goes_wrong(h):
               and len([k for k in before if k.startswith(("Library", ".config"))]) == len([k for k in h.picture() if k.startswith(("Library", ".config"))]))
         rc, out = h.cl("restart")
         h.whole("%s failed: the next restart brings it over" % what)
+
+
+def no_room_at_all(h):
+    """Neither the client nor the node it starts can write: at first, and from the middle of the move on. H is started by hand: the stand-ins
+    for launchd and systemd would have no room either."""
+    h.fresh()
+    was = h.running()
+    rc, out = h.cl("restart", fills="begin")
+    check("no room before the move: it says to make some", rc == 1 and "disk is full" in out and "Make some room" in out and "can be read" in out and "Traceback" not in out, out[-800:])
+    check("no room before the move: the same node runs, and nothing has the new name", h.running() == was and not os.path.lexists(h.new), (was, h.running()))
+    h.whole("no room before the move: all of it is there", folder=h.old)
+    rc, out = h.cl("restart")
+    h.whole("no room before the move: with room it is brought over")
+    h.fresh()
+    was = h.running()
+    began = time.monotonic()
+    rc, out = h.cl("restart", fills="moved")
+    check("no room from the middle on: it says why the node is off and what helps", rc == 1 and "disk is full" in out and "did not start" in out
+          and "currents restart" in out and "the node runs" not in out and "Traceback" not in out, out[-1200:])
+    check("no room from the middle on: said within a minute", time.monotonic() - began < 60, time.monotonic() - began)
+    real = [d for d in (h.old, h.new) if os.path.isdir(d) and plain(d)]
+    check("no room from the middle on: one folder, and one node at most, that waits", len(real) == 1 and len(h.running()) <= 1 and not set(was) & set(h.running()), (real, was, h.running()))
+    for args in (("restart",), ("--as", "moss", "whoami")):
+        rc, out = h.cl(*args, fills="begin")
+        check("still no room: %s says so, and not that it runs" % args[-1], rc == 1 and "disk is full" in out and "can be read" not in out and "Traceback" not in out, out[-800:])
+        check("still no room: %s adds no second node" % args[-1], len(h.running()) <= 1, h.running())
+    rc, out = h.cl("restart")
+    check("with room again the next restart does it", rc == 0, out[-800:])
+    h.whole("no room from the middle on: all of it is there")
 
 
 def held_by_others(h):
@@ -1210,6 +1253,10 @@ def main():
         undone_and_made(h)
         only_login(h)
         goes_wrong(h)
+        if not WINDOWS:
+            h.stop_all()
+            no_room_at_all(homes[1])
+            homes[1].stop_all()
         held_by_others(h)
         no_note(h)
         if h.by in ("launchd", "systemd"):

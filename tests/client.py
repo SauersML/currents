@@ -6536,7 +6536,7 @@ def push_that_fails():
         got, back = [], []
         im.notify_target = lambda name: to
         im.attached_targets = lambda: {"t.alice": to}
-        im.notify_unclaim = lambda claims: back.append(1)
+        im.notify_unclaim = lambda claims: back.append(1) or []
         answers[:] = said
 
         def push(target, text, wake=None):

@@ -8900,10 +8900,15 @@ def give(ident, msgs, compact=False, newest=False):
         whole = took
     rest = [m for m in msgs if m not in took]
     if rest:
-        batch = keep_batch(ident, rest)
+        batch = batch_if_room(ident, rest)
+        if batch:
+            how = ("the tool read with batch %s" if env_var("TOOLS") else "currents read --batch %s") % batch
+        else:
+            how = ("the tool get with id %s" if env_var("TOOLS") else "currents get %s") % ", ".join(_name(m["id"]) for m in rest[:50]) \
+                + (" and %d more" % (len(rest) - 50) if len(rest) > 50 else "")
         print("%d %s not shown: Codex would cut a longer answer. %s: %s" % (
             len(rest), ("older one is" if len(rest) == 1 else "older ones are") if newest else "more is" if len(rest) == 1 else "more are",
-            "It" if len(rest) == 1 else "They", ("the tool read with batch %s" if env_var("TOOLS") else "currents read --batch %s") % batch))
+            "It" if len(rest) == 1 else "They", how))
     return took, whole, rest
 
 
@@ -8935,10 +8940,13 @@ def given_out(ident, msgs, whole=False):
             return
     all_out()
     path, new = given_path(ident["name"]), [letter_key(m) for m in msgs]
-    try:
+
+    def write():
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         with _CursorLock(path, time.time() + 5):
             write_private(path, json.dumps(([x for x in given_to(ident["name"]) if x not in new] + new)[-GIVEN_KEEP:]))
+    try:
+        noted_if_room(write)
     except (Fail, OSError) as e:
         notify_log("%s: what was read: %s" % (ident["name"], e))
 
@@ -11648,8 +11656,8 @@ def notify_unclaim(claims, msgs=None):
     # the notify cursor's and those of currents set to all) goes back to where the claim found it, unless something
     # claimed past it since: that mail is the later claim's, and going back would announce it twice. Only ever back.
     # MSGS: only these were not taken (Pi's bridge leaves out what the session already showed): no further back than
-    # just before the first of them.
-    floor = min(m["seq"] for m in msgs) - 1 if msgs else None
+    # just before the first of them. Returns the claims that could not go back, as on a full disk: only the caller still has those letters.
+    floor, stay = min(m["seq"] for m in msgs) - 1 if msgs else None, []
     for path, before, after in claims:
         to = before if floor is None else max(before, floor)
         try:
@@ -11658,6 +11666,8 @@ def notify_unclaim(claims, msgs=None):
                     write_private(path, str(to))
         except (Fail, OSError) as e:
             notify_log("put back %s: %s" % (os.path.basename(path), e))
+            stay.append((path, before, after))
+    return stay
 
 
 def called_from_outside(me, msgs):
@@ -12573,6 +12583,19 @@ def keep_batch(ident, msgs):
         except OSError:
             pass
     return batch
+
+
+def batch_if_room(ident, msgs, tool=False):
+    # The same, None on a full disk. TOOL: for a line that names the mail tool (read_for_old_tools).
+    kept = []
+
+    def write():
+        batch = keep_batch(ident, msgs)
+        if tool:
+            write_private(batch_path(ident["name"], batch) + ".tool", "")
+        kept.append(batch)
+    noted_if_room(write)
+    return kept[0] if kept else None
 
 
 def read_batch(ident, batch):
@@ -14415,15 +14438,14 @@ def not_given(name, msgs):
 
 
 def codex_notice(ident, msgs, server):
-    # The line that a turn that runs gets: who wrote, and how to fetch exactly MSGS. Never a word of a letter.
+    # The line that a turn that runs gets: who wrote, and how to fetch exactly MSGS, or on a full disk what is new. Never a word of a letter.
     who = list(dict.fromkeys("Currents" if from_node(m) or own_note(m) else _name(m["from"]) + (NOT_OURS if like_currents(m["from"]) else "")
                              for m in msgs))
     some = who[:3] + (["%d more" % (len(who) - 3)] if len(who) > 3 else [])
-    batch, one = keep_batch(ident, msgs), len(msgs) == 1
-    write_private(batch_path(ident["name"], batch) + ".tool", "")
-    return ("[Currents] %d new message%s for %s, from %s; not shown here. No hurry. Read %s with the tool read of the MCP server %s, batch %s. "
+    batch, one = batch_if_room(ident, msgs, tool=True), len(msgs) == 1
+    return ("[Currents] %d new message%s for %s, from %s; not shown here. No hurry. Read %s with the tool read of the MCP server %s%s. "
             "Tell your user from whom." % (len(msgs), "" if one else "s", ident["name"],
-                                           " and ".join(filter(None, [", ".join(some[:-1]), some[-1]])), "it" if one else "them", server, batch))
+                                           " and ".join(filter(None, [", ".join(some[:-1]), some[-1]])), "it" if one else "them", server, ", batch " + batch if batch else ""))
 
 
 def codex_give(ident, got, claims, target, told, over):
@@ -14433,6 +14455,7 @@ def codex_give(ident, got, claims, target, told, over):
     # over, and the caller gathers anew. TOLD: {"ids": the letters of the notice that is open, "at": when it went in, "no": Codex refused it}.
     # Between "idle" and turn/start a turn of the user's can begin: that gap is Codex's, and not closed here.
     # OVER: whether this waiter is to end. If it is killed, nothing is claimed meanwhile, and the next one begins here.
+    # What is still in CLAIMS afterwards could not go back (a full disk): the caller comes again with the same GOT.
     name, thread = ident["name"], CodexThread(target)
     try:
         left = not_given(name, got[0])  # at the last moment before it goes out
@@ -14441,8 +14464,7 @@ def codex_give(ident, got, claims, target, told, over):
             until = left and thread.status == "idle" and thread.stopped_at(told.get("stopped")) + CODEX_STOPPED or 0
             if until > time.time():
                 told["at"] = 0  # the line went with the turn: the next turn gets one at once
-                notify_unclaim(claims)
-                claims.clear()
+                claims[:] = notify_unclaim(claims)
                 turn_waits(name, target, len(left), stopped=True)
                 until = min(until, time.time() + CODEX_STOPPED)  # whatever the clocks say
                 while thread.status != "active" and time.time() < until and not over() and not_given(name, left):
@@ -14453,11 +14475,12 @@ def codex_give(ident, got, claims, target, told, over):
             if left:
                 pace_woke(ident, left)
                 thread.say(notify_text(ident, left, got[1]))
+            claims.clear()  # it stays: they are with the session
             return
         if not left:
-            return  # the claim stays: they were read
-        notify_unclaim(claims)
-        claims.clear()
+            claims.clear()  # it stays: they were read
+            return
+        claims[:] = notify_unclaim(claims)
         said = None
         server = None if told["no"] else codex_mail_server(target)
         first, asked = time.time() + CODEX_NOTICE_FIRST, time.time()
@@ -15284,18 +15307,21 @@ def cmd_notify_push(a):
     name = ident["name"]
     superseded, release = waiter_slot(name, "push")
     delay, held, failed, plain = 1, None, 0, False
-    told = {"ids": set(), "at": 0, "no": False}
+    told, kept, claims = {"ids": set(), "at": 0, "no": False}, None, []
     push_failing(name)
     turn_waits(name)
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
-            claims = []
-            # Turned off, or its thread took another name: that ends the wait too, within a second.
-            got = notify_wait(ident, lambda: superseded() or not notify_target(name), time.time() + 3600, claims=claims, counts=False)
+            if claims:  # they could not go back, so no other look would find these letters
+                got = kept
+            else:
+                # Turned off, or its thread took another name: that ends the wait too, within a second.
+                got = notify_wait(ident, lambda: superseded() or not notify_target(name), time.time() + 3600, claims=claims, counts=False)
+            kept = got
             target = notify_target(name)
             if not got or not target:
                 if got:
-                    notify_unclaim(claims)  # claimed, then detached or off: back for whoever comes next
+                    claims[:] = notify_unclaim(claims)  # claimed, then detached or off: back for whoever comes next
                 continue
             try:
                 if target["harness"] == "codex" and app_server_answers(target):
@@ -15309,6 +15335,7 @@ def cmd_notify_push(a):
                 if target["harness"] == "codex":
                     got = not_given(name, got[0]), got[1]
                     if not got[0]:
+                        claims.clear()
                         continue
                 pace_woke(ident, got[0])
                 # The batch is written before the wake goes out; if it can't be, nothing is sent and the mail goes back.
@@ -15318,6 +15345,7 @@ def cmd_notify_push(a):
                     failed, plain, delay = 0, False, 1
                     push_failing(name)
                 if done:
+                    claims.clear()
                     delay = 1
                     continue
                 first = got[0][0]["seq"]
@@ -15332,12 +15360,14 @@ def cmd_notify_push(a):
                 if failed >= PUSH_TRIES:
                     plain = target["harness"] == "antigravity"
                     push_failing(name, target, failed, str(e))
-            notify_unclaim(claims)
+            claims[:] = notify_unclaim(claims)
             until = time.time() + delay
             while time.time() < until and notify_target(name) and not superseded():
                 time.sleep(1)
             delay = min(delay * 2, PUSH_PAUSE if failed and target["harness"] == "antigravity" else 60)
     finally:
+        if claims:
+            notify_unclaim(claims)
         release()
 
 

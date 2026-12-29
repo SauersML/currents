@@ -22,8 +22,18 @@ from waking import AppServer
 T, HELPER = "01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25ded-2222-7db2-a084-a364f372bbbb"
 PAUSE = 8
 
+# As long as the file in CURRENTS_TEST_FULL is there, the disk is full for the client's notes.
+FULL = """import os
+real = os.fsync
+def fsync(fd):
+    if os.path.exists(os.environ["CURRENTS_TEST_FULL"]):
+        raise OSError(28, "No space left on device")
+    real(fd)
+os.fsync = fsync
+"""
+
 # The waiter with short times: SCRIPT NAME.
-WAITER = """import importlib.util, sys, types
+WAITER = FULL + """import importlib.util, sys, types
 spec = importlib.util.spec_from_file_location("currents", sys.argv[1])
 im = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(im)
@@ -99,6 +109,7 @@ def main():
     api, udp = free_port(), free_port(socket.SOCK_DGRAM)
     folder, home, codex = os.path.join(work, "client"), os.path.join(work, "home"), tempfile.mkdtemp(prefix="cx", dir="/tmp")
     env = client_env(folder, api, HOME=home, USERPROFILE=home, PYTHONUTF8="1", CODEX_HOME=codex)
+    env["CURRENTS_TEST_FULL"] = full = os.path.join(work, "full")
     os.makedirs(home)
     running = []
     im = client_module()
@@ -111,6 +122,20 @@ def main():
     def tool(*args, session="codex:" + T, **more):
         # As the mail tools run a command for a call of this session.
         return cl("--as", me, *args, CURRENTS_SESSION=session, CURRENTS_TOOLS="2", **more)
+
+    def on_full(*args, tools=True):
+        # The same on a full disk, or without TOOLS as a command that Codex runs.
+        more = {"CURRENTS_TOOLS": "2"} if tools else {}
+        p = subprocess.run([sys.executable, "-c", FULL + "import runpy, sys\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')", a.currents, "--as", me, *args],
+                           env=dict(env, CURRENTS_SESSION="codex:" + T, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        return p.returncode, p.stdout.decode()
+
+    def fills_up():
+        # Full from the moment on in which the waiter has claimed a letter.
+        def now():
+            open(full, "w").close()
+            server.at_resume = lambda: None
+        server.at_resume = now
 
     def letter(who, text):
         rc, out = cl("--as", "alice." + who, "send", "--to", me, "-", input=text)
@@ -462,6 +487,84 @@ def main():
         server.now("idle")
         check("it can't be written down: the letter is shown, and comes once more", rc == 0 and "a careful avocet" in out and got(server.turns, 1)
               and "a careful avocet" in server.turns[0][1], (rc, out, server.turns))
+
+        # A full disk: a letter may come twice, but never not at all.
+        begin()
+        while "not shown" in tool("read")[1]:  # the long ones from before
+            pass
+        time.sleep(PAUSE)
+        fills_up()
+        letter("fern", "a hoarse bittern")
+        check("the disk fills up: the line goes in all the same", got(server.lines, 1) and os.path.exists(full) and re.search(
+            r"from alice\.fern; not shown here\. No hurry\. Read it with the tool read of the MCP server currents\. Tell your user", server.lines[0]), server.lines)
+        rc, out = on_full("read")
+        check("the tool shows the letter, and says once that the disk is full", rc == 0 and "a hoarse bittern" in out and out.count("disk is full") == 1
+              and "Traceback" not in out, out[-900:])
+        server.now("idle")
+        got(server.turns, 1)
+        time.sleep(6)
+        check("that couldn't be noted, so it comes once more, and only once", len(server.turns) == 1 and "a hoarse bittern" in server.turns[0][1], server.turns)
+        os.unlink(full)
+        begin()
+        time.sleep(PAUSE)
+        fills_up()
+        letter("fern", "a second bittern")
+        got(server.lines, 1)
+        server.now("idle")
+        got(server.turns, 1)
+        time.sleep(6)
+        check("nobody has read it, and the disk is still full: it wakes, once", os.path.exists(full) and len(server.turns) == 1
+              and "a second bittern" in server.turns[0][1], server.turns)
+        os.unlink(full)
+        begin()
+        server.esc()
+        time.sleep(3)
+        fills_up()
+        letter("fern", "a third bittern")
+        time.sleep(5)
+        early = list(server.turns)
+        got(server.turns, 1)
+        time.sleep(6)
+        check("the same after Esc: held back, then one wake", os.path.exists(full) and not early and len(server.turns) == 1
+              and "a third bittern" in server.turns[0][1], (early, server.turns))
+        os.unlink(full)
+        begin()
+        server.now("idle")
+        server.refuse.add("turn/start")
+        fills_up()
+        tries = server.asked.count("turn/start")
+        letter("fern", "a fourth bittern")
+        wait_for(lambda: server.asked.count("turn/start") >= tries + 2, timeout=60)
+        server.refuse.clear()
+        got(server.turns, 1, 60)
+        time.sleep(6)
+        check("the same when Codex refused the wake", os.path.exists(full) and len(server.turns) == 1 and "a fourth bittern" in server.turns[0][1], server.turns)
+        os.unlink(full)
+        begin()
+        time.sleep(PAUSE)
+        open(full, "w").close()
+        letter("fern", "a fifth bittern")
+        time.sleep(4)
+        server.now("idle")
+        time.sleep(4)
+        early = list(server.turns)
+        os.unlink(full)
+        got(server.turns, 1, 90)
+        time.sleep(6)
+        check("full before it came: it wakes when there is room again, once", len(server.turns) == 1 and "a fifth bittern" in server.turns[0][1], (early, server.turns))
+        begin()
+        for b in birds:
+            letter("moss", "begin %s\n%s\nend %s" % (b, ("%s \"and\" less\n" % b) * 150, b))
+        open(full, "w").close()
+        for how, tools, way in (("tool", True, "the tool get with id "), ("command", False, "currents get ")):
+            rc, out = on_full("read", "--latest", "5", tools=tools)
+            ids = re.search(r"not shown: .*: " + way + "(.+)", out)
+            check("a long answer on a full disk, by %s: what fits, and the ids of the others" % how, rc == 0 and ids and out.count("disk is full") == 1
+                  and "Traceback" not in out, out[-900:])
+            texts = [on_full("get", x, tools=tools) for x in (ids[1].split(", ") if ids else [])]
+            check("each of them can be got", texts and all(r == 0 for r, _ in texts) and all(any("end " + b in t for t in [out] + [t for _, t in texts]) for b in birds),
+                  [t[-200:] for _, t in texts])
+        os.unlink(full)
 
         # Names are others' words too.
         batch_of = lambda *names: im.codex_notice(ident, [{"id": "a%d" % i, "from": n} for i, n in enumerate(names)], "currents")

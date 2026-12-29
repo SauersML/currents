@@ -2148,7 +2148,7 @@ def pi():
         return os.path.join(keys, [f for f in os.listdir(keys) if f.endswith("-t.alice-notify.last")][0])
 
     def notify_cursor():
-        return int(open(cursor_path()).read())
+        return im.read_cursor(cursor_path())   # which waits when Windows refuses the file while the waiter replaces it
 
     try:
         # Install: the extension as shipped, its config (preview on, the name pinned to this client), the skill.

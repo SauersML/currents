@@ -1048,11 +1048,24 @@ def pressed_while_it_changes(d):
     begin = "listEl.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))"
     name = "S.names = { ...S.names, threads: { ...(S.names.threads || {}), [S.currents[0].id]: 'named %d' }}; renderList()"
     for i, (what, end) in enumerate((("the finger scrolls", "document.body.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }))"), ("a menu opens", "document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))"),
-                                     ("it is let go elsewhere", "document.documentElement.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))"), ("the window is left", "dispatchEvent(new Event('blur'))"))):
+                                     ("it is let go elsewhere", "document.documentElement.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))"), ("the window is left", "dispatchEvent(new Event('blur'))"),
+                                     ("something is chosen in Everyone", "whoEl.dispatchEvent(new Event('change', { bubbles: true }))"))):
         shown = "listEl.innerText.includes('named %d')" % i
         before = d.js("(() => { %s; %s; return %s; })()" % (begin, name % i, shown))
         d.js(end + "; 1")
         check("a press draws nothing in the list, and when %s it is drawn" % what, before is False and d.until(shown, 3), before)
+    # The search field sends its change when a thread is pressed after typing: that is no end.
+    d.js("S.names = { ...S.names, threads: {} }; renderList(); findEl.focus(); 1")
+    d.chrome.call("Input.insertText", d.chrome.session, text="press")
+    d.until("!!%s && !%s" % (d.row(town), d.row(field)))
+    d.js("window.CHANGED = 0; findEl.addEventListener('change', () => { CHANGED++; }); 1")
+    at = d.js("(() => { const b = %s.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()" % d.row(town))
+    mouse("mousePressed")(at)
+    time.sleep(0.15)
+    held = d.js("[CHANGED, !!press]")
+    mouse("mouseReleased")(at)
+    check("a thread pressed right after typing in the search field stays pressed, and opens", held == [1, True] and d.until("S.cur && V.head.innerText.includes(%s)" % json.dumps(town), 5), held)
+    d.js("closeCurrent(); findEl.value = ''; findEl.dispatchEvent(new Event('input', { bubbles: true })); 1")
 
 
 def from_letter_to_letter(d):

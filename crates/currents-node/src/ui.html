@@ -401,6 +401,7 @@ addEventListener('pointerdown', ev => { if (ev.button === 0) startPress(); }, tr
 addEventListener('keydown', ev => { if (pressKey(ev)) startPress(); }, true);
 addEventListener('pointerup', () => { if (press) endPress(400); }, true);
 for (const ev of ['click', 'keyup', 'pointercancel', 'contextmenu']) addEventListener(ev, () => { if (press) endPress(0); }, true);
+addEventListener('change', ev => { if (press && ev.target.localName === 'select') endPress(0); }, true);  // a menu may send no release; a text field sends its change while the next thing is pressed
 addEventListener('blur', () => { if (press) endPress(0); });  // the window's own, not that of what is in it
 function tick() {
   if (!C) return;

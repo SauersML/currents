@@ -1695,6 +1695,71 @@ exec /bin/cat '%s'
     print("ok: the other lines of a crontab stay as they are")
 
 
+def a_file_in_use():
+    """Another program has a file open that is to be replaced: the message names that file and not the new one beside it, and a settings
+    file that was changed before notify.json could be written is put back."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        path = os.path.join(d, "settings.json")
+        piece = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "x --as moss notify hook"}]}]}}
+        real, off = im.write_private, []
+
+        def write(to, *args, **more):
+            if off and to == im.notify_state_path():
+                raise im.InUse(im.IN_USE % to)
+            return real(to, *args, **more)
+        im.write_private = write
+
+        def read():
+            try:
+                with open(path, "rb") as f:
+                    return f.read()
+            except FileNotFoundError:
+                return None
+
+        def refused(*args):
+            before = read()
+            off.append(1)
+            try:
+                im.change_settings(path, "moss", im.claude_entries, *args)
+                raise AssertionError("it went through")
+            except im.Fail as e:
+                assert "another program has %s open" % im.notify_state_path() in str(e) and ".currents-" not in str(e), e
+                again = "Run the same command again in a moment: it %s by itself" % ("puts the entries in" if args else "takes the entries out")
+                assert 0 < str(e).find(again) < str(e).lower().find("by hand"), e
+            assert read() == before, (before, read())
+            # A file with nothing to change isn't spoken of, as nothing has to be written for it.
+            assert im.change_settings(os.path.join(d, "other.json"), "moss", im.antigravity_entries) is False
+            off.clear()
+        for was in (None, b'{\n  "model": "opus"\n}\n', b'{"model": "opus",\r\n "hooks": {}}'):
+            if was is None:
+                assert read() is None
+            else:
+                with open(path, "wb") as f:
+                    f.write(was)
+            refused(piece)
+            im.change_settings(path, "moss", im.claude_entries, piece)
+            assert b"notify hook" in read()
+            refused()
+            im.change_settings(path, "moss", im.claude_entries)
+            assert read() == was, (was, read())
+        im.write_private = real
+        if os.name == "nt":
+            held = os.path.join(d, "config.json")
+            im.write_private(held, "one")
+            with open(held):  # Python's own way to open a file lets nobody replace it
+                try:
+                    im.write_private(held, "two", secs=1)
+                    raise AssertionError("it was replaced")
+                except PermissionError as e:
+                    assert "another program has %s open" % held in im.for_the_person(e) and ".currents-" not in str(e), e
+            with open(held) as f:
+                assert f.read() == "one"
+            assert not [n for n in os.listdir(d) if n.startswith(".currents-")]
+    print("ok: a file that another program has open is named, and nothing is left half done")
+
+
 def job_found_by_its_lock():
     """`notify keep` writes its number into its lock, over what was there, and is ended by it: only the one of that folder."""
     im = load()
@@ -2416,7 +2481,7 @@ def settings_held():
                 if times == 3 and (said or "notify hook" not in now or '"theme": "dark"' not in now):
                     wrong.append("%s: %s" % (name, said or now))
                 if times > 3 and (now != was or "was left as it is" not in said or not re.search("another program has (it|%s) open" % re.escape(path), said)
-                                  or "ry again" not in said):
+                                  or "Run the same command again in a moment: it puts the entries in by itself" not in said):
                     wrong.append("%s: %s" % (name, said or now))
                 if not 0 < sum(slept) < 11:
                     wrong.append("%s: waited %.1f s" % (name, sum(slept)))
@@ -7103,6 +7168,7 @@ if __name__ == "__main__":
     antigravity()
     crontab_stays()
     job_found_by_its_lock()
+    a_file_in_use()
     hook_in_each_shell()
     pushes()
     pi()

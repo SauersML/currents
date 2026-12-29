@@ -3589,6 +3589,84 @@ def wrongly_typed():
     print("ok: a command typed in a wrong way is shown the right one")
 
 
+def options_without_words():
+    """`send` and `reply` without words refuse an option in one piece, and `send` a second --to; the lines that are said instead work, and
+    the other forms go on as they were."""
+    import contextlib
+    import io
+    import shlex
+    im, saved = load(), sys.argv
+    im.let_it_move = im.own_node = lambda: None
+    im.checked_node_url = lambda url: url
+    im.as_typed.__defaults__ = (False,)  # what it prints is read with shlex here; tests/typed.py has Windows
+
+    def run(*argv):
+        # What the command would have been given, or None and what was said.
+        got, said = [], io.StringIO()
+        im.cmd_send = im.cmd_reply = got.append
+        sys.argv = ["currents", *argv]
+        try:
+            with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+                im.main()
+        except SystemExit as e:
+            assert not got and e.code == 2, (argv, e.code, got)
+        a = got[0] if got else None
+        return a and {k: getattr(a, k) for k in ("to", "id", "thread", "text", "file", "open", "dm") if getattr(a, k, None)}, said.getvalue()
+    wrong, moss = [], ["send", "--to", "moss"]
+    try:
+        for argv in ([*moss, "--file=x"], [*moss, "--fi=x"], [*moss, "--file=x and more\nwords"], [*moss, "--open"], [*moss, "--op"], [*moss, "--thread=x"],
+                     ["send", "--to=moss", "--file=x"], [*moss, "--file", "a=b", "--file=x"], ["--as", "fern", *moss, "--thread", "t", "--file=x"],
+                     [*moss, "--file=x", "--open"], ["reply", "ok", "--file=x"], ["reply", "ok", "--fi=x"], ["reply", "ok", "--dm", "--file=x"]):
+            got, said = run(*argv)
+            lines = dict(line.split(": currents ", 1) for line in said.splitlines() if ": currents " in line)
+            if got or "nothing was sent" not in said or "on stdin" not in said or len(lines) != 2:
+                wrong.append("not refused: %s: %s %s" % (argv, got, said))
+                continue
+            as_text, as_option = (run(*shlex.split(line)) for line in lines.values())
+            plain = not any(" " in w for w in argv)
+            if not as_text[0] or as_text[0]["text"] != (argv[-1] if plain else "the text") or not as_option[0] or (
+                    as_option[0].get("text") != ("some words" if argv[0] == "reply" or not as_option[0].get("file") or as_option[0].get("open") else None)) or (
+                    plain and as_option[0].get("file") != ([w.split("=", 1)[-1] for w in argv if w.startswith("--fi") and "=" in w] and
+                                                          (["a=b"] if "a=b" in argv else []) + ["x"] or None)):
+                wrong.append("printed, and not understood so: %s: %s %s" % (said, as_text, as_option))
+            if "more" in said:
+                wrong.append("not plain, and yet in a line to copy: %s" % said)
+        for argv in ([*moss, "--to=eve"], [*moss, "--to", "eve", "hi"], ["send", "--to=moss", "--to=eve", "hi"], [*moss, "--t=eve", "hi"],
+                     [*moss, "--thread", "a", "--thread=b", "hi"]):
+            got, said = run(*argv)
+            if got or "nothing was sent" not in said and "ambiguous" not in said:
+                wrong.append("the last of two wins: %s: %s %s" % (argv, got, said))
+        for argv, what in (([*moss, "--file", "x"], {"file": ["x"]}), (["send", "--to=moss", "--file", "x"], {"file": ["x"]}),
+                           ([*moss, "--file", "--", "x"], None), ([*moss, "--file", "a=b", "--file", "c"], {"file": ["a=b", "c"]}),
+                           ([*moss, "hi", "--file=x"], {"text": "hi", "file": ["x"]}), ([*moss, "--file=x", "--file=y", "hi"], {"text": "hi", "file": ["x", "y"]}),
+                           (["send", "--open", *moss[1:], "hi"], {"text": "hi", "open": True}), ([*moss, "--", "--file=x"], {"text": "--file=x"}),
+                           (["send", "--to=moss", "--thread=t", "-"], {"thread": "t", "text": "-"}),
+                           (["send", "--to=moss", "--thread=t", "--", "-"], {"thread": "t", "text": "-"}), (moss, {})):
+            got, said = run(*argv)
+            if got != (None if what is None else dict(what, to="moss")):
+                wrong.append("no longer as it was: %s: %s %s" % (argv, got, said))
+        for odd in ("-", "-5", "--a b"):  # no option, so it is taken for the ID, and the command says that there is no such letter
+            got, said = run("reply", odd)
+            if got != {"id": odd}:
+                wrong.append("no longer as it was: reply %s: %s %s" % (odd, got, said))
+            got, said = run("reply", odd, "--fi=x")
+            if got or "nothing was sent" not in said:
+                wrong.append("not refused: reply %s --fi=x: %s %s" % (odd, got, said))
+        got, said = run("reply", "--", "--file=x")
+        if got != {"id": "--file=x"}:
+            wrong.append("no longer as it was: reply -- --file=x: %s %s" % (got, said))
+        for argv, what in ((["reply", "ok"], {}), (["reply", "ok", "--dm"], {"dm": True}), (["reply", "ok", "--open"], {"open": True}),
+                           (["reply", "--dm", "ok"], {"dm": True}), (["reply", "ok", "hi", "--dm", "--file=x"], {"text": "hi", "dm": True, "file": ["x"]}),
+                           (["reply", "--open", "--", "ok", "-"], {"text": "-", "open": True})):
+            got, said = run(*argv)
+            if got != dict(what, id="ok"):
+                wrong.append("no longer as it was: %s: %s %s" % (argv, got, said))
+    finally:
+        sys.argv = saved
+    assert not wrong, "\n".join(wrong)
+    print("ok: letters without words take their options as they should, and a second --to is refused")
+
+
 def one_function_for_each_name():
     # Two branches that each bring a function of one name merge without a conflict, and the second one takes the first one's place.
     import ast
@@ -6787,6 +6865,7 @@ if __name__ == "__main__":
     limits_allow_for_the_machine()
     options_among_the_words()
     wrongly_typed()
+    options_without_words()
     one_function_for_each_name()
     every_command_in_help()
     current_wake()

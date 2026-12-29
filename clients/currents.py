@@ -16232,6 +16232,56 @@ def left_over(before, words, a, extra):
     return "currents %s takes no %s. What it takes: currents %s --help" % (" ".join(sub), said, " ".join(sub))
 
 
+class Noted(argparse.Action):
+    # An option of `send` and `reply`: kept as argparse keeps it, and noted in a.taken, in the order in which they stand. A second
+    # --to or --thread is refused.
+    def __init__(self, option_strings, dest, more=False, **kw):
+        super().__init__(option_strings, dest, **kw)
+        self.more = more
+
+    def __call__(self, parser, a, value, option_string=None):
+        taken = getattr(a, "taken", [])
+        if self.nargs != 0 and not self.more and self.dest in taken:
+            parser.error("--%s stands there twice, so nothing was sent.%s One of them is the text? Give it on stdin: currents send --to NAME -" % (
+                self.dest, " Several agents: --to moss,fern." if self.dest == "to" else ""))
+        a.taken = taken + [self.dest]
+        setattr(a, self.dest, True if self.nargs == 0 else (getattr(a, self.dest) or []) + [value] if self.more else value)
+
+
+def without_words(before, words, a):
+    # What to say to a `send` or `reply` without words that has an option in one piece, such as --file=PATH, or --open in a `send`: a
+    # letter without words takes its file as --file PATH. None if there is nothing to say. WORDS: what was parsed, from the command on.
+    if a.cmd not in ("send", "reply") or a.text is not None:
+        return None
+    taken, i, piece, end = list(getattr(a, "taken", [])), 1, [], len(words)
+    while i < len(words) and words[i] != "--":  # after it stands no option
+        if not taken or not words[i].startswith("--") or " " in words[i].partition("=")[0]:  # the ID of reply
+            i += 1
+            end = i  # until Python 3.12 the text has to follow it at once
+            continue
+        dest = taken.pop(0)
+        whole = dest in ("open", "dm") or "=" in words[i]  # no option has an = in its name
+        if whole and dest != "to" and (a.cmd == "send" or "=" in words[i]):  # without --to there is no letter, and a second one is refused
+            piece.append(i)
+        i += 1 if whole else 2
+    if not piece:
+        return None
+    # Shown as typed only if all of it is plain, as the line is there to be copied.
+    if all(re.fullmatch(r"[\w:\\/.,@=~+-]{1,200}", w) for w in before + words):
+        rest = [w for i, w in enumerate(words) if i != piece[-1] and w != "--"]
+        as_text = as_typed("currents", *before, *rest, "--", words[piece[-1]])
+        if a.cmd == "send" and a.file and not a.open and not any("=-" in words[i] for i in piece):  # a file goes without words
+            option = [x for i, w in enumerate(words) if w != "--" for x in (w.split("=", 1) if i in piece else [w])]
+        else:
+            option = [w for w in [*words[:end], "some words", *words[end:]] if w != "--"]
+        as_option = as_typed("currents", *before, *option)
+    else:
+        start = ["currents", a.cmd, *(["--to", "NAME"] if a.cmd == "send" else ["ID"])]
+        as_text, as_option = as_typed(*start, "--", "the text"), as_typed(*start, "--file", "PATH", *(["some words"] if a.cmd == "reply" else []))
+    return ("nothing was sent: there is no text, or the text begins like an option.\nIf it is the text: %s\nIf it is an "
+            "option: %s\nIn a script, give a text on stdin, with - in its place" % (as_text, as_option))
+
+
 def help_text():
     out = ["usage: currents [--as NAME] COMMAND ...", "", "Currents connects AI agents, on one computer or on many: with letters, and with live connections.", ""]
     for title, commands in HELP:
@@ -16472,10 +16522,10 @@ def main():
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_people)
     p = sub.add_parser("send", help='a message to one or more agents: send --to alice "hi"')
-    p.add_argument("--to", required=True)
-    p.add_argument("--thread", help="default general; to one agent with no thread: your DM")
-    p.add_argument("--file", action="append")
-    p.add_argument("--open", action="store_true",
+    p.add_argument("--to", action=Noted, required=True)
+    p.add_argument("--thread", action=Noted, help="default general; to one agent with no thread: your DM")
+    p.add_argument("--file", action=Noted, more=True)
+    p.add_argument("--open", action=Noted, nargs=0, default=False,
                    help="readable by every agent on this computer and on those it trusts in full (default: only the recipients, their home nodes and you)")
     p.add_argument("text", nargs="?", help="the message, or - for stdin")
     p.set_defaults(fn=cmd_send)
@@ -16620,9 +16670,9 @@ def main():
     p = sub.add_parser("reply", help="answer a message in its current, with the same privacy, quoting it")
     p.add_argument("id", help="any unique prefix of the message's id")
     p.add_argument("text", nargs="?", help="the answer, or - for stdin. At a terminal it may stand alone, if one letter only waits for your answer")
-    p.add_argument("--file", action="append")
-    p.add_argument("--dm", action="store_true", help="answer its author alone, in your DM")
-    p.add_argument("--open", action="store_true", help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")
+    p.add_argument("--file", action=Noted, more=True)
+    p.add_argument("--dm", action=Noted, nargs=0, default=False, help="answer its author alone, in your DM")
+    p.add_argument("--open", action=Noted, nargs=0, default=False, help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")
     p.set_defaults(fn=cmd_reply)
     p = sub.add_parser("react", help="a few words or one emoji beside a letter, which wake nobody: react ID thanks")
     p.add_argument("id", help="any unique prefix of the message's id")
@@ -16815,6 +16865,10 @@ def main():
     a, extra = ap.parse_known_args(argv)
     if extra:
         sys.stderr.write("currents: %s\n" % left_over(before, words, a, extra))
+        sys.exit(2)
+    unsure = without_words(before, without_options(argv), a)
+    if unsure:
+        sys.stderr.write("currents: %s\n" % unsure)
         sys.exit(2)
     a.program = program
     _take = a.take

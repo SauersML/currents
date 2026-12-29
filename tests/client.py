@@ -4667,6 +4667,32 @@ def the_nodes_line():
     print("ok: the node is known by its whole command line, not by any that names its config")
 
 
+def an_unconfirmed_letter():
+    # In a sandbox a send waits for word that the letter arrived. Where none comes, it says that the same letter still goes out by itself.
+    im = load()
+    im.may_end_soon, im._woke, im.check_refused = lambda: True, False, lambda: None
+    im.message = lambda ident, i: {"receipts": [{"to": "moss", "delivered": None}]}
+    def broken(*a, **k):
+        raise im.Fail("the node is off")
+    came = dict(peers=1, relay="none")
+    cases = ((lambda *a, **k: dict(came, fetched=0, gave=0), "still here"), (lambda *a, **k: dict(came, fetched=1, gave=1), "it has left"),
+                        (lambda *a, **k: None, "no word yet"), (broken, "still here"))
+    for sync, first, ends in [(*c, e) for c in cases for e in (True, False)]:
+        im.ephemeral = lambda: ends
+        clock, im.sync_now, err = [0.0], sync, io.StringIO()
+        im.time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + 1), time=time.time)
+        with contextlib.redirect_stderr(err):
+            im.until_there({"name": "fern"}, {"id": "k3vq7d2a"})
+        last = err.getvalue().strip().splitlines()[-1]
+        assert last.startswith("currents: " + first) and last.endswith("on't send it a second time") and ("next Currents command here" in last) == (first != "it has left") \
+            and ("by itself as long as" in last) == (first != "it has left" and not ends), err.getvalue()
+    im.check_refused, err = lambda: ("wrong", "refused"), io.StringIO()
+    with contextlib.redirect_stderr(err):
+        im.until_there({"name": "fern"}, {"id": "k3vq7d2a"})
+    assert "can't go out for now" in err.getvalue() and "goes out with" not in err.getvalue(), err.getvalue()
+    print("ok: a send without word that the letter arrived says not to send it again")
+
+
 def the_refused_letter():
     # A letter to somebody who is let in and whose key is missing: the refusal says no more than what is known, and what helps.
     im = load()
@@ -7315,6 +7341,7 @@ if __name__ == "__main__":
     the_nodes_line()
     a_letter_with_a_large_file()
     the_refused_letter()
+    an_unconfirmed_letter()
     nothing_wakes_a_shell()
     hosted_mail()
     restarting()

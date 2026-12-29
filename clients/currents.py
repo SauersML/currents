@@ -3443,12 +3443,15 @@ def until_there(ident, m):
     global _delivered
     if not may_end_soon():
         return
-    waits = "currents: still here; it goes out when a command runs here again"
+    goes = "It goes out %s. Don't send it a second time" % (
+        "with the next Currents command here, whichever, for instance: currents read" if ephemeral() else
+        "by itself as long as this computer's node runs, else with the next Currents command here")
+    waits = "currents: still here. " + goes
     if check_refused():
         with contextlib.suppress(Fail, OSError, ValueError, KeyError, TypeError):
             if not message(ident, m["id"]).get("receipts"):  # to oneself: it is where it belongs
                 return
-        sys.stderr.write(waits + ". The web proxy of this network refuses the relays: currents check\n")
+        sys.stderr.write("currents: still here, and it can't go out for now: the web proxy of this network refuses the relays. More: currents check\n")
         return
     began, left, told = time.monotonic(), None, False
     try:
@@ -3478,8 +3481,8 @@ def until_there(ident, m):
                 sys.stderr.write("currents: waiting until it has left this computer\n")
                 sys.stderr.flush()
             time.sleep(0.3)
-        sys.stderr.write("currents: it has left this computer; no word yet that it arrived\n" if left else waits + "\n" if got is not None else
-                         "currents: no word yet that it arrived. If it is still here, it goes out when a command runs here again\n")
+        sys.stderr.write("currents: it has left this computer; no word yet that it arrived. Don't send it a second time\n" if left else waits + "\n" if got is not None else
+                         "currents: no word yet that it arrived. It may be still here. %s\n" % goes)
     except (Fail, OSError, ValueError, KeyError, TypeError):
         sys.stderr.write(waits + "\n")
 

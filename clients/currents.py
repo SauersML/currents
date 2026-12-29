@@ -16253,33 +16253,41 @@ def without_words(before, words, a):
     # letter without words takes its file as --file PATH. None if there is nothing to say. WORDS: what was parsed, from the command on.
     if a.cmd not in ("send", "reply") or a.text is not None:
         return None
-    taken, i, piece, end = list(getattr(a, "taken", [])), 1, [], len(words)
+    taken, i, parts, piece = list(getattr(a, "taken", [])), 1, [], None  # parts: (the option or "id", its words)
     while i < len(words) and words[i] != "--":  # after it stands no option
         if not taken or not words[i].startswith("--") or " " in words[i].partition("=")[0]:  # the ID of reply
+            parts.append(("id", words[i:i + 1]))
             i += 1
-            end = i  # until Python 3.12 the text has to follow it at once
             continue
         dest = taken.pop(0)
         whole = dest in ("open", "dm") or "=" in words[i]  # no option has an = in its name
         if whole and dest != "to" and (a.cmd == "send" or "=" in words[i]):  # without --to there is no letter, and a second one is refused
-            piece.append(i)
-        i += 1 if whole else 2
-    if not piece:
+            piece = len(parts)
+        parts.append((dest, words[i:i + (1 if whole else 2)]))
+        i += len(parts[-1][1])
+    if piece is None:
         return None
-    # Shown as typed only if all of it is plain, as the line is there to be copied.
-    if all(re.fullmatch(r"[\w:\\/.,@=~+-]{1,200}", w) for w in before + words):
-        rest = [w for i, w in enumerate(words) if i != piece[-1] and w != "--"]
-        as_text = as_typed("currents", *before, *rest, "--", words[piece[-1]])
-        if a.cmd == "send" and a.file and not a.open and not any("=-" in words[i] for i in piece):  # a file goes without words
-            option = [x for i, w in enumerate(words) if w != "--" for x in (w.split("=", 1) if i in piece else [w])]
-        else:
-            option = [w for w in [*words[:end], "some words", *words[end:]] if w != "--"]
-        as_option = as_typed("currents", *before, *option)
-    else:
-        start = ["currents", a.cmd, *(["--to", "NAME"] if a.cmd == "send" else ["ID"])]
-        as_text, as_option = as_typed(*start, "--", "the text"), as_typed(*start, "--file", "PATH", *(["some words"] if a.cmd == "reply" else []))
-    return ("nothing was sent: there is no text, or the text begins like an option.\nIf it is the text: %s\nIf it is an "
-            "option: %s\nIn a script, give a text on stdin, with - in its place" % (as_text, as_option))
+    parts += [("id", [w]) for w in words[i + 1:]]
+    # A file goes without words. A value that begins with - has to stay in one piece.
+    dash = any("=-" in p[0] for d, p in parts if d != "id")
+    alone = a.cmd == "send" and a.file and not a.open and not dash
+    # The line is there to be copied: with what was typed if all of it is plain, else as a pattern with a place for each part of it.
+    plain = all(re.fullmatch(r"[\w:\\/.,@=~+-]{0,199}[\w:/.,@=~+-]", w) for w in before + words)
+    if not plain:
+        before = [w for x in before for w in (["--as", "YOUR-NAME"] if x.startswith("--as") else [x] if x == "--take" else [])]
+        place = {"to": "NAME", "thread": "THREAD", "file": "PATH"}
+        parts = [(d, ["ID"] if d == "id" else ["--" + d] if d not in place else ["--%s=%s" % (d, place[d])] if dash and d != "to" else
+                  ["--" + d, place[d]]) for d, _ in parts]
+    as_text = [w for i, (_, p) in enumerate(parts) if i != piece for w in p] + ["--", "=".join(parts[piece][1])]
+    as_option = []
+    for dest, p in parts:
+        as_option += p[0].split("=", 1) if alone and dest != "to" and len(p) == 1 else p
+        as_option += ["some words"] if dest == "id" else []  # until Python 3.12 the text has to follow the ID at once
+    as_option += [] if alone or a.cmd == "reply" else ["some words"]
+    return ("nothing was sent: there is no text, or the text begins like an option.\nIf it is the text: %s\nIf it is an option: %s\n%s"
+            "In a script, give a text on stdin, with - in its place" % (
+                as_typed("currents", *before, a.cmd, *as_text), as_typed("currents", *before, a.cmd, *as_option),
+                "" if plain else "Put your own values in, in quotes if they hold a space.\n"))
 
 
 def help_text():

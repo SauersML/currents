@@ -3624,13 +3624,34 @@ def options_without_words():
                 continue
             as_text, as_option = (run(*shlex.split(line)) for line in lines.values())
             plain = not any(" " in w for w in argv)
-            if not as_text[0] or as_text[0]["text"] != (argv[-1] if plain else "the text") or not as_option[0] or (
+            if not as_text[0] or as_text[0]["text"] != (argv[-1] if plain else "--file=PATH") or not as_option[0] or (
                     as_option[0].get("text") != ("some words" if argv[0] == "reply" or not as_option[0].get("file") or as_option[0].get("open") else None)) or (
                     plain and as_option[0].get("file") != ([w.split("=", 1)[-1] for w in argv if w.startswith("--fi") and "=" in w] and
                                                           (["a=b"] if "a=b" in argv else []) + ["x"] or None)):
                 wrong.append("printed, and not understood so: %s: %s %s" % (said, as_text, as_option))
             if "more" in said:
                 wrong.append("not plain, and yet in a line to copy: %s" % said)
+        # What isn't plain is not in the line: it is a pattern then, with a place for each part that was typed.
+        own = "Put your own values in, in quotes if they hold a space."
+        for argv, as_text, as_option in (
+                ([*moss, "--file=/Users/ann/My Files/note.pdf"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--file=note (2).pdf"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--file=it's.pdf"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--file=C:\\some\\"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--thread=t1", "--file", "/Users/ann/My Files/note.pdf"], "send --to NAME --file PATH -- --thread=THREAD", "send --to NAME --thread THREAD --file PATH"),
+                ([*moss, "--thread", "my thread", "--file=x"], "send --to NAME --thread THREAD -- --file=PATH", "send --to NAME --thread THREAD --file PATH"),
+                ([*moss, "--open", "--file", "a b"], "send --to NAME --file PATH -- --open", "send --to NAME --open --file PATH 'some words'"),
+                ([*moss, "--file=a b", "--file=c"], "send --to NAME --file PATH -- --file=PATH", "send --to NAME --file PATH --file PATH"),
+                (["send", "--to", "moss@lab#1", "--file=x"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                (["--take", "--as", "fern", *moss, "--file=a b"], "--take --as YOUR-NAME send --to NAME -- --file=PATH", "--take --as YOUR-NAME send --to NAME --file PATH"),
+                ([*moss, "--file=-a b"], "send --to NAME -- --file=PATH", "send --to NAME --file=PATH 'some words'"),
+                (["reply", "ok", "--dm", "--file=a b"], "reply --dm ID -- --file=PATH", "reply --dm --file PATH ID 'some words'")):
+            got, said = run(*argv)
+            if got or own not in said or ": currents %s\n" % as_text not in said or ": currents %s\n" % as_option not in said:
+                wrong.append("a part is missing in the pattern: %s: %s" % (argv, said))
+        got, said = run(*moss, "--file=x")
+        if own in said:
+            wrong.append("no pattern is needed: %s" % said)
         for argv in ([*moss, "--to=eve"], [*moss, "--to", "eve", "hi"], ["send", "--to=moss", "--to=eve", "hi"], [*moss, "--t=eve", "hi"],
                      [*moss, "--thread", "a", "--thread=b", "hi"]):
             got, said = run(*argv)

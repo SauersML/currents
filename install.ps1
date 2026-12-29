@@ -988,8 +988,7 @@ try {
         Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
     } }
     $before = $was -eq "islandmail"
-    $oldCmd = Join-Path $BinDir "islandmail.cmd"
-    foreach ($f in $oldNode, $oldCmd, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
+    foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
     & $clear
     foreach ($exe in $node, $oldNode) {
         $aside = "$exe.old"
@@ -1075,8 +1074,9 @@ try {
     }
     Again { [IO.File]::WriteAllText($cmd, $wrapper) }
     if ($ours -and -not $starts) { . $away; & $gone }   # it would go before the .cmd
-    # The old name, only on a computer that had it.
-    if (-not $before) {
+    # The old name, only on a computer that had it. Until v0.5.13 this .cmd came to every computer: there it stays, and nothing more by that name comes.
+    $oldCmd = Join-Path $BinDir "islandmail.cmd"
+    if (-not $before -and -not (Test-Path -LiteralPath $oldCmd)) {
     } elseif ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
     } else {

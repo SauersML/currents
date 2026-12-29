@@ -56,7 +56,7 @@ def main():
     try:
         rc, out = cl("hub", "start", "fern", "--no-relay")
         if not check("the first computer", rc == 0, out[-400:]):
-            return
+            return report(work)
 
         def invite(name):
             return re.search(r"im1[\w-]{50,}", cl("hub", "invite", "--name", name)[1])[0]

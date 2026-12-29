@@ -54,7 +54,7 @@ def main():
 
     try:
         if not q.net.start():
-            return
+            return report(work)
         ids = each(lambda n: q.cl(n, "whoami")[0])
         check("ten guests and two agents are certified", not any(ids.values()) and not q.cl("moss", "whoami")[0] and not q.cl("fern", "whoami")[0])
         check("the ten know moss, and moss knows them", wait_for(lambda: all(each(lambda n: "moss" in q.cl(n, "who")[1]).values())

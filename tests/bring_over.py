@@ -488,7 +488,13 @@ class Home:
                 os.kill(p, getattr(signal, "SIGKILL", signal.SIGTERM))
             except OSError:
                 pass
-        wait_for(lambda: not self.running(), timeout=20)
+        # A node that is killed may answer for a moment longer than its process is to be seen, and the next one ends at once if somebody does.
+        wait_for(lambda: not self.running() and not self.answers(), timeout=20)
+
+    def answers(self):
+        with socket.socket() as s:
+            s.settimeout(1)
+            return s.connect_ex(("127.0.0.1", self.api)) == 0
 
     # What has to hold.
     def whole(self, what, folder=None):

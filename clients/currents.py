@@ -6291,7 +6291,7 @@ def stop_keeper(*folders):
     if os.name != "nt":
         return False
     by_number = [end_keeper(d) for d in folders]
-    # One of a version before 0.5.16 wrote no number, nor does one that waits for the lock.
+    # One of a version before 0.5.15 wrote no number, nor does one that waits for the lock.
     said = _quiet(powershell(), "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
                   "ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }", errors="replace").stdout
     ended = False

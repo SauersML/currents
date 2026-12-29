@@ -988,8 +988,7 @@ try {
         Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
     } }
     $before = $was -eq "islandmail"
-    $oldCmd = Join-Path $BinDir "islandmail.cmd"
-    foreach ($f in $oldNode, $oldCmd, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
+    foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
     & $clear
     foreach ($exe in $node, $oldNode) {
         $aside = "$exe.old"
@@ -1031,24 +1030,23 @@ try {
     # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
     if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
         if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "old-paths")) -ne 0) {
-            Write-Host "note: the old folder ~\.local\share\islandmail stays as it is"
+            # `currents update` shows only the lines that begin so.
+            Write-Host "currents: the programs under the old name could not be led to the new ones ($("$LastLine" -replace '^currents: ', '')). Once more: currents restart"
         }
     }
 
     # The command: currents.exe is the node's program under that name, which starts the client (client.rs). The program of an older
     # release (-Tag) can't: there currents.cmd does it, as that release has it. Other installers use this folder, too: a program
-    # of that name that isn't ours stays as it is.
-    $exe = Join-Path $BinDir "currents.exe"
+    # of that name that isn't ours stays as it is. The same goes for the old name, islandmail.exe, on a computer that had it.
     $cmd = Join-Path $BinDir "currents.cmd"
     # What is written in the program's file says which it is. It isn't started for that: v0.5.2, given a word it doesn't know, was seen to hang.
     $has = { param($file, $words) [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($words) }
     $program = Join-Path $tmp $NodeAsset
-    $starts = & $has $program "currents.exe starts the client"
-    $script:Ours = $true
-    if (Test-Path -LiteralPath $exe) { Again { $script:Ours = & $has $exe "currents-node keygen SEED_FILE" } }
-    $ours = $script:Ours
-    if (-not $ours) {
-        Write-Host "note: $exe is not the installer's, so it stays as it is, and ``currents`` starts that program, not Currents. To have Currents there, move it away and install again. Until then the command is $cmd"
+    # $exe is there and not the installer's.
+    $foreign = {
+        $script:Ours = $true
+        if (Test-Path -LiteralPath $exe) { Again { $script:Ours = & $has $exe "currents-node keygen SEED_FILE" } }
+        -not $script:Ours
     }
     # One that runs, as `currents update` does, can only be renamed. It goes away with the next start of the new one, or here.
     $away = {
@@ -1059,12 +1057,21 @@ try {
         }
         if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
     }
-    $gone = { Get-ChildItem -LiteralPath $BinDir -Filter "currents.exe.replaced*" | Remove-Item -Force -ErrorAction SilentlyContinue }
-    if ($starts -and $ours) {
+    $gone = { Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).replaced*" | Remove-Item -Force -ErrorAction SilentlyContinue }
+    $place = {
         Again { Copy-Item -LiteralPath $program -Destination "$exe.new" -Force }
         . $away
         Again { Move-Item -LiteralPath "$exe.new" -Destination $exe }
         & $gone
+    }
+    $exe = Join-Path $BinDir "currents.exe"
+    $starts = & $has $program "currents.exe starts the client"
+    $ours = -not (& $foreign)
+    if (-not $ours) {
+        Write-Host "note: $exe is not the installer's, so it stays as it is, and ``currents`` starts that program, not Currents. To have Currents there, move it away and install again. Until then the command is $cmd"
+    }
+    if ($starts -and $ours) {
+        & $place
         # Lines that name currents.cmd go on working.
         $wrapper = "@rem For lines that name this file, installed by install.ps1. The command is currents.exe beside it.`r`n@`"%~dp0currents.exe`" %*`r`n"
     } else {
@@ -1075,12 +1082,19 @@ try {
     }
     Again { [IO.File]::WriteAllText($cmd, $wrapper) }
     if ($ours -and -not $starts) { . $away; & $gone }   # it would go before the .cmd
-    # The old name, only on a computer that had it.
-    if (-not $before) {
+    # The old name, only on a computer that had it. Until v0.5.13 this .cmd came to every computer: there it stays, and nothing more by that name comes.
+    $oldCmd = Join-Path $BinDir "islandmail.cmd"
+    if (-not $before -and -not (Test-Path -LiteralPath $oldCmd)) {
     } elseif ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
     } else {
         Again { [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0$(if ($starts -and $ours) { "currents.exe" } else { "currents.cmd" })`" %*`r`n") }
+    }
+    $exe = Join-Path $BinDir "islandmail.exe"
+    if ($before) {
+        if (& $foreign) { Write-Host "note: $exe is not the installer's, so it stays as it is" }
+        elseif (& $has $program "islandmail.exe does too") { & $place }
+        else { . $away; & $gone }   # an older release: it would go before the .cmd, and start a node
     }
 
     & $node --version

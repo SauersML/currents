@@ -23,7 +23,18 @@ trap 'stop; sleep 1; rm -rf "$W"' EXIT
 export ISLANDMAIL_URL="http://127.0.0.1:$api"
 "$bin/islandmail" --as moss send --to moss "the kettle sings" >/dev/null
 unset ISLANDMAIL_URL
+# Something is in the way of the old program's path, for good: the installer says which file, in a line that `currents update` shows.
+cp "$share/islandmail/islandmail.py" "$W/old-client.py"
+block() { rm -f "$share/islandmail/islandmail.py"; mkdir "$share/islandmail/islandmail.py"; }
+free() { rmdir "$share/islandmail/islandmail.py"; cp "$W/old-client.py" "$share/islandmail/islandmail.py"; }
+leads() { grep -q "^import runpy" "$share/islandmail/islandmail.py" || fail "$1: the old program does not lead to the new one"; }
+stays="^currents: the programs under the old name could not be led to the new ones (.*islandmail\.py.*). Once more: currents restart\$"
+block
+said=$(bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer stops at a path that is in the way: $said"
+grep -q "$stays" <<<"$said" || fail "the installer does not say what is in the way: $said"
+free
 said=$(bash "$repo/install.sh" --from "$dist")
+leads "the next installer"
 case "$said" in *"currents restart"*) ;; *) fail "the installer does not name currents restart: $said" ;; esac
 bash "$repo/install.sh" --from "$dist"
 old_paths() {
@@ -45,11 +56,46 @@ bash -c '"$0" restart' "$bin/currents" || fail "currents restart"
 old_paths
 bash "$repo/install.sh" --from "$dist"
 "$bin/currents" restart && old_paths
+# `currents restart` does that step, too, says what is in the way, and tries again for a moment.
+block
+said=$("$bin/currents" restart 2>&1) || fail "restart stops at a path that is in the way: $said"
+grep -q "$stays" <<<"$said" || fail "restart does not say what is in the way: $said"
+case "$("$bin/currents" check 2>&1 || true)" in *"still has the name from before 0.5"*) ;; *) fail "check says nothing of the old program" ;; esac
+( sleep 1; free ) &
+said=$("$bin/currents" restart 2>&1) || fail "restart, in the way for a moment: $said"
+wait $!
+case "$said" in *"could not be led"*) fail "restart gives up too early: $said" ;; esac
+leads "restart"
+old_paths
 # And back.
 bash "$repo/install.sh" --tag v0.4.4
 case "$("$bin/currents-node" --version)" in "islandmail-node 0.4.4") ;; *) fail "--tag does not go back" ;; esac
 case "$(ISLANDMAIL_URL="http://127.0.0.1:$api" "$bin/islandmail" --as moss read --latest 9)" in *"the kettle sings"*) ;; *) fail "v0.4.4 does not read the mail" ;; esac
 stop
+
+# Where the client's Python environment can't be made, the old programs go on as they are; where that takes long, the old paths wait for it.
+export HOME="$W/slow"
+mkdir "$HOME" "$W/slow-tools"
+share="$HOME/.local/share"
+bash "$W/old-install.sh" --tag v0.4.4 >/dev/null
+tools() {  # mv, uv and python3 that do $1 before they touch the environment
+    local tool real
+    for tool in mv uv python3; do
+        real=$(PATH="${PATH#"$W/slow-tools:"}" command -v "$tool") || continue
+        printf '#!/bin/sh\ncase "$*" in *share/currents/venv*) %s ;; esac\nexec "%s" "$@"\n' "$1" "$real" >"$W/slow-tools/$tool"
+        chmod 755 "$W/slow-tools/$tool"
+    done
+}
+programs() { (cd "$HOME/.local" && find bin share/islandmail share/currents \( -name venv -o -name __pycache__ \) -prune -o -type f -exec cksum {} + 2>/dev/null | sort; find bin -type l -exec ls -l {} +); }
+tools 'echo "no room" >&2; exit 1'
+was=$(programs)
+! said=$(PATH="$W/slow-tools:$PATH" bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer ends well without an environment: $said"
+case "$said" in *"the installed programs were not changed"*) ;; *) fail "the installer without an environment does not say what is left: $said" ;; esac
+[ "$(programs)" = "$was" ] || fail "the installer without an environment changed a program: $(programs)"
+"$HOME/.local/bin/islandmail" --help >/dev/null || fail "the old command does not run after an installer without an environment"
+tools 'sleep 4'
+said=$(PATH="$W/slow-tools:$PATH" bash "$repo/install.sh" --from "$dist" 2>&1) || fail "the installer with a slow environment: $said"
+leads "the installer with a slow environment"
 
 # A computer that never had the old name doesn't get it.
 export HOME="$W/new"

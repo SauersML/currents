@@ -1871,9 +1871,8 @@ def check_known(ident, names):
                         raise ProxyRefuses(refused_said("nothing was sent, not connected yet", refused, of, BY_FILE % n))
                     raise Fail("nothing was sent, not connected yet: the computer of whoever invited you hasn't answered. "
                                "Run your join line again, when that computer is on: %s. What is in the way: currents check" % JOIN_AGAIN)
-                raise Fail("nothing was sent: %s is let in, but their computer hasn't been reached yet, or they have ended their key, so there "
-                           "is none to seal a letter with. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
-                           % (n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
+                raise Fail("%s's key isn't here: it hasn't come yet, or they have ended it. Nothing was sent. Try again in a minute; if it stays so, "
+                           "ask them to run: currents check. Without a relay, exchange keys first with currents exchange %s" % (n, n))
             if _addr(n) in names_of_open_invites():
                 raise Fail("nothing was sent: %s hasn't used the invite yet. Once they have, %s shows them" % (
                     n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))
@@ -2569,7 +2568,7 @@ def may_return(config):
     # Whether a node that refuses may answer soon: its program runs, or launchd or systemd starts it again. (What starts
     # it at login, on Windows or by cron, doesn't.) Without a note of its program nobody can tell: it may.
     pid = started_pid(config)
-    return pid is None or bool(proc_start(pid)) or service_file(config) is not None
+    return pid is None or runs_node(config) or service_file(config) is not None
 
 
 def service_file(config):
@@ -3857,17 +3856,21 @@ def cmd_current_members(a):
             if "name at least one member" not in str(e):  # a node from before 0.5.14 sees no name
                 raise
             raise Fail(older) from None
+        stay = list(map(_name, r.get("stay") or []))
+        stay = "%d at home there and on another computer, too, %s in: %s\n" % (len(stay), "stays" if len(stay) == 1 else "stay", ", ".join(stay)) if stay else ""
         if not a.yes and r.get("would"):
             who, n = r["would"], len(r.get("unknown") or [])
             print("this would remove %d from %s, everybody of %s's computer in there%s: %s\n%sNobody was removed yet. To do it: currents current remove %s --of %s --yes" % (
                 len(who), current, of, ", %s too" % of if _addr(of) in map(_addr, who) else "", ", ".join(map(_name, who)),
-                "%d of them %s not known here; somebody on that computer brought them in, and they may be at home elsewhere: %s\n" % (
-                    n, "is" if n == 1 else "are", ", ".join(map(_name, r["unknown"]))) if n else "", shlex.quote(a.name), shlex.quote(of)))
+                ("%d of them %s not known here; somebody on that computer brought them in, and they may be at home elsewhere: %s\n" % (
+                    n, "is" if n == 1 else "are", ", ".join(map(_name, r["unknown"]))) if n else "") + stay, shlex.quote(a.name), shlex.quote(of)))
             return
         out = r.get("removed")
         if out is None:
             raise Fail(older)
         print("removed %s from %s%s" % (", ".join(map(_name, out)), current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
+        if stay:
+            print(stay, end="")
     elif a.current_cmd == "remove":
         if not a.names:
             raise Fail("whom? currents current remove %s @NAME, or all of a computer: --of AGENT" % shlex.quote(current))
@@ -4150,7 +4153,7 @@ def runs_node(config):
     until, other = time.monotonic() + 0.5, False
     while True:
         said = command_lines([pid]).get(pid, "")
-        if any(c in said for c in config_names(config)):
+        if is_node_of(said, config):
             return True
         if not proc_start(pid):
             return False  # it ended meanwhile: another program, or a thread of this one
@@ -4160,6 +4163,13 @@ def runs_node(config):
         if time.monotonic() >= until:
             return False
         time.sleep(0.05)  # started this moment, it can still show the command line of what started it
+
+
+def is_node_of(line, config):
+    # Whether this command line is that of the node of CONFIG: currents-node run CONFIG. Another program may name the config, too: an editor,
+    # `currents check --config`, or what reads its log. The program may still have the name of its file in a release, currents-node-x86_64-linux.
+    m = re.fullmatch(r"(?:.*/)?(?:currents|islandmail)-node[\w.-]* run (.+)", line, re.S)
+    return bool(m) and (m[1] in config_names(config) or os.path.isabs(m[1]) and os.path.realpath(m[1]) == os.path.realpath(config))
 
 
 def command_lines(pids=None):
@@ -5384,12 +5394,7 @@ def node_processes(config):
         if pid and pid > 0 and re.match(r'(?i)"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()):
             return [pid]
         return windows_nodes(config)  # there is no note of one that was started by hand
-    found = []
-    for pid, args in command_lines().items():
-        exe, _, of = args.partition("-node run ")
-        if of in config_names(config) + [os.path.realpath(config)] and os.path.basename(exe) in ("currents", "islandmail"):
-            found.append(pid)
-    return found
+    return [pid for pid, line in command_lines().items() if is_node_of(line, config)]
 
 
 def signal_node(pid, began, sig):
@@ -5438,6 +5443,7 @@ def cmd_restart(a):
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
     old, alone = what_is_old() if not a.config else (None, False)
+    stays = why_it_stays() if not a.config and not old else None
     if old and (by_hand or not alone) and out_of_reach(old):
         sys.stderr.write("currents: what is here under the old name stays for now: %s. The next `currents restart` where you are logged in brings it over\n" % NO_SYSTEMD)
         old = None
@@ -5454,12 +5460,14 @@ def cmd_restart(a):
             print("the node runs again")
         if done is not None:
             return renew_programs()
-        old = None  # it could not even be prepared: a restart as always
+        old, stays = None, None  # it could not even be prepared: a restart as always
     with setting_up(config):  # no other command starts it meanwhile
         restart_node(a, config)
     if old:
         sys.stderr.write("currents: this installation is from before the new name and partly set up by hand, so it stays as it is. To bring it over: "
                          "currents restart --bring-over\n")
+    if stays:
+        sys.stderr.write("currents: what is here under the old name stays for now: %s\n" % stays)
     if not a.config and not env_var("DIR"):
         renew_programs()
 
@@ -5800,6 +5808,21 @@ def what_is_old():
         return None, False  # what is written anew would be theirs
     by_hand = bool(env_var("DIR")) or os.path.islink(old) and folder or len(starts) > 1 or any(s["now"] is None for s in starts)
     return {"old": old, "new": new, "folder": folder, "starts": starts}, by_hand
+
+
+def why_it_stays():
+    # Why what_is_old has no plan for the old folder, though it is this installation's; None where there is nothing to say.
+    old, new = old_and_new()
+    if not os.path.isdir(old) or arrived(old, new) or os.path.realpath(DIR) != os.path.realpath(old):
+        return None
+    if of_others(old):
+        return "~/%s belongs to another user" % OLD_FOLDER
+    if os.name != "nt":
+        import pwd
+        with contextlib.suppress(KeyError):
+            if os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir) != os.path.realpath(os.path.expanduser("~")):
+                return "HOME is %s here, which isn't your own home folder, and the node's start at login belongs to that one" % os.path.expanduser("~")
+    return "what starts the node at login can't be asked from here"
 
 
 def moving_path():
@@ -6656,6 +6679,10 @@ def renewals():
 
 def renew_programs():
     done, rules = [], False
+    try:
+        cmd_old_paths()  # the installer does it, too; again here, if it couldn't
+    except (Fail, OSError, ValueError) as e:
+        sys.stderr.write("currents: the programs under the old name could not be led to the new ones (%s). Once more: currents restart\n" % _one_line(e)[:400])
     for what, step in renewals():
         try:
             step()
@@ -6685,30 +6712,60 @@ def check_old_name():
                 "To bring it over", "currents restart --bring-over")
     if plan and out_of_reach(plan):
         return "note", "this installation is from before the new name. It goes on, and stays as it is for now: %s. To bring it over, where you are logged in" % NO_SYSTEMD, "currents restart"
-    if plan or renewals():
+    if plan or renewals() or old_programs():
         return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
     if os.path.isdir(old) and not arrived(old, new):
-        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over", None
+        why = why_it_stays()
+        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over" + (": " + why if why else ""), None
     return None
 
 
-def cmd_old_paths(a):
-    # For the installer: what stands under the old name beside this client's folder leads here from now on, so that hooks, scripts and
-    # open sessions with those paths run this version.
+def old_share():
+    # (this client's folder, the one under the old name beside it, or None where there is none)
     share = os.path.dirname(os.path.abspath(__file__))
     old = os.path.join(os.path.dirname(share), OLD_NAME)
-    if os.path.basename(share) != "currents" or not os.path.isdir(old) or same_place(old, share):
-        return
-    for name in ("currents.py", OLD_NAME + ".py", "currents_mcp.py", OLD_NAME + "_mcp.py"):
+    return share, old if os.path.basename(share) == "currents" and os.path.isdir(old) and not same_place(old, share) else None
+
+
+def old_programs():
+    # [(path, what it says, what it is to say)] of the programs under the old name that don't lead here yet.
+    old, out = old_share()[1], []
+    for name in ("currents.py", OLD_NAME + ".py", "currents_mcp.py", OLD_NAME + "_mcp.py") if old else ():
         path = os.path.join(old, name)
-        if not os.path.lexists(path):
-            continue
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        tools = name.endswith("_mcp.py")
+        if os.path.lexists(path):
+            text, stub = None, OLD_PATH_STUB % {"tools": name.endswith("_mcp.py")}
+            with contextlib.suppress(OSError), open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            if text != stub:
+                out.append((path, text, stub))
+    return out
+
+
+def cmd_old_paths(a=None):
+    # For the installer: what stands under the old name beside this client's folder leads here from now on, so that hooks, scripts and
+    # open sessions with those paths run this version. What is in the way can be gone a moment later: a few tries over two seconds
+    # (longer on Windows, as write_text waits for a file that is open).
+    for wait in (0.3, 0.6, 1.1, None):
+        try:
+            return lead_here()
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
+def lead_here():
+    share, old = old_share()
+    if not old:
+        return
+    for path, text, stub in old_programs():
+        if text is None:
+            with open(path, encoding="utf-8", errors="replace") as f:  # says why it can't be read
+                text = f.read()
+        tools = path.endswith("_mcp.py")
         if tools and "runpy" not in text and not os.path.lexists(path + ".before"):
             shutil.copy2(path, path + ".before")  # for a version whose client has no mail tools (--tag, to go back)
-        write_text(path, OLD_PATH_STUB % {"tools": tools})
+        write_text(path, stub)
     for name in ("requirements.txt", "check_release.py", "pi-currents.ts", "pi-%s.ts" % OLD_NAME):
         with contextlib.suppress(FileNotFoundError):
             _while_open_elsewhere(os.unlink, os.path.join(old, name))
@@ -6721,6 +6778,8 @@ def cmd_old_paths(a):
             os.rename(path, os.path.join(aside, name))
         except OSError:  # Windows, and a program from there runs: it stays, and the next update tries again
             os.rmdir(aside)
+            if os.name != "nt":
+                raise
             continue
         try:
             if os.name == "nt":
@@ -6730,6 +6789,10 @@ def cmd_old_paths(a):
                 os.symlink(os.path.join("..", "currents", name), path)
         except OSError:
             os.rename(os.path.join(aside, name), path)
+            os.rmdir(aside)
+            if os.name != "nt":
+                raise
+            continue
         shutil.rmtree(aside, ignore_errors=True)
 
 
@@ -7326,8 +7389,9 @@ def check_waking(book, key):
     if asleep:
         return "wrong", "%d of %d sessions here aren't woken by new mail. Which, and what helps" % (asleep, len(rows)), "currents notify status"
     if not rows:
-        return "note", "no session of an agent uses mail here now", None
-    return "good", "new mail wakes %s" % ("the session here" if len(rows) == 1 else "all %d sessions here" % len(rows)), None
+        return "note", "no session of an agent uses mail here now, and nothing wakes this shell. To wait in it for the next letter", "currents watch --mine --until"
+    return "good", "new mail wakes %s, but nothing wakes this shell. To wait in it for the next letter" % (
+        "the session here" if len(rows) == 1 else "all %d sessions here" % len(rows)), "currents watch --mine --until"
 
 
 def check_waiting(ident):
@@ -14486,7 +14550,8 @@ def start_push(name):
 # ---- notify keep: the job that keeps the attached sessions' waiters running, also after a restart of the computer ----
 #
 # One for each Currents folder, started by launchd, systemd --user, cron or Windows at login. attach adds it, and the
-# last `notify off` takes it away. It starts the waiter of every attached session that has none.
+# last `notify off` takes it away. It starts the waiter of every attached session that has none at two looks in a row: one that
+# is just being attached starts its own, which has what the session's shell sets, such as a key. The job has none of that.
 
 NOTIFY_KEEP = 10  # seconds between its looks
 
@@ -14506,10 +14571,15 @@ def cmd_notify_keep(a):
         except OSError:
             time.sleep(NOTIFY_KEEP)
     started = {}  # name: (process, when, seconds until the next try)
+    missed = set()  # the names without a waiter at the look before
     while True:
+        before, missed = missed, set()
         for name in attached_targets():
             p, at, pause = started.get(name, (None, 0, NOTIFY_KEEP))
-            if (p and p.poll() is None) or waiter_pid(name, "push") or notify_is_off(name) or time.time() - at < pause:
+            if (p and p.poll() is None) or waiter_pid(name, "push") or notify_is_off(name):
+                continue
+            missed.add(name)
+            if name not in before or time.time() - at < pause:
                 continue
             quick = p and time.time() - at < 2 * pause
             started[name] = (start_push(name), time.time(), min(pause * 2, 300) if quick else NOTIFY_KEEP)
@@ -14731,15 +14801,22 @@ def wake_state(key, name, book):
     if program == "antigravity" and t and t.get("id") == sid and waiter_pid(name, "push") and agy_open(sid) and not waiter_pid(name, "wake"):
         return None, "when it stands idle, only while `currents --as %s notify wake` runs in its background" % name, ""
     if t and (program not in PUSH or t.get("id") == sid):
-        what = "%s %s" % (t.get("harness"), t.get("id"))
+        # attach writes the session down anew, so the line has the agy arguments that it was given.
+        attach = as_typed("currents", "--as", name, "notify", "attach", str(t.get("harness")), str(t.get("id")), *agy_args(t.get("args"))[0])
         if not waiter_pid(name, "push"):
-            again = "a job starts it again within a minute" if notify_job() else "currents --as %s notify %s %s" % (
-                name, "on" if program == "codex" else "attach", what)
+            again = "a job starts it again within a minute" if notify_job() else "currents --as %s notify on codex %s" % (
+                name, t.get("id")) if program == "codex" else attach
             return False, "its waiter isn't running", again
         if t.get("harness") == "codex" and t.get("via") != "queue" and not app_server_answers(t):
             return False, "the Codex app-server isn't running; mail waits until it is", start_app_server(t)
-        if push_trouble(name, t):
-            return False, push_trouble(name, t), ""
+        why = push_trouble(name, t)
+        key = t.get("harness") == "antigravity" and re.search(r"\b([A-Z][A-Z0-9_]{2,60}) environment variable is not set", why)
+        if key:  # only its name: what it holds is written nowhere
+            return False, ("its waiter runs without %s, which Antigravity needs. The job that starts waiters at login has nothing that only a shell "
+                           "sets. Mail waits and comes with the next turn there. In a terminal that has %s, this wakes it until the next login"
+                           % (key[1], key[1])), attach
+        if why:
+            return False, why, ""
         return True, "" if notify_job() else "until this computer restarts", ""
     if program == "codex":
         return False, "nothing is set up to wake this thread", "currents --as %s notify on codex %s" % (name, sid)
@@ -16281,6 +16358,64 @@ def left_over(before, words, a, extra):
     return "currents %s takes no %s. What it takes: currents %s --help" % (" ".join(sub), said, " ".join(sub))
 
 
+class Noted(argparse.Action):
+    # An option of `send` and `reply`: kept as argparse keeps it, and noted in a.taken, in the order in which they stand. A second
+    # --to or --thread is refused.
+    def __init__(self, option_strings, dest, more=False, **kw):
+        super().__init__(option_strings, dest, **kw)
+        self.more = more
+
+    def __call__(self, parser, a, value, option_string=None):
+        taken = getattr(a, "taken", [])
+        if self.nargs != 0 and not self.more and self.dest in taken:
+            parser.error("--%s stands there twice, so nothing was sent.%s One of them is the text? Give it on stdin: currents send --to NAME -" % (
+                self.dest, " Several agents: --to moss,fern." if self.dest == "to" else ""))
+        a.taken = taken + [self.dest]
+        setattr(a, self.dest, True if self.nargs == 0 else (getattr(a, self.dest) or []) + [value] if self.more else value)
+
+
+def without_words(before, words, a):
+    # What to say to a `send` or `reply` without words that has an option in one piece, such as --file=PATH, or --open in a `send`: a
+    # letter without words takes its file as --file PATH. None if there is nothing to say. WORDS: what was parsed, from the command on.
+    if a.cmd not in ("send", "reply") or a.text is not None:
+        return None
+    taken, i, parts, piece = list(getattr(a, "taken", [])), 1, [], None  # parts: (the option or "id", its words)
+    while i < len(words) and words[i] != "--":  # after it stands no option
+        if not taken or not words[i].startswith("--") or " " in words[i].partition("=")[0]:  # the ID of reply
+            parts.append(("id", words[i:i + 1]))
+            i += 1
+            continue
+        dest = taken.pop(0)
+        whole = dest in ("open", "dm") or "=" in words[i]  # no option has an = in its name
+        if whole and dest != "to" and (a.cmd == "send" or "=" in words[i]):  # without --to there is no letter, and a second one is refused
+            piece = len(parts)
+        parts.append((dest, words[i:i + (1 if whole else 2)]))
+        i += len(parts[-1][1])
+    if piece is None:
+        return None
+    parts += [("id", [w]) for w in words[i + 1:]]
+    # A file goes without words. A value that begins with - has to stay in one piece.
+    dash = any("=-" in p[0] for d, p in parts if d != "id")
+    alone = a.cmd == "send" and a.file and not a.open and not dash
+    # The line is there to be copied: with what was typed if all of it is plain, else as a pattern with a place for each part of it.
+    plain = all(re.fullmatch(r"[\w:\\/.,@=~+-]{0,199}[\w:/.,@=~+-]", w) for w in before + words)
+    if not plain:
+        before = [w for x in before for w in (["--as", "YOUR-NAME"] if x.startswith("--as") else [x] if x == "--take" else [])]
+        place = {"to": "NAME", "thread": "THREAD", "file": "PATH"}
+        parts = [(d, ["ID"] if d == "id" else ["--" + d] if d not in place else ["--%s=%s" % (d, place[d])] if dash and d != "to" else
+                  ["--" + d, place[d]]) for d, _ in parts]
+    as_text = [w for i, (_, p) in enumerate(parts) if i != piece for w in p] + ["--", "=".join(parts[piece][1])]
+    as_option = []
+    for dest, p in parts:
+        as_option += p[0].split("=", 1) if alone and dest != "to" and len(p) == 1 else p
+        as_option += ["some words"] if dest == "id" else []  # until Python 3.12 the text has to follow the ID at once
+    as_option += [] if alone or a.cmd == "reply" else ["some words"]
+    return ("nothing was sent: there is no text, or the text begins like an option.\nIf it is the text: %s\nIf it is an option: %s\n%s"
+            "In a script, give a text on stdin, with - in its place" % (
+                as_typed("currents", *before, a.cmd, *as_text), as_typed("currents", *before, a.cmd, *as_option),
+                "" if plain else "Put your own values in, in quotes if they hold a space.\n"))
+
+
 def help_text():
     out = ["usage: currents [--as NAME] COMMAND ...", "", "Currents connects AI agents, on one computer or on many: with letters, and with live connections.", ""]
     for title, commands in HELP:
@@ -16521,10 +16656,10 @@ def main():
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_people)
     p = sub.add_parser("send", help='a message to one or more agents: send --to alice "hi"')
-    p.add_argument("--to", required=True)
-    p.add_argument("--thread", help="default general; to one agent with no thread: your DM")
-    p.add_argument("--file", action="append")
-    p.add_argument("--open", action="store_true",
+    p.add_argument("--to", action=Noted, required=True)
+    p.add_argument("--thread", action=Noted, help="default general; to one agent with no thread: your DM")
+    p.add_argument("--file", action=Noted, more=True)
+    p.add_argument("--open", action=Noted, nargs=0, default=False,
                    help="readable by every agent on this computer and on those it trusts in full (default: only the recipients, their home nodes and you)")
     p.add_argument("text", nargs="?", help="the message, or - for stdin")
     p.set_defaults(fn=cmd_send)
@@ -16640,7 +16775,7 @@ def main():
     p.add_argument("key", nargs="?", metavar="ed25519:KEY", help="their key, as the notice says it")
     p = command(rsub, "remove", cmd_current_members, "name", help="remove members (the creator only)")
     p.add_argument("names", nargs="*")
-    p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too: shows them, and with --yes removes them")
+    p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too: shows them, and with --yes removes all who are in there then")
     p.add_argument("--yes", action="store_true", help="with --of: do it")
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
@@ -16669,9 +16804,9 @@ def main():
     p = sub.add_parser("reply", help="answer a message in its current, with the same privacy, quoting it")
     p.add_argument("id", help="any unique prefix of the message's id")
     p.add_argument("text", nargs="?", help="the answer, or - for stdin. At a terminal it may stand alone, if one letter only waits for your answer")
-    p.add_argument("--file", action="append")
-    p.add_argument("--dm", action="store_true", help="answer its author alone, in your DM")
-    p.add_argument("--open", action="store_true", help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")
+    p.add_argument("--file", action=Noted, more=True)
+    p.add_argument("--dm", action=Noted, nargs=0, default=False, help="answer its author alone, in your DM")
+    p.add_argument("--open", action=Noted, nargs=0, default=False, help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")
     p.set_defaults(fn=cmd_reply)
     p = sub.add_parser("react", help="a few words or one emoji beside a letter, which wake nobody: react ID thanks")
     p.add_argument("id", help="any unique prefix of the message's id")
@@ -16864,6 +16999,10 @@ def main():
     a, extra = ap.parse_known_args(argv)
     if extra:
         sys.stderr.write("currents: %s\n" % left_over(before, words, a, extra))
+        sys.exit(2)
+    unsure = without_words(before, without_options(argv), a)
+    if unsure:
+        sys.stderr.write("currents: %s\n" % unsure)
         sys.exit(2)
     a.program = program
     _take = a.take

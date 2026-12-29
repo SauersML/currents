@@ -2575,7 +2575,7 @@ impl Node {
                 let out = of.map(|agent| self.all_of(current, agent)).transpose()?;
                 let members = out.as_ref().map_or(members, |o| o.names.clone());
                 // Whoever asks sees first whom that takes out.
-                if let Some(o) = out.as_ref().filter(|_| v["yes"] != true) { return Ok(json!({ "would": members, "unknown": o.unknown })); }
+                if let Some(o) = out.as_ref().filter(|_| v["yes"] != true) { return Ok(json!({ "would": members, "unknown": o.unknown, "stay": o.stay })); }
                 for some in members.chunks(currents_core::current::MAX_CURRENT_MEMBERS) {
                     let text = of.map_or_else(|| format!("removed {at}"), |a| format!("removed {} of the computer of @{}", some.len(), a.trim_start_matches('@')));
                     self.current_send(who, current, json!({ "text": text }), Some(&Event::Remove { members: some.to_vec() }))?;
@@ -2585,7 +2585,7 @@ impl Node {
                 if let Some(o) = &out {
                     // They are out: that is what counts for whoever asked.
                     if let Err(e) = self.places_again(current, o) { tracing::warn!("places in {current}: {}", e.message); }
-                    done["removed"] = json!(members);
+                    (done["removed"], done["stay"]) = (json!(members), json!(o.stay));
                 }
                 Ok(done)
             }
@@ -3758,10 +3758,16 @@ impl Node {
         let members = self.members.read().unwrap().clone();
         // Who can be a witness of an identity here: null while it is not known.
         let witness: HashMap<String, bool> = self.gives_receipts.lock().unwrap().iter().map(|(k, yes)| (fmt_key(k), *yes)).collect();
+        // Seconds since this node had all that the other one has, and since that one used an invite of this caller. Null where there is none.
+        let now = now_millis();
+        let ago = |ms: i64| (now - ms).max(0) / 1000;
+        let reached: HashMap<String, i64> = self.synced.lock().unwrap().iter().map(|(k, at)| (fmt_key(k), ago(*at))).collect();
+        let joined = crate::invite::used_by(self, &who.name)?;
         let nodes: Vec<Value> = members.nodes.iter().map(|n| {
             let scoped = members.scoped.iter().any(|s| s.key == n.key);
             json!({ "name": n.name, "key": n.key, "names": n.names, "this_node": n.key == me, "scoped": scoped,
-                    "witness": if scoped { Some(false) } else { witness.get(&n.key).copied() } })
+                    "witness": if scoped { Some(false) } else { witness.get(&n.key).copied() },
+                    "reached_ago": reached.get(&n.key), "joined_ago": joined.get(&n.key).map(|ms| ago(*ms)) })
         }).collect();
         let consent = self.store.consents()?.into_iter().find(|(n, _, _)| currents_core::addr::same(n, &who.name));
         let currents = self.currents(who)?;
@@ -9073,6 +9079,25 @@ pub(crate) mod tests {
         assert!(carried.is_some_and(|c| c.node == fmt_key(&pod.seed.public())));
         let row = mac.ingest(env).unwrap().unwrap();
         assert!(mac.store.get(row.id, &bob).unwrap().is_some());
+    }
+
+    /// Why a key is missing: when that computer was last reached, and, for whoever invited it alone, when it joined.
+    #[test]
+    fn readers_say_when_a_computer_was_reached_and_when_it_joined() {
+        let (mac, pod, _, _) = homes();
+        let [eve, finn] = callers(&mac, ["h.eve", "h.finn"]);
+        let of = |who: &Caller| {
+            let r = mac.readers(who).unwrap();
+            let n = r["nodes"].as_array().unwrap().iter().find(|n| n["key"] == fmt_key(&pod.me())).unwrap().clone();
+            (n["reached_ago"].as_i64(), n["joined_ago"].as_i64())
+        };
+        assert_eq!(of(&eve), (None, None));
+        mac.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'dana', '', 'h.eve', 0, ?, ?)",
+                                 rusqlite::params![fmt_key(&pod.me()), now_millis() - 100_000]).unwrap();
+        mac.synced.lock().unwrap().insert(pod.me(), now_millis() - 5_000);
+        let (reached, joined) = of(&eve);
+        assert!((5..60).contains(&reached.unwrap()) && (100..160).contains(&joined.unwrap()), "{reached:?} {joined:?}");
+        assert!(of(&finn).0.is_some() && of(&finn).1.is_none(), "the invite was not h.finn's");
     }
 
     /// Issues #40 and #41: an agent hears from its own node when its audience grows: a key certified under its name

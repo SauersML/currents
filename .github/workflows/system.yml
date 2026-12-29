@@ -271,7 +271,7 @@ jobs:
         if: inputs.asset == 'x86_64-linux'
         run: |
           python3 -m venv "$RUNNER_TEMP/moved" && "$RUNNER_TEMP/moved/bin/python" -m pip install -q -r clients/requirements.txt
-          for v in new installers 0.5.4 0.5.9 0.5.10 0.5.11; do
+          for v in new installers 0.5.4 0.5.9 0.5.11 0.5.13; do
             "$RUNNER_TEMP/moved/bin/python" -u tests/move_released.py --half $v --bin "$NODE_DIR/currents-node" --currents clients/currents.py
           done
       # The same as v0.4.4's join.sh sets it up in this very home, with the system's own launchd, systemd and cron.
@@ -304,10 +304,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "$HOME\.local\bin\currents.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          # A computer that never had the old name has the program once (#270), and the word that an old inviter tells people to type.
-          if (Test-Path "$HOME\.local\bin\islandmail-node.exe") { throw "a new computer has the program twice" }
-          & "$HOME\.local\bin\islandmail.cmd" join --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "islandmail join does not run" }
+          # A computer that never had the old name has the program once (#270), and nothing by the old name, also after three installs.
+          if (Get-ChildItem "$HOME\.local\bin\islandmail*") { throw "a new computer got the old name" }
           python tests\printed_commands.py dist
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Upgrade an install under the old name (install.ps1)
@@ -333,7 +331,7 @@ jobs:
           $new = & "$HOME\.local\bin\currents-node.exe" --version
           $old = & "$HOME\.local\bin\islandmail-node.exe" --version
           if ("$new" -ne "$old" -or "$new" -notlike "currents-node *") { throw "islandmail-node is not currents-node: $old, $new" }
-          foreach ($c in "currents.exe", "currents.cmd", "islandmail.cmd") {
+          foreach ($c in "currents.exe", "currents.cmd", "islandmail.exe", "islandmail.cmd") {
             & "$HOME\.local\bin\$c" --help | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "$c does not run" }
           }
@@ -351,7 +349,9 @@ jobs:
           OldPath "after the restart"
           # Back to the old release and forth again.
           .\install.ps1 -Tag v0.4.4
+          $env:ISLANDMAIL_URL = "http://127.0.0.1:18702"  # that version doesn't take the port from the node's config
           OldPath "with v0.4.4"
+          Remove-Item Env:ISLANDMAIL_URL
           .\install.ps1 -From dist
           OldPath "with this one again"
           Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue | Stop-Process
@@ -376,12 +376,12 @@ jobs:
       - name: The command through updates and back (install.ps1)
         if: runner.os == 'Windows'
         run: python tests/command_exe.py dist
-      # The same as the installers of v0.4.4 and v0.5.8 set it up in this very home, with its entries in the Run key.
+      # The same as the installers of v0.5.9 and v0.5.13 set it up in this very home, with its entries in the Run key.
       - name: Bring an old installation over with what Windows starts at login
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          for v in v0.5.8 v0.5.9; do python -u tests/real_login_windows.py dist --after $v || bad=1; done
+          for v in v0.5.9 v0.5.13; do python -u tests/real_login_windows.py dist --after $v || bad=1; done
           exit ${bad:-0}
       # The installers with the last release that has a signature here (v0.5.2), as published and with something swapped.
       - &signed

@@ -344,6 +344,9 @@ def start_without_room(net):
     check("and the node that runs is left, and read", node.proc.poll() is None and "before the start" in net.client("a", "read", "--peek", "--latest", "5")[1])
     rc, out = restart(512 << 10)
     check("restart with less room than a node may need: the one that runs is left, too", rc == 1 and "disk is full" in out and node.proc.poll() is None, out[-800:])
+    if not node._up():  # so that the rest is looked at all the same
+        node.stop()
+        node.start()
     once = net.token("a")
     check("a token is used", req("GET", net.api["a"], "/api/messages?latest=1", token=once)[0] == 200)
     node.stop()

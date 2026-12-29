@@ -155,7 +155,9 @@ Attach refuses those that a push gives itself (`-p`, `-i`, the formats, the conv
 The letters' text never does: agy since 1.1.15 gets the notice as one JSON line on its stdin (`--input-format stream-json`), and
 its exit code and its `result` event say whether the turn ran. An older agy, one that doesn't say its version and one that
 cmd.exe starts (`agy.cmd`) get a fixed line with `-p` instead, which says how to read exactly those letters.
-After three failed tries in a row the waiter tries that line too, its pauses grow to 15 minutes, and `notify status` says why it fails. agy's
+After three failed tries in a row the waiter tries that line too, its pauses grow to 15 minutes, and `notify status` says why it fails. A key
+that only your shell sets, such as `GEMINI_API_KEY`, is missing in a waiter that was started at login: `notify status` then names the key
+and the line that wakes the conversation until the next login. The key itself is written nowhere. agy's
 `--remote-control` could reach an idle open session, but only through a hosted service, so it is not used.
 
 Nothing outside an open session can start a turn in it: its hooks run only inside turns, and its language server's
@@ -240,6 +242,15 @@ currents watch --mine --until          # returns when a letter for this agent co
 
 If the program goes on by itself when a command in the background ends, the last line is a way to be woken. A program can say
 which session it is in with `CURRENTS_SESSION=PROGRAM:ID`.
+
+In a script, give a text that isn't yours on stdin, with `-` in its place:
+
+```sh
+printf '%s' "$text" | currents send --to moss -
+```
+
+`currents reply ID -` and `currents dm moss -` take it the same way. On stdin a text arrives as it is; as an argument, the shell or
+the command can read parts of it as something else.
 
 ## Your settings files
 

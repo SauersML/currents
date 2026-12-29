@@ -19,18 +19,39 @@ import time
 
 from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
-PROBE = '''
+# Each call is a file of its own in FOLDER, named by the next free number and there only once it is whole. Many processes write at once,
+# and on Windows what several append to one file overwrites each other.
+WRITE_DOWN = '''
+def write_down(folder, what):
+    new, n = os.path.join(folder, "new-%d-%s" % (os.getpid(), os.urandom(8).hex())), sum(name.isdigit() for name in os.listdir(folder))
+    with open(new, "w") as f:
+        f.write(json.dumps(what))
+    until = time.monotonic() + 5
+    while True:
+        try:
+            if os.name == "nt":
+                return os.rename(new, os.path.join(folder, "%06d" % n))  # which there never replaces a file
+            os.link(new, os.path.join(folder, "%06d" % n))
+            return os.unlink(new)
+        except FileExistsError:
+            n += 1
+        except PermissionError:  # a virus scanner has it open
+            if os.name != "nt" or time.monotonic() > until:
+                raise
+            time.sleep(0.01)
+
+
+'''
+PROBE = WRITE_DOWN + '''
 _mail_command, _seen_here = mail_command, []
 
 
 def mail_command(a):
-    folder = os.environ["TOOL_CALLS"]
+    folder = os.environ["TOOL_CALLS"]  # of the files that write_down makes
     if a.cmd != "mcp":
         _seen_here.append(a.as_)
-        with open(os.path.join(folder, "calls"), "a") as f:
-            f.write(json.dumps({"pid": os.getpid(), "parent": os.getppid(), "cmd": a.cmd, "as": a.as_, "session": env_var("SESSION"), "seen": _seen_here,
-                                "left": os.environ.get("LEFT_OVER"), "version": PROBED,
-                                "began": proc_start(os.getpid()) if os.name == "nt" else ""}) + "\\n")
+        write_down(folder, {"pid": os.getpid(), "parent": os.getppid(), "cmd": a.cmd, "as": a.as_, "session": env_var("SESSION"), "seen": _seen_here,
+                            "left": os.environ.get("LEFT_OVER"), "version": PROBED, "began": proc_start(os.getpid()) if os.name == "nt" else ""})
         os.environ["LEFT_OVER"] = a.as_ or "?"
         if a.cmd == "search":  # a lot of it, on both ways out, also from a program that it starts
             word = a.words[0] if isinstance(a.words, list) else a.words
@@ -105,11 +126,40 @@ def alive(call):
         return False
 
 
+def written(folder):
+    """What write_down has put into FOLDER, in the order in which it came."""
+    got = []
+    for name in sorted(filter(str.isdigit, os.listdir(folder))):
+        with open(os.path.join(folder, name)) as f:
+            got.append(json.load(f))
+    return got
+
+
+def many_at_once(folder, writers=8, each=60):
+    """Nothing is lost or mixed when many processes write down at the same time, and each one's come in their order."""
+    os.makedirs(folder)
+    code = "import json, os, sys, time\n" + WRITE_DOWN + (
+        "print(flush=True)\nsys.stdin.readline()\nfor i in range(%d):\n    write_down(sys.argv[1], [int(sys.argv[2]), i, 'x' * 200])\n" % each)
+    ps = [subprocess.Popen([sys.executable, "-c", code, folder, str(n)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) for n in range(writers)]
+    for p in ps:
+        p.stdout.readline()  # it stands ready
+    for p in ps:
+        p.stdin.write(b"\n")
+        p.stdin.flush()
+    codes = [p.wait(60) for p in ps]
+    got = written(folder)
+    check("%d processes write down %d calls each at once: all are there, whole and in order" % (writers, each), not any(codes) and all(
+        [g for g in got if g[0] == n] == [[n, i, "x" * 200] for i in range(each)] for n in range(writers)) and len(got) == writers * each, (codes, len(got)))
+
+
 def main():
     a, work = suite_args("currents", rounds=20)
+    noted = os.path.join(work, "calls")
+    os.makedirs(noted)
+    many_at_once(os.path.join(work, "at-once"))
     folder, api = os.path.join(work, "client"), free_port()
     env = client_env(folder, api, CLAUDE_CONFIG_DIR=os.path.join(work, "claude"), CODEX_HOME=os.path.join(work, "codex"),
-                     CURRENTS_SESSION_PID=str(os.getpid()), TOOL_CALLS=work)
+                     CURRENTS_SESSION_PID=str(os.getpid()), TOOL_CALLS=noted)
     probed = os.path.join(work, "program", "currents.py")
     os.makedirs(os.path.dirname(probed))
     with open(a.currents, encoding="utf-8") as f:
@@ -127,8 +177,7 @@ def main():
         os.replace(probed + ".new", probed)
 
     def calls():
-        with open(os.path.join(work, "calls")) as f:
-            return [json.loads(line) for line in f]
+        return written(noted)
 
     tools = None
     try:

@@ -120,7 +120,10 @@ def main():
         told = lambda: cl("moss", "read", "--thread", "readers", "--peek")[1]
         check("moss is told who reads its posts there", wait_for(lambda: "bun/nest" in told() and "bun/roof" in told(), timeout=30, every=1)[0], told()[-600:])
         check("which wakes nobody by itself", "bun reads your posts in" not in woken())
-        check("but is counted", "1 from Currents" in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
+        # One notice for each current at most: a single one of both, or two if the node looked between them, as on a slow computer.
+        n = sum(m.get("wakes") is False and m["text"].startswith("Who can read your mail grew") for m in json.loads(cl("moss", "read", "--thread", "readers", "--peek", "--json")[1]))
+        out = cl("moss", "notify", "limits")[1]
+        check("but is counted", n in (1, 2) and "having woken you: %d from Currents." % n in out, (n, out))
         cl("moss", "read", "--thread", "readers")
         check("until it is read", "from Currents" not in cl("moss", "notify", "limits")[1], cl("moss", "notify", "limits")[1])
         cl("bun", "current", "send", "bun/nest", "@moss off lets this through")

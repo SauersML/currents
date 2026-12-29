@@ -3198,6 +3198,23 @@ def reset_before_the_answer():
     print("ok: a connection that is reset before the answer: what only reads is asked again, nothing else")
 
 
+def why_the_old_folder_stays():
+    # `check` gives the reason where there is one, and never "None".
+    im = load()
+    with tempfile.TemporaryDirectory() as home:
+        old, new = os.path.join(home, ".islandmail"), os.path.join(home, ".currents")
+        os.makedirs(os.path.join(old, "node"))
+        with open(os.path.join(old, "node", "config.json"), "w") as f:
+            f.write("{}")
+        im.old_and_new, im.of_others, im.env_var = lambda: (old, new), lambda _: True, lambda _: None
+        im.starts_at_login, im.renewals, im.old_programs = lambda *_: [], lambda: [], lambda: []
+        for im.DIR, reason in ((old, "belongs to another user"), (new, None)):
+            kind, text, todo = im.check_old_name()
+            assert (kind, todo) == ("note", None) and "None" not in text, text
+            assert reason in text if reason else text.endswith("can't be brought over"), text
+    print("ok: check says why a folder under the old name stays, and nothing where it doesn't know")
+
+
 def stopped_until_it_comes_back():
     """`currents stop` says when the node comes back by itself, and its mark counts no longer once cron has started it with the computer."""
     im = load()
@@ -3414,6 +3431,11 @@ def current_remove_of():
     assert asked.pop() == ("remove", {"current": "moss/tea", "of": "fern"}) and "not known" not in said
     said = run({"would": ["fern", "far1"], "unknown": ["far1"]}, yes=False)
     assert "\n1 of them is not known here;" in said and "elsewhere: far1\nNobody was removed yet." in said and asked.pop(), said
+    # Who has a home elsewhere, too, isn't taken out, and that is said before and after.
+    said = run({"would": ["fern"], "unknown": [], "stay": ["fern.s1"]}, yes=False)
+    assert "\n1 at home there and on another computer, too, stays in: fern.s1\nNobody was removed yet." in said and asked.pop(), said
+    said = run({"removed": ["fern"], "stay": ["fern.s1", "fern.s2"]})
+    assert said == "removed fern from moss/tea\n2 at home there and on another computer, too, stay in: fern.s1, fern.s2\n" and asked.pop(), said
     for args, says in ((({},), "is older"), (("400 name at least one member",), "is older"), (("403 only who made",), "only who made"), (({}, ["pickle"]), "either names or"), (({}, [], None), "whom?")):
         try:
             run(*args)
@@ -3587,6 +3609,127 @@ def wrongly_typed():
     assert not wrong, "\n".join(wrong)
     home.cleanup()
     print("ok: a command typed in a wrong way is shown the right one")
+
+
+def options_without_words(windows=False):
+    """`send` and `reply` without words refuse an option in one piece, and `send` a second --to; the lines that are said instead work, and
+    the other forms go on as they were. WINDOWS: with the lines as they are printed there, on every system."""
+    import contextlib
+    import io
+    import shlex
+    im, saved = load(), sys.argv
+    im.let_it_move = im.own_node = lambda: None
+    im.checked_node_url = lambda url: url
+    im.as_typed.__kwdefaults__ = {"windows": windows}
+
+    def words_of(line):
+        # The words of a printed line, as a Unix shell or PowerShell reads them; tests/typed.py asks the shells of Windows themselves.
+        if not windows:
+            return shlex.split(line)
+        assert re.fullmatch(r'(?:(?:"(?:`.|[^"`$])*"|[\w:\\/.~-]+)(?: |$))+', line), line
+        return [re.sub("`(.)", r"\1", quoted) if quoted else bare for quoted, bare in re.findall(r'"((?:`.|[^"`])*)"|(\S+)', line)]
+
+    def there(line):
+        # On Windows a word with = or a space stands in double quotes.
+        return re.sub(r"'some words'|--\w+=\w+", lambda m: '"%s"' % m[0].strip("'"), line) if windows else line
+
+    def run(*argv):
+        # What the command would have been given, or None and what was said.
+        got, said = [], io.StringIO()
+        im.cmd_send = im.cmd_reply = got.append
+        sys.argv = ["currents", *argv]
+        try:
+            with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+                im.main()
+        except SystemExit as e:
+            assert not got and e.code == 2, (argv, e.code, got)
+        a = got[0] if got else None
+        return a and {k: getattr(a, k) for k in ("to", "id", "thread", "text", "file", "open", "dm") if getattr(a, k, None)}, said.getvalue()
+    wrong, moss = [], ["send", "--to", "moss"]
+    try:
+        for argv in ([*moss, "--file=x"], [*moss, "--fi=x"], [*moss, "--file=x and more\nwords"], [*moss, "--open"], [*moss, "--op"], [*moss, "--thread=x"],
+                     ["send", "--to=moss", "--file=x"], [*moss, "--file", "a=b", "--file=x"], ["--as", "fern", *moss, "--thread", "t", "--file=x"],
+                     [*moss, "--file=x", "--open"], ["reply", "ok", "--file=x"], ["reply", "ok", "--fi=x"], ["reply", "ok", "--dm", "--file=x"]):
+            got, said = run(*argv)
+            lines = dict(line.split(": currents ", 1) for line in said.splitlines() if ": currents " in line)
+            if got or "nothing was sent" not in said or "on stdin" not in said or len(lines) != 2:
+                wrong.append("not refused: %s: %s %s" % (argv, got, said))
+                continue
+            as_text, as_option = (run(*words_of(line)) for line in lines.values())
+            plain = not any(" " in w for w in argv)
+            if not as_text[0] or as_text[0]["text"] != (argv[-1] if plain else "--file=PATH") or not as_option[0] or (
+                    as_option[0].get("text") != ("some words" if argv[0] == "reply" or not as_option[0].get("file") or as_option[0].get("open") else None)) or (
+                    plain and as_option[0].get("file") != ([w.split("=", 1)[-1] for w in argv if w.startswith("--fi") and "=" in w] and
+                                                          (["a=b"] if "a=b" in argv else []) + ["x"] or None)):
+                wrong.append("printed, and not understood so: %s: %s %s" % (said, as_text, as_option))
+            if "more" in said:
+                wrong.append("not plain, and yet in a line to copy: %s" % said)
+        # What isn't plain is not in the line: it is a pattern then, with a place for each part that was typed.
+        own = "Put your own values in, in quotes if they hold a space."
+        for argv, as_text, as_option in (
+                ([*moss, "--file=/Users/ann/My Files/note.pdf"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--file=note (2).pdf"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--file=it's.pdf"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--file=C:\\some\\"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                ([*moss, "--thread=t1", "--file", "/Users/ann/My Files/note.pdf"], "send --to NAME --file PATH -- --thread=THREAD", "send --to NAME --thread THREAD --file PATH"),
+                ([*moss, "--thread", "my thread", "--file=x"], "send --to NAME --thread THREAD -- --file=PATH", "send --to NAME --thread THREAD --file PATH"),
+                ([*moss, "--open", "--file", "a b"], "send --to NAME --file PATH -- --open", "send --to NAME --open --file PATH 'some words'"),
+                ([*moss, "--file=a b", "--file=c"], "send --to NAME --file PATH -- --file=PATH", "send --to NAME --file PATH --file PATH"),
+                (["send", "--to", "moss@lab#1", "--file=x"], "send --to NAME -- --file=PATH", "send --to NAME --file PATH"),
+                (["--take", "--as", "fern", *moss, "--file=a b"], "--take --as YOUR-NAME send --to NAME -- --file=PATH", "--take --as YOUR-NAME send --to NAME --file PATH"),
+                ([*moss, "--file=-a b"], "send --to NAME -- --file=PATH", "send --to NAME --file=PATH 'some words'"),
+                (["reply", "ok", "--dm", "--file=a b"], "reply --dm ID -- --file=PATH", "reply --dm --file PATH ID 'some words'")):
+            got, said = run(*argv)
+            if got or own not in said or ": currents %s\n" % there(as_text) not in said or ": currents %s\n" % there(as_option) not in said:
+                wrong.append("a part is missing in the pattern: %s: %s" % (argv, said))
+        for odd in ("a b", "$HOME", "`id`", 'say "hi"', "it's", "%PATH%", "hi!", "a^b", "a&b", "a|b", "<a>", "a;b", "a\nb", "a\rb", "C:\\dir\\", "(a)", "a#b", "*"):
+            for argv in ([*moss, "--file=" + odd], [*moss, "--thread", odd, "--file=x"], ["send", "--to", odd, "--file=x"], ["--as", odd, *moss, "--file=x"]):
+                got, said = run(*argv)
+                if got or odd in said or own not in said:
+                    wrong.append("not plain, and yet in a line to copy: %s: %s" % (argv, said))
+        # Plain values: the line for the option, read back, has exactly what was typed, also as whom.
+        for before in ([], ["--as", "fern"], ["--as=fern", "--take"]):
+            for given, kept in ((["--file=/home/moss/a-b_c.pdf"], {"file": ["/home/moss/a-b_c.pdf"]}), (["--thread=t1", "--file=x"], {"thread": "t1", "file": ["x"]}),
+                                (["--thread", "t1", "--file=C:\\dir\\x.pdf", "--file", "y=z"], {"thread": "t1", "file": ["C:\\dir\\x.pdf", "y=z"]})):
+                for to in ("moss", "moss@home.example", "moss,fern", "ops."):
+                    said = run(*before, "send", "--to", to, *given)[1]
+                    line = words_of(said.partition("If it is an option: currents ")[2].partition("\n")[0])
+                    if own in said or line[:len(before)] != before or run(*line)[0] != dict(kept, to=to):
+                        wrong.append("read back, it is something else: %s %s %s: %s" % (before, to, given, said))
+        for argv in ([*moss, "--to=eve"], [*moss, "--to", "eve", "hi"], ["send", "--to=moss", "--to=eve", "hi"], [*moss, "--t=eve", "hi"],
+                     [*moss, "--thread", "a", "--thread=b", "hi"]):
+            got, said = run(*argv)
+            if got or "nothing was sent" not in said and "ambiguous" not in said:
+                wrong.append("the last of two wins: %s: %s %s" % (argv, got, said))
+        for argv, what in (([*moss, "--file", "x"], {"file": ["x"]}), (["send", "--to=moss", "--file", "x"], {"file": ["x"]}),
+                           ([*moss, "--file", "--", "x"], None), ([*moss, "--file", "a=b", "--file", "c"], {"file": ["a=b", "c"]}),
+                           ([*moss, "hi", "--file=x"], {"text": "hi", "file": ["x"]}), ([*moss, "--file=x", "--file=y", "hi"], {"text": "hi", "file": ["x", "y"]}),
+                           (["send", "--open", *moss[1:], "hi"], {"text": "hi", "open": True}), ([*moss, "--", "--file=x"], {"text": "--file=x"}),
+                           (["send", "--to=moss", "--thread=t", "-"], {"thread": "t", "text": "-"}),
+                           (["send", "--to=moss", "--thread=t", "--", "-"], {"thread": "t", "text": "-"}), (moss, {})):
+            got, said = run(*argv)
+            if got != (None if what is None else dict(what, to="moss")):
+                wrong.append("no longer as it was: %s: %s %s" % (argv, got, said))
+        for odd in ("-", "-5", "--a b"):  # no option, so it is taken for the ID, and the command says that there is no such letter
+            got, said = run("reply", odd)
+            if got != {"id": odd}:
+                wrong.append("no longer as it was: reply %s: %s %s" % (odd, got, said))
+            got, said = run("reply", odd, "--fi=x")
+            if got or "nothing was sent" not in said:
+                wrong.append("not refused: reply %s --fi=x: %s %s" % (odd, got, said))
+        got, said = run("reply", "--", "--file=x")
+        if got != {"id": "--file=x"}:
+            wrong.append("no longer as it was: reply -- --file=x: %s %s" % (got, said))
+        for argv, what in ((["reply", "ok"], {}), (["reply", "ok", "--dm"], {"dm": True}), (["reply", "ok", "--open"], {"open": True}),
+                           (["reply", "--dm", "ok"], {"dm": True}), (["reply", "ok", "hi", "--dm", "--file=x"], {"text": "hi", "dm": True, "file": ["x"]}),
+                           (["reply", "--open", "--", "ok", "-"], {"text": "-", "open": True})):
+            got, said = run(*argv)
+            if got != dict(what, id="ok"):
+                wrong.append("no longer as it was: %s: %s %s" % (argv, got, said))
+    finally:
+        sys.argv = saved
+    assert not wrong, "\n".join(wrong)
+    print("ok: letters without words take their options as they should, and a second --to is refused%s" % (", with the lines for Windows" if windows else ""))
 
 
 def one_function_for_each_name():
@@ -4101,14 +4244,14 @@ def still_starting():
             s.bind(("127.0.0.1", 0))
             at = "127.0.0.1:%d" % s.getsockname()[1]
         # A program in the node's place: refused for 2 s, then silent, and after 4 s the first answer.
-        with open(os.path.join(d, "node.py"), "w") as f:
-            f.write("import http.server, sys, time\n"
+        with open(os.path.join(d, "currents-node"), "w") as f:
+            f.write("import http.server, os, time\n"
                     "class H(http.server.BaseHTTPRequestHandler):\n"
                     "    def do_GET(self):\n"
                     "        self.send_response(200); self.send_header('Content-Length', '13'); self.end_headers(); self.wfile.write(b'{\"node\": \"x\"}')\n"
                     "    def log_message(self, *a): pass\n"
                     "time.sleep(2)\n"
-                    "s = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
+                    "s = http.server.ThreadingHTTPServer(('127.0.0.1', int(os.environ['PORT'])), H)\n"
                     "time.sleep(2)\n"
                     "s.serve_forever()\n")
         config = os.path.join(d, "config.json")
@@ -4134,7 +4277,7 @@ def still_starting():
                 im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", put_aside=False, put_back=None, reuse_identity=False, lookalike=None, api=at, wait=5, bin=None))
             except im.Fail as e:
                 return str(e)
-        p = subprocess.Popen([sys.executable, os.path.join(d, "node.py"), at.rpartition(":")[2], "run", config])
+        p = subprocess.Popen([sys.executable, os.path.join(d, "currents-node"), "run", config], env=dict(os.environ, PORT=at.rpartition(":")[2]))
         try:
             with open(os.path.join(d, "node.pid"), "w") as f:
                 f.write("%d\n" % p.pid)
@@ -4270,6 +4413,55 @@ def another_with_the_nodes_number():
             assert im.runs_node(config) is False, "a thread that ended is taken for the node"
             thread.join()
     print("ok: whatever has the number of the node that ended is not taken for it, also when it ends just then")
+
+
+def the_nodes_line():
+    # What the node's command line is, and what only names its config.
+    im = load()
+    if os.name == "nt":
+        return
+    with tempfile.TemporaryDirectory() as td:
+        td = os.path.realpath(td)
+        config, link = os.path.join(td, "a home", "node", "config.json"), os.path.join(td, "link")
+        os.makedirs(os.path.dirname(config))
+        os.symlink(os.path.join(td, "a home"), link)
+        with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
+            f.write("4711\n")
+        im.proc_start, line = lambda pid: "7", [""]
+        im.command_lines = lambda pids=None: {4711: line[0]}
+        for line[0], runs in (("/home/me/.local/bin/currents-node run " + config, True), ("currents-node run " + config, True),
+                              ("/home/me/.local/bin/islandmail-node run " + config, True), ("/usr/bin/qemu-x86_64 /b/currents-node run " + config, True),
+                              ("/b/currents-node-x86_64-linux run " + config, True), ("/b/currents-node run " + os.path.join(link, "node", "config.json"), True),
+                              ("vi " + config, False), ("python3 currents.py check --config " + config, False), ("/b/currents-node pubkey " + config, False),
+                              ("/b/currents-node run " + config + ".old", False), ("/b/currents-node run /other/config.json", False), ("/b/my-currents-node run " + config, False)):
+            assert im.runs_node(config) is runs and im.may_return(config) is runs and im.node_processes(config) == [4711] * runs, line
+    print("ok: the node is known by its whole command line, not by any that names its config")
+
+
+def the_refused_letter():
+    # A letter to somebody who is let in and whose key is missing: the refusal says no more than what is known, and what helps.
+    im = load()
+    im.KEY_WAIT, im._trust_file = 0, lambda: (None, {"nodes": [{"names": ["wren"]}]})
+    im.relays_refused, im.joined_yet, im.names_of_open_invites = lambda: ([], 0), lambda ident: True, set
+    im.api = lambda ident, method, path, *a, **k: {"names": [{"name": "moss"}]}
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            im.check_known({"name": "moss"}, ["wren"])
+        raise AssertionError("a letter without a key went out")
+    except im.Fail as e:
+        assert str(e) == ("wren's key isn't here: it hasn't come yet, or they have ended it. Nothing was sent. Try again in a minute; if it stays so, "
+                          "ask them to run: currents check. Without a relay, exchange keys first with currents exchange wren"), str(e)
+    print("ok: a letter refused for want of a key says what helps, and no more than is known")
+
+
+def nothing_wakes_a_shell():
+    # `check` in an ordinary shell says that nothing wakes it, whatever else is woken here, and what waits in it.
+    im = load()
+    im.nothing_wakes, im.wake_rows, im.taken_out = lambda: False, lambda book: rows, lambda: False
+    for rows in ([], [("moss", "k", True, "", "")], [("moss", "k", True, "", ""), ("fern", "j", True, "", "")]):
+        _, says, do = im.check_waking({}, None)
+        assert "nothing wakes this shell" in says and do == "currents watch --mine --until", (rows, says, do)
+    print("ok: check says that nothing wakes an ordinary shell")
 
 
 def first_letter_wakes():
@@ -4601,6 +4793,11 @@ def restarting():
             with open(os.path.join(os.path.dirname(config), "node.pid"), "w") as f:
                 f.write("%d\n" % os.getpid())
             os.unlink(unit)
+            if os.name != "nt":
+                assert im.may_return(config) is False, "another program has the number of the node that ended"
+                said, took = fails()
+                assert "cannot reach" in said and took < 15, (said, took)
+            im.runs_node = lambda c: True
             assert im.may_return(config) is True
         finally:
             im.os.path.expanduser = home
@@ -6340,11 +6537,74 @@ def push_that_fails():
         assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
         run(target, *[no() for _ in range(5)])
         assert im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[0] is False
+        # agy's own words about a key that only a shell has: the job at login, which starts the waiters, has none.
+        key = lambda: im.Fail('agy exited 1: modelProvider is set to "gemini" in settings.json, but the GEMINI_API_KEY environment variable is '
+                              'not set. Set GEMINI_API_KEY to your Gemini API key, or remove "modelProvider" from settings.json to use the default backend.')
+        run(target, *[key() for _ in range(5)])
+        wakes, why, do = im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})
+        assert wakes is False and "without GEMINI_API_KEY" in why and "at login" in why and "next turn" in why and "modelProvider" not in why, why
+        assert do == "currents --as t.alice notify attach antigravity " + target["id"], do
+        # The line has the agy arguments of this session, and attach gets them from it whole.
+        import shlex
+        im.as_typed.__kwdefaults__ = {"windows": False}  # read with shlex below
+        words = ["--model", "a model", "--flag=it's"]
+        run(dict(target, args=words), *[key() for _ in range(5)])
+        lines, typed = [im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[2]], []
+        im.waiter_pid, im.notify_job = lambda *a: None, lambda: False
+        lines.append(im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[2])
+        im.waiter_pid, im.notify_job = lambda *a: 1, lambda: True
+        im.cmd_notify_attach, im.let_it_move, im.own_node, im.checked_node_url = typed.append, lambda: None, lambda: None, lambda url: url
+        before = sys.argv
+        for line in lines:
+            sys.argv = shlex.split(line)
+            im.main()
+        sys.argv = before
+        assert [(a.as_, a.harness, a.id, a.args) for a in typed] == [("t.alice", "antigravity", target["id"], words)] * 2, lines
+        run(target, True)
+        assert im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[0] is True, "over with the first that works"
         im.attached_targets = lambda: {"t.alice": dict(target, id="another-conversation")}
         assert im.wake_state("antigravity:another-conversation", "t.alice", {"names": {}, "sessions": {}})[0] is True, "attached to another since"
         got = run(codex, *[no() for _ in range(12)])
         assert all(text for _, text, _, _ in got) and got[-1][3][0] is False and got[-1][0] - got[-2][0] == 60, "Codex: the same, tried each minute"
     print("ok: pushes that fail again and again are said in notify status, with growing pauses and our line in place of the text")
+
+
+def the_job_looks_twice():
+    """`notify keep` starts a waiter only when it has missed it at two looks in a row: a session that is just being attached starts its
+    own, which has what the session's shell sets, such as a key."""
+    im = load()
+
+    class Over(BaseException):
+        pass
+
+    def looks(*there):
+        # What the job starts when the waiters of THERE run at each of its looks: [(the look, the name)].
+        started, look = [], [0]
+        im.attached_targets = lambda: {"t.alice": {}, "t.bob": {}}
+        im.notify_is_off = lambda name: False
+        im.waiter_pid = lambda name, key: 1 if name in there[look[0]] else None
+        im.start_push = lambda name: started.append((look[0], name)) or types.SimpleNamespace(poll=lambda: 0)
+
+        def sleep(secs):
+            clock[0] += secs
+            look[0] += 1
+            if look[0] == len(there):
+                raise Over
+        im.time = types.SimpleNamespace(**dict(vars(time), time=lambda: clock[0], sleep=sleep))
+        try:
+            im.cmd_notify_keep(None)
+        except Over:
+            return started
+    clock, both, bob = [1000.0], ("t.alice", "t.bob"), ("t.bob",)
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        assert looks(both, bob, both, both) == [], "missed once: the session's own was on its way"
+        assert looks(bob, both, bob, both, bob, both) == [], "never twice in a row"
+        assert looks(both, bob, bob, both) == [(2, "t.alice")], "missed twice: started, and the other left alone"
+        assert looks((), (), both) == [(1, "t.alice"), (1, "t.bob")], "after a restart of the computer: all of them, at the second look"
+        with open(os.path.join(d, "notify.log"), encoding="utf-8") as f:
+            assert f.read().count("its waiter was not running; started it") == 3
+    print("ok: the job starts a waiter only when it has missed it twice in a row")
 
 
 def join_sh_sets_up_again():
@@ -6724,6 +6984,8 @@ if __name__ == "__main__":
     limits_allow_for_the_machine()
     options_among_the_words()
     wrongly_typed()
+    options_without_words()
+    options_without_words(windows=True)
     one_function_for_each_name()
     every_command_in_help()
     current_wake()
@@ -6747,6 +7009,7 @@ if __name__ == "__main__":
     agy_presence_lock()
     words_for_cmd()
     push_that_fails()
+    the_job_looks_twice()
     slow_start()
     cut_off_by_the_move()
     the_old_name_is_not_said()
@@ -6755,6 +7018,9 @@ if __name__ == "__main__":
     what_to_type()
     first_letter_wakes()
     another_with_the_nodes_number()
+    the_nodes_line()
+    the_refused_letter()
+    nothing_wakes_a_shell()
     hosted_mail()
     restarting()
     one_line_per_command()
@@ -6809,3 +7075,4 @@ if __name__ == "__main__":
     refused_in_a_restart()
     started_this_moment()
     stopped_until_it_comes_back()
+    why_the_old_folder_stays()

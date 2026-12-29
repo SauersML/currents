@@ -78,6 +78,31 @@ def main():
             if way == "cmd" and what in ("several lines", "a backslash at the end") or way == "PowerShell 5.1" and what in ("nothing", "a backslash at the end"):
                 continue
             one("%s, %s" % (way, what), start, text)
+    # A line that the client prints to copy: the whole of it, by the program and by the file for cmd.
+    client = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py")
+    said = subprocess.run([sys.executable, client, "send", "--to", "moss", "--file=x"], capture_output=True, encoding="utf-8").stderr
+    line = said.partition("If it is the text: currents ")[2].partition("\n")[0]
+    check("the client gives a line to copy", line, said)
+    with open(os.path.join(folder, "currents.cmd"), "w") as f:
+        f.write('@"%~dp0currents.exe" %*\n')  # as install.ps1 writes it
+    for name in ("currents.exe", "currents.cmd") if line else ():
+        shells = {"PowerShell 5.1": [ps5, "-NoProfile", "-Command", "%s %s; exit $LASTEXITCODE" % (name, line)],
+                  "PowerShell 7": [ps7, "-NoProfile", "-Command", "%s %s; exit $LASTEXITCODE" % (name, line)],
+                  "cmd": '%s\\cmd.exe /d /s /c "%s %s"' % (system, name, line)}
+        for shell, command in shells.items():
+            if shell == "PowerShell 7" and not ps7:
+                continue
+            if os.path.exists(got):
+                os.unlink(got)
+            subprocess.run(command, env=env)
+            args = json.load(open(got))["args"] if os.path.exists(got) else None
+            check("%s from %s: the printed line arrives whole" % (name, shell), args == ["send", "--to", "moss", "--", "--file=x"], args)
+    old = os.path.join(folder, "islandmail.exe")  # the old name, where it was: the same program (install.ps1)
+    shutil.copy(exe, old)
+    one("by the old name, signs", lambda t: subprocess.run([old, "send", t], env=env), "https://example.org/?a=1&b=2 100% <a|b>^ %PATH%")
+    if ps7:
+        one("by the old name from PowerShell 7, a link", lambda t: subprocess.run([ps7, "-NoProfile", "-Command", "islandmail send '%s'; exit $LASTEXITCODE" % t], env=env),
+            "https://example.org/?a=1&b=2")
     code = subprocess.run([exe, "-"], env=env, input="gr\u00fc\u00dfe\n".encode()).returncode
     said = json.load(open(got))
     check("what is piped in arrives", code == 7 and said["args"] == ["-"] and said["stdin"] is not None, said)

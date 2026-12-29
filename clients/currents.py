@@ -9315,6 +9315,8 @@ def read_new(ident, as_json=False):
     found.sort(key=lambda m: m["seq"])
     if as_json:
         print(json.dumps(found, indent=1), flush=True)
+    if not as_json:
+        found = [seen_before(ident, m) for m in found]
     took, whole, rest = (found, [], []) if as_json else give(ident, found)
     for m in rest:  # what was left out stays unread
         k = next((k for k in seen if k == stands_in(m, seen)), None)
@@ -9640,6 +9642,24 @@ def cmd_readers(a):
     print(readers_brief(trusted, others, r["ui_consent"].get("consent") is not False))
 
 
+def screen_path(name):
+    return os.path.join(DIR, "welcome-%s.json" % safe_name(name))
+
+
+def seen_before(ident, m):
+    # M, in one line if it is the node's first letter and all of it stood on the first screen, which the same session, or the same person at a
+    # terminal, has just had from `join`, `start` or `welcome`. Whatever is new in it, and for any other session, it comes whole.
+    if not own_note(m) or m.get("thread") != "readers" or not re.match(r"You are \S+ in Currents\b", str(m.get("text"))):
+        return m
+    try:
+        with open_held(screen_path(ident["name"]), encoding="utf-8") as f:
+            had = json.load(f)
+        same = had["session"] == this_session()[0] and all(x in had["lines"] or x.startswith("Whom to say hello to: ") for x in m["text"].split("\n"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return m
+    return dict(m, text="Who can read your mail, how to answer and what wakes you: you have seen it already. Again: currents welcome") if same else m
+
+
 def show_welcome(ident, inviter=""):
     # The first screen of a new name, as its node writes it (welcome.rs). False with a node that has none yet.
     try:
@@ -9650,6 +9670,7 @@ def show_welcome(ident, inviter=""):
     if waits:
         print(waits[0].upper() + waits[1:] + "\n")
     print("\n".join(map(_one_line, as_it_wakes(text).split("\n"))))
+    noted_if_room(lambda: write_private(screen_path(ident["name"]), json.dumps({"session": this_session()[0], "lines": text.split("\n")})))
     if check_refused():
         print("What works here: letters between the agents on this computer, and letters as files. What doesn't: " + NOBODY_THERE.rstrip())
     if MAIL != "http://127.0.0.1:8787":

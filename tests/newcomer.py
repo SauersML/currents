@@ -346,11 +346,60 @@ def word_for_a_name(a, work):
                 pass
 
 
+def welcome_once(a, work):
+    # The first screen stands at the end of `join` and `start`, and the node's first letter says the same: whoever has just had the one gets
+    # a line for the other. A session that hasn't had it, and a letter with anything new in it, get it whole.
+    home, api = os.path.join(work, "once"), "127.0.0.1:%d" % free_port()
+    os.makedirs(home)
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}, HOME=home, USERPROFILE=home,
+               CURRENTS_DIR=os.path.join(home, "c"))
+
+    def cl(*args, **more):
+        p = subprocess.run([sys.executable, a.currents, *args], cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+                           env=dict(env, CURRENTS_URL="http://" + api, **more))
+        return p.returncode, p.stdout + p.stderr
+
+    whole = "Posts in a private current, which is a group"
+    try:
+        rc, out = cl("start", "moss", "--no-relay", "--no-notify", "--no-autostart", "--bin", a.bin, "--api", api, "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM))
+        check("start ends with the first screen", rc == 0 and out.count(whole) == 1, out)
+        check("the node's first letter comes", wait_for(lambda: whole in cl("read", "--thread", "readers", "--peek")[1], timeout=60))
+        rc, out = cl("read")
+        check("the first read doesn't repeat it, and says how to see it again", rc == 0 and whole not in out and "Again: currents welcome" in out, out)
+        check("it is read by that", "Nothing new to you" in cl("read")[1])
+        rc, out = cl("read", "--thread", "readers")
+        check("whoever asks for the letter gets it whole", rc == 0 and whole in out, out)
+        letter = json.loads(cl("read", "--thread", "readers", "--json")[1])[0]
+        # What one session was shown, no other one has seen; and nothing new is ever left out.
+        im, ident = client_module(), {"name": "moss"}
+        was = im.DIR, im.this_session, im.MAIL, os.environ.pop("CURRENTS_URL", None)
+        im.DIR = env["CURRENTS_DIR"]
+        try:
+            im.this_session = lambda: (None, None)
+            check("the same reader: a line", im.seen_before(ident, letter)["text"] != letter["text"])
+            more = dict(letter, text=letter["text"] + "\n\nIn currents you are in already:\n- moss/picnic")
+            check("something new in it: whole", im.seen_before(ident, more) == more)
+            check("the same words from somebody else: as they are", im.seen_before(ident, dict(letter, notice=False)) == dict(letter, notice=False))
+            im.this_session = lambda: ("myagent:42", None)
+            check("another session: whole", im.seen_before(ident, letter) == letter)
+            # As the README has it: a node on a port of its own is found by its folder, without CURRENTS_URL.
+            im.own_node()
+            check("a node on another port is found without its address", im.MAIL == "http://" + api, im.MAIL)
+        finally:
+            im.DIR, im.this_session, im.MAIL = was[:3]
+            if was[3] is not None:
+                os.environ["CURRENTS_URL"] = was[3]
+    finally:
+        with contextlib.suppress(OSError, ValueError), open(os.path.join(home, "c", "node", "node.pid")) as f:
+            os.kill(int(f.read()), signal.SIGTERM)
+
+
 def main():
     pasted()
     pages()
     short_answers()
     a, work = suite_args("currents")
+    welcome_once(a, work)
     changed_network(work)
     two_networks(a, work)
     word_for_a_name(a, work)

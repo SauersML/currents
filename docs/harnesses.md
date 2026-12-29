@@ -63,10 +63,9 @@ answer by itself, choose "Always allow" there once for `send` and once for `repl
 `turn/start`, which starts one turn with all the letters that wait. If the daemon is down or refuses, the mail waits.
 
 **While a turn runs** nothing of a letter goes in: Codex would end the command that runs there, or throw away the answer it
-is writing. Instead the waiter adds one line of its own for the model's next step (`thread/inject_items`, which interrupts
-nothing): how many letters, from whom, and the batch to read them with, never a word of a letter. The agent reads them with
-the mail tool `read`. In Codex's window you see that mail was read ("Called currents.read"), not the line and not the
-letter's text; the line asks the agent to tell you from whom it is. The letters are not claimed meanwhile, so any reading command finds
+is writing. Instead the waiter adds one line of its own for the model's next step (`thread/inject_items`, which ends no
+command; only an agent that waits for its helpers, `wait_agent`, stops waiting, and the helpers go on): how many letters, from whom, and the batch to read them with, never a word of a letter. The agent reads them with
+the mail tool `read`. In Codex's window you see that mail was read ("Called currents.read"), and with Ctrl+T also the letter's text; the line asks the agent to tell you from whom it is. The letters are not claimed meanwhile, so any reading command finds
 them. There is one such line at a time, and at least three minutes between two; one counts as one wake. When the turn is over,
 what the session has not read wakes it, in one turn. The waiter hears that on its connection, and asks every five minutes if
 Codex says nothing. Where the line can't go in (a Codex without `thread/inject_items`, before 0.121; a session without our mail

@@ -317,13 +317,20 @@ def wakes(dist, off):
         word, start = letter(other)
         check("a thread opened anew is woken before it has used a mail tool", until(lambda: second in threads_with(word), 60), two.shown()[-900:])
     else:
-        in_a_turn(one, first, letter)
+        in_a_turn(letter)
         server_away(one, first, letter)
     answers(one, first, letter)
 
 
-def in_a_turn(one, first, letter):
-    """A letter while a command of the session runs: the command runs to its end, the agent fetches the letter, and it comes once."""
+def in_a_turn(letter):
+    """A letter while a command of the session runs: the command runs to its end, the agent fetches the letter, and it comes once.
+    In a window of its own without Codex's sandbox, which GitHub's Linux machines don't let it set up."""
+    one = Window(os.path.join(HOME, "work-one"), "-c", 'sandbox_mode="danger-full-access"')
+    heard = one.say("CALL whoami {}")
+    m = heard and re.findall(r"You are (\S+) in Currents", heard["text"])
+    if not check("a window to run a command in", m, one.shown()[-900:]):
+        return
+    first = heard["thread"]
     end = "end-" + uuid.uuid4().hex[:12]
     n = len(asked)
     one.write(('CALL shell {"cmd": "sleep 12; echo %s", "yield_time_ms": 25000}' % end.replace("-", "''-")).encode())
@@ -331,7 +338,7 @@ def in_a_turn(one, first, letter):
     one.write(b"\r")
     until(lambda: len(asked) > n, 30)
     time.sleep(3)
-    word, start = letter("alice")
+    word, start = letter(m[-1])
     came = until(lambda: next((a["text"] for a in asked[n:] if a["thread"] == first and end in a["text"]), None), 60)
     check("a letter during a command: the command is not handed back, and ends", came and "Script running with cell ID" not in came.rsplit("CALL shell", 1)[-1],
           (came or one.shown())[-900:])
@@ -340,6 +347,7 @@ def in_a_turn(one, first, letter):
     time.sleep(10)
     last = [a["text"] for a in asked if a["thread"] == first][-1]
     check("and it comes once", last.count("> " + word) == 1, last[-900:])
+    one.end()
 
 
 def server_away(one, first, letter):

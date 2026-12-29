@@ -14357,7 +14357,7 @@ class CodexThread:
                                  "input": [{"type": "text", "text": text, "text_elements": []}]})
 
     def add(self, text):
-        # For the model's next step in the turn that runs. It interrupts nothing and starts nothing.
+        # For the model's next step in the turn that runs. It starts nothing and ends no command, only a `wait_agent`.
         self.call("thread/inject_items", {"threadId": self.id, "items": [
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}]})
 

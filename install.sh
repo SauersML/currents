@@ -59,7 +59,7 @@ case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
 tidy() {   # also what is still downloading, when another part has failed
     local pid
     for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
-    rm -rf "$tmp"
+    rm -rf "$tmp" ${new_node:+"$new_node"}
 }
 trap tidy EXIT
 
@@ -177,7 +177,7 @@ find_python() {  # $py: a Python for the client
 }
 right_python() { "$py" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"; }
 
-# A Python environment in $1 with what pip is told after it (uv when present: much faster than venv + pip). Never a
+# A Python environment in $1, where nothing is yet, with what pip is told after it (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
 make_venv() {
     local venv="$1" py f conf hashes=()
@@ -190,15 +190,12 @@ make_venv() {
         done
         # Whatever those say. Releases before v0.5.3 have no hashes in their list.
         ! grep -qs -e --hash= "${2:-}" || hashes=(--require-hashes)
-        [ -x "$venv/bin/python" ] || uv venv -q "${conf[@]}" --python "${UV_PYTHON:-~=3.9}" "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
+        uv venv -q "${conf[@]}" --python "${UV_PYTHON:-~=3.9}" "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
         uv pip install -q "${conf[@]}" --python "$venv/bin/python" --only-binary cryptography ${hashes[@]+"${hashes[@]}"} "$@" 2>"$tmp/pip.log" || no_package
     else
         find_python
         right_python
-        # One that was cut off while it was made has a python and no pip, and one from uv or from the files below never had it.
-        if ! "$venv/bin/python" -I -B -m pip --version >/dev/null 2>&1; then
-            "$py" -I -B -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
-        fi
+        "$py" -I -B -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
         "$venv/bin/python" -I -B -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
     fi
 }
@@ -939,22 +936,33 @@ EOF
     right_sum "$PROGRAM"
 fi
 
-# The client's private Python environment.
+# The client's private Python environment. The one that is in use is never worked in: a new one is made beside it, looked at, and only then
+# takes its place. Whatever fails before that, the installed client goes on with the one it has.
 venv="$SHARE/venv"
 own_python() {
-    local lib new="$venv"
+    local lib new="$venv.new"
     if ! cmp -s "$tmp/requirements.txt" "$tmp/requirements-check.txt"; then how=other; fi   # another release than this script's
-    case "$how" in
-        there) return ;;
-        packages|venv)   # beside one that is there already
-            [ ! -e "$venv" ] || { new="$venv.new"; rm -rf "$new"; }
-            if new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there; then
-                [ "$new" = "$venv" ] || { rm -rf "$venv.old"; mv "$venv" "$venv.old"; mv "$new" "$venv"; rm -rf "$venv.old"; }
-                return
-            fi
-            rm -rf "$new" ;;
-    esac
-    make_venv "$venv" -r "$tmp/requirements.txt"
+    [ "$how" != there ] || return 0
+    # An exchange that was cut off between its two steps.
+    if [ ! -e "$venv" ] && [ -e "$venv.old" ]; then mv "$venv.old" "$venv"; fi
+    trap "rm -rf $(printf %q "$new")" EXIT   # half of a new one, or the one that was exchanged
+    rm -rf "$new"
+    case "$how" in packages|venv) new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there || { rm -rf "$new"; how=other; } ;; esac
+    case "$how" in packages|venv) ;; *) make_venv "$new" -r "$tmp/requirements.txt" ;; esac
+    "$new/bin/python" -I -B -c 'from cryptography import x509' || die "the new Python environment for the client does not run"
+    if [ -e "$venv" ]; then exchange "$new" "$venv"; else mv "$new" "$venv"; fi || die "the new Python environment could not take its place at $venv"
+}
+exchange() {  # folder $1 takes the place of $2, and $2 that of $1
+    # In one step, where the system and the disk can: there is no moment without an environment, also if the computer goes off.
+    ! "$1/bin/python" -I -B -c 'import ctypes, os, sys
+a, b = map(os.fsencode, sys.argv[1:])
+c = ctypes.CDLL(None)
+sys.exit(1 if (c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)) else 0)' "$1" "$2" 2>/dev/null || return 0
+    trap '' INT TERM HUP   # not between the two
+    rm -rf "$2.old"
+    mv "$2" "$2.old" || return 1
+    mv "$1" "$2" || { rm -rf "$2"; mv "$2.old" "$2"; return 1; }
+    rm -rf "$2.old"
 }
 new_python() {
     # The one made for the check goes on as the client's: its python finds what is beside it, wherever it is.
@@ -972,21 +980,24 @@ compile_client() {
     "$venv/bin/python" -I -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)' \
         "$SHARE/currents.py" >/dev/null 2>&1 || true
 }
+put() { cp "$1" "$2.new" && mv -f "$2.new" "$2" || { rm -f "$2.new"; die "$2 could not be written"; }; }   # whole or not at all, as on a full disk
 mkdir -p "$BIN_DIR" "$SHARE"
+# The program has to run here before it takes the place of the one that does.
+new_node="$BIN_DIR/.currents-node.new"
+cp "$tmp/$PROGRAM" "$new_node" && chmod 755 "$new_node" || die "the program could not be written to $BIN_DIR. The installed programs were not changed"
+"$new_node" --version || die "this release's currents-node does not run on this system (the lines before this one say why), so the installed programs were not changed. On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 # Waited for at once: what follows needs it, and without it the programs that are here stay in use.
 begin own own_python
 finish own "making the client's Python environment" "the installed programs were not changed"
 # Rename over the old binary: a running node keeps its open copy.
-cp "$tmp/$PROGRAM" "$BIN_DIR/.currents-node.new"
-chmod 755 "$BIN_DIR/.currents-node.new"
-mv -f "$BIN_DIR/.currents-node.new" "$BIN_DIR/currents-node"
-cp "$tmp/requirements.txt" "$SHARE/"
-cp "$tmp/$CLIENT" "$SHARE/currents.py"
-cp "$tmp/check_release.py" "$SHARE/"   # `currents update` checks the next release's installer with it before that runs
-[ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$SHARE/"
+mv -f "$new_node" "$BIN_DIR/currents-node"
+put "$tmp/requirements.txt" "$SHARE/requirements.txt"
+put "$tmp/$CLIENT" "$SHARE/currents.py"
+put "$tmp/check_release.py" "$SHARE/check_release.py"   # `currents update` checks the next release's installer with it before that runs
+[ ! -f "$tmp/$PI" ] || put "$tmp/$PI" "$SHARE/$PI"
 if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
     mkdir -p "$SHARE/opencode-currents"
-    cp "$tmp/$OPENCODE" "$SHARE/opencode-currents/index.js"
+    put "$tmp/$OPENCODE" "$SHARE/opencode-currents/index.js"
 fi
 # The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's. The file
 # is kept, and comes back with a version whose client has no mail tools (--tag, to go back).
@@ -1007,12 +1018,13 @@ fi
 
 # As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
 start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
-cat > "$BIN_DIR/currents" <<EOF
+cat > "$tmp/command" <<EOF
 #!/bin/sh
 # Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
 PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
 EOF
-chmod 755 "$BIN_DIR/currents"
+chmod 755 "$tmp/command"
+put "$tmp/command" "$BIN_DIR/currents"
 
 # The old commands, as other names of these two: only where something from before the new name is, or a version from then is
 # installed. A link or a script of the user's own under such a name stays theirs.
@@ -1034,7 +1046,6 @@ else
     ln -sf currents "$f.new" && mv -f "$f.new" "$f"
 fi
 
-"$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 compile_client
 # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
 # `currents update` shows of all this only the lines that begin with "currents: ".

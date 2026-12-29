@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Parts of the installers, taken out of install.sh and install.ps1 as they stand: a download that breaks off is fetched again and never
 taken for a whole file; a file that a release doesn't have is left out; each download has its own time; when one part fails, nothing
-goes on in the background; on Windows an environment that is in use gets its new packages. A server here stands for GitHub.
+goes on in the background; whatever fails while the client's Python environment is made, the installed client still runs; on Windows an environment that is in use gets its new packages. A server here stands for GitHub.
 
   python3 tests/installer.py [--workdir DIR]
 """
@@ -123,6 +123,8 @@ def shell(base, work):
           and not os.path.exists(os.path.join(there, "how")), (rc, out))
     compiled_once(work, script)
     one_environment(work, script)
+    old_one_answers(work, script)
+    programs_stay(work, script)
     # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
     check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
           and "get_signature" not in script)
@@ -157,11 +159,12 @@ def compiled_once(work, script):
     with open(os.path.join(share, "venv", "bin", "python"), "w") as f:
         f.write("#!/bin/sh\nexec '%s' \"$@\"\n" % sys.executable)
     os.chmod(f.name, 0o755)
-    part = re.search(r'(?ms)^start=.*?^EOF\nchmod 755 "\$BIN_DIR/currents"\n', script)
+    part = re.search(r'(?ms)^start=.*?^EOF\nchmod 755 "\$tmp/command"\nput .*?\n', script)
     keep = re.search(r"(?ms)^compile_client\(\) \{.*?^\}\n", script)
-    if not (part and keep):
+    put = re.search(r"(?m)^put\(\) \{.*\n", script)
+    if not (part and keep and put):
         return check("the command `currents` runs a client that is compiled once", False, "install.sh compiles nothing")
-    text_ = "set -euo pipefail\nSHARE='%s' BIN_DIR='%s' venv='%s'\n" % (share, bins, os.path.join(share, "venv")) + keep[0] + part[0] + "compile_client\n"
+    text_ = "set -euo pipefail\nSHARE='%s' BIN_DIR='%s' venv='%s' tmp='%s'\n" % (share, bins, os.path.join(share, "venv"), work) + put[0] + keep[0] + part[0] + "compile_client\n"
 
     def write(what):
         with open(client, "w") as f:
@@ -199,14 +202,14 @@ def compiled_once(work, script):
 def one_environment(work, script):
     """#270: the environment that was made for the check becomes the client's own. If it isn't right, or the release has other packages,
     one is made as before."""
-    fn = "".join(m[0] for m in re.finditer(r"(?ms)^(own|new)_python\(\) \{.*?^\}\n", script))
+    fn = "".join(m[0] for m in re.finditer(r"(?ms)^(?:(?:own|new)_python|exchange)\(\) \{.*?^\}\n", script))
     for name, same, right, earlier, want in (("a new computer", True, True, False, "checked "), ("an update", True, True, True, "checked "),
-                                             ("one that is not right", True, False, True, "earlier made "), ("a release with other packages", False, True, False, "made "),
-                                             ("such a release over an earlier one", False, True, True, "earlier made ")):
+                                             ("one that is not right", True, False, True, "made "), ("a release with other packages", False, True, False, "made "),
+                                             ("such a release over an earlier one", False, True, True, "made ")):
         base = os.path.join(work, "env " + name)
         os.makedirs(os.path.join(base, "tmp", "venv", "bin"))
         with open(os.path.join(base, "tmp", "venv", "bin", "python"), "w") as f:
-            f.write("#!/bin/sh\nexit %d\n" % (0 if right else 1))
+            f.write("#!/bin/sh\ncase \"$*\" in *ctypes*) exit 1 ;; esac\nexit %d\n" % (0 if right else 1))   # no exchange in one step
         os.chmod(f.name, 0o755)
         for file, text in (("requirements.txt", "a"), ("requirements-check.txt", "a" if same else "b"), ("venv/mark", "checked ")):
             with open(os.path.join(base, "tmp", file), "w") as f:
@@ -216,12 +219,126 @@ def one_environment(work, script):
             os.mkdir(venv)
             with open(os.path.join(venv, "mark"), "w") as f:
                 f.write("earlier ")
-        p = subprocess.run(["bash", "-c", "set -euo pipefail\ntmp='%s' venv='%s' how=venv py=''\nmake_venv() { mkdir -p \"$1\"; printf 'made ' >>\"$1/mark\"; }\n%sown_python"
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\ntmp='%s' venv='%s' how=venv py=''\nmake_venv() { mkdir -p \"$1/bin\"; printf 'made ' >>\"$1/mark\"; printf '#!/bin/sh\\ncase \"$*\" in *ctypes*) exit 1 ;; esac\\n' >\"$1/bin/python\"; chmod 755 \"$1/bin/python\"; }\n%sown_python"
                             % (os.path.join(base, "tmp"), venv, fn)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         with open(os.path.join(venv, "mark")) as f:
             got = f.read()
         left = [n for n in os.listdir(base) if n.startswith("venv.")]
         check("one Python environment, %s" % name, p.returncode == 0 and got == want and not left, (p.stdout, got, left))
+
+
+def old_one_answers(work, script):
+    """Whatever stops the making of the client's environment, the one that is in use stays whole, and nothing of a new one is left."""
+    def body(name):
+        return re.search(r"(?ms)^%s\(\) \{[^\n]*\}[^\n]*\n|^%s\(\) \{.*?^\}\n" % (name, name), script)[0]
+    fn = "".join(map(body, ("tidy", "step", "begin", "finish", "need_python", "no_package", "find_python", "right_python", "make_venv", "own_python", "exchange", "new_python")))
+    tools = os.path.join(work, "without uv")
+    os.mkdir(tools)
+    for name in ("bash", "sh", "rm", "mv", "cp", "cat", "cmp", "grep", "tail", "sed", "mkdir", "chmod", "sleep", "kill"):
+        if shutil.which(name):
+            os.symlink(shutil.which(name), os.path.join(tools, name))
+
+    def program(name, text):
+        with open(os.path.join(tools, name), "w") as f:
+            f.write("#!/bin/sh\n" + text)
+        os.chmod(f.name, 0o755)
+
+    def packages(folder, version):
+        os.makedirs(os.path.join(folder, "cryptography"))
+        for file, text in (("__init__.py", "__version__ = '%s'\n" % version), ("x509.py", "")):
+            with open(os.path.join(folder, "cryptography", file), "w") as f:
+                f.write(text)
+    real = "exec '%s' \"$@\"\n" % sys.executable
+    no_venv = "case \"$*\" in *'-m venv'*) echo 'No module named venv' >&2; exit 1 ;; esac\n" + real
+    n = [0]
+
+    def arrives(tmp, same=True):
+        os.makedirs(tmp)
+        packages(os.path.join(tmp, "packages"), "2")
+        for file, text in (("requirements.txt", "cryptography==0.0.1\n"), ("requirements-check.txt", "cryptography==0.0.1\n" if same else "another"), ("get_packages.py", "")):
+            with open(os.path.join(tmp, file), "w") as f:
+                f.write(text)
+
+    def play(how, same=True, python=real, before="", cut="", **env):
+        n[0] += 1
+        base = os.path.join(work, "a home %d" % n[0])
+        tmp, venv = os.path.join(base, "tmp"), os.path.join(base, "share", "venv")
+        os.makedirs(os.path.dirname(venv))
+        subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", venv], check=True, timeout=120)   # as the installer has made them since v0.5.10
+        packages(next(os.path.join(d, "site-packages") for d, folders, _ in os.walk(venv) if "site-packages" in folders), "1")
+        arrives(tmp, same)
+        program("python3", python)
+        text = ("set -euo pipefail\ncd '%s'\ntmp=$PWD SHARE='%s' venv='%s' os=Linux WHAT_FOR='' how=%s py=python3\ndie() { echo \"error: $*\" >&2; exit 1; }\n%s%s\n%s\n"
+                "begin own own_python\n%sfinish own 'making it'\necho done\n" % (tmp, os.path.dirname(venv), venv, how, fn, "trap tidy EXIT", before, cut))
+        p = subprocess.run(["bash", "-c", text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+                           env=dict(os.environ, PATH=tools, PIP_RETRIES="0", PIP_INDEX_URL="http://127.0.0.1:9/simple", **env))
+        return p.returncode, p.stdout, answers(venv), sorted(f for f in os.listdir(os.path.dirname(venv))), venv, text
+
+    def answers(venv):
+        p = subprocess.run([os.path.join(venv, "bin", "python"), "-I", "-B", "-c", "from cryptography import x509, __version__; print(__version__)"],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60) if os.path.exists(os.path.join(venv, "bin", "python")) else None
+        return p.stdout.strip() if p else "no environment"
+
+    two_steps = re.sub(r"(?ms)^    ! .*?\|\| return 0\n", "", body("exchange"))
+    assert two_steps != body("exchange")
+    for name, how, same in (("the same packages", "old", True), ("going back to a release with other packages", "there", False)):
+        for what, more, why in (("no venv in the Python here", {"python": no_venv}, "can't make an environment"), ("no network", {}, "could not get the Python package"),
+                                ("a disk that is full", {"before": "ulimit -f 1\n"}, "error: ")):
+            rc, out, got, left, *_ = play(how, same, **more)
+            check("%s, %s: said, and the old environment is whole" % (name, what), rc != 0 and why in out and got == "1" and left == ["venv"], (rc, out, got, left))
+    rc, out, got, left, *_ = play("packages", python=no_venv)
+    check("the packages' own files, and no venv: the same", rc != 0 and "can't make an environment" in out and got == "1" and left == ["venv"], (rc, out, got, left))
+    for name, more in (("in one step", {}), ("in two steps", {"before": two_steps})):
+        rc, out, got, left, *_ = play("packages", **more)
+        check("a new one takes its place, %s" % name, rc == 0 and got == "2" and left == ["venv"], (rc, out, got, left))
+    refuses = "mv() { case \"$1\" in *venv.new) echo 'mv: no' >&2; return 1 ;; esac; command mv \"$@\"; }\n"
+    rc, out, got, left, *_ = play("packages", before=two_steps + refuses)
+    check("the second of two steps fails: the old one is put back", rc != 0 and "could not take its place" in out and got == "1" and left == ["venv"], (rc, out, got, left))
+    # Stopped hard between the two steps, as when the computer goes off: the next installation puts the old one back first, also if it then fails.
+    stops = "mv() { case \"$1\" in *venv.new) sh -c 'kill -9 $PPID'; sleep 5 ;; esac; command mv \"$@\"; }\n"
+    rc, out, got, left, venv, text = play("packages", before=two_steps + stops)
+    check("(stopped between the two: only the kept one is there)", rc != 0 and "venv.old" in left and "venv" not in left, (rc, out, left))
+    program("python3", no_venv)
+    arrives(os.path.join(os.path.dirname(os.path.dirname(venv)), "tmp"))
+    p = subprocess.run(["bash", "-c", text.replace(stops, "").replace("how=packages", "how=old")], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+                       env=dict(os.environ, PATH=tools))
+    check("stopped between the two steps: the next installation puts the old one back, though it can't make a new one", p.returncode != 0 and "can't make an environment" in p.stdout and answers(venv) == "1", (p.stdout, answers(venv)))
+    # In one step there is no moment without an environment.
+    other = venv + "-b"
+    shutil.copytree(venv, other, symlinks=True)
+    shutil.rmtree(venv + ".old", ignore_errors=True)
+    looks = subprocess.Popen([sys.executable, "-c", "import os, sys\nn = gone = 0\nwhile not os.path.exists(sys.argv[2]):\n    n += 1\n    gone += not os.path.exists(sys.argv[1])\nprint(n, gone)",
+                              os.path.join(venv, "bin", "python"), os.path.join(work, "enough")], stdout=subprocess.PIPE, text=True)
+    p = subprocess.run(["bash", "-c", "set -euo pipefail\n%s\nmv() { echo 'two steps'; command mv \"$@\"; }\nfor i in 1 2 3 4 5 6 7 8 9 10; do exchange '%s' '%s'; done" % (
+        re.search(r"(?ms)^exchange\(\) \{.*?^\}\n", script)[0], other, venv)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    open(os.path.join(work, "enough"), "w").close()
+    n_, gone = map(int, looks.communicate(timeout=60)[0].split())
+    if "two steps" in p.stdout:
+        print("     (this disk exchanges only in two steps)")
+    else:
+        check("exchanged ten times in one step: never a moment without one", p.returncode == 0 and gone == 0 and n_ > 100, (p.stdout, n_, gone))
+
+
+def programs_stay(work, script):
+    """A program that doesn't run on this system, and a disk that is full, replace nothing."""
+    bins, share, tmp = (os.path.join(work, "kept", n) for n in ("bin", "share", "tmp"))
+    for d in (bins, share, tmp):
+        os.makedirs(d)
+    m = re.search(r"(?ms)^put\(\) \{.*?^put \"\$tmp/\$CLIENT\" .*?\n", script)
+    tidy = re.search(r"(?ms)^tidy\(\) \{.*?^\}\ntrap tidy EXIT\n", script)
+    for name, new, limit, want in (("a program that doesn't run here", "exit 1", "", "stays"), ("a disk that is full", "exit 0", "ulimit -f 1\n", "stays"), ("a program that runs", "exit 0", "", "goes")):
+        for folder, text in ((bins, "old"), (tmp, "#!/bin/sh\n%s\n%s" % (new, "# long\n" * 1000))):
+            with open(os.path.join(folder, "currents-node"), "w") as f:
+                f.write(text)
+        for folder, text in ((share, "old"), (tmp, "new " * 1000)):
+            for file in ("currents.py", "requirements.txt"):
+                with open(os.path.join(folder, file), "w") as f:
+                    f.write(text)
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\nBIN_DIR='%s' SHARE='%s' tmp='%s' PROGRAM=currents-node CLIENT=currents.py REPO=x\ndie() { echo \"error: $*\" >&2; exit 1; }\nbegin() { :; }\nfinish() { :; }\n%s%s%s"
+                            % (bins, share, tmp, limit, tidy[0].replace('rm -rf "$tmp"', "rm -rf"), m[0])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        now = [open(os.path.join(d, f)).read() == "old" for d, f in ((bins, "currents-node"), (share, "currents.py"), (share, "requirements.txt"))]
+        left = [f for d in (bins, share) for f in os.listdir(d) if "new" in f]
+        check("%s: the installed one %s" % (name, want), (p.returncode != 0) == (want == "stays") and now == [want == "stays"] * 3 and not left, (p.returncode, p.stdout, now, left))
 
 
 def windows(base, work, exe):

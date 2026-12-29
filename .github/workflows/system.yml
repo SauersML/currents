@@ -332,9 +332,14 @@ jobs:
           $islandmail = "$HOME\.local\bin\islandmail.cmd"
           & $islandmail start moss --no-relay --listen 127.0.0.1:18701 --api 127.0.0.1:18702 --no-notify | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            # v0.4.4 gives up when its new node takes over 2 seconds for an answer. The same line again goes on from there.
-            echo "v0.4.4 gave up at its first start; once more"
-            Start-Sleep -Seconds 10
+            # It gives up when one answer of its new node takes over 2 seconds, and leaves the node running. So, as a person would: look
+            # whether the node came. If it did, the same line goes on from there; if not, the old release really doesn't start.
+            $came = $false
+            foreach ($i in 1..60) {
+              try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 http://127.0.0.1:18702/api/node | Out-Null; $came = $true; break } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $came) { throw "the old release's node did not come" }
+            echo "v0.4.4 gave up at its first start, and its node came after that: the same line again"
             & $islandmail start moss --no-relay --listen 127.0.0.1:18701 --api 127.0.0.1:18702 --no-notify | Out-Null
           }
           if ($LASTEXITCODE -ne 0) { throw "the old release does not start" }

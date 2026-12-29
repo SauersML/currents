@@ -5643,7 +5643,7 @@ def restart_node(a, config):
     stop(by_hand)
     if by and by_hand and gone(15, by_hand) and of_service not in pids:
         store_free(config, 15)
-    log, started, before_it = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config)
+    log, started, before_it, told = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config), 0
     if not (by and by()):
         stop(pids)
         if not gone(15):  # one that hangs
@@ -5661,8 +5661,14 @@ def restart_node(a, config):
             with open(log, encoding="utf-8", errors="replace") as f:
                 why = " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400]
             user = re.search(r"already in use by process (\d+) ", why)
+            port = re.search(r"\bport \d+ is taken by .*?(?=\. For this node|$)", why)
             # The one that was just ended still closes its files; and Windows frees the ports a little later, and doesn't say whose the store is.
-            if (os.name == "nt" or user and int(user[1]) in before) and time.monotonic() < until - 45:
+            # Another program can have taken the port in between, perhaps for a moment only: without this nobody would start the node again.
+            if (os.name == "nt" or port or user and int(user[1]) in before) and time.monotonic() < until - 45:
+                told += bool(port)
+                if told == 2:
+                    sys.stderr.write("currents: %s. Trying again, for up to 15 seconds\n" % port[0])
+                    sys.stderr.flush()
                 time.sleep(2)
                 started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
                 continue

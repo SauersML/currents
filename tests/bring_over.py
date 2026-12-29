@@ -452,6 +452,14 @@ class Home:
             except OSError:
                 pass
         wait_for(lambda: not self.running(), timeout=20)
+        if os.name == "nt":  # a move starts the job that keeps waiters running again, where Windows has it at login, as after real_login_windows.py
+            locks = {os.path.realpath(os.path.join(self.dir, f, "notify", "keep.lock")) for f in (".islandmail", ".currents")}
+            for one in holders([f for f in locks if os.path.exists(f)]):
+                pid = one.split()[0]
+                line = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter 'ProcessId=%s').CommandLine" % pid],
+                                      capture_output=True, text=True, errors="replace").stdout.strip() if pid.isdigit() else ""
+                if line.endswith("notify keep"):
+                    os.kill(int(pid), signal.SIGTERM)
 
     # What has to hold.
     def whole(self, what, folder=None):

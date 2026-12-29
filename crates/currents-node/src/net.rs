@@ -1777,7 +1777,7 @@ impl Keeper {
         relay_mode(&relay_entries(&node.members.read().unwrap(), &cfg.relay))?;
         *node.net_way.lock().unwrap() = crate::ways::Ways::new(cfg.proxy.as_deref());
         let chores = chores(cfg, &node)?;
-        let net = if block_in_place(|| node.is_alone())? { None } else { Some(open(cfg, node.clone(), outbound.clone()).await.map_err(|e| e.context(why_shut(cfg)))?) };
+        let net = if block_in_place(|| node.is_alone())? { None } else { Some(open(cfg, node.clone(), outbound.clone(), false).await.map_err(|e| e.context(why_shut(cfg)))?) };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let pulse = Arc::new(AtomicU64::new(0));
         let (_guarded, ended) = std::sync::mpsc::channel();
@@ -1839,6 +1839,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
               watch: Watch, pulse: Arc<AtomicU64>, restart: Restart, mut stopped: tokio::sync::oneshot::Receiver<()>) {
     let mut wait = watch.alone;
     let mut pause = Duration::from_secs(1);
+    let mut fresh = false;
     loop {
         let Some(open_net) = net.take() else {
             if alone(&node).await {
@@ -1851,7 +1852,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
                 if alone(&node).await { continue; }
                 tracing::info!("another node may come: opening the network");
             }
-            match open(&cfg, node.clone(), outbound.clone()).await {
+            match open(&cfg, node.clone(), outbound.clone(), fresh).await {
                 Ok(n) => {
                     (net, pause) = (Some(n), Duration::from_secs(1));
                     node.net_fault.lock().unwrap().take();
@@ -1893,6 +1894,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
             Closed::Alone => tracing::info!("the last other node has left the trust file; closing the network"),
             Closed::Stopped => {}
         }
+        fresh = matches!(why, Closed::Failed(_));
         let (closed, ended) = open_net.close().await;
         if let Err(e) = closed { tracing::warn!("closing the network: {e:#}"); }
         match why {
@@ -3360,11 +3362,52 @@ fn why_shut(cfg: &Config) -> String {
     }
 }
 
-async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound) -> Result<Net> {
-    let mut builder = node.net_way.lock().unwrap().build(endpoint_builder(cfg.pq_only(), cfg.system_certificates));
-    if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
-    builder = builder.bind_addr(SocketAddrV4::new(cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), cfg.iroh_port))?;
-    open_with(builder, cfg, node, outbound).await
+/// Where the UDP ports are kept that the system gave this node last, IPv4 then IPv6.
+const LAST_PORTS: &str = "udp_ports";
+
+/// The ports for a node whose config names none: those of last time, each if nobody has it now, else 0 for any. Another node that was
+/// connected with this one goes on sending to its last address for up to 20 s after this program ended without a word, also what is meant
+/// to begin a new connection; so there it finds this one again at once.
+fn ports_again(node: &Node, ip: Ipv4Addr) -> [u16; 2] {
+    let last: Option<String> = node.store.read().query_row("SELECT v FROM settings WHERE k = ?", [LAST_PORTS], |r| r.get(0)).ok();
+    let mut last = last.iter().flat_map(|v| v.split(' ')).map(|p| p.parse::<u16>().unwrap_or(0));
+    let mut free = |ip: std::net::IpAddr| last.next().filter(|p| *p != 0 && std::net::UdpSocket::bind((ip, *p)).is_ok()).unwrap_or(0);
+    [free(ip.into()), free(std::net::Ipv6Addr::UNSPECIFIED.into())]
+}
+
+fn keep_ports(node: &Node, endpoint: &Endpoint) {
+    let bound = endpoint.bound_sockets();
+    let of = |v4: bool| bound.iter().find(|a| a.is_ipv4() == v4).map_or(0, |a| a.port());
+    if let Err(e) = node.store.conn().execute("INSERT INTO settings (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2 WHERE v != ?2",
+                                              [LAST_PORTS, &format!("{} {}", of(true), of(false))]) {
+        tracing::warn!("keeping the UDP ports for the next start: {e:#}");
+    }
+}
+
+/// `fresh`: at any free port, as the one of last time may be what doesn't work.
+async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound, fresh: bool) -> Result<Net> {
+    let ip = cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let build = |v4: u16, v6: u16| -> Result<iroh::endpoint::Builder> {
+        let mut builder = node.net_way.lock().unwrap().build(endpoint_builder(cfg.pq_only(), cfg.system_certificates));
+        if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
+        builder = builder.bind_addr(SocketAddrV4::new(ip, v4))?;
+        if v6 != 0 && cfg.iroh_ip.is_none() {
+            builder = builder.bind_addr(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, v6, 0, 0))?;
+        }
+        Ok(builder)
+    };
+    // A port that somebody chose is the only one.
+    if cfg.iroh_port != 0 { return open_with(build(cfg.iroh_port, 0)?, cfg, node.clone(), outbound).await; }
+    let [v4, v6] = if fresh { [0, 0] } else { block_in_place(|| ports_again(&node, ip)) };
+    let net = match open_with(build(v4, v6)?, cfg, node.clone(), outbound.clone()).await {
+        Err(e) if v4 != 0 || v6 != 0 => {  // another program was quicker
+            tracing::debug!("opening the network at the UDP ports of last time: {e:#}");
+            open_with(build(0, 0)?, cfg, node.clone(), outbound).await?
+        }
+        net => net?,
+    };
+    block_in_place(|| keep_ports(&node, &net.endpoint));
+    Ok(net)
 }
 
 #[cfg(test)]
@@ -5776,6 +5819,81 @@ mod tests {
         let keeper = Keeper::watching(&cfg, node.clone(), rx, CLOSELY, quiet).await?;
         assert!(matches!(join(&node).await, Outcome::Unreachable(_)));
         keeper.shutdown().await;
+        Ok(())
+    }
+
+    /// A node whose config names no port has the same one after a restart. Where another program has it by then, it takes any at once, and
+    /// that one the next time. A port that somebody chose stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_comes_back_at_the_port_it_had() -> Result<()> {
+        for ip in [Some(Ipv4Addr::LOCALHOST), None] {
+            let seed = Seed::generate();
+            let (node, _, mut cfg, _) = stopped(&[on_loopback(&[&seed], "fern")], std::slice::from_ref(&seed), &[])?.pop().unwrap();
+            (cfg.iroh_ip, cfg.iroh_port) = (ip, 0);
+            let opened = async |cfg: &Config, fresh: bool| -> Result<Vec<SocketAddr>> {
+                let net = open(cfg, node.clone(), Arc::new(tokio::sync::Mutex::new(mpsc::channel(1).1)), fresh).await?;
+                let mut at = net.endpoint.bound_sockets();
+                at.sort();
+                net.shutdown().await?;
+                node.dialer.lock().unwrap().take();
+                until("its ports are free again", || at.iter().all(|a| std::net::UdpSocket::bind(a).is_ok())).await;
+                Ok(at)
+            };
+            let up = async |cfg: &Config| opened(cfg, false).await;
+            let first = up(&cfg).await?;
+            assert!(!first.is_empty() && first.iter().all(|a| a.port() != 0), "{first:?}");
+            assert_eq!(up(&cfg).await?, first);
+            let v4 = first.iter().find(|a| a.is_ipv4()).unwrap().port();
+            let taken = std::net::UdpSocket::bind((ip.unwrap_or(Ipv4Addr::UNSPECIFIED), v4))?;
+            let began = std::time::Instant::now();
+            let other = up(&cfg).await?;
+            assert!(other.iter().all(|a| a.port() != v4) && began.elapsed() < Duration::from_secs(5), "{other:?} {:?}", began.elapsed());
+            drop(taken);
+            assert_eq!(up(&cfg).await?, other, "the last one counts");
+            // Chosen: that one, and the other isn't forgotten for it.
+            cfg.iroh_port = v4;
+            assert!(up(&cfg).await?.iter().any(|a| a.port() == v4));
+            cfg.iroh_port = 0;
+            assert_eq!(up(&cfg).await?, other);
+            // After a fault in the same run: any, and that one from then on.
+            let anew = opened(&cfg, true).await?;
+            assert_ne!(anew, other);
+            assert_eq!(up(&cfg).await?, anew);
+        }
+        Ok(())
+    }
+
+    /// Two nodes of one computer that had the same port one after the other, and start at the same time: one has it again, the other any,
+    /// and neither is without IPv6 for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_nodes_that_had_the_same_port_start_at_once() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "fern");
+        let nodes: Vec<_> = stopped(&[list.clone(), list], &seeds, &[])?.into_iter().map(|(node, _, mut cfg, _)| {
+            (cfg.iroh_ip, cfg.iroh_port) = (None, 0);
+            (node, cfg)
+        }).collect();
+        let up = async |n: usize| open(&nodes[n].1, nodes[n].0.clone(), Arc::new(tokio::sync::Mutex::new(mpsc::channel(1).1)), false).await;
+        let at = |net: &Net| net.endpoint.bound_sockets();
+        let first = up(0).await?;
+        let had = at(&first);
+        first.shutdown().await?;
+        nodes[0].0.dialer.lock().unwrap().take();
+        for _ in 0..10 {
+            until("the ports are free", || had.iter().all(|a| std::net::UdpSocket::bind(a).is_ok())).await;
+            for (node, _) in &nodes {
+                let of = |v4: bool| had.iter().find(|a| a.is_ipv4() == v4).map_or(0, |a| a.port());
+                node.store.conn().execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, ?)", [LAST_PORTS, &format!("{} {}", of(true), of(false))])?;
+            }
+            let (a, b) = tokio::join!(up(0), up(1));
+            let (a, b) = (a?, b?);
+            assert_eq!((at(&a).len(), at(&b).len()), (had.len(), had.len()), "{:?} {:?}", at(&a), at(&b));
+            assert!(at(&a).iter().all(|s| !at(&b).contains(s)));
+            for (net, (node, _)) in [a, b].into_iter().zip(&nodes) {
+                net.shutdown().await?;
+                node.dialer.lock().unwrap().take();
+            }
+        }
         Ok(())
     }
 

@@ -9298,6 +9298,23 @@ def read_cursor(path):
     return int(cursor)
 
 
+def write_cursor(path, seq):
+    # A full disk takes no new file, but another number in the place of the one that is there: a claim can always go back.
+    try:
+        write_private(path, str(seq))
+    except OSError as e:
+        if e.errno not in NO_ROOM:
+            raise
+        f = _while_open_elsewhere(os.open, path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        try:
+            size = os.fstat(f).st_size
+            if len(str(seq)) > size:
+                raise
+            os.write(f, str(seq).ljust(size).encode())
+        finally:
+            os.close(f)
+
+
 def advance_watch_cursor(ident, a, msgs):
     # A read that showed everything (or everything to you, with --to-me) from the default watcher's position up to its
     # newest message moves that watcher past it, so re-arming `watch` does not replay what was just read. Reads filtered
@@ -11767,7 +11784,7 @@ def notify_claim(ident, path, seen=0, claims=None, query="to_me=1", most=NOTIFY_
         elif not more:
             last = max(last, seen)
         if last > after:
-            write_private(path, str(last))
+            write_cursor(path, last)
             if claims is not None:
                 claims.append((path, after, last))
         return msgs, bool(more)
@@ -11792,7 +11809,7 @@ def notify_unclaim(claims, msgs=None):
         try:
             with _CursorLock(path):
                 if to < after and read_cursor(path) == after:
-                    write_private(path, str(to))
+                    write_cursor(path, to)
         except (Fail, OSError) as e:
             notify_log("put back %s: %s" % (os.path.basename(path), e))
             stay.append((path, before, after))
@@ -12476,7 +12493,7 @@ def name_elsewhere(name, program):
 
 def antigravity_hook(a, event):
     # Prints one line of ASCII JSON (cmd /c pipes are not UTF-8); {} on any error.
-    kind, out = event.get("hookEventName"), {}
+    kind, out, claims = event.get("hookEventName"), {}, []
     root, talk = event.get("rootConversationId"), event.get("conversationId")
     if root and talk and root != talk:  # a sub-agent: the mail is for the conversation it works for, which has hooks of its own
         return print("{}")
@@ -12501,7 +12518,7 @@ def antigravity_hook(a, event):
             page, said = None if kind == "Stop" else first_page(ident, path), {}
             modes = notify_current_modes(ident, page)
             accept_saved(ident, modes)
-            msgs, more = ([], False) if kind == "Stop" and pace_held(ident, path, modes) else notify_collect(ident, path, modes, page=page, said=said)
+            msgs, more = ([], False) if kind == "Stop" and pace_held(ident, path, modes) else notify_collect(ident, path, modes, claims=claims, page=page, said=said)
             attached = bool(target and target["harness"] == "antigravity" and sid == target["id"])
             wake = wake_text(ident) if attached and not waiter_pid(ident["name"], "wake") else None
             if msgs and kind == "Stop":
@@ -12518,6 +12535,7 @@ def antigravity_hook(a, event):
             elif wake and kind in ("SessionStart", "PreInvocation") and remind_wake(ident["name"], sid, kind):
                 out = {"injectSteps": [{"systemMessage": {"systemMessage": wake}}]}
     except Exception as e:  # noqa: BLE001 - a hook must not break the session
+        notify_unclaim(claims)
         notify_log("%s antigravity hook %s: %s: %s" % (a.as_ or "", kind, type(e).__name__, e))
     print(json.dumps(out))
 
@@ -15693,7 +15711,11 @@ class SessionsBridge:
         ids = [m["id"] for m in msgs]
         batch = hashlib.sha256("\n".join([sid, _addr(ident["name"])] + ids).encode()).hexdigest()[:24]
         path, delay = self.out_path(ident["name"]), 1
-        write_private(path, json.dumps({"session": sid, "ids": ids, "more": more, "claims": claims}))
+        try:
+            write_private(path, json.dumps({"session": sid, "ids": ids, "more": more, "claims": claims}))
+        except OSError:
+            notify_unclaim(claims)
+            raise
         while True:
             self.say(type="mail", session=sid, batch=batch, name=ident["name"], ids=ids, text=notify_text(ident, msgs, more))
             while True:

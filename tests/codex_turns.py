@@ -22,14 +22,21 @@ from waking import AppServer
 T, HELPER = "01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25ded-2222-7db2-a084-a364f372bbbb"
 PAUSE = 8
 
-# As long as the file in CURRENTS_TEST_FULL is there, the disk is full for the client's notes.
+# As long as the file in CURRENTS_TEST_FULL is there, the disk is full for the client's notes. If it says "all", a file that is there
+# can't be written over either.
 FULL = """import os
-real = os.fsync
-def fsync(fd):
-    if os.path.exists(os.environ["CURRENTS_TEST_FULL"]):
-        raise OSError(28, "No space left on device")
-    real(fd)
-os.fsync = fsync
+def without_room(real, says):
+    def call(*args):
+        try:
+            with open(os.environ["CURRENTS_TEST_FULL"]) as f:
+                full = f.read()
+        except FileNotFoundError:
+            full = None
+        if full is not None and says in full:
+            raise OSError(28, "No space left on device")
+        return real(*args)
+    return call
+os.fsync, os.write = without_room(os.fsync, ""), without_room(os.write, "all")
 """
 
 # The waiter with short times: SCRIPT NAME.
@@ -130,10 +137,11 @@ def main():
                            env=dict(env, CURRENTS_SESSION="codex:" + T, **more), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
         return p.returncode, p.stdout.decode()
 
-    def fills_up():
+    def fills_up(how="all"):
         # Full from the moment on in which the waiter has claimed a letter.
         def now():
-            open(full, "w").close()
+            with open(full, "w") as f:
+                f.write(how)
             server.at_resume = lambda: None
         server.at_resume = now
 
@@ -505,17 +513,18 @@ def main():
         time.sleep(6)
         check("that couldn't be noted, so it comes once more, and only once", len(server.turns) == 1 and "a hoarse bittern" in server.turns[0][1], server.turns)
         os.unlink(full)
-        begin()
-        time.sleep(PAUSE)
-        fills_up()
-        letter("fern", "a second bittern")
-        got(server.lines, 1)
-        server.now("idle")
-        got(server.turns, 1)
-        time.sleep(6)
-        check("nobody has read it, and the disk is still full: it wakes, once", os.path.exists(full) and len(server.turns) == 1
-              and "a second bittern" in server.turns[0][1], server.turns)
-        os.unlink(full)
+        for how in ("all", "new files"):
+            begin()
+            time.sleep(PAUSE)
+            fills_up(how)
+            letter("fern", "a second bittern, " + how)
+            got(server.lines, 1)
+            server.now("idle")
+            got(server.turns, 1)
+            time.sleep(6)
+            check("nobody has read it, and the disk is still full (%s): it wakes, once" % how, os.path.exists(full) and len(server.turns) == 1
+                  and "a second bittern, " + how in server.turns[0][1], server.turns)
+            os.unlink(full)
         begin()
         server.esc()
         time.sleep(3)
@@ -542,7 +551,8 @@ def main():
         os.unlink(full)
         begin()
         time.sleep(PAUSE)
-        open(full, "w").close()
+        with open(full, "w") as f:
+            f.write("all")
         letter("fern", "a fifth bittern")
         time.sleep(4)
         server.now("idle")

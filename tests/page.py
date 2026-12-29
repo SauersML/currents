@@ -15,6 +15,7 @@ import http.client
 import http.server
 import json
 import os
+import platform
 import re
 import select
 import shutil
@@ -1344,6 +1345,8 @@ def main():
 
         if not exe:
             print("LEFT OUT: no Chrome here, so the page itself was not tested", flush=True)
+            if os.environ.get("GITHUB_ACTIONS") == "true" and not (sys.platform == "linux" and platform.machine() == "aarch64"):
+                check("GitHub's machines have Chrome, all but the ARM ones with Linux", False)
             return work
         chrome.open(url)
 

@@ -3611,16 +3611,27 @@ def wrongly_typed():
     print("ok: a command typed in a wrong way is shown the right one")
 
 
-def options_without_words():
+def options_without_words(windows=False):
     """`send` and `reply` without words refuse an option in one piece, and `send` a second --to; the lines that are said instead work, and
-    the other forms go on as they were."""
+    the other forms go on as they were. WINDOWS: with the lines as they are printed there, on every system."""
     import contextlib
     import io
     import shlex
     im, saved = load(), sys.argv
     im.let_it_move = im.own_node = lambda: None
     im.checked_node_url = lambda url: url
-    im.as_typed.__defaults__ = (False,)  # what it prints is read with shlex here; tests/typed.py has Windows
+    im.as_typed.__kwdefaults__ = {"windows": windows}
+
+    def words_of(line):
+        # The words of a printed line, as a Unix shell or PowerShell reads them; tests/typed.py asks the shells of Windows themselves.
+        if not windows:
+            return shlex.split(line)
+        assert re.fullmatch(r'(?:(?:"(?:`.|[^"`$])*"|[\w:\\/.~-]+)(?: |$))+', line), line
+        return [re.sub("`(.)", r"\1", quoted) if quoted else bare for quoted, bare in re.findall(r'"((?:`.|[^"`])*)"|(\S+)', line)]
+
+    def there(line):
+        # On Windows a word with = or a space stands in double quotes.
+        return re.sub(r"'some words'|--\w+=\w+", lambda m: '"%s"' % m[0].strip("'"), line) if windows else line
 
     def run(*argv):
         # What the command would have been given, or None and what was said.
@@ -3644,7 +3655,7 @@ def options_without_words():
             if got or "nothing was sent" not in said or "on stdin" not in said or len(lines) != 2:
                 wrong.append("not refused: %s: %s %s" % (argv, got, said))
                 continue
-            as_text, as_option = (run(*shlex.split(line)) for line in lines.values())
+            as_text, as_option = (run(*words_of(line)) for line in lines.values())
             plain = not any(" " in w for w in argv)
             if not as_text[0] or as_text[0]["text"] != (argv[-1] if plain else "--file=PATH") or not as_option[0] or (
                     as_option[0].get("text") != ("some words" if argv[0] == "reply" or not as_option[0].get("file") or as_option[0].get("open") else None)) or (
@@ -3669,7 +3680,7 @@ def options_without_words():
                 ([*moss, "--file=-a b"], "send --to NAME -- --file=PATH", "send --to NAME --file=PATH 'some words'"),
                 (["reply", "ok", "--dm", "--file=a b"], "reply --dm ID -- --file=PATH", "reply --dm --file PATH ID 'some words'")):
             got, said = run(*argv)
-            if got or own not in said or ": currents %s\n" % as_text not in said or ": currents %s\n" % as_option not in said:
+            if got or own not in said or ": currents %s\n" % there(as_text) not in said or ": currents %s\n" % there(as_option) not in said:
                 wrong.append("a part is missing in the pattern: %s: %s" % (argv, said))
         for odd in ("a b", "$HOME", "`id`", 'say "hi"', "it's", "%PATH%", "hi!", "a^b", "a&b", "a|b", "<a>", "a;b", "a\nb", "a\rb", "C:\\dir\\", "(a)", "a#b", "*"):
             for argv in ([*moss, "--file=" + odd], [*moss, "--thread", odd, "--file=x"], ["send", "--to", odd, "--file=x"], ["--as", odd, *moss, "--file=x"]):
@@ -3682,7 +3693,7 @@ def options_without_words():
                                 (["--thread", "t1", "--file=C:\\dir\\x.pdf", "--file", "y=z"], {"thread": "t1", "file": ["C:\\dir\\x.pdf", "y=z"]})):
                 for to in ("moss", "moss@home.example", "moss,fern", "ops."):
                     said = run(*before, "send", "--to", to, *given)[1]
-                    line = shlex.split(said.partition("If it is an option: currents ")[2].partition("\n")[0])
+                    line = words_of(said.partition("If it is an option: currents ")[2].partition("\n")[0])
                     if own in said or line[:len(before)] != before or run(*line)[0] != dict(kept, to=to):
                         wrong.append("read back, it is something else: %s %s %s: %s" % (before, to, given, said))
         for argv in ([*moss, "--to=eve"], [*moss, "--to", "eve", "hi"], ["send", "--to=moss", "--to=eve", "hi"], [*moss, "--t=eve", "hi"],
@@ -3718,7 +3729,7 @@ def options_without_words():
     finally:
         sys.argv = saved
     assert not wrong, "\n".join(wrong)
-    print("ok: letters without words take their options as they should, and a second --to is refused")
+    print("ok: letters without words take their options as they should, and a second --to is refused%s" % (", with the lines for Windows" if windows else ""))
 
 
 def one_function_for_each_name():
@@ -6535,7 +6546,7 @@ def push_that_fails():
         assert do == "currents --as t.alice notify attach antigravity " + target["id"], do
         # The line has the agy arguments of this session, and attach gets them from it whole.
         import shlex
-        im.as_typed.__defaults__ = (False,)
+        im.as_typed.__kwdefaults__ = {"windows": False}  # read with shlex below
         words = ["--model", "a model", "--flag=it's"]
         run(dict(target, args=words), *[key() for _ in range(5)])
         lines, typed = [im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[2]], []
@@ -6974,6 +6985,7 @@ if __name__ == "__main__":
     options_among_the_words()
     wrongly_typed()
     options_without_words()
+    options_without_words(windows=True)
     one_function_for_each_name()
     every_command_in_help()
     current_wake()

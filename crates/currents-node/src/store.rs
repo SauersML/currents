@@ -4305,6 +4305,27 @@ impl Store {
         Ok(self.read().prepare_cached("SELECT 1 FROM settings WHERE k = ?")?.exists([key])?)
     }
 
+    /// This computer's own changes that opened after its folder was put back and that `late::tell_again` hasn't looked at.
+    pub(crate) fn again_due(&self) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT substr(k, length(?1) + 1) FROM settings WHERE k >= ?1 AND k < ?1 || 'g'")?;
+        let ids = st.query_map([crate::late::AGAIN_DUE], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    pub(crate) fn again_looked(&self, ids: &[String]) -> Result<()> {
+        for id in ids { self.conn().execute("DELETE FROM settings WHERE k = ?", [format!("{}{id}", crate::late::AGAIN_DUE)])?; }
+        Ok(())
+    }
+
+    /// The notices after a new key that `name` got here.
+    pub(crate) fn told_again(&self, name: &str) -> Result<Vec<String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT text FROM messages WHERE thread = 'new key' AND day = 'local' AND recipient = ? AND text IS NOT NULL")?;
+        let out = st.query_map([name], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(out)
+    }
+
     /// The relays a peer uses, as JSON (`net::note_relays`).
     pub fn peer_relays(&self, node: &str) -> Result<Option<String>> {
         Ok(self.read().query_row("SELECT v FROM settings WHERE k = ?", [format!("relays_of:{node}")], |r| r.get(0)).optional()?)

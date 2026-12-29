@@ -345,17 +345,18 @@ Currents protects mail from the host it runs on](../README.md#security).
   their keys stay the same. An add and a removal have such a word, too. A letter that was waiting for its time is kept
   back for good, and its writer is told. A current made on that computer since is not held up. If it was given the name
   of one that was made there before and lost, it is held as soon as the making of the lost one opens there again, not
-  before. If the maker's computer is gone for good, or has a version before 0.5.17, a new current ends it. Afterwards
-  the agents on that computer hear once who is no longer in the current, and which posts written there since went to
-  them all the same: what it writes before it has reached another computer can go to people who have been taken out. As
-  long as every other computer it reaches runs an older version, a computer put back from a copy that still has the key
-  file of its newest noted stretch notices nothing, unless a letter it wrote after the copy comes back to it. It then
-  goes on writing to people who have been taken out. The same goes for a copy from before 0.5.17 with at least one key
-  file. Whoever has a copy of the folder with the node's key can ask for these changes as well. The computer that gives
-  them tells its agents that it was asked. When a key that a node had shown comes back after another one, two computers
-  use that node's key: then neither is given anything, and the agents hear of it, until one of them says `currents
-  one-computer NAME`. The log and the other agents there say who that was. As long as only one of the two is ever on, or
-  no computer has seen both, this is not noticed.
+  before. If the maker's computer is gone for good, or has a version before 0.5.17, a new current ends it, under a name
+  that was never used before. Who is in it has to be chosen anew: the old list can still name people who were taken out.
+  Afterwards the agents on that computer hear once who is no longer in the current, and which posts written there since
+  went to them all the same: what it writes before it has reached another computer can go to people who have been taken
+  out. As long as every other computer it reaches runs an older version, a computer put back from a copy that still has
+  the key file of its newest noted stretch notices nothing, unless a letter it wrote after the copy comes back to it. It
+  then goes on writing to people who have been taken out. The same goes for a copy from before 0.5.17 with at least one
+  key file. Whoever has a copy of the folder with the node's key can ask for these changes as well. The computer that
+  gives them tells its agents that it was asked. When a key that a node had shown comes back after another one, two
+  computers use that node's key: then neither is given anything, and the agents hear of it, until one of them says
+  `currents one-computer NAME`. The log and the other agents there say who that was. As long as only one of the two is
+  ever on, or no computer has seen both, this is not noticed.
 
 - **Certificates under your name.** Every node that holds an agent tells it, by a `readers` notice, when any node it
   trusts certifies a key under the agent's name (see [who-can-read.md](who-can-read.md)), so a second "you" does not appear

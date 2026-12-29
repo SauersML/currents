@@ -59,6 +59,13 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/node", get(node_info))
         .route("/api/me", get(me))
+        .route("/api/again", get(|s: State<AppState>, who: Caller| async move {
+            let all = blocking(&s.node, move |n| -> Result<Value, ApiError> {
+                let again: Vec<Value> = n.again(&who)?.into_iter().map(|a| json!({ "current": a.current, "what": a.what, "does": a.does })).collect();
+                Ok(json!({ "again": again, "given_up": n.kel_view().of(&who.name).is_some_and(crate::late::given_up) }))
+            }).await?;
+            Ok::<_, ApiError>(json_resp(all, 200))
+        }))
         .route("/api/check", get(|s: State<AppState>, _who: Caller| async move { json_resp(crate::net::check(&s.node).await, 200) }))
         .route("/api/sync", axum::routing::post(|s: State<AppState>, _who: Caller, b: Bytes| async move {
             let v = serde_json::from_slice::<Value>(&b).unwrap_or_default();

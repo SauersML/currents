@@ -395,7 +395,7 @@ impl Node {
 
     /// Who is in `current` here only because a removal by its maker doesn't count on this computer, as when the maker's key has
     /// ended since. For the others they are out. That is over when the maker takes them out or adds them once more, or they leave.
-    fn refused_removals(&self, current: &str) -> Result<Vec<String>> {
+    pub(crate) fn refused_removals(&self, current: &str) -> Result<Vec<String>> {
         let refused = self.store.refused_in(current)?;
         if refused.is_empty() { return Ok(vec![]); }
         let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(vec![]) };
@@ -459,6 +459,7 @@ impl Node {
     pub(crate) fn change_opens(&self, env: &Envelope, meta: &Meta) -> Result<()> {
         let Some(current) = meta.current.as_deref().filter(|_| gives(meta)) else { return Ok(()) };
         let Some((n, at)) = self.store.put_back_last()? else { return Ok(()) };
+        if env.node == fmt_key(&self.me()) { self.store.put_setting(&format!("{}{}", crate::late::AGAIN_DUE, env.id), "1")?; }
         // One of the same name was made here before, and lost: who was in that one has to be asked.
         if matches!(meta.event, Some(Event::Create { .. })) && self.current_state(current)?.is_some_and(|s| s.created) {
             self.store.conn().execute("DELETE FROM put_back_settled WHERE current = ?", [current])?;
@@ -602,7 +603,8 @@ impl Node {
         Err(ApiError::new(409, format!(
             "{changed}not sent: this computer's mail was put back from an earlier copy (seen {}T{}Z), and somebody may have been taken out of {} since. {}. It \
              goes on asking, so try again soon. As far as known here, these are in it: {}.{undo} {anyway}. A new \
-             current made on this computer is not held up", &since[..10], &since[11..16], crate::node::shown_names(current), upper(&why), list(&names))))
+             current made on this computer is not held up: give it a name that was never used before, and choose yourself who is in it. Take nobody over from \
+             this list unasked, as it can still name people who were taken out", &since[..10], &since[11..16], crate::node::shown_names(current), upper(&why), list(&names))))
     }
 
     /// Letters from before are given to nobody while it isn't known who is in their current.
@@ -980,13 +982,18 @@ mod tests {
     fn posts_are_named_from_the_first_removal_on() {
         let (mac, _pod, _ops, bob) = sealed_net();
         let before = |ts: &str| currents_core::ts_from_millis(currents_core::parse_ts(ts).unwrap() - 1);
-        for (current, named) in [("h.bob/plum", true), ("h.bob/pear", false)] {
-            let say = |e: Option<Event>| mac.current_send(&bob, current, json!({ "text": "x" }), e.as_ref()).unwrap().row;
-            let made = say(Some(Event::Create { private: true, history: Default::default(), topic: String::new(), members: vec!["dana".into()] }));
-            let post = say(None);
+        for (current, named) in [("h.bob/pear", false), ("h.bob/plum", true)] {
+            let say = |text: &str, e: Option<Event>| {
+                let p = mac.current_send(&bob, current, json!({ "text": text }), e.as_ref()).unwrap();
+                assert!(!p.repeated, "{text} was taken for one sent before");
+                p.row
+            };
+            let made = say("made", Some(Event::Create { private: true, history: Default::default(), topic: String::new(), members: vec!["dana".into()] }));
+            let post = say("a post", None);
+            assert!(post.env_id != made.env_id && post.kind == "post", "{}", post.kind);
             let ts = before(if named { &post.ts } else { &made.ts });
             mac.store.note_refused_removal(&format!("first of {current}"), &Removal { current: current.into(), names: vec!["dana".into()], ts }).unwrap();
-            let gone = say(Some(Event::Remove { members: vec!["dana".into()] }));
+            let gone = say("gone", Some(Event::Remove { members: vec!["dana".into()] }));
             mac.store.conn().execute("INSERT INTO put_back_opened (env_id) VALUES (?)", [&gone.env_id]).unwrap();
             mac.say_who_is_out(current).unwrap();
             let said: String = mac.store.conn().query_row("SELECT text FROM messages WHERE thread = 'put-back' AND recipient = 'h.bob' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();

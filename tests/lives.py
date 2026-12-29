@@ -246,7 +246,8 @@ def in_words(s, story):
     host = lambda i: story["hosts"][i]["name"] + "'s computer"
     d, last = s["do"], ", for %d rounds" % s["last"] if s.get("last") else ""
     of = "#%s" % (s.get("of") or s.get("current"))
-    say = {"rotate": lambda: "%s gets a new key" % s["who"], "write": lambda: "%s writes to %s%s%s%s" % (s["who"], ", ".join(s["to"]), " openly" if s["open"] else "", " with a file" if s["file"] else "",
+    say = {"wait": lambda: "nothing for %d s" % s["secs"], "show": lambda: "%s looks what is to be done again" % s["who"], "build": lambda: "%s builds a new key" % s["who"],
+           "stand": lambda: "the new key of %s is signed by its rotation key, and stands" % s["who"], "rotate": lambda: "%s gets a new key" % s["who"], "write": lambda: "%s writes to %s%s%s%s" % (s["who"], ", ".join(s["to"]), " openly" if s["open"] else "", " with a file" if s["file"] else "",
                                                        " in the thread " + s["thread"] if s["thread"] else ""),
            "answer": lambda: "%s answers %s" % (s["who"] or "a reader", of), "react": lambda: "a reader reacts to %s: %s" % (of, s["word"] or "takes it back"),
            "new": lambda: "%s makes the %s current %s with %s" % (s["who"], "open" if s["open"] else "private", s["name"], ", ".join(s["members"])),
@@ -959,6 +960,36 @@ class World:
             rc, out = self.command(s["who"], "identity", *words)
             if rc != 0:
                 self.fall("the test itself", "identity %s of %s: %s" % (words[0], s["who"], out[-400:]))
+
+    def do_wait(self, s):
+        time.sleep(s["secs"])
+
+    def do_show(self, s):
+        for words in (("identity", "show"), ("check",)):
+            _, out = self.command(s["who"], *words, quiet=True)
+            for l in out.splitlines():
+                if l.startswith(("- ", "changes ")): self.say("  SHOW #%d %s: %s" % (s["id"], words[-1], l))
+        self.say("  SHOW #%d done" % s["id"])
+
+    def do_build(self, s):
+        # The new key is built; the rotation key signs it later, as on a standby.
+        self.note_keys()
+        h = self.home[s["who"]]
+        next_ = h.next_ = [h.file("next-%d-%d" % (s["id"], i)) for i in range(2)]
+        h.built = h.file("rotation-%d" % s["id"])
+        self.do_words(s, "incept", "--next-out", next_[0], "--no-witnesses", "--bin", h.exe())
+        self.do_words(s, "rotate", "--reveal=" + json.load(open(next_[0]))["key"], "--next-out", next_[1], "--no-witnesses", "--out", h.built, "--bin", h.exe())
+
+    def do_stand(self, s):
+        h = self.home[s["who"]]
+        signed = self.do_words(s, "sign-rotation", "--key", h.next_[0], "--bin", h.exe(), h.built)
+        self.do_words(s, "submit", re.findall(r"[A-Za-z0-9_-]{100,}", signed)[-1])
+
+    def do_words(self, s, *words):
+        rc, out = self.command(s["who"], "identity", *words)
+        if rc != 0:
+            self.fall("the test itself", "identity %s of %s: %s" % (words[0], s["who"], out[-400:]))
+        return out
 
     # what happens to them
     def do_kill(self, s):

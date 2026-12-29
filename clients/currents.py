@@ -3966,7 +3966,8 @@ def cmd_current_members(a):
         if out:
             print("removed %s from %s%s" % (", ".join(out), current, "; but " + _one_line(note) if note else ""))
         if none and there is not None:
-            print("%s %s not in %s. Who is: currents current info %s" % (", ".join(none), "was" if len(none) == 1 else "were", current, shlex.quote(current)))
+            print("%s %s not in %s here. The removal went out all the same, for any computer that still has them in it; they may not have been told. Who is in it: currents current info %s" % (
+                ", ".join(none), "was" if len(none) == 1 else "were", current, shlex.quote(current)))
     elif a.current_cmd == "leave":
         r = current_op(ident, "leave", current=current)
         if r.get("people_only"):
@@ -7404,6 +7405,17 @@ def look(ident, path):
     return http("GET", MAIL + path, None, {"Authorization": "Bearer " + token_for(ident)}, timeout=30)
 
 
+def takes_next(ident):
+    # Whether the node refuses IDENT only as a new key of its stands that the file doesn't have yet: the next command puts it there. Of a key that is in the
+    # file and has no certificate nobody can see from here whether it is new or was ended (`currents-node revoke`), so that stays wrong.
+    p = ident.get("pending")
+    try:
+        state = p and kel_state(ident["name"])
+        return bool(state) and state.get("signing_id") == p["id"] and state["sn"] >= p["sn"]
+    except (Fail, OSError, ValueError, KeyError):
+        return False
+
+
 def check_joined(info, net, ident, book):
     if info.get("this_computer_only"):
         if ident and book["main"]:
@@ -7614,6 +7626,12 @@ def check_waiting(ident):
         "currents sent --waiting" if letters else "currents people" if asks or offered else "currents currents")
 
 
+def check_again(ident):
+    n = len(changes_again(ident)[0])
+    return n and ("note", "%d of your changes to currents %s signed with an earlier key and may be missing on some computers. Which, and how to do %s again" % (
+        n, "was" if n == 1 else "were", "it" if n == 1 else "them"), "currents identity show") or None
+
+
 CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("others", "other computer"), ("clock", "clock"),
           ("disk", "disk"), ("waking", "waking"), ("waiting", "waiting"))
 
@@ -7689,6 +7707,7 @@ def cmd_check(a):
     except (Fail, OSError) as e:
         book, key, damaged = {"main": None, "names": {}, "sessions": {}}, None, e
     ident = net = None
+    off = "unknown", "can't be seen until the node works", None
     closed = rows["node"][0] != "good"
     if not closed:
         try:
@@ -7698,7 +7717,11 @@ def cmd_check(a):
         except (TimeoutError, socket.timeout):
             rows["node"] = "wrong", "it runs but doesn't answer", "currents restart"
         except (Fail, OSError, ValueError, KeyError):
-            rows["node"] = "wrong", "it runs, but doesn't take this computer's key", "currents whoami"
+            if ident and takes_next(ident):
+                rows["node"] = "note", "it runs and answers. Your key is new, and your next command takes it into use, for example", "currents whoami"
+                off = "unknown", "can be seen after that", None
+            else:
+                rows["node"] = "wrong", "it runs, but doesn't take this computer's key", "currents whoami"
             ident, closed = None, True
         if ident and not closed:
             try:
@@ -7708,7 +7731,6 @@ def cmd_check(a):
     asking.join(25)
     newest, ahead, reached = web[0]
     row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask))
-    off = "unknown", "can't be seen until the node works", None
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
     row("others", lambda: (has_config(default_config()) and check_refused() or off) if closed else check_reach(info, net, reached, bool(newest), ask))
     row("clock", lambda: check_clock(ahead, ask))
@@ -7717,7 +7739,8 @@ def cmd_check(a):
                            "currents whoami") if damaged else check_waking(book, key))
     row("waiting", lambda: off if closed or not ident else check_waiting(ident))
     row("old", check_old_name)
-    checks = CHECKS + ((("old", "old name"),) if rows["old"] else ())
+    row("again", lambda: None if closed or not ident else check_again(ident))
+    checks = CHECKS + ((("old", "old name"),) if rows["old"] else ()) + ((("again", "changes"),) if rows["again"] else ())
     ok = not any(r and r[0] == "wrong" for r in rows.values())
     if a.json:
         print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do", "code"), (w,) + tuple(rows[w]) + (code_of(w, *rows[w][:2]),)))
@@ -16722,6 +16745,7 @@ def submit_rotation(ident, event, wait):
         time.sleep(1)
     if ident and not ident.get("pending"):
         print("%s: rotated to %s" % (ident["name"], ident["id"]))
+        say_again(ident)
     elif ident:
         state = kel_state(ident["name"]) or {}
         print("%s: rotation sent; it stands once %d of its %d witnesses receipt it (the next command here picks it up)"
@@ -16905,6 +16929,38 @@ def cmd_identity_kill(a):
           "signs it)" % (ident["name"], ident["id"], "from %s on" % a.since if a.since else "from now on"))
 
 
+def changes_again(ident, ask=None):
+    # What this agent changed in currents with an earlier key after the end of that one (late.rs, Node::again): [(what, how to do it again)], and
+    # whether somebody else may have had that key.
+    try:
+        r = (ask or look)(ident, "/api/again")
+        return [(_one_line(x["what"]), _one_line(x["does"])) for x in r["again"]], bool(r.get("given_up"))
+    except Fail as e:  # a node from before 0.5.17 doesn't say
+        if not str(e).startswith("404 "):
+            raise
+        return [], False
+
+
+def say_again(ident):
+    # With `api`: this node may have no certificate for a new key yet. /api/me gets it one also where the node is older and doesn't know the question.
+    # Whatever is in the way, the command itself did what it was asked.
+    try:
+        changes, given_up = changes_again(ident, lambda i, path: api(i, "GET", "/api/me") and api(i, "GET", path))
+    except (Fail, OSError, HTTPException, ValueError, KeyError, TypeError) as e:
+        sys.stderr.write("currents: whether changes of yours to currents have to be done again could not be looked up: %s\n" % _one_line(str(e)))
+        return
+    if changes:
+        print("These changes of yours were signed with an earlier key and dated after its end. They may be missing on some computers, for example on "
+              "one that was off then or came later. Letters and posts of yours from that time may be missing there, too. Where it matters who "
+              "can read, a new current is the sure way. Look at each, and do again only what you did yourself:")
+    for what, does in changes:
+        print("- %s. Again: %s" % (what, does))
+    if changes and given_up:
+        print("Somebody else who had that key may have made some of these. What you didn't do yourself, undo: it counts here and on other computers. "
+              "And look at who is in each of your currents: not all that they did is listed here. What you did before the end of that key may be "
+              "missing, too, on a computer that was off.")
+
+
 def cmd_identity_show(a):
     ident = load_identity(a.as_, create=False)
     settle_rotation(ident)
@@ -16934,6 +16990,7 @@ def cmd_identity_show(a):
               "host being broken into; move them off" % ", ".join(local))
     for n in sorted(n for n in (ident.get("kel") or {}) if n != network_of()):
         print("also on network %s: log %s" % (n, ident["kel"][n]["aid"]))
+    say_again(ident)
 
 
 def options_first(words, flags, valued):

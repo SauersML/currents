@@ -2275,6 +2275,74 @@ mod vouched_tests {
         }
     }
 
+    /// A guest who was taken out of an open current, added again and left: whom they brought in the second time stays when they are removed once more.
+    #[test]
+    fn a_removal_of_a_guest_who_came_back_and_left_takes_out_nobody_else() {
+        let n = net();
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        let op = |op: &str| { pause(); n.mac.current_op(&n.bob, &json!({ "op": op, "current": "h.bob/tea", "members": ["dana"] })).unwrap() };
+        let by_dana = |event: Value| {
+            pause();
+            let meta = json!({ "room": "h.bob/tea", "event": event }).to_string();
+            n.mac.ingest(craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", "h.bob/tea", &meta, "changed", &[&n.bob.key], now_millis(), &[])).unwrap().unwrap();
+        };
+        let inside = || n.mac.current_state("h.bob/tea").unwrap().unwrap().members.into_keys().collect::<Vec<_>>().join(" ");
+        n.mac.new_current(&n.bob, "tea", &["dana".into()], "", true).unwrap();
+        op("remove");
+        op("add");
+        by_dana(json!({ "op": "add", "members": ["juniper"] }));
+        by_dana(json!({ "op": "leave" }));
+        assert_eq!(inside(), "h.bob juniper");
+        let answer = op("remove");
+        assert_eq!((inside().as_str(), answer.get("fell")), ("h.bob juniper", None), "{answer}");
+    }
+
+    /// The same where the add after it has an earlier date than the first removal, and names it: then it goes by the name.
+    #[test]
+    fn a_removal_of_a_guest_who_came_back_after_one_dated_ahead_takes_out_nobody_else() {
+        let n = net();
+        let id = "h.bob/tea";
+        let inside = || n.mac.current_state(id).unwrap().unwrap().members.into_keys().collect::<Vec<_>>().join(" ");
+        let craft = |by: &str, event: Value, ext: Value, at: i64| {
+            let bob = n.mac.held().into_iter().find(|(name, _)| name == "h.bob").unwrap().1;
+            let meta = json!({ "room": id, "event": event, "ext": ext }).to_string();
+            let e = if by == "dana" { craft_at(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "all", id, &meta, "changed", &[&n.bob.key], at, &[]) }
+                else { craft_at(&n, &n.mac.seed, &bob, "h.bob", "agent:h.bob", "all", id, &meta, "changed", &[&n.dana.key], at, &[]) };
+            n.mac.ingest(e.clone()).unwrap().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            e.id
+        };
+        n.mac.new_current(&n.bob, "tea", &["dana".into()], "", true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let first = craft("h.bob", json!({ "op": "remove", "members": ["dana"] }), json!({ "known_adds": [], "known_topics": [] }), now_millis() + 6 * 60_000);
+        n.mac.current_op(&n.bob, &json!({ "op": "add", "current": id, "members": ["dana"] })).unwrap();
+        let back = written(&n.mac).pop().unwrap().id;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let added = craft("dana", json!({ "op": "add", "members": ["juniper"] }), json!({ "after": [first, back] }), now_millis());
+        craft("dana", json!({ "op": "leave" }), json!({ "after": [first, back, added] }), now_millis());
+        assert_eq!(inside(), "h.bob juniper");
+        let answer = n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": id, "members": ["dana"] })).unwrap();
+        assert_eq!((inside().as_str(), answer.get("fell")), ("h.bob juniper", None), "{answer}");
+    }
+
+    /// One of ours adds to an open current without being in it. So of them a removal that is done again, with a guest beside them, names all adds.
+    #[test]
+    fn a_second_removal_of_one_of_ours_beside_a_guest_takes_out_nobody_else() {
+        let (n, _) = plan();
+        let remove = || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            n.mac.current_op(&n.bob, &json!({ "op": "remove", "current": "h.bob/tea", "members": ["dana", "h.heron"] })).unwrap()
+        };
+        let inside = || n.mac.current_state("h.bob/tea").unwrap().unwrap().members.into_keys().collect::<Vec<_>>().join(" ");
+        n.mac.new_current(&n.bob, "tea", &["dana".into(), "h.heron".into()], "", true).unwrap();
+        remove();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        n.mac.current_add(&n.heron, "h.bob/tea", &["h.fig".into()]).unwrap();
+        assert_eq!(inside(), "h.bob h.fig");
+        let answer = remove();
+        assert_eq!((inside().as_str(), answer.get("fell")), ("h.bob h.fig", None), "{answer}");
+    }
+
     /// The maker takes a guest out of an open current. What that guest dates before it and what comes only afterwards changes nothing,
     /// at the maker's computer and at another one, in whatever order. What the maker's computer had of it before stays.
     #[test]

@@ -2290,6 +2290,8 @@ impl Node {
     }
 
     /// The fields of a creator's removal in a private current, or of a guest in an open one, with the adds and topics that this node has of those who go (`current::fold`). If there are too many, those that brought in somebody who is there now go first.
+    /// Of somebody whom the creator's last removal ended (nobody added them after it) only what that one named, if it named any: done again, a removal has to
+    /// say the same as the first. Not so for one of ours in an open current, who adds there without being in it.
     fn with_known_adds(&self, raw: String, by: &str) -> Result<String, ApiError> {
         use currents_core::current::{creator_of, Event, Meta, KNOWN_ADDS, KNOWN_TOPICS, MAX_KNOWN_ADDS};
         let Ok(mut meta) = Meta::parse(&raw) else { return Ok(raw) };
@@ -2300,14 +2302,26 @@ impl Node {
             _ => return Ok(raw),
         };
         // To an open current whoever is trusted in full may add at any time.
-        let mut guest = false;
-        for n in &out { guest = guest || !self.is_one_of_ours(n)?; }
-        let Some(state) = self.current_state(current)?.filter(|s| s.private() || guest) else { return Ok(raw) };
+        let mut guests = HashSet::new();
+        for n in &out { if !self.is_one_of_ours(n)? { guests.insert(n.clone()); } }
+        let Some((state, counted)) = self.state_and_adds(current)?.filter(|(s, _)| s.private() || !guests.is_empty()) else { return Ok(raw) };
+        let steps = self.store.event_steps(current)?;
+        let mut said = HashMap::new();
+        for n in out.iter().filter(|n| !state.is_member(n) && (state.private() || guests.contains(*n))) {
+            let last = steps.iter().filter(|r| currents_core::addr::same(&r.2, by)).filter_map(|r| Some((currents_core::parse_ts(&r.1)?, &r.0, Meta::stored(&r.3).ok()?)))
+                .filter(|(.., m)| matches!(&m.event, Some(Event::Remove { members }) if members.iter().any(|m| norm(m) == *n))).max_by_key(|(ts, id, _)| (*ts, *id));
+            let Some((then, id, m)) = last else { continue };
+            // Whether the add that brought them in last is one after that removal: by its date, or as it names it. Never if the removal names the add.
+            let back = counted.effective.get(n).and_then(|ids| ids.last()).and_then(|add| steps.iter().find(|r| r.0 == *add))
+                .is_some_and(|r| !m.after().contains(&r.0) && (currents_core::parse_ts(&r.1).is_none_or(|ts| ts >= then) || Meta::stored(&r.3).is_ok_and(|m| m.after().contains(id))));
+            if !back { said.insert(n.clone(), (m.known_adds(), m.known_topics())); }
+        }
+        let knew = |r: &crate::store::Step, topic: bool| said.get(&norm(&r.2)).and_then(|(adds, topics)| if topic { topics.as_ref() } else { adds.as_ref() }).is_none_or(|ids| ids.contains(&r.0));
         // (whether it is a topic, whether nothing is left of it, its id)
-        let mut all: Vec<(bool, bool, String)> = self.store.event_steps(current)?.iter().filter(|r| out.contains(&norm(&r.2)))
+        let mut all: Vec<(bool, bool, String)> = steps.iter().filter(|r| out.contains(&norm(&r.2)))
             .filter_map(|r| match Meta::stored(&r.3).ok()?.event {
-                Some(Event::Add { members }) => Some((false, !members.iter().any(|m| state.is_member(m)), r.0.clone())),
-                Some(Event::Topic { topic }) => Some((true, topic != state.topic, r.0.clone())),
+                Some(Event::Add { members }) if knew(r, false) => Some((false, !members.iter().any(|m| state.is_member(m)), r.0.clone())),
+                Some(Event::Topic { topic }) if knew(r, true) => Some((true, topic != state.topic, r.0.clone())),
                 _ => None,
             }).collect();
         all.sort_by_key(|(topic, idle, _)| (*idle, *topic));

@@ -31,7 +31,7 @@ from two_nodes import Network, check, client_env, free_port, report, req, run, s
 def main():
     a, work = suite_args("currents")
     hosts = {"a": "alice", "b": "bob", "c": "carol"}
-    net = Network(a.bin, work, {h: [name] + ["erin"] * (h == "c") for h, name in hosts.items()}, 2, a.currents)
+    net = Network(a.bin, work, {h: [name] + ["erin", "hugo"] * (h == "c") for h, name in hosts.items()}, 2, a.currents)
     for h in hosts:
         # The client finds its node's config where join puts it (for the default witnesses and refused folders).
         os.makedirs(os.path.join(net.dir(h), "node"))
@@ -138,8 +138,18 @@ def main():
             "witnesses": [net.pub["b"], net.pub["c"]]}), capture_output=True, text=True, check=True).stdout)["event"]
         rc, out, err = cl("standby", "identity", "sign-rotation", other)
         check("a second, different rotation at the same sn is refused", rc != 0 and "freeze" in err, err[-200:])
-        rc, out, err = cl("a", "identity", "submit", signed, "--wait", "60")
-        check("alice submits it and it stands with b's and c's receipts", rc == 0 and "rotated to" in out, out + err)
+        rc, out, err = cl("a", "identity", "submit", signed, "--wait", "0")
+        check("alice submits it", rc == 0, out + err)
+        ok, _ = wait_for(lambda: state("a")["sn"] == 1, timeout=60)
+        check("it stands with b's and c's receipts", ok and (ident()["id"] == old_id) == ("rotation sent" in out), out)
+
+        def node_row(h="a", *who):
+            rc, out, err = cl(h, *who, "check", "--json")
+            return next(((c["state"], c["code"], c["says"]) for c in json.loads(out)["checks"] if c["what"] == "node"), None)
+        before, row = open(ident_path).read(), node_row()
+        check("check doesn't call a new key a wrong one", row[:2] in (("note", None), ("good", None)), row)
+        check("and changes nothing", open(ident_path).read() == before)
+        check("the next command takes the new key", cl("a", "whoami")[0] == 0 and node_row()[0] == "good", node_row())
         i = ident()
         check("the identity holds the new key and keeps the old one for opening",
               i["id"] != old_id and i["previous"][0]["id"] == old_id and "pending" not in i
@@ -165,16 +175,29 @@ def main():
         check("and bob reads it", wait_for(lambda: "after the revocation" in cl("b", "read", "--json", "--latest", "10")[1],
                                            timeout=40, every=0.5)[0])
 
+        # hugo has a log, and the owner of c's node ends his only key: no command puts that right, so check goes on calling it wrong.
+        hugo = lambda *args: cl("c", "--as", "hugo", *args)  # noqa: E731
+        check("hugo is certified at c", hugo("whoami")[0] == 0)
+        rc, out, err = hugo("identity", "incept", "--next-out", os.path.join(offhost, "hugo0.json"))
+        check("hugo begins a log, and check finds nothing wrong", rc == 0 and node_row("c", "--as", "hugo")[0] == "good", out + err)
+        p = subprocess.run([a.bin, "revoke", os.path.join(net.dir("c"), "node", "config.json"), "hugo"], capture_output=True, text=True)
+        check("his key is ended", p.returncode == 0 and "revoked hugo" in p.stdout, p.stdout + p.stderr)
+        for when in ("at once", "after a command that was refused"):
+            row = node_row("c", "--as", "hugo")
+            check("check says that the node doesn't take his key, " + when, row[:2] == ("wrong", "N7"), row)
+            rc, out, err = hugo("whoami")
+            check("and it doesn't", rc != 0 and "revoked" in err, out + err)
+
         # Offline-file flow: the standby's key file is brought to alice's host for this one rotation.
         keyfile = [os.path.join(work, "client-standby", "next", f) for f in os.listdir(os.path.join(work, "client-standby", "next"))]
         keyfile = [p for p in keyfile if json.load(open(p)).get("seed")]
         check("one unspent rotation key on the standby", len(keyfile) == 1)
         next3 = os.path.join(offhost, "alice-next-3.json")
         rc, out, err = cl("a", "identity", "rotate", "--rotation-key", keyfile[0], "--next-out", next3, "--wait", "60")
-        check("a rotation with the key file at hand", rc == 0 and "rotated to" in out, out + err)
+        check("a rotation with the key file at hand", rc == 0 and "rotated to" in out and "looked up" not in err, out + err)
         check("the used key file is spent (no seed left)", not json.load(open(keyfile[0])).get("seed"))
         rc, out, err = cl("a", "identity", "show")
-        check("identity show prints the log", rc == 0 and "sn 2" in out and "live" in out, out + err)
+        check("identity show prints the log", rc == 0 and "sn 2" in out and "live" in out and "looked up" not in err, out + err)
 
         # Post-quantum: a rotation to a hybrid key (Ed25519 + ML-DSA-65). Tokens, certify proofs and mail then carry
         # both halves (the client signs through currents-node), and every node verifies both.
@@ -256,7 +279,8 @@ def main():
         check("and bob reads it at b", wait_for(lambda: bob_reads("past the fork"), timeout=40, every=0.5)[0])
 
         def alices(h):
-            return [x["key"] for x in req("GET", net.api[h], "/api/agents", token=net.token(h))[1].get("agents", []) if x["name"] == "alice"]
+            code, body = req("GET", net.api[h], "/api/agents", token=net.token(h, hosts[h]))
+            return [x["key"] for x in body["agents"] if x["name"] == "alice"] if code == 200 else ["%d %s" % (code, body)]
         ok, _ = wait_for(lambda: all(alices(h) == [ident()["id"]] for h in ("b", "c")), timeout=30)
         check("b and c know alice by that key only", ok and not {other1, other2} & set(alices("b") + alices("c")), [alices(h) for h in ("b", "c")])
 

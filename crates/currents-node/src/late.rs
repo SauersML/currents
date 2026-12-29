@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use currents_core::addr::{norm, same};
-use currents_core::current::{creator_of, current_to, GrantItem, History, Kind, Meta, State, VouchEntry};
+use currents_core::current::{creator_of, current_to, Event, GrantItem, History, Kind, Meta, State, VouchEntry};
 use currents_core::keys::{fmt_key, parse_key, PublicKey};
 use currents_core::members::Agent;
 use currents_core::{now_ts, ts_from_millis};
@@ -40,6 +40,22 @@ const LATELY_MS: i64 = 14 * 86_400_000;
 /// How many members one such notice names.
 const TELL_MOST: usize = 10;
 
+/// Before the id of a change that this computer wrote itself and that opens only now, after its folder was put back (`put_back`): `tell_again` looks once more.
+pub(crate) const AGAIN_DUE: &str = "again_due:";
+/// The first words of the notice for `Node::again`. The client says the same in `say_again`.
+const AGAIN: &str = "Since you have a new key: these changes of yours were signed with an earlier one and dated after its end. They may be missing on some \
+    computers, for example on one that was off then or came later. Letters and posts of yours from that time may be missing there, too. \
+    Where it matters who can read, a new current is the sure way. Look at each, and do again only what you did yourself:";
+/// What it says besides where somebody else may have had that key (`given_up`).
+const GIVEN_UP: &str = "Somebody else who had that key may have made some of these. What you didn't do yourself, undo: it counts here and on other computers. \
+    And look at who is in each of your currents: not all that they did is listed here. What you did before the end of that key may be missing, too, \
+    on a computer that was off.";
+
+/// Whether a key of this log was killed, or replaced without a signature of its own, as one that was stolen or lost.
+pub fn given_up(log: &currents_core::kel::State) -> bool {
+    log.eras.iter().any(|e| e.killed.is_some() || e.until.is_some_and(|(_, how)| how != currents_core::kel::Ended::CosignedRotation))
+}
+
 /// What the last looks found, so that the next reads only what is new.
 #[derive(Default)]
 pub struct Looked {
@@ -56,6 +72,17 @@ pub struct Looked {
     vouched: HashMap<String, Instant>,
     /// Since when a key that something is owed to is known here.
     since: HashMap<String, Instant>,
+    /// Agents here and the state of their key log for which `again` was looked at.
+    again: HashSet<(String, String)>,
+}
+
+/// A change of a current that may be missing on other computers (`Node::again`): what it was, and the command that does it again.
+pub struct Again {
+    /// Removals come first.
+    order: u8,
+    pub current: String,
+    pub what: String,
+    pub does: String,
 }
 
 /// By current, writer and member (normalized): the rows that don't go to that member by themselves, and why.
@@ -244,6 +271,7 @@ impl Node {
             looked.trust = Some(trust);
             looked.began = Some(Instant::now());
             looked.at_rest = None;
+            if let Err(e) = self.tell_again(&mut looked.again) { tracing::warn!("changes signed with an earlier key: {e:#}"); }
         }
         let last = self.store.last_id()?;
         if looked.at_rest == Some(last) { return Ok(()) }
@@ -263,6 +291,124 @@ impl Node {
             if left == 0 { rest = false; break }
         }
         looked.at_rest = rest.then_some(last);
+        Ok(())
+    }
+
+    /// Changes to currents by `who` at this computer, signed with an earlier key, that other computers may not have. Only what still holds and
+    /// wasn't done again is named. Nothing is written by itself: only `who` knows which of them are their own.
+    pub fn again(&self, who: &Caller) -> anyhow::Result<Vec<Again>> {
+        let view = self.kel_view();
+        let Some(log) = view.of(&who.name).filter(|s| s.eras.len() > 1) else { return Ok(vec![]) };
+        let (me, given_up, mut out) = (fmt_key(&self.me()), given_up(log), Vec::new());
+        // Whether a change is void by the log. This goes for each computer it was written at.
+        let void = |log: &currents_core::kel::State, env: &str, ts: &str| -> anyhow::Result<bool> {
+            let at = currents_core::parse_ts(ts).unwrap_or(0).max(0) as u64;
+            let key = self.store.signed_with(env)?.and_then(|k| parse_key(&k).ok());
+            Ok(key.and_then(|k| log.era(&k)).is_some_and(|e| e.killed.is_some_and(|t| at >= t) || e.until.is_some_and(|(t, _)| at >= t)))
+        };
+        for current in self.store.event_threads()? {
+            let Some(maker) = creator_of(&current) else { continue };
+            let mut steps: Vec<crate::store::Step> = self.store.event_steps(&current)?.iter().filter(|s| same(&s.2, &who.name)).cloned().collect();
+            steps.sort_by_key(|s| s.6);
+            // Each change, whether it is void, and whether this computer has to name it. One that is void clears nothing, whoever wrote it.
+            let (mut own, mut missing, mut left_at) = (Vec::new(), HashSet::new(), None);
+            for (env, ts, _, meta, node, _, id) in steps {
+                let Some(event) = Meta::stored(&meta).ok().and_then(|m| m.event) else { continue };
+                let late = void(log, &env, &ts)?;
+                let mine = late && node == me;
+                if matches!(event, Event::Leave {}) && (mine || !late) { left_at = mine.then_some(id); }
+                if late { missing.insert(env); }
+                own.push((late, mine, event));
+            }
+            // Whom a removal by the maker took out that is refused here: for the others they are out.
+            let refused = self.refused_removals(&current)?;
+            let once_more: &[String] = if same(maker, &who.name) { &refused } else { &[] };
+            if !own.iter().any(|(_, mine, _)| *mine) && once_more.is_empty() || crate::people::only_list(self, &current)?.is_some() { continue }
+            let Some((state, adds)) = self.state_and_adds(&current)?.filter(|(s, _)| s.created) else { continue };
+            let mut say = |order, what: String, does: String| out.push(Again { order, current: current.clone(), what, does });
+            // Those that such a change names, unless a later one of that kind names them too.
+            let left = |of: &dyn Fn(&Event) -> Vec<String>| {
+                let mut left = std::collections::BTreeSet::new();
+                for (late, mine, e) in &own { for n in of(e) { if *mine { left.insert(n); } else if !*late { left.remove(&n); } } }
+                left
+            };
+            let all = |names: &[String]| names.iter().map(|n| norm(n)).collect::<Vec<_>>();
+            let list = |names: &[String]| (names.join(", "), names.iter().map(|n| format!("@{n}")).collect::<Vec<_>>().join(" "));
+            if !state.is_member(&who.name) {
+                // Whoever isn't in it any more can change nothing there.
+                let Some(left_at) = left_at.filter(|_| !same(maker, &who.name)) else { continue };
+                // Done, once the maker has taken this one out, by a change that isn't void itself.
+                let mut done = false;
+                for (env, ts, by, meta, .., id) in self.store.event_steps(&current)?.iter() {
+                    done = done || *id > left_at && same(by, maker) && matches!(Meta::stored(meta).ok().and_then(|m| m.event), Some(Event::Remove { members }) if members.iter().any(|m| same(m, &who.name)))
+                        && !view.of(maker).map_or(Ok(false), |l| void(l, env, ts))?;
+                }
+                if !done {
+                    say(1, format!("you left {current}"), format!("ask {maker}, who made it, to run: currents current remove {current} @{}", who.name));
+                }
+                continue;
+            }
+            let made: Vec<(bool, bool)> = own.iter().filter(|(.., e)| matches!(e, Event::Create { .. })).map(|(late, mine, _)| (*late, *mine)).collect();
+            if made.iter().any(|(_, mine)| *mine) && made.iter().all(|(late, _)| *late) {
+                let names: Vec<String> = state.members.keys().filter(|n| !same(n, &who.name) && !refused.contains(n)).cloned().collect();
+                let (names, at) = if names.is_empty() { ("nobody else".into(), String::new()) } else { list(&names) };
+                say(3, format!("you made {current}. In it now, besides you: {names}"),
+                    // After a key that was given up the command names nobody: `who` has to choose them anew.
+                    if given_up || at.is_empty() { format!("make a new one under another name, add those you want in it, and leave this one: currents current new NAME, then currents current leave {current}") }
+                    else { format!("make a new one under another name, with those you want in it, and leave this one: currents current new NAME {at}, then currents current leave {current}") });
+                continue; // the new one has none of the other changes
+            }
+            let mut gone: Vec<String> = left(&|e| if let Event::Remove { members } = e { all(members) } else { vec![] }).into_iter().filter(|n| !state.is_member(n)).collect();
+            gone.extend_from_slice(once_more);
+            if !gone.is_empty() {
+                let (names, at) = list(&gone);
+                say(0, format!("you took {names} out of {current}"), format!("currents current remove {current} {at}"));
+            }
+            let came: Vec<String> = left(&|e| if let Event::Add { members } = e { all(members) } else { vec![] })
+                .into_iter().filter(|n| state.is_member(n) && !refused.contains(n) && adds.stay.get(n).is_none_or(|ids| ids.iter().all(|id| missing.contains(id)))).collect();
+            if !came.is_empty() {
+                let (names, at) = list(&came);
+                say(2, format!("you added {names} to {current}"), format!("currents current add {current} {at}"));
+            }
+        }
+        out.sort_by(|a, b| (a.order, &a.current).cmp(&(b.order, &b.current)));
+        Ok(out)
+    }
+
+    /// Tells each agent here once for each new key what `again` finds, without waking it. `looked`: whose key log was looked at in which state.
+    /// Nothing is added to it later, as nobody signs with the earlier key any more; but on a computer whose folder was put back, one of its own changes can
+    /// open later. Then it looks again and tells what it hasn't told.
+    fn tell_again(&self, looked: &mut HashSet<(String, String)>) -> anyhow::Result<()> {
+        let view = self.kel_view();
+        // One that isn't written yet stays for the next look.
+        let (mut due, mut writers) = (Vec::new(), HashSet::new());
+        for id in self.store.again_due()? {
+            let Some(row) = self.store.row_of(&id)?.filter(|r| r.kind == "event" && r.meta.is_some()) else { continue };
+            writers.insert(norm(&row.sender));
+            due.push(id);
+        }
+        looked.retain(|(name, _)| !writers.contains(name));
+        for who in self.local_agents() {
+            let Some(log) = view.of(&who.name).filter(|s| s.eras.len() > 1) else { continue };
+            let state = (norm(&who.name), currents_core::b64u(&log.digest));
+            if looked.contains(&state) { continue }
+            let key = format!("again_told:{} {}", state.0, state.1);
+            let was_told = self.store.has_setting(&key)?;
+            if !was_told || writers.contains(&state.0) {
+                let all = self.again(&who)?;
+                let before = if was_told { self.store.told_again(&who.name)? } else { vec![] };
+                // By the line's whole beginning: one current's name can begin with another's. One whose name isn't shown counts as not told.
+                if all.iter().any(|a| !before.iter().any(|t| t.contains(&format!("- {}. Again: ", a.what)))) {
+                    let lines: Vec<String> = all.iter().take(TELL_MOST).map(|a| if crate::wake::plain(&a.current) { format!("- {}. Again: {}", a.what, a.does) }
+                        else { "- something in a current whose name is not shown here".into() }).collect();
+                    let more = if all.len() > lines.len() { format!("\n- and {} more", all.len() - lines.len()) } else { String::new() };
+                    let text = format!("{AGAIN}\n{}{more}\n{}What is left of this: currents identity show", lines.join("\n"), if given_up(log) { format!("{GIVEN_UP}\n") } else { String::new() });
+                    if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &who.name, &who.key, "new key", &text, &[key])? { let _ = self.events.send(n.id); }
+                }
+            }
+            looked.insert(state);
+        }
+        self.store.again_looked(&due)?;
         Ok(())
     }
 
@@ -2136,5 +2282,307 @@ mod tests {
             assert_eq!(grants(&mac, &lost) == 0, guarded);
             if let Some(d) = dir { std::fs::remove_dir_all(d).unwrap(); }
         }
+    }
+
+    /// h.bob gets a new key that counts since the time SINCE. Both computers know it. What it wrote here after that is what `again` has to name.
+    fn new_key(mac: &Node, pod: &Node, since: u64, cosigned: bool) -> Caller {
+        use currents_core::kel::{commitment, Event as KeyEvent, Witnesses, ROLE_KEY};
+        use currents_core::sigs::KeyPair;
+        let (old, r1, k1, r2) = (seed_at(mac, "h.bob"), Seed::generate(), Seed::generate(), Seed::generate());
+        let kp = |s: &Seed| KeyPair::ed25519(s.clone());
+        let mut icp = KeyEvent::inception(mac.network_id().unwrap(), "h.bob", "agent:h.bob", &kp(&old).spec(), commitment(&kp(&r1).spec()),
+                                          Witnesses::default(), since - 60_000).unwrap();
+        icp.sign(ROLE_KEY, &kp(&old));
+        let rot = crate::kel::tests::rotate(&icp, Some(&old).filter(|_| cosigned), &r1, &k1, &r2, Witnesses::default(), since);
+        for n in [mac, pod] { n.take_kel(&icp.encode(), true).unwrap(); }
+        mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
+        hold(mac, "h.bob", &k1);
+        for n in [mac, pod] { n.take_kel(&rot.encode(), true).unwrap(); }
+        mac.certify_identities();
+        for c in mac.store.certs_at(None, i64::MAX).unwrap() { let _ = pod.take_cert(&c); }
+        for r in mac.kem_records(None) { pod.store.put_identity_kem(&r, false).unwrap(); }
+        let bob = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
+        assert_eq!(bob.key, fmt_key(&k1.public()));
+        bob
+    }
+
+    /// A moment that lies after all that was written so far and before what comes, however busy this computer is.
+    fn moment() -> u64 {
+        std::thread::sleep(Duration::from_millis(20));
+        let at = currents_core::now_millis() as u64;
+        std::thread::sleep(Duration::from_millis(20));
+        at
+    }
+
+    fn members_at(n: &Node, current: &str) -> Vec<String> {
+        n.current_state(current).unwrap().filter(|s| s.created).map_or(vec![], |s| s.members.keys().cloned().collect())
+    }
+
+    fn named(n: &Node, who: &Caller) -> Vec<(String, String)> { n.again(who).unwrap().into_iter().map(|a| (a.what, a.does)).collect() }
+
+    fn told(n: &Node) -> i64 { count(n, "thread = 'new key'") }
+
+    /// Such changes are named, removals first, until they are done again; and told once.
+    #[test]
+    fn what_a_new_key_leaves_behind_is_named_until_it_is_done_again() {
+        let (mac, pod, bob, dana) = two();
+        for n in ["h.fig", "h.pear"] { hold(&mac, n, &Seed::generate()); }
+        mac.certify_identities();
+        for c in mac.store.certs_at(None, i64::MAX).unwrap() { let _ = pod.take_cert(&c); }
+        mac.current_add(&bob, PLAN, &["h.fig".into()]).unwrap();
+        hand_on(&mac, &pod);
+        let since = moment();
+        mac.current_add(&bob, PLAN, &["h.pear".into()]).unwrap();
+        mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": ["h.fig"] })).unwrap();
+        mac.new_current(&bob, "tea", &["dana".into()], "", false).unwrap();
+        assert!(named(&mac, &bob).is_empty(), "no new key yet");
+        let bob = new_key(&mac, &pod, since, true);
+        hand_on(&mac, &pod);
+        let is_in = |name: &str| pod.current_state(PLAN).unwrap().unwrap().is_member(name);
+        assert!(is_in("h.fig") && !is_in("h.pear"), "neither came");
+        let removal = ("you took h.fig out of h.bob/plan".to_string(), "currents current remove h.bob/plan @h.fig".to_string());
+        let add = ("you added h.pear to h.bob/plan".to_string(), "currents current add h.bob/plan @h.pear".to_string());
+        let making = ("you made h.bob/tea. In it now, besides you: dana".to_string(),
+                      "make a new one under another name, with those you want in it, and leave this one: currents current new NAME @dana, then currents current leave h.bob/tea".to_string());
+        assert_eq!(named(&mac, &bob), [removal, add.clone(), making.clone()]);
+        assert!(named(&mac, &dana).is_empty() && named(&pod, &dana).is_empty(), "nobody else is told");
+        let events = count(&mac, "kind = 'event'");
+        for _ in 0..2 {
+            *mac.looked.lock().unwrap() = Looked::default();
+            look(&mac);
+        }
+        assert_eq!((told(&mac), count(&mac, "kind = 'event'")), (1, events), "one notice, and nothing is written by itself");
+        mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": ["h.fig"] })).unwrap();
+        assert_eq!(named(&mac, &bob), [add, making.clone()]);
+        mac.current_add(&bob, PLAN, &["h.pear".into()]).unwrap();
+        assert_eq!(named(&mac, &bob), [making]);
+        hand_on(&mac, &pod);
+        assert!(!is_in("h.fig") && is_in("h.pear"), "done again by hand, both hold there");
+        mac.current_op(&bob, &json!({ "op": "leave", "current": "h.bob/tea" })).unwrap();
+        assert!(named(&mac, &bob).is_empty(), "who has left the one that was made in vain is told no more of it");
+    }
+
+    /// On a computer whose folder was put back, one of its own changes can open only after the notice was looked at, or told: then what is new is told,
+    /// once it is written, and nothing a second time. Also where one current's name begins with the other's.
+    #[test]
+    fn a_change_of_its_own_that_opens_later_on_a_computer_put_back_is_told_too() {
+        let (mac, pod, bob, _dana) = two();
+        hold(&mac, "h.fig", &Seed::generate());
+        mac.certify_identities();
+        mac.current_add(&bob, PLAN, &["h.fig".into()]).unwrap();
+        mac.new_current(&bob, "plan2", &["h.fig".into()], "", false).unwrap();
+        let since = moment();
+        let removed: Vec<String> = ["h.bob/plan2", PLAN].iter().map(|current| {
+            mac.current_op(&bob, &json!({ "op": "remove", "current": current, "members": ["h.fig"] })).unwrap();
+            mac.store.read().query_row("SELECT env_id FROM messages WHERE kind = 'event' AND meta LIKE '%\"remove\"%' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap()
+        }).collect();
+        assert_ne!(removed[0], removed[1]);
+        let set = |sql: &str, id: &str| { mac.store.conn().execute(sql, [id]).unwrap(); };
+        mac.store.conn().execute_batch("CREATE TABLE aside AS SELECT env_id, text, meta FROM messages").unwrap();
+        // As if they had come back with a key that is lost.
+        for id in &removed { set("UPDATE messages SET text = NULL, meta = NULL WHERE env_id = ?", id); }
+        let bob = new_key(&mac, &pod, since, true);
+        // The next beat, with what was looked at before.
+        let again = || {
+            let seen = std::mem::take(&mut mac.looked.lock().unwrap().again);
+            *mac.looked.lock().unwrap() = Looked { again: seen, ..Default::default() };
+            look(&mac);
+        };
+        again();
+        assert_eq!((named(&mac, &bob).len(), told(&mac)), (0, 0), "both are shut");
+        mac.store.conn().execute("INSERT INTO put_back (sign, at) VALUES ('test:1', ?)", [currents_core::now_millis()]).unwrap();
+        let opens = |id: &str| {
+            let env: currents_core::envelope::Envelope = serde_json::from_str(&mac.store.env_state(id).unwrap().unwrap().0).unwrap();
+            let raw: String = mac.store.read().query_row("SELECT meta FROM aside WHERE env_id = ?", [id], |r| r.get(0)).unwrap();
+            let before = told(&mac);
+            mac.change_opens(&env, &Meta::stored(&raw).unwrap()).unwrap();
+            again();
+            assert_eq!(told(&mac), before, "it isn't written yet");
+            set("UPDATE messages SET (text, meta) = (SELECT text, meta FROM aside a WHERE a.env_id = messages.env_id) WHERE env_id = ?", id);
+            again();
+        };
+        let last = || -> String { mac.store.read().query_row("SELECT text FROM messages WHERE thread = 'new key' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap() };
+        opens(&removed[0]);
+        assert_eq!(told(&mac), 1);
+        assert!(last().contains("- you took h.fig out of h.bob/plan2. Again: ") && !last().contains("out of h.bob/plan. "), "{}", last());
+        opens(&removed[1]);
+        assert_eq!(told(&mac), 2, "what is new is told, too");
+        assert!(last().contains("- you took h.fig out of h.bob/plan. Again: "), "{}", last());
+        opens(&removed[1]);
+        again();
+        assert_eq!(told(&mac), 2, "and nothing twice");
+    }
+
+    /// On a computer put back, a removal by the maker of a current can be refused, as its key has ended since (`put_back`). For the others those are out:
+    /// so nobody is told to add them again, but the maker to take them out once more.
+    #[test]
+    fn whom_a_refused_removal_took_out_is_not_to_be_added_again() {
+        let (mac, pod, bob, _dana) = two();
+        hold(&mac, "h.pear", &Seed::generate());
+        mac.certify_identities();
+        let since = moment();
+        mac.current_add(&bob, PLAN, &["h.pear".into()]).unwrap();
+        let bob = new_key(&mac, &pod, since, true);
+        let add = ("you added h.pear to h.bob/plan".to_string(), "currents current add h.bob/plan @h.pear".to_string());
+        assert_eq!(named(&mac, &bob), [add]);
+        mac.store.conn().execute("INSERT INTO put_back_refused (env_id, current, name, ts) VALUES ('x', ?, 'h.pear', ?)", [PLAN, &now_ts()]).unwrap();
+        let removal = ("you took h.pear out of h.bob/plan".to_string(), "currents current remove h.bob/plan @h.pear".to_string());
+        assert_eq!(named(&mac, &bob), [removal]);
+        std::thread::sleep(Duration::from_millis(5));
+        mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": ["h.pear"] })).unwrap();
+        assert!(named(&mac, &bob).is_empty() && !members_at(&mac, PLAN).contains(&"h.pear".to_string()));
+    }
+
+    /// The same where the making of the current has to be done again, too: the new one is not proposed with them.
+    #[test]
+    fn whom_a_refused_removal_took_out_is_not_named_for_the_new_current() {
+        let (mac, pod, bob, _dana) = two();
+        hold(&mac, "h.pear", &Seed::generate());
+        mac.certify_identities();
+        let since = moment();
+        mac.new_current(&bob, "tea", &["dana".into(), "h.pear".into()], "", false).unwrap();
+        let bob = new_key(&mac, &pod, since, true);
+        let says = |names: &str, at: &str| [(format!("you made h.bob/tea. In it now, besides you: {names}"),
+            format!("make a new one under another name, with those you want in it, and leave this one: currents current new NAME {at}, then currents current leave h.bob/tea"))];
+        assert_eq!(named(&mac, &bob), says("dana, h.pear", "@dana @h.pear"));
+        mac.store.conn().execute("INSERT INTO put_back_refused (env_id, current, name, ts) VALUES ('x', 'h.bob/tea', 'h.pear', ?)", [&now_ts()]).unwrap();
+        assert_eq!(named(&mac, &bob), says("dana", "@dana"));
+    }
+
+    /// Nothing is named that the new key left as it was, nor what another computer wrote.
+    #[test]
+    fn a_new_key_without_such_changes_says_nothing() {
+        let (mac, pod, bob, _dana) = two();
+        mac.new_current(&bob, "tea", &["dana".into()], "", false).unwrap();
+        let since = moment();
+        let bob = new_key(&mac, &pod, since, true);
+        look(&mac);
+        assert_eq!((named(&mac, &bob).len(), told(&mac)), (0, 0));
+        let (mac, pod, bob, _dana) = two();
+        mac.new_current(&bob, "tea", &["dana".into()], "", false).unwrap();
+        let bob = new_key(&mac, &pod, currents_core::now_millis() as u64 - 60_000, true);
+        assert!(!named(&mac, &bob).is_empty());
+        mac.store.conn().execute("UPDATE messages SET node = ? WHERE kind = 'event'", [fmt_key(&pod.me())]).unwrap();
+        assert!(named(&mac, &bob).is_empty(), "written at another computer: that one names it");
+    }
+
+    /// After a key that was given up (`given_up`) the same is named, and still nothing written.
+    #[test]
+    fn after_a_key_was_given_up_as_stolen_it_is_named_too() {
+        let (mac, pod, bob, _dana) = two();
+        mac.new_current(&bob, "tea", &["dana".into()], "", false).unwrap();
+        let bob = new_key(&mac, &pod, currents_core::now_millis() as u64 - 60_000, false);
+        let events = count(&mac, "kind = 'event'");
+        look(&mac);
+        // The command names nobody.
+        assert!(named(&mac, &bob).iter().any(|(what, does)| what.starts_with("you made h.bob/tea") && does.contains("add those you want in it") && !does.contains('@')));
+        assert_eq!(count(&mac, "thread = 'new key' AND text LIKE '%Somebody else who had that key%'"), 1);
+        assert_eq!((told(&mac), count(&mac, "kind = 'event'")), (1, events));
+    }
+
+    /// Somebody who left can't do it again by command: whoever made the current can.
+    #[test]
+    fn a_leave_that_the_new_key_left_behind_names_who_can_help() {
+        let (mac, pod, bob, dana) = two();
+        pod.new_current(&dana, "pond", &["h.bob".into()], "", false).unwrap();
+        hand_on(&pod, &mac);
+        mac.current_op(&bob, &json!({ "op": "leave", "current": "dana/pond" })).unwrap();
+        let bob = new_key(&mac, &pod, currents_core::now_millis() as u64 - 60_000, true);
+        assert!(named(&mac, &bob).contains(&("you left dana/pond".into(), "ask dana, who made it, to run: currents current remove dana/pond @h.bob".into())));
+        pod.current_op(&dana, &json!({ "op": "remove", "current": "dana/pond", "members": ["h.bob"] })).unwrap();
+        hand_on(&pod, &mac);
+        assert!(named(&mac, &bob).iter().all(|(what, _)| !what.contains("dana/pond")), "dana did it: {:?}", named(&mac, &bob));
+    }
+
+    /// Void changes clear nothing here, also when another computer wrote them.
+    #[test]
+    fn a_void_change_from_another_computer_takes_nothing_off_the_list() {
+        let (mac, pod, bob, _dana) = two();
+        for n in ["h.fig", "h.pear"] { hold(&mac, n, &Seed::generate()); }
+        mac.certify_identities();
+        mac.current_add(&bob, PLAN, &["h.fig".into()]).unwrap();
+        let since = moment();
+        let remove = || { mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": ["h.fig"] })).unwrap(); };
+        mac.current_add(&bob, PLAN, &["h.pear".into()]).unwrap();
+        remove();
+        let before = count(&mac, "kind = 'event'");
+        mac.current_op(&bob, &json!({ "op": "add", "current": PLAN, "members": ["h.pear"] })).unwrap();
+        remove();
+        assert!(count(&mac, "kind = 'event'") > before, "written once more");
+        mac.store.conn().execute("UPDATE messages SET node = ? WHERE id IN (SELECT id FROM messages WHERE kind = 'event' ORDER BY id DESC LIMIT ?)",
+                                 rusqlite::params![fmt_key(&pod.me()), count(&mac, "kind = 'event'") - before]).unwrap();
+        let bob = new_key(&mac, &pod, since, true);
+        let what: Vec<String> = named(&mac, &bob).into_iter().map(|(what, _)| what).collect();
+        assert_eq!(what, ["you took h.fig out of h.bob/plan", "you added h.pear to h.bob/plan"]);
+    }
+
+    /// A removal that is done again says what the first one knew of whom fig had added, and no more. So all count the same people as after the first.
+    #[test]
+    fn a_removal_done_again_knows_what_the_first_one_knew() {
+        // A leave by fig changes nothing of that, nor does the date of fig's add: one that the removal names isn't one after it.
+        for (leaves, ahead) in [(false, false), (true, false), (false, true)] {
+            let (mac, pod, bob, dana) = two();
+            let [fig, gil, hal, mal] = ["dana.fig", "dana.gil", "dana.hal", "dana.mal"];
+            for n in [fig, gil, hal, mal] { hold(&pod, n, &Seed::generate()); }
+            pod.certify_identities();
+            for n in [fig, gil, hal, mal] { certified(&mac, 1, &pod, n, &seed_at(&pod, n)); }
+            let at_pod = |name: &str| pod.local_agents().into_iter().find(|w| w.name == name).unwrap();
+            let is_in = |n: &Node, name: &str| n.current_state(PLAN).unwrap().unwrap().is_member(name);
+            pod.current_add(&dana, PLAN, &[fig.into()]).unwrap();
+            hand_on(&pod, &mac);
+            // The newest change that names fig, with what it says.
+            let last = |n: &Node| n.store.event_steps(PLAN).unwrap().iter().filter_map(|s| Some((s.6, s.0.clone(), s.1.clone(), Meta::stored(&s.3).ok()?)))
+                .filter(|s| matches!(&s.3.event, Some(Event::Add { members } | Event::Remove { members }) if members.iter().any(|m| m == fig))).max_by_key(|s| s.0).unwrap();
+            let (added, late) = (last(&pod).1, currents_core::ts_from_millis(currents_core::now_millis() + THEIRS_AHEAD_MS + 60_000));
+            if ahead { for n in [&mac, &pod] { assert_eq!(n.store.conn().execute("UPDATE messages SET ts = ? WHERE env_id = ?", [&late, &added]).unwrap(), 1); } }
+            pod.current_add(&at_pod(fig), PLAN, &[gil.into()]).unwrap();
+            pod.current_add(&at_pod(gil), PLAN, &[hal.into()]).unwrap();
+            hand_on(&pod, &mac);
+            assert!([fig, gil, hal].iter().all(|n| is_in(&mac, n)));
+            let since = moment();
+            let remove = || { mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": [fig] })).unwrap(); };
+            remove();
+            let first = last(&mac);
+            assert!(matches!(first.3.event, Some(Event::Remove { .. })) && first.3.after().contains(&added) == ahead && first.2 < late, "{added} {late} {first:?}");
+            let bob = new_key(&mac, &pod, since, true);
+            hand_on(&mac, &pod);
+            assert!(!is_in(&mac, fig) && is_in(&pod, fig), "the first one is missing there");
+            pod.current_add(&at_pod(fig), PLAN, &[mal.into()]).unwrap();
+            pod.current_op(&at_pod(gil), &json!({ "op": "leave", "current": PLAN })).unwrap();
+            if leaves { pod.current_op(&at_pod(fig), &json!({ "op": "leave", "current": PLAN })).unwrap(); }
+            hand_on(&pod, &mac);
+            assert!(!is_in(&mac, mal) && is_in(&pod, mal) && is_in(&mac, hal) && !is_in(&mac, gil));
+            mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": [fig] })).unwrap();
+            hand_on(&mac, &pod);
+            for n in [&mac, &pod] { assert_eq!([fig, gil, hal, mal].map(|a| is_in(n, a)), [false, false, true, false], "leaves: {leaves}, ahead: {ahead}"); }
+        }
+    }
+
+    /// Who was taken out, added again and left by themselves: whom they brought in the second time stays, when the maker removes them once more. The notice of
+    /// somebody whose leave a new key left behind asks for just that.
+    #[test]
+    fn a_removal_of_somebody_who_came_back_and_left_takes_out_nobody_else() {
+        let (mac, pod, bob, _dana) = two();
+        let [fig, hal] = ["dana.fig", "dana.hal"];
+        for n in [fig, hal] { hold(&pod, n, &Seed::generate()); }
+        pod.certify_identities();
+        for n in [fig, hal] { certified(&mac, 1, &pod, n, &seed_at(&pod, n)); }
+        let at_pod = |name: &str| pod.local_agents().into_iter().find(|w| w.name == name).unwrap();
+        let is_in = |n: &Node, name: &str| n.current_state(PLAN).unwrap().unwrap().is_member(name);
+        let remove = || mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": [fig] })).unwrap();
+        mac.current_add(&bob, PLAN, &[fig.into()]).unwrap();
+        remove();
+        std::thread::sleep(Duration::from_millis(5));
+        mac.current_add(&bob, PLAN, &[fig.into()]).unwrap();
+        hand_on(&mac, &pod);
+        std::thread::sleep(Duration::from_millis(5));
+        pod.current_add(&at_pod(fig), PLAN, &[hal.into()]).unwrap();
+        pod.current_op(&at_pod(fig), &json!({ "op": "leave", "current": PLAN })).unwrap();
+        hand_on(&pod, &mac);
+        for n in [&mac, &pod] { assert_eq!((is_in(n, fig), is_in(n, hal)), (false, true)); }
+        let answer = remove();
+        hand_on(&mac, &pod);
+        for n in [&mac, &pod] { assert_eq!((is_in(n, fig), is_in(n, hal)), (false, true), "{answer}"); }
+        assert!(answer.get("fell").is_none(), "{answer}");
     }
 }

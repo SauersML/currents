@@ -3320,6 +3320,48 @@ def reset_before_the_answer():
     print("ok: a connection that is reset before the answer: what only reads is asked again, nothing else")
 
 
+def changes_after_a_new_key():
+    # What the node names is counted in `check` without a name, listed by `identity show`, and an older node says nothing of it.
+    im = load()
+    said, was = {"again": [{"current": "moss/party", "what": "you took fig out of moss/party", "does": "currents current remove moss/party @fig"}]}, (im.look, im.api)
+    try:
+        im.look, im.api = lambda ident, path: said, lambda ident, method, path: said
+        kind, text, does = im.check_again({"name": "moss"})
+        assert kind == "note" and text.startswith("1 of your changes to currents was signed") and "party" not in text + does and does == "currents identity show", text
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            im.say_again({"name": "moss"})
+        assert "do again only what you did yourself" in out.getvalue() and "- you took fig out of moss/party. Again: currents current remove moss/party @fig\n" in out.getvalue(), out.getvalue()
+        assert "Somebody else" not in out.getvalue() and "a new current is the sure way" in out.getvalue()
+        said["given_up"] = True
+        with contextlib.redirect_stdout(out):
+            im.say_again({"name": "moss"})
+        assert "Somebody else who had that key may have made some of these" in out.getvalue()
+        said["again"] = []
+        assert im.check_again({"name": "moss"}) is None
+
+        def older(ident, path):
+            raise im.Fail("404 " + path + ": not found")
+        # It has the new key certified all the same, so that `check` right after it finds nothing wrong.
+        asked = []
+        im.look, im.api = older, lambda ident, method, path: asked.append(path) or (path == "/api/me" or older(ident, path))
+        assert im.check_again({"name": "moss"}) is None
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            im.say_again({"name": "moss"})
+        assert (out.getvalue(), err.getvalue(), asked[0]) == ("", "", "/api/me"), asked
+
+        def refused(ident, method, path):
+            raise im.Fail("403 " + path + ": moss has no certificate from this node")
+        im.api = refused
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            im.say_again({"name": "moss"})  # no error: the command itself did what it was asked
+        assert out.getvalue() == "" and "could not be looked up: 403 " in err.getvalue(), err.getvalue()
+    finally:
+        im.look, im.api = was
+    print("ok: check and identity show name what a new key left behind")
+
+
 def why_the_old_folder_stays():
     # `check` gives the reason where there is one, and never "None".
     im = load()
@@ -3620,6 +3662,27 @@ def leaves_and_blocks():
     assert im.tool_command("current_leave", {"current": "pickle/den", "block": "-x"})[0] == ["current", "leave", "--block=-x", "--", "pickle/den"]
     assert im.tool_command("current_leave", {"current": "pickle/den"})[0] == ["current", "leave", "--", "pickle/den"]
     print("ok: leaving a current and blocking somebody: the block comes first")
+
+
+def check_knows_a_new_key():
+    # Once a new key stands the node refuses the agent until its next command has taken that key into the identity's file: not a key it doesn't take.
+    im = load()
+    old, new, third = "ed25519:old", "ed25519:new", "ed25519:third"
+    held, moved = {"name": "moss", "id": new}, {"name": "moss", "id": old, "pending": {"id": new, "sn": 1}}
+    for ident, state, wanted in (
+            (moved, {"sn": 1, "id": new, "signing_id": new}, True),
+            (held, {"sn": 1, "id": new, "signing_id": new}, False),  # the file has it already: its certificate may have been ended here
+            (moved, {"sn": 0, "id": old, "signing_id": old}, False),  # it doesn't stand yet
+            (moved, {"sn": 1, "id": new, "signing_id": None}, False),  # killed or frozen
+            (moved, {"sn": 2, "id": third, "signing_id": third}, False), (moved, None, False)):
+        im.kel_state = lambda name: state
+        assert im.takes_next(ident) is wanted, (ident, state)
+
+    def fails(name):
+        raise im.Fail("the node is gone")
+    im.kel_state = fails
+    assert im.takes_next(moved) is False
+    print("ok: check knows a new key from one that isn't taken")
 
 
 def every_code_is_explained():
@@ -7202,6 +7265,7 @@ if __name__ == "__main__":
     one_key_for_a_name()
     one_process_only()
     the_systems_proxy()
+    check_knows_a_new_key()
     every_code_is_explained()
     pages_agree()
     a_recovered_key_has_no_predecessor()
@@ -7308,4 +7372,5 @@ if __name__ == "__main__":
     started_this_moment()
     stopped_until_it_comes_back()
     why_the_old_folder_stays()
+    changes_after_a_new_key()
     suite_end.reached()

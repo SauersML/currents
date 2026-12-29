@@ -296,8 +296,14 @@ def main():
         old = since(pid("a"))
         rc, out = cl("a", "restart")
         check("restart replaces one that runs", rc == 0 and anew(old), out)
+        def of(host):  # the nodes that run with this one's config, by what Windows says of each, not by what the client finds
+            said = subprocess.run([im.powershell(), "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter "
+                                   "\"Name LIKE '%-node.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"], capture_output=True, timeout=60).stdout.decode("utf-8", "replace")
+            its = os.path.join("jane-oneil", host, "mail", "node", "config.json").lower()
+            return [int(line.split()[0]) for line in said.splitlines() if its in line.lower()]
         # A pid file that names no process, or another program's.
         note, bystander = path("a", "mail", "node", "node.pid"), subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        neighbour = since(pid("b"))
         for text in ("0", "-1", "", "x", "1", str(bystander.pid)):
             for running in (True, False):
                 old = pid("a")
@@ -311,13 +317,13 @@ def main():
                 with open(signals) as f:
                     hit = set(map(int, f.read().split()))
                 says = "a pid file with %s, the node %s: " % (repr(text) if len(text) < 3 else "another program's number", "runs" if running else "is off")
-                if running and os.name == "nt":  # there nothing but the file tells which process it is
-                    check(says + "nothing is changed", rc == 1 and not hit and im.proc_start(old) and "Nothing was changed" in out, "%s %s" % (hit, out))
-                    with open(note, "w") as f:
-                        f.write("%d\n" % old)
-                else:
-                    check(says + "it runs anew, and nothing else was signalled", rc == 0 and hit == ({old} if running else set())
-                          and anew(was), "%s %s %s, then %s" % (hit, out, was, since(pid("a"))))
+                check(says + "it runs anew, and nothing else was signalled", rc == 0 and (hit <= {old} if os.name == "nt" else hit == {old}) if running
+                      else rc == 0 and not hit, "%s %s" % (hit, out))
+                check(says + "it is another process", anew(was), "%s %s, then %s" % (out, was, since(pid("a"))))
+                if os.name == "nt":  # the client finds it by its command line, and asks it to end
+                    now, others = of("a"), of("b")
+                    check(says + "one node with this config, and the neighbour's is the same process as before", now == [pid("a")] and others == [neighbour[0]]
+                          and neighbour[1] and since(neighbour[0]) == neighbour, "%s, noted %s; the neighbour's %s, was %s" % (now, pid("a"), others, neighbour))
         check("the other program still runs", bystander.poll() is None)
         bystander.kill()
         bystander.wait()

@@ -77,7 +77,7 @@ def with_steps(text):
     if WINDOWS:
         text = once(text, "function Put-Packages(", "$script:steps = 0\nfunction Step { $script:steps++; if (\"$script:steps\" -eq $env:BREAK_AT) { [Environment]::Exit(%d) } }\n"
                     "function Put-Packages(" % ENDED)
-        # The packages alone, as while a program runs from the environment.
+        # The packages alone, as while a program has a file of the environment open: then Windows doesn't rename the folder.
         text = once(text, "            foreach ($f in @(if ($one.PSIsContainer)", "            Step\n            foreach ($f in @(if ($one.PSIsContainer)")
         text = once(text, "            if ($one.PSIsContainer) { Remove-Item -Recurse", "            Step\n            if ($one.PSIsContainer) { Remove-Item -Recurse")
         text = once(text, "        foreach ($one in $new) {\n", "        foreach ($one in $new) {\n            Step\n")
@@ -174,15 +174,19 @@ def main():
     failed, done, between = 0, {}, set()
     code, said = install(script, dist)
     assert code == 0 and whole(), said
-    ways = {"the whole folder": 3, "while a program runs from it": 8} if WINDOWS else {"in one step": 4, "in two steps": 8}   # at least so many steps
+    # At least so many steps. Windows renames a folder from which a program runs, but not one in which a file is open.
+    held = "only the packages, while a program has a file of the folder open"
+    folder = ("the whole folder", "the whole folder, while a program runs from it")
+    ways = {folder[0]: 3, folder[1]: 3, held: 8} if WINDOWS else {"in one step": 4, "in two steps": 8}
     for way, step in ((w, n) for w in ways for n in range(1, 100)):
         if way in done:
             continue
         make_older()
         user = None
-        if way == "while a program runs from it":
-            user = subprocess.Popen([python, "-I", "-c", "import sys; print('runs', flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work)
-            user.stdout.readline()
+        if way in (folder[1], held):   # with the packages loaded, as the client has them
+            user = subprocess.Popen([python, "-I", "-B", "-c", "import sys, cryptography.x509; f = open(sys.argv[1]) if sys.argv[1:] else None; print('runs', flush=True); sys.stdin.read()"]
+                                    + ([os.path.join(venv, "pyvenv.cfg")] if way == held else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work)
+            assert user.stdout.readline().strip() == b"runs"
         code, said = install(ending, dist, BREAK_AT=str(step), **({"TWO_STEPS": "1"} if way == "in two steps" else {}))
         if code == 0:   # there are no more steps
             end(user)
@@ -210,7 +214,7 @@ def main():
             code, said = install(script, dist)
             assert code == 0 and whole(), said
     # One step is really one, so with fewer places to end it; and only the way with two renames has a moment without an environment.
-    right = len(done) == len(ways) and between == {"the whole folder" if WINDOWS else "in two steps"} and (WINDOWS or done["in one step"] < done["in two steps"])
+    right = len(done) == len(ways) and between == (set(folder) if WINDOWS else {"in two steps"}) and (WINDOWS or done["in one step"] < done["in two steps"])
     failed += not right
     print("%s each way is the one it should be: steps %s, without an environment in between: %s" % ("PASS" if right else "FAIL", done, sorted(between)))
     shutil.rmtree(work, ignore_errors=True)

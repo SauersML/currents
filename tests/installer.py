@@ -455,7 +455,8 @@ def windows(base, work, exe):
     rc, out = run("vars", "$ready = $newVenv = '%s'\n& ([scriptblock]::Create([IO.File]::ReadAllText('%s'))) -From '%s'" % (theirs, os.path.join(REPO, "install.ps1"), os.path.join(work, "nothing here")))
     check("an installation that ends early deletes nothing that the user's own variables name", rc != 0 and os.path.isdir(theirs), (rc, out))
 
-    # The client's environment: a new one takes its place, or everything is as it was. With and without a program that runs from it.
+    # The client's environment: a new one takes its place, or everything is as it was. Without a program that runs from it, with one,
+    # and with one that has a file in it open: then Windows doesn't rename the folder, and only the packages are exchanged.
     change = move + "".join(re.search(r"(?ms)^function %s\b.*?^\}\n" % n, script)[0] for n in ("No-Package", "Find-Program", "Find-Python", "No-Python", "New-Venv", "Try-Again", "Put-Packages", "Set-Venv"))
 
     def environment(folder, version):
@@ -467,23 +468,30 @@ def windows(base, work, exe):
     def says(folder):
         python = os.path.join(folder, "Scripts", "python.exe")
         return subprocess.run([python, "-I", "-B", "-c", "import pack; print(pack.version)"], stdout=subprocess.PIPE, text=True, timeout=60).stdout.strip() if os.path.exists(python) else "none"
-    for n, (used, right) in enumerate(((False, True), (False, False), (True, True), (True, False))):
+    for n, (used, right) in enumerate((u, r) for u in ("", "runs", "open") for r in (True, False)):
         home = os.path.join(work, "exchange %d" % n)
         venv = os.path.join(home, "venv")
         environment(venv, 1)
         environment(venv + ".new", 2)
-        user = subprocess.Popen([os.path.join(venv, "Scripts", "python.exe"), "-c", "import sys; print('runs', flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if used else None
+        user = subprocess.Popen([os.path.join(venv, "Scripts", "python.exe"), "-c", "import sys; f = open(sys.argv[1]) if sys.argv[1:] else None; print('runs', flush=True); sys.stdin.read()"]
+                                + ([os.path.join(venv, "pyvenv.cfg")] if used == "open" else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) if used else None
         if user:
             user.stdout.readline()
         try:
             rc, out = run("x", change + "$Share = '%s'\nSet-Venv '%s.new' '%s' { $%s }\nWrite-Host 'changed'" % (home, venv, venv, right))
             got = says(venv)
-            check("a new environment %s, %s" % ("takes its place" if right else "that doesn't run: the old one is there again", "while a program runs from the old one" if used else "and nothing runs from the old one"),
-                  (rc == 0) == right and got == ("2" if right else "1") and not os.path.exists(venv + ".old"), (rc, out, got, os.listdir(home)))
+            stays = used == "runs" and right   # what the program runs from can't be deleted while it runs
+            check("a new environment %s, %s" % ("takes its place" if right else "that doesn't run: the old one is there again",
+                                                {"": "and nothing runs from the old one", "runs": "while a program runs from the old one", "open": "while a program has a file of the old one open"}[used]),
+                  (rc == 0) == right and got == ("2" if right else "1") and os.path.exists(venv + ".old") == stays and (user is None or user.poll() is None), (rc, out, got, os.listdir(home)))
         finally:
             if user:
                 user.stdin.close()
                 user.wait()
+        if stays:
+            environment(venv + ".new", 3)
+            rc, out = run("x", change + "$Share = '%s'\nSet-Venv '%s.new' '%s' { $true }" % (home, venv, venv))
+            check("  once that program has ended, the next exchange leaves nothing of it", rc == 0 and says(venv) == "3" and not os.path.exists(venv + ".old"), (rc, out, says(venv), os.listdir(home)))
     # No pip and no venv module, then no network: nothing but the folder for the new one is touched.
     venv = os.path.join(work, "exchange 0", "venv")
     for what, line in (("no venv module", "New-Venv '%s.new' @('-r', '%s') @('%s')" % (venv, at("one.txt"), os.path.join(os.environ["SystemRoot"], "System32", "where.exe"))),

@@ -2369,6 +2369,7 @@ def when_back(ask, reads=False):
 
 _woke = ""  # "started" by this command, then "settled" once it has looked for the others
 _tried = None  # when this program last started the node, or tried
+_no_start = None  # why that failed: a command asks the node more than once, and the first answer may be passed over
 
 
 def wake_own_node():
@@ -2376,19 +2377,23 @@ def wake_own_node():
     # (`currents stop`) and nothing else starts it again: after a restart of the computer, or in a sandbox that ends all programs after
     # each answer. True: it runs. The mail tools and hosted sessions name the address themselves (CURRENTS_URL); anyone else who does looks after
     # that node.
-    global _woke, _tried
+    global _woke, _tried, _no_start
     config = default_config()
+    if STARTS_NODE and _no_start and _tried is not None and time.monotonic() - _tried < 30:
+        raise Fail(_no_start)
     if not STARTS_NODE or _tried is not None and time.monotonic() - _tried < 30 or not has_config(config) or not started_pid(config) \
             or env_var("URL") is not None and not ((env_var("TOOLS") or ephemeral()) and at_own_address(config)) or is_stopped(config) \
             or half_moved(config):  # a move, also one that was cut off: `restart` ends it, and a node with half of it would make a second folder
         return False
     if runs_node(config) or service_file(config):
+        if not room_to_start(config, 1 << 20):
+            raise Fail(NO_START + BY_ITSELF)
         return False
     try:
         exe = node_exe(None)
     except Fail:
         return False  # then the refusal itself is said
-    _tried = time.monotonic()
+    _tried, _no_start = time.monotonic(), None
     if _until is not None:
         start_for_later(exe, config)
         return False
@@ -2399,7 +2404,11 @@ def wake_own_node():
             try:
                 pid = start_node(exe, config)
             except NodeStopped as e:
-                raise Fail("this computer's node wasn't running, and it stops at start: %s. More: currents check" % e) from None
+                _no_start = "this computer's node wasn't running, and it stops at start: %s. More: currents check" % e
+                raise Fail(_no_start) from None
+            except Fail as e:
+                _no_start = str(e)
+                raise
             _woke = "started"
             write_private(woken_file(config), "%d\n" % pid)
             sys.stderr.write("currents: started this computer's node again\n")
@@ -2414,7 +2423,7 @@ def start_for_later(exe, config):
         return
     with contextlib.suppress(Fail, OSError):
         with _CursorLock(os.path.join(os.path.dirname(config), "setup"), time.time() + 0.2):  # held: somebody is starting it
-            if not is_stopped(config) and not half_moved(config) and not runs_node(config) and store_free(config, 0):
+            if not is_stopped(config) and not half_moved(config) and not runs_node(config) and store_free(config, 0) and room_to_start(config):
                 write_private(woken_file(config), "%d\n" % spawn_node(exe, config).pid)
 
 
@@ -4203,6 +4212,8 @@ def came_up(config):
         may = may_return(config) if may is None else may
         if time.monotonic() - began >= (60 if runs_node(config) else REFUSED_WAIT if may else 0):
             return False
+        if time.monotonic() - began > 5 and not room_to_start(config, 1 << 20):
+            raise Fail(NO_START + BY_ITSELF)
         time.sleep(0.2)
     return True
 
@@ -4265,8 +4276,16 @@ def spawn_node(exe, config, env=None):
         os.unlink(stopped_file(config))
     with open(os.path.join(folder, "node.log"), "ab") as log:
         proc = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, env=env, **kw)
-    with open(os.path.join(folder, "node.pid"), "w") as f:
-        f.write("%d\n" % proc.pid)
+    # Over what is there: without room the number of the one before stays, so that it is still known who starts it, and the node notes its
+    # own as soon as it answers.
+    fd = os.open(os.path.join(folder, "node.pid"), os.O_WRONLY | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        os.ftruncate(fd, os.write(fd, b"%d\n" % proc.pid))
+    except OSError as e:
+        if e.errno not in NO_ROOM:
+            raise
+    finally:
+        os.close(fd)
     return proc
 
 
@@ -4342,15 +4361,78 @@ def make_room(config):
     return True
 
 
+NO_START = "this computer's disk is full, or this user has no room left on it, and without room the node can't start. The mail that is here is left as it is"
+
+
+BY_ITSELF = ". Make some room, and it starts by itself, after some minutes at most. To try at once: currents restart"
+
+
+def room_to_start(config, size=64 << 10):
+    # Whether the node of CONFIG finds room for its first files. Tried with a file: the free space says nothing of a quota or a limit.
+    folder = os.path.dirname(config)
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, Fail):
+        data = os.path.join(folder, node_config(config)[1].get("data_dir") or "")
+        folder = data if os.path.isdir(data) else folder
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".currents-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\1" * size)
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError as e:
+        return e.errno not in NO_ROOM  # anything else the node says itself
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp:
+                os.unlink(tmp)
+    return True
+
+
+def waits_for_room(config):
+    # What the node of CONFIG left in its data folder when it began to wait for room, else None; each wait leaves another. A start that
+    # needs much can find too little and leave enough for a small file, and its log is elsewhere where systemd starts it.
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, Fail):
+        with open(os.path.join(os.path.dirname(config), node_config(config)[1]["data_dir"], "waits-for-room"), "rb") as f:
+            return f.read()
+    return None
+
+
+def found_no_room(config, before):
+    # Whether the node waits for room since BEFORE was read (waits_for_room), or there is less than one may need.
+    return waits_for_room(config) not in (None, before) or not room_to_start(config, 1 << 20)
+
+
+def left_without_room(config, pids):
+    # Before a restart stops anything: Fail if the new node might find no room. PIDS: the node that runs.
+    answers = bool(pids) and node_up(5)
+    if room_to_start(config, 1 << 20 if answers else 64 << 10):  # with less than that the new one might have to wait
+        return
+    if pids and not answers:  # it waits for room
+        raise Fail(NO_START + BY_ITSELF)
+    raise Fail(NO_START + ". " + ("So the one that runs was left as it is, and what is here can be read. " if pids else "")
+               + "Make some room, then: currents restart")
+
+
 def start_node(exe, config):
     # Starts the node of CONFIG and waits until it answers. Fail: it stopped (then nothing is noted as running), or takes longer.
     folder = os.path.dirname(config)
     if half_moved(config):  # with half of a move it would make a second folder
         raise Fail(MOVING if moving() else CUT_OFF)
+    if not room_to_start(config):  # nor one that waits for room at each command: its number couldn't be noted
+        if node_processes(config):
+            raise Fail(NO_START + BY_ITSELF)
+        raise NodeStopped(NO_START + ". Make some room first")
+    before_it = waits_for_room(config)
     proc = spawn_node(exe, config)
     just_starting()
     until = time.monotonic() + 60
+    look = until - 55
     while time.monotonic() < until:
+        if proc.poll() is None and time.monotonic() > look:
+            look += 10
+            if found_no_room(config, before_it):  # what the node waits for
+                raise Fail(NO_START + BY_ITSELF)
         if proc.poll() is not None:
             with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
                 why = " ".join(f.read()[-2000:].rpartition("Error: ")[2].split())[-300:]
@@ -5413,7 +5495,7 @@ def cmd_restart(a):
         sys.stderr.write("currents: what is here under the old name stays for now: %s. The next `currents restart` where you are logged in brings it over\n" % NO_SYSTEMD)
         old = None
     if old and (by_hand or not alone):  # not under that lock, which is a file in the folder that moves
-        known_node(config)
+        left_without_room(config, known_node(config)[2])
         note_proxy(config)
         if by_hand:
             for name in ("CURRENTS_DIR", "ISLANDMAIL_DIR"):
@@ -5495,6 +5577,7 @@ def known_node(config):
 
 def restart_node(a, config):
     file, service, pids = known_node(config)
+    left_without_room(config, pids)
     note_proxy(config)
     before = {p: proc_start(p) for p in pids}
     by, held = None, None
@@ -5557,7 +5640,7 @@ def restart_node(a, config):
     stop(by_hand)
     if by and by_hand and gone(15, by_hand) and of_service not in pids:
         store_free(config, 15)
-    log, started = os.path.join(os.path.dirname(config), "node.log"), None
+    log, started, before_it = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config)
     if not (by and by()):
         stop(pids)
         if not gone(15):  # one that hangs
@@ -5569,6 +5652,7 @@ def restart_node(a, config):
         exe = exe or program()
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
+    look = until - 55
     while not (gone(0) and node_up(5)):
         if started and started.poll() is not None:
             with open(log, encoding="utf-8", errors="replace") as f:
@@ -5583,6 +5667,10 @@ def restart_node(a, config):
             # --api is an option of join and start, and none of restart.
             why = why.replace("--api 127.0.0.1:PORT, or \"api_listen\" in its config", "\"api_listen\" in %s" % config)
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
+        if time.monotonic() > look:
+            look += 10
+            if found_no_room(config, before_it):
+                raise Fail(NO_START + BY_ITSELF)
         if time.monotonic() > until:
             raise Fail("the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
@@ -6168,6 +6256,7 @@ def start_moved(m, exe, back=False):
     # Starts the node as it was started before, and waits until this very node answers. A large store may take minutes at its first
     # start with a new version: as long as its program runs, that is no failure.
     config, by_service, proc = moving_config(m), False, None
+    before_it = waits_for_room(config)
     use_node(node_config(config)[1])
     for s in m["starts"]:
         path = start_file(m, s, back)[0] if s["from"] else None
@@ -6188,7 +6277,7 @@ def start_moved(m, exe, back=False):
         return spawn_node(program, config, dict(kept.get("env", {}), **os.environ))
     if not by_service:
         proc = start()
-    began, seen, told, all_ = time.monotonic(), time.monotonic(), False, set()
+    began, seen, told, all_, look = time.monotonic(), time.monotonic(), False, set(), 5
     while not node_up(5):
         now = time.monotonic()
         there = set() if proc else set(node_processes(config))
@@ -6202,6 +6291,10 @@ def start_moved(m, exe, back=False):
         elif now - seen > (0 if proc or len(all_ - there) >= 3 else 25):
             with open(os.path.join(os.path.dirname(config), "node.log"), encoding="utf-8", errors="replace") as f:
                 raise Fail("the node stopped at start: %s" % " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400])
+        if now - began > look:
+            look += 10
+            if found_no_room(config, before_it):  # it waits for that
+                raise Fail(NO_START + BY_ITSELF)
         if now - began > 60 and not told:
             told = True
             sys.stderr.write("currents: the node is still starting; with much mail this can take minutes\n")

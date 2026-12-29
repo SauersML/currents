@@ -112,7 +112,7 @@ if __name__ == "__main__":
 MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.13"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.14"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -4145,11 +4145,16 @@ def runs_node(config):
         return False
     if os.name == "nt":
         return pid in node_processes(config)
-    until = time.monotonic() + 0.5
+    until, other = time.monotonic() + 0.5, False
     while True:
         said = command_lines([pid]).get(pid, "")
-        if not said.strip() or any(c in said for c in config_names(config)):
+        if any(c in said for c in config_names(config)):
             return True
+        if not proc_start(pid):
+            return False  # it ended meanwhile: another program, or a thread of this one
+        if not said.strip() and not other:
+            return True  # it runs, and what it is can't be seen
+        other = True
         if time.monotonic() >= until:
             return False
         time.sleep(0.05)  # started this moment, it can still show the command line of what started it

@@ -205,6 +205,9 @@ def report(work):
     # The summary and the exit code. What becomes of its own temporary folder: work_folder.py. A --workdir the caller named stays.
     failed = [r for r in RESULTS if not r[1]]
     print("\n%d checks, %d failed; logs in %s" % (len(RESULTS), len(failed), work))
+    if sys.exc_info()[0]:   # called in a `finally` of a suite that fell or is being ended: that goes on, with its own exit code
+        print("the suite broke off: not all of its checks ran", flush=True)
+        return
     if not failed:
         work_folder.passed(work)
     sys.exit(1 if failed else 0)

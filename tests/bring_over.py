@@ -264,7 +264,8 @@ class Home:
 
     def cl(self, *args, broken=None, fills=None, **env):
         head = ["-c", BROKEN, self.a.currents, *map(str, broken)] if broken else ["-c", FILLS, self.a.currents, fills] if fills else [self.a.currents]
-        p = subprocess.run([sys.executable, *head, *args], env=dict(self.env, **env), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env = {k: v for k, v in dict(self.env, **env).items() if v is not None}
+        p = subprocess.run([sys.executable, *head, *args], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=400, cwd=self.work, stdin=subprocess.DEVNULL)
         return p.returncode, (p.stdout + p.stderr).strip()
 
@@ -732,7 +733,7 @@ def no_room_at_all(h):
     left = [f for f in os.listdir(h.dir) if f.startswith(".currents-moving")]
     check("no room from the middle on: it went back whole, and no note of a move is left", real == [h.old] and not left, (real, left))
     for args in (("restart",), ("--as", "moss", "whoami")):
-        rc, out = h.cl(*args, fills="begin")
+        rc, out = h.cl(*args, fills="begin", CURRENTS_URL=None)  # who names the address looks after that node, and gets no word on this one
         check("still no room: %s says so, and not that it runs" % args[-1], rc == 1 and "disk is full" in out and "at once: currents restart" in out and "can be read" not in out and "Traceback" not in out, out[-800:])
         check("still no room: %s adds no second node" % args[-1], len(h.running()) <= 1, h.running())
     rc, out = h.cl("restart")

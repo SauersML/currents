@@ -22,6 +22,7 @@ def shows_it(runs, jobs, systems):
     for run in runs:
         # A pull request and a push to main build on Linux alone.
         if run["event"] in ("schedule", "workflow_dispatch") or run["event"] == "push" and run["head_branch"] != "main":
+            # One job that passed stands for its system: main() asks for green runs only (status=success), so no other job of it was red.
             passed = {j["name"].split(" / ")[0] for j in jobs(run["id"]) if j["conclusion"] == "success" and " / " in j["name"]}
             if set(systems) <= passed:
                 return run["id"]

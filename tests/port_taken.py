@@ -223,7 +223,8 @@ def main():
                 check("a command starts the node and theirs takes the port: it doesn't say that it started this one", rc == 1 and "started this computer's node" not in out
                       and ("is taken by" in out or "says its key is" in out), (rc, out))
                 rc, out = run_client(a.currents, tool, *send, timeout=150)
-                check("  nor does the next one send anything to theirs", rc == 1 and "says its key is" in out, (rc, out))
+                check("  nor does the next one send anything to theirs, and it says what to do", rc == 1 and "says its key is" in out
+                      and "End the other node that answers there, or give this computer's node a port of its own" in out, (rc, out))
             finally:
                 end_theirs()
             rc, out = run_client(a.currents, dict(tool, PATH=os.path.dirname(a.bin) + os.pathsep + env["PATH"]), *send, timeout=150)

@@ -2142,8 +2142,10 @@ def check_proof(info, nonce, expected):
     # INFO, an answer of /api/node, is from a node with the key EXPECTED (None: any) and proves it for NONCE.
     key, proof = info.get("node"), info.get("proof") or {}
     if expected and key != expected:
-        raise Fail("the node at %s says its key is %s, not %s (%s). Another process may hold its port; if the "
-                   "node's key really changed, remove that entry from %s" % (MAIL, key, expected, "seen here before", known_nodes_path()))
+        do = ("End the other node that answers there, or give this computer's node a port of its own (\"api_listen\" in %s)" % default_config()
+              if at_own_address(default_config()) else "Another process may hold its port")
+        raise Fail("the node at %s says its key is %s, not %s (seen here before). %s. Only if the node's key really changed: remove that "
+                   "entry from %s" % (MAIL, key, expected, do, known_nodes_path()))
     net = bound_network(info)
     sig = proof.get("bound" if net else "sig")
     if not (isinstance(key, str) and isinstance(proof.get("ts"), str) and isinstance(sig, str)

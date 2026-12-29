@@ -6018,7 +6018,7 @@ mod tests {
         let said = || format!("{:#}", open_keyed(&path, flags, &keys).err().expect("opened"));
         let holds = Connection::open_with_flags(&path, flags)?;
         set_key(&holds, &keys)?;
-        holds.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE held(x)")?;
+        holds.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN IMMEDIATE; CREATE TABLE written_by_another_program(x)")?;
         let held = said();
         assert!(held.contains("can't be read now") && held.contains("locked") && !held.contains("aside"), "{held}");
         drop(holds);

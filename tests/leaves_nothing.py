@@ -176,7 +176,10 @@ def main():
         check("where a link leads, nothing is removed", os.path.exists(os.path.join(outside, "a.log")) and os.path.exists(os.path.join(temp, "elsewhere", "in", "a.log")))
     reader.stdin.close()   # not kill: in a venv on Windows that ends only the program that started it, and it holds the folder a moment longer
     reader.wait()
-    gone = work_folder.sweep(temp)
+    gone, until = work_folder.sweep(temp), time.time() + 15
+    while WINDOWS and not gone and time.time() < until:   # there something else may hold it for a moment, too
+        time.sleep(0.3)
+        gone = work_folder.sweep(temp)
     check("and goes once nobody uses it", [os.path.basename(x) for x in gone] == ["currents-used"], str(gone))
     report(work)
 

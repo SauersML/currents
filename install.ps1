@@ -195,7 +195,7 @@ function Try-Again([scriptblock]$do) {
 }
 # The packages in the folder $from into the environment at $lib, in place of those there. Windows deletes no file that a program has open, as
 # `currents update` has, but lets it be moved: all that was there goes into a folder in $Share\old, and comes back if anything fails or
-# $right isn't true. What can't come back stays there, and the error names it.
+# $right isn't true. What can't come back stays there, and the error names it. Clear-Old deletes that folder, Undo-Venv takes it all back.
 function Put-Packages([string]$from, [string]$lib, [scriptblock]$right = { $true }) {
     $aside = Join-Path (Join-Path $Share "old") ([guid]::NewGuid())
     New-Item -ItemType Directory -Force -Path $aside | Out-Null
@@ -219,24 +219,30 @@ function Put-Packages([string]$from, [string]$lib, [scriptblock]$right = { $true
         if (-not (& $right)) { throw "the new Python packages do not run" }
     } catch {
         $why = "$_".Trim()
-        $left = @(for ($i = $moved.Count - 1; $i -ge 0; $i--) {
-            $now, $before = $moved[$i]
-            $done = Try-Again {
-                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $before) | Out-Null
-                Move-Item -LiteralPath $now -Destination $before -Force -ErrorAction Stop
-            }
-            if (-not $done) { "$now (it was $before)" }
-        })
+        $left = @(Move-Back $moved)
         if ($left) { throw "$why. And these could not be put back, so Currents may not start until you run the same line again: $($left -join ', ')" }
         throw $why
     }
-    Get-ChildItem -LiteralPath (Join-Path $Share "old") | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    $script:Exchanged = @{ Packages = $moved }
 }
-# The environment $new takes the place of $venv. Windows moves no folder in which a program runs, as `currents update` does: then only the
-# packages change places, which fit, as $new is of the same Python.
+# $moved, each with where it is now and where it was: back to there, the last first. Out comes what couldn't be moved.
+function Move-Back($moved) {
+    for ($i = $moved.Count - 1; $i -ge 0; $i--) {
+        $now, $before = $moved[$i]
+        $done = Try-Again {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $before) | Out-Null
+            Move-Item -LiteralPath $now -Destination $before -Force -ErrorAction Stop
+        }
+        if (-not $done) { "$now (it was $before)" }
+    }
+}
+# The environment $new takes the place of $venv. Windows moves no folder in which a program has a file open: then only the packages change
+# places, which fit, as $new is of the same Python. The old one is kept, for Undo-Venv, until Clear-Old.
 function Set-Venv([string]$new, [string]$venv, [scriptblock]$right) {
     $old = "$venv.old"
-    if (Test-Path -LiteralPath $venv) {
+    $script:Exchanged = $null   # what Undo-Venv has to take back
+    $was = Test-Path -LiteralPath $venv
+    if ($was) {
         Remove-Item -Recurse -Force -LiteralPath $old -ErrorAction SilentlyContinue
         try { [IO.Directory]::Move($venv, $old) } catch {
             Put-Packages (Join-Path $new "Lib\site-packages") (Join-Path $venv "Lib\site-packages") $right
@@ -255,7 +261,18 @@ function Set-Venv([string]$new, [string]$venv, [scriptblock]$right) {
         }
         throw $why
     }
-    foreach ($gone in $old, (Join-Path $Share "old")) { Remove-Item -Recurse -Force -LiteralPath $gone -ErrorAction SilentlyContinue }   # and of one that was cut off
+    if ($was) { $script:Exchanged = @{ Folder = $old } }
+}
+# After Set-Venv, when the programs could not be exchanged: the environment from before. Out comes what couldn't be put back.
+function Undo-Venv([string]$new, [string]$venv) {
+    if (-not $script:Exchanged) { return }
+    if ($script:Exchanged.Packages) { Move-Back $script:Exchanged.Packages; return }
+    $old = $script:Exchanged.Folder
+    if (-not (Try-Again { if (Test-Path -LiteralPath $venv) { [IO.Directory]::Move($venv, $new) }; [IO.Directory]::Move($old, $venv) })) { "$old (it was $venv)" }
+}
+# What Set-Venv has kept, also in an installation that was cut off. What a program still runs from stays for the next time.
+function Clear-Old([string]$venv) {
+    foreach ($gone in "$venv.old", (Join-Path $Share "old")) { Remove-Item -Recurse -Force -LiteralPath $gone -ErrorAction SilentlyContinue }
 }
 
 # The packages' own files, fetched without pip.
@@ -926,7 +943,7 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 # $tmp. Of the variables for them only those stay that say how to reach a package index, not those that change what is installed.
 if ($From) { $From = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($From) }
 $kept = @{}
-$ready = $newVenv = $null   # deleted at the end: never what a variable of this name holds in the user's own session (irm | iex)
+$ready = $newVenv = $script:Exchanged = $null   # deleted at the end: never what a variable of this name holds in the user's own session (irm | iex)
 Push-Location -LiteralPath $tmp
 $coming = @{}
 try {
@@ -1189,11 +1206,10 @@ try {
             if (-not (& $runs $newPy)) { Die "the new Python environment for the client does not run: $LastLine. $WhatFor" }
         }
         try { Set-Venv $newVenv $venv { & $runs $vpy } } catch { Die "the new Python environment could not take its place: $("$_".Trim()). $WhatFor" }
-    } else {   # what an earlier exchange had to leave, as a program still ran from it
-        foreach ($gone in "$venv.old", (Join-Path $Share "old")) { Remove-Item -Recurse -Force -LiteralPath $gone -ErrorAction SilentlyContinue }
     }
     # From here on nothing needs room. A running exe cannot be overwritten but can be renamed: each old file is moved aside first. One moved
-    # aside earlier may still run, and then can't be deleted: this one gets another name. If one can't take its place, all are as they were.
+    # aside earlier may still run, and then can't be deleted: this one gets another name. If one can't take its place, all are as
+    # they were, the environment, too: the next release's client may want other packages than this one.
     $clear = { foreach ($exe in $node, $oldNode) {
         Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
     } }
@@ -1221,10 +1237,14 @@ try {
             Remove-Item -Force -LiteralPath $m[0] -ErrorAction SilentlyContinue
             if ($m[1]) { Move-Item -LiteralPath $m[1] -Destination $m[0] -Force -ErrorAction SilentlyContinue }
         }
+        $left = @($moved | Where-Object { $_[1] -and (Test-Path -LiteralPath $_[1]) } | ForEach-Object { "$($_[1]) (it was $($_[0]))" }) + @(Undo-Venv $newVenv $venv)
+        if ($left) { Write-Host "currents install: these could not be put back, so Currents may not start until you run the same line again: $($left -join ', ')" -ForegroundColor Red }
+        else { Clear-Old $venv; Write-Host "currents install: nothing was changed, the installed version goes on" -ForegroundColor Red }
         throw
     }
     foreach ($m in $moved) { if ($m[1]) { Remove-Item -Force -LiteralPath $m[1] -ErrorAction SilentlyContinue } }   # nothing stays of a program that doesn't run
     & $clear
+    Clear-Old $venv
     $WhatFor = ""
 
     # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.

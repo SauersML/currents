@@ -236,7 +236,7 @@ def one_environment(work, script):
                             % (os.path.join(base, "tmp"), venv, fn)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
         with open(os.path.join(venv, "mark")) as f:
             got = f.read()
-        left = [n for n in os.listdir(base) if n.startswith("venv.")]
+        left = [n for n in os.listdir(base) if n.startswith("venv.") and not (earlier and n == "venv.old")]   # that one goes when the programs are exchanged
         check("one Python environment, %s" % name, p.returncode == 0 and got == want and not left, (p.stdout, got, left))
 
 
@@ -244,7 +244,7 @@ def old_one_answers(work, script):
     """Whatever stops the making of the client's environment, the one that is in use stays whole, and nothing of a new one is left."""
     def body(name):
         return re.search(r"(?ms)^%s\(\) \{[^\n]*\}[^\n]*\n|^%s\(\) \{.*?^\}\n" % (name, name), script)[0]
-    fn = "".join(map(body, ("full_disk", "cut_off", "tidy", "step", "begin", "finish", "need_python", "no_package", "find_python", "right_python", "make_venv", "own_python", "exchange", "new_python")))
+    fn = "".join(map(body, ("full_disk", "cut_off", "replace", "take_back", "tidy", "step", "begin", "finish", "need_python", "no_package", "find_python", "right_python", "make_venv", "own_python", "exchange", "new_python")))
     tools = os.path.join(work, "without uv")
     os.mkdir(tools)
     for name in ("bash", "sh", "rm", "mv", "cp", "cat", "cmp", "grep", "head", "tail", "sed", "mkdir", "chmod", "sleep", "kill"):
@@ -272,7 +272,7 @@ def old_one_answers(work, script):
             with open(os.path.join(tmp, file), "w") as f:
                 f.write(text)
 
-    def play(how, same=True, python=real, before="", cut="", **env):
+    def play(how, same=True, python=real, before="", cut="", after="", **env):
         n[0] += 1
         base = os.path.join(work, "a home %d" % n[0])
         tmp, venv = os.path.join(base, "tmp"), os.path.join(base, "share", "venv")
@@ -281,8 +281,8 @@ def old_one_answers(work, script):
         packages(next(os.path.join(d, "site-packages") for d, folders, _ in os.walk(venv) if "site-packages" in folders), "1")
         arrives(tmp, same)
         program("python3", python)
-        text = ("set -euo pipefail\ncd '%s'\ntmp=$PWD SHARE='%s' venv='%s' os=Linux WHAT_FOR='' how=%s py=python3\ndie() { echo \"error: $*\" >&2; exit 1; }\n%s%s\n%s\n"
-                "begin own own_python\n%sfinish own 'making it'\necho done\n" % (tmp, os.path.dirname(venv), venv, how, fn, "trap tidy EXIT", before, cut))
+        text = ("set -euo pipefail\nchanging='' placed=0 places=()\ncd '%s'\ntmp=$PWD SHARE='%s' venv='%s' os=Linux WHAT_FOR='' how=%s py=python3\ndie() { echo \"error: $*\" >&2; exit 1; }\n%s%s\n%s\n"
+                "begin own own_python\n%sfinish own 'making it'\n%secho done\n" % (tmp, os.path.dirname(venv), venv, how, fn, "trap tidy EXIT", before, cut, after))
         p = subprocess.run(["bash", "-c", text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
                            env=dict(os.environ, PATH=tools, PIP_RETRIES="0", PIP_INDEX_URL="http://127.0.0.1:9/simple", **env))
         return p.returncode, p.stdout, answers(venv), sorted(f for f in os.listdir(os.path.dirname(venv))), venv, text
@@ -292,7 +292,7 @@ def old_one_answers(work, script):
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60) if os.path.exists(os.path.join(venv, "bin", "python")) else None
         return p.stdout.strip() if p else "no environment"
 
-    two_steps = re.sub(r"(?ms)^    ! .*?\|\| return 0\n", "", body("exchange"))
+    two_steps = re.sub(r"(?ms)^    ! .*?\|\| \{ mv [^\n]*\n", "", body("exchange"))
     assert two_steps != body("exchange")
     for name, how, same in (("the same packages", "old", True), ("going back to a release with other packages", "there", False)):
         for what, more, why in (("no venv in the Python here", {"python": no_venv}, "can't make an environment"), ("no network", {}, "could not get the Python package"),
@@ -303,7 +303,9 @@ def old_one_answers(work, script):
     check("the packages' own files, and no venv: the same", rc != 0 and "can't make an environment" in out and got == "1" and left == ["venv"], (rc, out, got, left))
     for name, more in (("in one step", {}), ("in two steps", {"before": two_steps})):
         rc, out, got, left, *_ = play("packages", **more)
-        check("a new one takes its place, %s" % name, rc == 0 and got == "2" and left == ["venv"], (rc, out, got, left))
+        check("a new one takes its place, %s, and the old one is kept beside it" % name, rc == 0 and got == "2" and left == ["venv", "venv.old"], (rc, out, got, left))
+        rc, out, got, left, *_ = play("packages", after="changing=environment; echo later; exit 1\n", **more)
+        check("something fails after that, %s: the old one is back, and nothing beside it" % name, rc != 0 and "later" in out and got == "1" and left == ["venv"], (rc, out, got, left))
     refuses = "mv() { case \"$1\" in *venv.new) echo 'mv: no' >&2; return 1 ;; esac; command mv \"$@\"; }\n"
     rc, out, got, left, *_ = play("packages", before=two_steps + refuses)
     check("the second of two steps fails: the old one is put back", rc != 0 and "could not take its place" in out and got == "1" and left == ["venv"], (rc, out, got, left))
@@ -322,8 +324,8 @@ def old_one_answers(work, script):
     shutil.rmtree(venv + ".old", ignore_errors=True)
     looks = subprocess.Popen([sys.executable, "-c", "import os, sys\nn = gone = 0\nwhile not os.path.exists(sys.argv[2]):\n    n += 1\n    gone += not os.path.exists(sys.argv[1])\nprint(n, gone)",
                               os.path.join(venv, "bin", "python"), os.path.join(work, "enough")], stdout=subprocess.PIPE, text=True)
-    p = subprocess.run(["bash", "-c", "set -euo pipefail\n%s\nmv() { echo 'two steps'; command mv \"$@\"; }\nfor i in 1 2 3 4 5 6 7 8 9 10; do exchange '%s' '%s'; done" % (
-        re.search(r"(?ms)^exchange\(\) \{.*?^\}\n", script)[0], other, venv)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+    p = subprocess.run(["bash", "-c", "set -euo pipefail\n%s\nmv() { echo 'two steps'; command mv \"$@\"; }\nfor i in 1 2 3 4 5 6 7 8 9 10; do exchange '%s' '%s'; command mv '%s.old' '%s'; done" % (
+        re.search(r"(?ms)^exchange\(\) \{.*?^\}\n", script)[0], other, venv, venv, other)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
     open(os.path.join(work, "enough"), "w").close()
     n_, gone = map(int, looks.communicate(timeout=60)[0].split())
     if "two steps" in p.stdout:
@@ -358,7 +360,7 @@ def windows(base, work, exe):
     script = text_of("install.ps1").replace("$Quiet = 30 ", "$Quiet = 3 ")
     m = re.search(r"(?ms)^function Start-Download.*?^# A release file on its way", script)
     room = re.search(r"(?ms)^function Full-Disk.*?^function No-Room[^\n]*\n", script)
-    put = re.search(r"(?ms)^function Try-Again.*?^\}\n.*?^function Put-Packages.*?^\}", script)
+    put = re.search(r"(?ms)^function Try-Again.*?^\}\n.*?^function Move-Back.*?^\}", script)
     head = "$ErrorActionPreference = 'Stop'\nfunction Die([string]$m) { Write-Host \"error: $m\"; exit 1 }\n" + (room[0] if room else "") + (m[0] if m else "") + "\n"
 
     def run(name, body):
@@ -471,7 +473,7 @@ def windows(base, work, exe):
 
     # The client's environment: a new one takes its place, or everything is as it was. Without a program that runs from it, with one,
     # and with one that has a file in it open: then Windows doesn't rename the folder, and only the packages are exchanged.
-    change = move + "".join(re.search(r"(?ms)^function %s\b.*?^\}\n" % n, script)[0] for n in ("No-Package", "Find-Program", "Find-Python", "No-Python", "New-Venv", "Try-Again", "Put-Packages", "Set-Venv"))
+    change = move + "".join(re.search(r"(?ms)^function %s\b.*?^\}\n" % n, script)[0] for n in ("No-Package", "Find-Program", "Find-Python", "No-Python", "New-Venv", "Try-Again", "Put-Packages", "Move-Back", "Set-Venv", "Undo-Venv", "Clear-Old"))
 
     def environment(folder, version):
         subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", folder], check=True, timeout=120)
@@ -492,7 +494,7 @@ def windows(base, work, exe):
         if user:
             user.stdout.readline()
         try:
-            rc, out = run("x", change + "$Share = '%s'\nSet-Venv '%s.new' '%s' { $%s }\nWrite-Host 'changed'" % (home, venv, venv, right))
+            rc, out = run("x", change + "$Share = '%s'\nSet-Venv '%s.new' '%s' { $%s }\nClear-Old '%s'\nWrite-Host 'changed'" % (home, venv, venv, right, venv))
             got = says(venv)
             stays = used == "runs" and right   # what the program runs from can't be deleted while it runs
             check("a new environment %s, %s" % ("takes its place" if right else "that doesn't run: the old one is there again",
@@ -504,7 +506,7 @@ def windows(base, work, exe):
                 user.wait()
         if stays:
             environment(venv + ".new", 3)
-            rc, out = run("x", change + "$Share = '%s'\nSet-Venv '%s.new' '%s' { $true }" % (home, venv, venv))
+            rc, out = run("x", change + "$Share = '%s'\nSet-Venv '%s.new' '%s' { $true }\nClear-Old '%s'" % (home, venv, venv, venv))
             check("  once that program has ended, the next exchange leaves nothing of it", rc == 0 and says(venv) == "3" and not os.path.exists(venv + ".old"), (rc, out, says(venv), os.listdir(home)))
     # No pip and no venv module, then no network: nothing but the folder for the new one is touched.
     venv = os.path.join(work, "exchange 0", "venv")

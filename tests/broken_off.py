@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """An installation that ends in the middle, as by a closed window or a power cut, while the client's Python packages are exchanged:
-the next run must repair it by itself. The installer is ended before each step of the exchange, one after the other. The run after
+the next run must repair it by itself. And one that can't exchange the programs any more: then all of it is as it was. The installer is ended before each step of the exchange, one after the other. The run after
 it takes a release with a real signature (from GitHub), because only then the client's environment is used for checking one.
 
   python3 tests/broken_off.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]      as tests/run.py plays it
@@ -84,16 +84,21 @@ def with_steps(text):
         # The whole folder.
         text = once(text, "        try { [IO.Directory]::Move($venv, $old) } catch {", "        Step\n        try { [IO.Directory]::Move($venv, $old) } catch {")
         text = once(text, "        [IO.Directory]::Move($new, $venv)\n", "        Step\n        [IO.Directory]::Move($new, $venv)\n        Step\n")
-        return once(text, "    foreach ($gone in $old, ", "    Step\n    foreach ($gone in $old, ")
-    # Both shells are ended, so that nothing tidies up, as when the power goes.
-    text = once(text, "own_python() {\n", "steps=0\nStep() { steps=$((steps + 1)); [ \"$steps\" != \"${BREAK_AT:-}\" ] || { kill -9 $$; sh -c 'kill -9 $PPID'; sleep 5; }; }\nown_python() {\n")
+        text = once(text, "    & $clear\n    Clear-Old $venv\n", "    & $clear\n    Step\n    Clear-Old $venv\n")
+        # The programs, one after the other: in one way only, as there are many.
+        return once(text, "            if ($new) { Again {", "            if ($env:PROGRAMS) { Step }\n            if ($new) { Again {")
+    # Both shells are ended, so that nothing tidies up, as when the power goes. They count in a file, as one is the other's child.
+    text = once(text, "own_python() {\n", "Step() { echo >>\"$tmp/steps\"; [ \"$(grep -c '' \"$tmp/steps\")\" != \"${BREAK_AT:-}\" ] || { kill -9 $$; sh -c 'kill -9 $PPID'; sleep 5; }; }\nown_python() {\n")
     text = once(text, 'mv "$tmp/packages"/* "$lib/"\n', 'for p in "$tmp/packages"/*; do Step; mv "$p" "$lib/"; done\n')
     # In one step, and in two as where the system or the disk can't do that.
     text = once(text, '    ! "$1/bin/python" -I -B -c \'import ctypes', '    Step\n    [ -n "${TWO_STEPS:-}" ] || ! "$1/bin/python" -I -B -c \'import ctypes')
-    text = once(text, 'then exchange "$new" "$venv"; else', 'then exchange "$new" "$venv" && Step; else')
+    text = once(text, '&& exchange "$new" "$venv"; }', '&& exchange "$new" "$venv" && Step; }')
+    text = once(text, '2>/dev/null || { mv "$1" "$2.old"; return; }', '2>/dev/null || { Step; mv "$1" "$2.old"; return; }')
     text = once(text, '    rm -rf "$2.old"\n    [ ! -e "$2.old" ]', '    Step\n    rm -rf "$2.old"\n    [ ! -e "$2.old" ]')
     text = once(text, '    mv "$2" "$2.old" || return 1\n    mv "$1" "$2" ||', '    Step\n    mv "$2" "$2.old" || return 1\n    Step\n    mv "$1" "$2" ||')
-    return once(text, 'return 1; }\n    rm -rf "$2.old"\n', 'return 1; }\n    Step\n    rm -rf "$2.old"\n')
+    # The programs, one after the other, and what is cleared away then.
+    text = once(text, '    places[placed]=$2\n    mv -f', '    places[placed]=$2\n    [ -z "${TWO_STEPS:-}" ] || Step\n    mv -f')
+    return once(text, 'changing=""\nfor f in', 'changing=""\nStep\nfor f in')
 
 
 def main():
@@ -169,6 +174,12 @@ def main():
             f.write(re.sub(r"(?m)^Version: .*$", "Version: 1.0.0", said, count=1))
         os.rename(info[0], os.path.join(os.path.dirname(info[0]), "cffi-1.0.0.dist-info"))
 
+    def runs_from_it(way):
+        p = subprocess.Popen([python, "-I", "-B", "-c", "import sys, cryptography.x509; f = open(sys.argv[1]) if sys.argv[1:] else None; print('runs', flush=True); sys.stdin.read()"]
+                             + ([os.path.join(venv, "pyvenv.cfg")] if way == held else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work)
+        assert p.stdout.readline().strip() == b"runs"
+        return p
+
     def end(user):
         if user:
             user.stdin.close()
@@ -189,10 +200,8 @@ def main():
         make_older()
         user = None
         if way in (folder[1], held):   # with the packages loaded, as the client has them
-            user = subprocess.Popen([python, "-I", "-B", "-c", "import sys, cryptography.x509; f = open(sys.argv[1]) if sys.argv[1:] else None; print('runs', flush=True); sys.stdin.read()"]
-                                    + ([os.path.join(venv, "pyvenv.cfg")] if way == held else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work)
-            assert user.stdout.readline().strip() == b"runs"
-        code, said = install(ending, dist, BREAK_AT=str(step), **({"TWO_STEPS": "1"} if way == "in two steps" else {}))
+            user = runs_from_it(way)
+        code, said = install(ending, dist, BREAK_AT=str(step), **({"TWO_STEPS": "1"} if way == "in two steps" else {"PROGRAMS": "1"} if WINDOWS and way == folder[0] and shell == shells[0] else {}))
         if code == 0:   # there are no more steps
             end(user)
             done[shell, way] = step - 1
@@ -222,6 +231,61 @@ def main():
     right = len(done) == len(shells) * len(ways) and between == (set(folder) if WINDOWS else {"in two steps"}) and (WINDOWS or done["bash", "in one step"] < done["bash", "in two steps"])
     failed += not right
     print("%s each way is the one it should be: steps %s, without an environment in between: %s" % ("PASS" if right else "FAIL", done, sorted(between)))
+
+    # The programs can't all be exchanged, after the environment was: then everything is as it was, the environment, too, file by file.
+    # On Windows somebody has currents.py open; elsewhere the plugin's folder can't be written to, or the last exchange of all fails.
+    def everything():
+        out = {}
+        for at, folders, files in os.walk(os.path.join(home, ".local")):
+            folders[:] = [d for d in folders if d != "__pycache__"]
+            for f in files:
+                p = os.path.join(at, f)
+                with open(p, "rb") as g:
+                    out[os.path.relpath(p, home)] = os.readlink(p) if os.path.islink(p) else hashlib.sha256(g.read()).hexdigest()
+        return out
+    share, last = os.path.dirname(venv), os.path.join(work, "last-" + name)
+    if WINDOWS:
+        plays = [(s, None, w) for s in shells for w in ("nothing runs from the environment", folder[1], held)]
+    else:
+        with open(last, "w", encoding="utf-8", newline="\n") as f:
+            f.write(once(text, 'replace "$new_command" "$BIN_DIR/currents" ||', 'false ||'))
+        two = os.path.join(work, "two-" + name)
+        with open(two, "w", encoding="utf-8", newline="\n") as f:
+            f.write(once(once(text, 'replace "$new_command" "$BIN_DIR/currents" ||', 'false ||'), '    ! "$1/bin/python" -I -B -c \'import ctypes', '    ! false \'import ctypes'))
+        plays = [("bash", script, "a folder can't be written to"), ("bash", last, "the last program, in one step"), ("bash", two, "the last program, in two steps")]
+    for shell, by, way in plays:
+        code, said = install(script, dist)
+        assert code == 0 and whole(), said
+        make_older()
+        for p in (os.path.join(share, "currents.py"), os.path.join(share, "check_release.py")):   # as of an older release
+            with open(p, "a", encoding="utf-8") as f:
+                f.write("# older\n")
+        was, user, open_file = everything(), None, None
+        plugin = os.path.join(share, "opencode-currents")
+        try:
+            if WINDOWS:
+                if way in (folder[1], held):
+                    user = runs_from_it(way)
+                open_file = open(os.path.join(share, "currents.py"), "rb")   # Python opens it so that nobody can move it
+            elif by == script:
+                os.chmod(plugin, 0o555)
+            code, said = install(by or script, dist)
+        finally:
+            if open_file:
+                open_file.close()
+            if not WINDOWS:
+                os.chmod(plugin, 0o755)
+        now = everything()
+        differs = sorted(n for n in set(was) | set(now) if was.get(n) != now.get(n))
+        good = code != 0 and "nothing was changed" in said and not differs and run([client(), "--help"])[0] == 0 and (user is None or user.poll() is None)
+        end(user)
+        failed += not good
+        print("%s %s: the programs can't be exchanged, %s: everything is as it was, file by file%s" % (
+            "PASS" if good else "FAIL", shell, way, "" if good else "\n%s %s\n%s" % (code, differs[:20], said[-2500:])), flush=True)
+    code, said = install(script, dist)
+    good = code == 0 and whole()
+    failed += not good
+    print("%s after that the same line installs it%s" % ("PASS" if good else "FAIL", "" if good else "\n" + said[-1500:]))
     shutil.rmtree(work, ignore_errors=True)
     print("%d failed" % failed)
     return 1 if failed else 0

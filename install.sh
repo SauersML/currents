@@ -69,14 +69,40 @@ full_disk() {   # the folder on whose disk there is no room for one more MB; fal
     return 1
 }
 cut_off() { ! full_disk >/dev/null || exit 77; }   # what came is wrong only for want of room: tidy says that by the 77, also when what was cut off is gone again
+replace() {   # the new file $1 takes the place of $2. The old one is $2.was until all are in their places
+    rm -rf "$2.was"
+    if [ -L "$2" ] || ! ln "$2" "$2.was" 2>/dev/null; then
+        if [ -e "$2" ] || [ -L "$2" ]; then mv -f "$2" "$2.was" || return 1; fi
+    fi
+    placed=$((placed + 1))
+    places[placed]=$2
+    mv -f "$1" "$2"
+}
+take_back() {   # an exchange that didn't come to its end: the programs and the client's environment as they were before
+    local to kept=""
+    for ((; placed > 0; placed--)); do
+        to=${places[placed]}
+        if [ "$to" -ef "$to.was" ]; then rm -f "$to.was"   # it is still in its place
+        elif [ -e "$to.was" ] || [ -L "$to.was" ]; then mv -f "$to.was" "$to" || kept="$kept $to.was"
+        else rm -f "$to"; fi
+    done
+    [ "$changing" != programs ] || rm -rf "$SHARE/__pycache__"   # Python makes it again
+    if [ -e "$tmp/exchanged" ] && [ -e "$venv.old" ]; then
+        { mv "$venv.old" "$venv.new" && exchange "$venv.new" "$venv" && rm -rf "$venv.old"; } || kept="$kept $venv.old"
+    fi
+    if [ -n "$kept" ]; then printf 'currents install: not all of the old version could be put back, so Currents may not start until you run the same again. What is kept:%s\n' "$kept" >&2
+    elif [ "$changing" = programs ]; then printf 'currents install: nothing was changed, the installed version goes on\n' >&2; fi
+}
 tidy() {   # also what is still downloading, when another part has failed
     local rc=$? pid at
     for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
+    [ -z "$changing" ] || take_back || true
     # What failed can have had other words for it, or none: on a full disk also the file with the reason is empty.
     if [ "$rc" != 0 ] && { at=$(full_disk) || { [ "$rc" = 77 ] && at="${staged:+$SHARE}" && at="${at:-${tmp%/*}}"; }; }; then printf 'currents install: there is no room left on the disk with %s. Make some (200 MB are enough), then run the same again\n' "$at" >&2; fi
     rm -rf "$tmp" ${staged:+"$staged" "$new_node" "$new_command"}
 }
 staged="" new_node="" new_command=""   # where the new programs lie until all of them are whole; not the user's variables: tidy deletes these
+changing="" placed=0 places=()   # what tidy has to put back
 trap tidy EXIT
 
 # Python, pip and uv take modules and settings from the current folder, which may be anybody's repository: all is done in
@@ -984,25 +1010,24 @@ own_python() {
     local lib new="$venv.new"
     if ! cmp -s "$tmp/requirements.txt" "$tmp/requirements-check.txt"; then how=other; fi   # another release than this script's
     [ "$how" != there ] || return 0
-    trap "rm -rf $(printf %q "$new")" EXIT   # half of a new one, or the one that was exchanged
+    trap "rm -rf $(printf %q "$new")" EXIT   # half of a new one
     rm -rf "$new"
     case "$how" in packages|venv) new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there || { rm -rf "$new"; how=other; } ;; esac
     case "$how" in packages|venv) ;; *) make_venv "$new" -r "$tmp/requirements.txt" ;; esac
     "$new/bin/python" -I -B -c 'from cryptography import x509' || die "the new Python environment for the client does not run"
-    if [ -e "$venv" ]; then exchange "$new" "$venv"; else mv "$new" "$venv"; fi || die "the new Python environment could not take its place at $venv"
+    if [ -e "$venv" ]; then { : >"$tmp/exchanged" && exchange "$new" "$venv"; } || { rm -f "$tmp/exchanged"; false; }; else mv "$new" "$venv"; fi || die "the new Python environment could not take its place at $venv"
 }
-exchange() {  # folder $1 takes the place of $2, and $2 that of $1
+exchange() {  # folder $1 takes the place of $2, and $2 is $2.old then: it stays until the programs are exchanged, too
+    rm -rf "$2.old"
+    [ ! -e "$2.old" ] || return 1   # else the old one would go into it
+    trap '' INT TERM HUP   # not in the middle
     # In one step, where the system and the disk can: there is no moment without an environment, also if the computer goes off.
     ! "$1/bin/python" -I -B -c 'import ctypes, os, sys
 a, b = map(os.fsencode, sys.argv[1:])
 c = ctypes.CDLL(None)
-sys.exit(1 if (c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)) else 0)' "$1" "$2" 2>/dev/null || return 0
-    trap '' INT TERM HUP   # not between the two
-    rm -rf "$2.old"
-    [ ! -e "$2.old" ] || return 1   # else the old one would go into it
+sys.exit(1 if (c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)) else 0)' "$1" "$2" 2>/dev/null || { mv "$1" "$2.old"; return; }
     mv "$2" "$2.old" || return 1
     mv "$1" "$2" || { rm -rf "$2"; mv "$2.old" "$2"; return 1; }
-    rm -rf "$2.old"
 }
 new_python() {
     # The one made for the check goes on as the client's: its python finds what is beside it, wherever it is.
@@ -1059,16 +1084,23 @@ chmod 755 "$new_command"
 cp "$tmp/$PROGRAM" "$new_node" && chmod 755 "$new_node" || die "the program could not be written to $BIN_DIR. $unchanged"
 "$new_node" --version || die "this release's currents-node does not run on this system (the lines before this one say why), so the installed programs were not changed. On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 # Waited for at once: what follows needs it, and without it the programs that are here stay in use.
+changing=environment
 begin own own_python
 finish own "making the client's Python environment" "the installed programs were not changed"
 compile_client "$staged" || { printf 'currents install: %s\n' "the client could not be written to $SHARE. $unchanged" >&2; exit 77; }
-# From here on nothing needs room. Rename over the old binary: a running node keeps its open copy.
-mv -f "$new_node" "$BIN_DIR/currents-node"
-[ ! -f "$staged/index.js" ] || mv -f "$staged/index.js" "$SHARE/opencode-currents/index.js"
-rm -rf "$SHARE/__pycache__"
-[ ! -d "$staged/__pycache__" ] || mv "$staged/__pycache__" "$SHARE/"
-mv -f "$staged"/* "$SHARE/"
-mv -f "$new_command" "$BIN_DIR/currents"
+# From here on nothing needs room. Rename over the old binary: a running node keeps its open copy. If one can't take its place, all of them
+# and the environment are put back: the next release's client may want other packages than this one.
+changing=programs
+no_place() { die "$1 could not take its place"; }
+replace "$new_node" "$BIN_DIR/currents-node" || no_place "$BIN_DIR/currents-node"
+[ ! -f "$staged/index.js" ] || replace "$staged/index.js" "$SHARE/opencode-currents/index.js" || no_place "$SHARE/opencode-currents/index.js"
+rm -rf "$SHARE/__pycache__" || no_place "$SHARE/__pycache__"
+[ ! -d "$staged/__pycache__" ] || mv "$staged/__pycache__" "$SHARE/" || no_place "$SHARE/__pycache__"
+for f in "$staged"/*; do replace "$f" "$SHARE/${f##*/}" || no_place "$SHARE/${f##*/}"; done
+replace "$new_command" "$BIN_DIR/currents" || no_place "$BIN_DIR/currents"
+changing=""
+for f in "${places[@]}"; do rm -rf "$f.was"; done
+rm -rf "$venv.old" || true
 rm -rf "$staged"
 # The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's. The file
 # is kept, and comes back with a version whose client has no mail tools (--tag, to go back).

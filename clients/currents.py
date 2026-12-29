@@ -14283,11 +14283,12 @@ def cmd_live_close(a):
 class CodexThread:
     # A connection to the Codex app-server daemon's control socket (a WebSocket, as the Codex TUI uses it) with one thread on it:
     # thread/resume loads a stopped thread without sending its turns back. STATUS is what Codex says of it ("idle", "active", "notLoaded",
-    # "systemError"), "" from a Codex that doesn't say; ASKS: whether the turn waits for its user, for a yes or an answer; `ended` is set as soon as the turn that ran then is over.
+    # "systemError"), "" from a Codex that doesn't say; STOPPED: (id, when) of a turn that was seen to end because somebody stopped it; ASKS: whether the turn waits for its user, for a yes or an answer; `ended` is set as soon as the turn that ran then is over.
     def __init__(self, target):
         if not hasattr(socket, "AF_UNIX"):
             raise Fail("this Python has no unix sockets, so no Codex app-server (notify attach --queue codex THREAD uses "
                        "codex queue instead)")
+        self.stopped = None
         self.id, self.status, self.asks, self.ended, self.n, self.heard = target["id"], "", False, False, 0, queue.Queue()
         self.s = socket.socket(socket.AF_UNIX)
         try:
@@ -14323,6 +14324,10 @@ class CodexThread:
         said = m.get("params") if m.get("method") == "thread/status/changed" else None
         if isinstance(said, dict) and said.get("threadId") == self.id:
             self.is_now(said.get("status"))
+        said = m.get("params") if m.get("method") == "turn/completed" else None
+        turn = said.get("turn") if isinstance(said, dict) and said.get("threadId") == self.id else None
+        if isinstance(turn, dict) and turn.get("status") == "interrupted":
+            self.stopped = str(turn.get("id")), time.time()
         return m
 
     def is_now(self, status):
@@ -14350,6 +14355,22 @@ class CodexThread:
         got = self.call(method, dict({"threadId": self.id}, **dict(more)))
         thread = got.get("thread") if isinstance(got, dict) else None
         self.is_now(thread.get("status") if isinstance(thread, dict) else None)
+
+    def stopped_at(self, seen):
+        # When somebody stopped the last turn (Esc), 0 if it ended otherwise. SEEN: a turn that was seen to end so, which Codex's list may not
+        # have yet. Turn ids grow with time. A Codex that doesn't know the question tells nothing.
+        try:
+            got = self.call("thread/turns/list", {"threadId": self.id, "limit": 1, "itemsView": "notLoaded"})
+        except Fail as e:
+            if not getattr(e, "by_codex", False):
+                raise
+            got = None
+        rows = got.get("data") if isinstance(got, dict) else None
+        last = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+        if seen and str(last.get("id") or "") <= seen[0]:
+            return seen[1]
+        at = last.get("completedAt")
+        return at if last.get("status") == "interrupted" and type(at) in (int, float) else 0
 
     def say(self, text):
         # Starts a turn. In a turn that runs it would end the call that runs there and throw away an answer being written.
@@ -14382,6 +14403,7 @@ def codex_push(target, text, wake=None):
 
 CODEX_NOTICE_PAUSE = 180  # seconds between two notices in turns that run; a wake of an idle session waits for none of it
 CODEX_NOTICE_FIRST = 2  # seconds in which the turn's own `watch --mine` can show a letter before a notice speaks of it
+CODEX_STOPPED = 60  # seconds after somebody stopped a turn in which no letter starts one: they mostly want to type something
 CODEX_ASK = 300  # seconds without a word from Codex after which it is asked whether the turn still runs
 
 
@@ -14414,6 +14436,18 @@ def codex_give(ident, got, claims, target, told, over):
         left = not_given(name, got[0])  # at the last moment before it goes out
         if thread.status != "active":
             told.update(ids=set(), no=False, asks=None)
+            until = left and thread.status == "idle" and thread.stopped_at(told.get("stopped")) + CODEX_STOPPED or 0
+            if until > time.time():
+                told["at"] = 0  # the line went with the turn: the next turn gets one at once
+                notify_unclaim(claims)
+                claims.clear()
+                turn_waits(name, target, len(left), stopped=True)
+                until = min(until, time.time() + CODEX_STOPPED)  # whatever the clocks say
+                while thread.status != "active" and time.time() < until and not over() and not_given(name, left):
+                    thread.next(1)
+                return  # a turn that began meanwhile gets the line; else the session is woken now
+            if left:
+                left = not_given(name, left)
             if left:
                 pace_woke(ident, left)
                 thread.say(notify_text(ident, left, got[1]))
@@ -14460,7 +14494,10 @@ def codex_give(ident, got, claims, target, told, over):
                 thread.ask("thread/read")
                 asked = time.time()
         if thread.ended:
-            told.update(ids=set(), no=False, asks=None)
+            until = time.time() + 1  # who stopped it, Codex may say after it
+            while not thread.stopped and time.time() < until:
+                thread.next(max(0.01, until - time.time()))
+            told.update(ids=set(), no=False, asks=None, stopped=thread.stopped)
     finally:
         thread.close()
         turn_waits(name)
@@ -15175,13 +15212,13 @@ def push_failing(name, target=None, tries=0, why=""):
         notify_log("%s: %s" % (name, e))
 
 
-def turn_waits(name, target=None, n=0, asks=None):
+def turn_waits(name, target=None, n=0, asks=None, stopped=False):
     # Writes down for `notify status` that N letters wait while a turn runs in NAME's TARGET, and since when that waits for its user
-    # (ASKS, as far as the waiter saw it); without a TARGET, that none do.
+    # (ASKS, as far as the waiter saw it), or that somebody has just STOPPED it; without a TARGET, that none do.
     path = os.path.join(DIR, "notify", "turn-%s.json" % safe_name(name))
     try:
         if target:
-            write_private(path, json.dumps({"id": target["id"], "n": n, "asks": asks}))
+            write_private(path, json.dumps({"id": target["id"], "n": n, "asks": asks, "stopped": stopped}))
         elif os.path.exists(path):
             os.unlink(path)
     except OSError as e:
@@ -15193,7 +15230,10 @@ def turn_wait(name, target):
         with open(os.path.join(DIR, "notify", "turn-%s.json" % safe_name(name)), encoding="utf-8") as f:
             said = json.load(f)
         if said["id"] == target.get("id"):
-            wait = "%d letter%s until the turn there is over, unless the agent reads them before" % (said["n"], " waits" if said["n"] == 1 else "s wait")
+            wait = "%d letter%s until " % (said["n"], " waits" if said["n"] == 1 else "s wait")
+            if said.get("stopped"):
+                return wait + "a minute has passed since somebody stopped the agent, or a new turn begins"
+            wait += "the turn there is over, unless the agent reads them before"
             return wait + ("; Codex waits for its user, at least since %s" % _hm(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(said["asks"])))
                            if said.get("asks") else "")
     except (OSError, ValueError, KeyError, TypeError):

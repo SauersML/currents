@@ -27,7 +27,7 @@ WAITER = """import importlib.util, sys, types
 spec = importlib.util.spec_from_file_location("currents", sys.argv[1])
 im = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(im)
-for k, v in (("CODEX_NOTICE_PAUSE", %d), ("CODEX_NOTICE_FIRST", 1.5), ("CODEX_ASK", 4)):
+for k, v in (("CODEX_NOTICE_PAUSE", %d), ("CODEX_NOTICE_FIRST", 1.5), ("CODEX_ASK", 4), ("CODEX_STOPPED", 12)):
     assert hasattr(im, k), k
     setattr(im, k, v)
 im.cmd_notify_push(types.SimpleNamespace(as_=sys.argv[2]))
@@ -40,7 +40,7 @@ class Codex(AppServer):
     def __init__(self, home):
         super().__init__(home)
         self.state, self.lines, self.open, self.refuse, self.asked, self.at_line = {"type": "idle"}, [], [], set(), [], lambda: None
-        self.at_resume = lambda: None
+        self.at_resume, self.turn, self.how = lambda: None, 0, ("completed", 0)
 
     def answer(self, m, f):
         method, params = m["method"], m.get("params") or {}
@@ -53,12 +53,22 @@ class Codex(AppServer):
             if f not in self.open:
                 self.open.append(f)
             return {"result": {"thread": dict({"id": params["threadId"]}, **({"status": self.state} if self.state else {}))}}
+        if method == "thread/turns/list":
+            return {"result": {"data": [{"id": "turn-%06d" % self.turn, "items": [], "status": self.how[0], "completedAt": self.how[1]}], "nextCursor": None}}
         if method == "thread/inject_items":
             self.at_line()
             self.lines.append(params["items"][0]["content"][0]["text"])
         return super().answer(m, f)
 
-    def now(self, state, tell=True, **more):
+    def esc(self, tell=True):
+        self.now("idle", tell=tell, how="interrupted")
+        for f in list(self.open) if tell else []:
+            self.say(f, {"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": T, "turn": {
+                "id": "turn-%06d" % self.turn, "items": [], "status": "interrupted", "completedAt": int(time.time())}}})
+
+    def now(self, state, tell=True, how="completed", **more):
+        self.turn += state == "active"
+        self.how = (how, int(time.time())) if state != "active" else ("inProgress", None)
         self.state = dict({"type": state}, **more) if state else None
         for f in list(self.open) if tell else []:
             try:
@@ -302,10 +312,40 @@ def main():
         # Esc: Codex drops the line with the turn. The letter is ours still.
         letter("fern", "a startled teal")
         got(server.lines, 1)
-        server.now("idle")
+        server.esc()
+        t = time.time()
+        time.sleep(7)
+        early, said = list(server.turns), cl("notify", "status")[1]
         got(server.turns, 1)
+        after = time.time() - t
         time.sleep(6)
-        check("the line, then Esc: one wake with the letter", len(server.turns) == 1 and "a startled teal" in server.turns[0][1], server.turns)
+        check("the line, then Esc: no wake at once, but one with the letter when nobody has begun a turn", not early and 10 < after < 25 and len(server.turns) == 1
+              and "a startled teal" in server.turns[0][1], (early, after, server.turns))
+        check("and notify status counts it meanwhile", "1 letter waits until a minute has passed since somebody stopped the agent" in said, said)
+        begin()
+        time.sleep(PAUSE)
+        letter("fern", "a patient teal")
+        got(server.lines, 1)
+        server.esc()
+        time.sleep(5)
+        server.now("active", activeFlags=[])
+        check("a turn that somebody begins after Esc gets the line", got(server.lines, 2, 6) and not server.turns, (server.lines, server.turns))
+        tool("read", "--batch", batch(server.lines[-1]))
+        server.now("idle")
+        time.sleep(6)
+        check("and no wake follows", not server.turns, server.turns)
+        begin()
+        server.esc()
+        time.sleep(3)
+        letter("fern", "a late teal")
+        time.sleep(5)
+        early = list(server.turns)
+        check("a letter that comes just after Esc waits, too", not early and got(server.turns, 1) and "a late teal" in server.turns[0][1], (early, server.turns))
+        begin()
+        server.refuse.add("thread/turns/list")
+        server.now("idle", how="interrupted")
+        letter("fern", "a teal of old")
+        check("a Codex that doesn't say how a turn ended: a wake at once", got(server.turns, 1, 9), server.turns)
 
         # The tool reads while the waiter is about to wake the session.
         begin()

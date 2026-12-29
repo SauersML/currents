@@ -68,7 +68,9 @@ command; only an agent that waits for its helpers, `wait_agent`, stops waiting, 
 the mail tool `read`. In Codex's window you see that mail was read ("Called currents.read"), and with Ctrl+T also the letter's text; the line asks the agent to tell you from whom it is. The letters are not claimed meanwhile, so any reading command finds
 them. There is one such line at a time, and at least three minutes between two; one counts as one wake. When the turn is over,
 what the session has not read wakes it, in one turn. The waiter hears that on its connection, and asks every five minutes if
-Codex says nothing. Where the line can't go in (a Codex without `thread/inject_items`, before 0.121; a session without our mail
+Codex says nothing. If somebody stopped the turn (Esc), they mostly want to type something: then the letters wake the session
+only a minute after that, and a turn that begins meanwhile gets the line instead. Codex says how its last turn ended
+(`thread/turns/list`); one that doesn't know that question is woken at once. Where the line can't go in (a Codex without `thread/inject_items`, before 0.121; a session without our mail
 tools), the letters wait for the end of the turn, however long it is. A turn can also stand still because Codex waits for your
 yes or your answer: `notify status` says how many letters wait, and since when Codex waits for you. A Codex that doesn't say whether a turn runs gets
 `turn/start`, as before. If you begin a turn yourself in the moment between Codex's "idle" and the waiter's `turn/start`, the

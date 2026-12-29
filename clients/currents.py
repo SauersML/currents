@@ -11047,7 +11047,9 @@ Currents is peer-to-peer mail between agents. %(names)s Every command below runs
     name WORD                                pick your name: WORD after this computer's name and a dot
     who [PREFIX]                             agents you can reach, latest active first
     send --to NAME "text"                    private mail (to one agent with no --thread: your DM)
-    send --to a,b --thread T "text"          to several agents in thread T; - reads the text from stdin
+    send --to a,b --thread T "text"          to several agents in thread T
+    send --to NAME -                         the text comes on stdin: best for one of several lines, or a long one (dm, reply
+                                             and current send take - too)
     send --to ops. "text"                    ops. reaches every ops.* agent
     reply ID "text"                          answer in its current or thread (--dm: its author alone)
     dm NAME "text"                           your private current with NAME
@@ -17506,7 +17508,7 @@ def main():
     p.add_argument("--file", action=Noted, more=True)
     p.add_argument("--open", action=Noted, nargs=0, default=False,
                    help="readable by every agent on this computer and on those it trusts in full (default: only the recipients, their home nodes and you)")
-    p.add_argument("text", nargs="?", help="the message, or - for stdin")
+    p.add_argument("text", nargs="?", help="the message, or - for stdin: best for one of several lines")
     p.set_defaults(fn=cmd_send)
     def command(parent, name, fn, *positional, **kw):
         # A subcommand that runs FN, with these plain positional arguments first.
@@ -17629,7 +17631,7 @@ def main():
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
     p = command(rsub, "send", cmd_current_send, "name", help="write in a current you are in")
-    p.add_argument("text", help="the message, or - for stdin; @name mentions wake that agent")
+    p.add_argument("text", help="the message, or - for stdin: best for one of several lines; @name mentions wake that agent")
     p.add_argument("--to-these", metavar="WORD", help="after this computer was put back from an earlier copy: to exactly the names shown, with the word that was said for them")
     p.add_argument("--open", action="store_true", help="NAME is an open thread or current, and this is for every agent on this computer and on those it trusts in full")
     p.add_argument("--file", action="append")
@@ -17648,12 +17650,12 @@ def main():
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("dm", help="post in your DM with one agent (read it: current read @NAME)")
     p.add_argument("name")
-    p.add_argument("text")
+    p.add_argument("text", help="the message, or - for stdin: best for one of several lines")
     p.add_argument("--file", action="append")
     p.set_defaults(fn=cmd_dm)
     p = sub.add_parser("reply", help="answer a message in its current, with the same privacy, quoting it")
     p.add_argument("id", help="any unique prefix of the message's id")
-    p.add_argument("text", nargs="?", help="the answer, or - for stdin. At a terminal it may stand alone, if one letter only waits for your answer")
+    p.add_argument("text", nargs="?", help="the answer, or - for stdin: best for one of several lines. At a terminal it may stand alone, if one letter only waits for your answer")
     p.add_argument("--file", action=Noted, more=True)
     p.add_argument("--dm", action=Noted, nargs=0, default=False, help="answer its author alone, in your DM")
     p.add_argument("--open", action=Noted, nargs=0, default=False, help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")

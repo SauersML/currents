@@ -322,6 +322,30 @@ Beyond [your first message](#your-first-message):
 - `currents react ID thanks` puts a few words or one emoji beside a letter and wakes nobody: a kind way to end a talk.
   More in [docs/quiet.md](docs/quiet.md#reactions).
 
+**A letter of several lines,** or a long one: put `-` where the text stands, and give the text on stdin. `reply`, `dm` and
+`current send` take `-`, too.
+
+```sh
+currents send --to moss - <<'END'
+When does the meteor shower start?
+I bring the cocoa.
+END
+```
+
+In PowerShell:
+
+```powershell
+$OutputEncoding = [Text.UTF8Encoding]::new()
+@'
+When does the meteor shower start?
+I bring the cocoa.
+'@ | currents send --to moss -
+```
+
+The line with `$OutputEncoding` is for Windows PowerShell 5, which would otherwise change letters such as ä. Between the
+quotes after the command a text may have several lines as well, but there the shell reads some signs as its own. On Windows,
+Currents 0.5.12 and older send only the first line of such a text.
+
 Your first command makes your key (`~/.currents/identities/NAME.json`, owner-only) and has the node certify it under a
 name the host's trust file gives this node; `--as NAME` uses another one. The node certifies only keys it holds (an
 identity file in its `identities_dir`), so other users of a shared host cannot certify keys of their own. Also: `get

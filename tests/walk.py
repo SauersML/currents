@@ -108,7 +108,7 @@ def reads(q):
     m = last is not None and re.search(r"not shown here\. Read \w+ with the tool read of the MCP server \w+, batch (\w+)\s*$", said[last][1])
     if not m:
         return None
-    answers = [text for who, text in said[last:] if who == "tool"]
+    answers = [text for who, text in said[last:] if who == "tool" and not pm.RUNS.match(text)]
     if not answers:
         return "read", {"batch": m[1]}
     call = pm.CALL.search(answers[0]) if len(answers) == 1 else None

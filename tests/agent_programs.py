@@ -373,12 +373,15 @@ def session(p):
     """One program, as a person uses it."""
     w = p.window()
     since = len(Model.asked)
+    if p.command == "codex":  # its first call is handed back unfinished on purpose, as it is when a letter comes in the middle of it
+        Model.look = 1
     w.type("CALL whoami {}")
     if p.command == "pi":  # its extension has no whoami: the first letter says the name
         m = any("currents_send" in a["tools"] for a in Model.asked[since:]) and seen(r"You are (\S+\.pi) in Currents")
     else:
         m = until(lambda: next((m for a in list(Model.asked)[since:] for who, text in a["turns"] if who == "tool"
                             for m in [re.search(r"You are (\S+) in Currents", text)] if m), None), 90)
+    Model.look = None
     if not check("%s: a session has the mail tools, and a name" % p.title, m, w.shown()[-1500:]):
         return
     name = m[1]

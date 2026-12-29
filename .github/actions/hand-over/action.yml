@@ -1,0 +1,44 @@
+name: hand over
+description: Stores files for the jobs after this one, with three tries. What was built and tested for an hour isn't lost because GitHub doesn't answer for a moment.
+inputs:
+  name: {description: What it is called, required: true}
+  path: {description: The files, required: true}
+  retention-days: {description: "How long they are kept; 0: as long as the repository keeps them", default: "0"}
+  overwrite: {description: Whether one of that name may be there already, default: "false"}
+runs:
+  using: composite
+  steps:
+    - id: first
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: ${{ inputs.overwrite }}
+    - if: steps.first.outcome == 'failure'
+      shell: bash
+      run: sleep 20
+    # From here on a part of it may be there from the try before.
+    - id: second
+      if: steps.first.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: true
+    - if: steps.second.outcome == 'failure'
+      shell: bash
+      run: sleep 60
+    - if: steps.second.outcome == 'failure'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: true

@@ -4391,13 +4391,13 @@ impl Store {
 
     /// Keeps the first time of each kind of receipt per (message, agent, writing node).
     pub fn record_receipt(&self, of: &str, agent: &str, node: &str, kind: &'static str, at: &str) -> Result<()> {
-        self.keep_receipts(&[Receipt { of: of.into(), agent: norm(agent), kind, node: node.into(), at: at.into(), to: ReceiptTo::Here }])
+        self.keep_receipts(&[Receipt { of: of.into(), agent: norm(agent), kind, node: node.into(), at: at.into(), to: ReceiptTo::Here }]).map(|_| ())
     }
 
     /// Keeps all these receipts in one step, on the disk when this returns: the node that held one drops it once it is told
     /// so, and a letter that came is not looked at a second time. Those that are kept already cost no write. Whoever reads a
-    /// hundred letters again and again owes the same two hundred each time.
-    pub fn keep_receipts(&self, all: &[Receipt]) -> Result<()> {
+    /// hundred letters again and again owes the same two hundred each time. Returns the nodes that have something new to fetch.
+    pub fn keep_receipts(&self, all: &[Receipt]) -> Result<HashSet<String>> {
         let new = {
             let db = self.read();
             let mut here = db.prepare_cached("SELECT 1 FROM receipts r JOIN receipt_nodes USING (node) JOIN receipt_nodes_first USING (node)
@@ -4411,7 +4411,8 @@ impl Store {
             }
             new
         };
-        if new.is_empty() { return Ok(()); }
+        if new.is_empty() { return Ok(HashSet::new()); }
+        let to_fetch = new.iter().filter(|r| r.to == ReceiptTo::Fetched).map(|r| r.node.clone()).collect();
         let now = currents_core::now_millis();
         let mut db = self.conn();
         let db = db.transaction()?;
@@ -4441,7 +4442,8 @@ impl Store {
                 }
             }
         }
-        Ok(db.commit()?)
+        db.commit()?;
+        Ok(to_fetch)
     }
 
     /// The keys each of the letters `envs` was sealed to when it was written, without those that a later grant gave it.

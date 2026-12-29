@@ -90,6 +90,9 @@ const PULL_WINDOW: Duration = Duration::from_secs(60);
 const PULL_LATE: Duration = Duration::from_secs(5);
 /// How long after a peer took a hint of this node it gets another one for the same, in `sync_now`.
 const PULL_AGAIN: Duration = Duration::from_secs(3);
+/// Most hints per `PULL_WINDOW` that a peer gets for receipts alone: half of those it follows at once, so that letters find room.
+/// Receipts beyond that wait for its next sync.
+const MAX_RECEIPT_HINTS: usize = MAX_PULL_HINTS / 2;
 
 /// By peer: when hints were followed at once, and when the one that waits is due.
 #[derive(Debug, Default)]
@@ -3433,9 +3436,21 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         let mut sends = tokio::task::JoinSet::new();
         let busy = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<[u8; 32]>::new()));
         let mut again = std::collections::BTreeSet::<[u8; 32]>::new();
+        let mut for_receipts = HashMap::<[u8; 32], Vec<std::time::Instant>>::new();
         loop {
             tokio::select! {
                 _ = sends.join_next(), if !sends.is_empty() => {}
+                // Receipts are no letters: no row says that they are there.
+                _ = c.node.receipts_new.notified() => {
+                    let new = std::mem::take(&mut *c.node.receipts_for.lock().unwrap());
+                    let now = std::time::Instant::now();
+                    for_receipts.retain(|_, told| { told.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW); !told.is_empty() });
+                    let accepts = c.node.accepts_pull.lock().unwrap();
+                    for key in new.into_iter().filter(|k| accepts.contains(k)) {
+                        let told = for_receipts.entry(key).or_default();
+                        if told.len() < MAX_RECEIPT_HINTS && again.insert(key) { told.push(now); }
+                    }
+                }
                 _ = c.node.nudge.notified() => again.extend(c.node.accepts_pull.lock().unwrap().iter().copied()),
                 event = rows.recv() => {
                     let mut ids = match event {
@@ -6165,6 +6180,46 @@ mod tests {
         for _ in 0..4 { sync_now(&nc, Duration::from_secs(1), false).await; }
         let hints = net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
         assert!(hints <= 2, "{hints} hints in about 4 s");
+        net_c.shutdown().await?;
+        net_a.shutdown().await
+    }
+
+    /// Who wrote a letter hears soon that it arrived and that it was read, also between a guest and its inviting node, which send each
+    /// other nothing by themselves. Only a few times a minute, so that hints for letters are still followed at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receipts_between_a_guest_and_its_inviting_node_arrive_soon() -> Result<()> {
+        let (_, mut nodes) = inviter_and_guest()?;
+        let ([dana], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
+        for n in &mut nodes { n.2.sync_secs = 600; } // the next round of its own would come too late to help
+        let mut nodes = running(nodes).await?;
+        let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        for _ in 0..2 { for n in [&nc, &na] { sync_now(n, Duration::from_secs(60), true).await; } }
+        let soon = Duration::from_secs(10);
+        let heard = async |n: &Node, row: &crate::store::Row, what: &str| {
+            let began = std::time::Instant::now();
+            while n.receipts_json(row)[0][what].is_null() {
+                assert!(began.elapsed() < soon, "not heard within {soon:?} that it was {what}: {}", n.receipts_json(row));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let read = |n: &Node, id: &str, who: &crate::node::Caller| n.owe_receipts(&[n.store.row_of(id).unwrap().unwrap()], "read", Some(who));
+        for (from, to, who, reader) in [(&na, &nc, &dana, &cara), (&nc, &na, &cara, &dana)] {
+            let row = from.post(who, &serde_json::json!({ "to": reader.name, "mode": "private", "text": "x" })).unwrap().row;
+            heard(from, &row, "delivered").await;
+            read(to, &row.env_id, reader);
+            heard(from, &row, "read").await;
+        }
+        // Many letters read one by one.
+        let ids: Vec<String> = (0..MAX_PULL_HINTS).map(|n| na.post(&dana, &serde_json::json!({ "to": "cara", "mode": "private", "text": format!("y{n}") })).unwrap().row.env_id).collect();
+        until("all are there", || ids.iter().all(|id| nc.store.has(id).unwrap())).await;
+        net_a.sync.asked.lock().unwrap().clear();
+        for id in &ids {
+            read(&nc, id, &cara);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let hints = net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
+        assert!(hints <= MAX_RECEIPT_HINTS, "{hints} hints for receipts");
         net_c.shutdown().await?;
         net_a.shutdown().await
     }

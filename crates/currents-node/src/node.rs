@@ -399,6 +399,9 @@ pub struct Node {
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
     pub nudge: tokio::sync::Notify,
+    /// The peers for which new receipts were written down here, until they are told that there is something (`net`).
+    pub(crate) receipts_for: Mutex<HashSet<PublicKey>>,
+    pub(crate) receipts_new: tokio::sync::Notify,
     /// When each of them last took such a hint.
     pub(crate) pull_heard: Mutex<HashMap<PublicKey, i64>>,
     /// When each peer last had everything that this node has for it, letters and receipts.
@@ -649,6 +652,8 @@ impl Node {
             looked_at: Default::default(),
             accepts_pull: Mutex::new(HashSet::new()),
             nudge: tokio::sync::Notify::new(),
+            receipts_for: Mutex::new(HashSet::new()),
+            receipts_new: tokio::sync::Notify::new(),
             pull_heard: Mutex::new(HashMap::new()),
             fetched: Mutex::new(HashMap::new()),
             thawed: Mutex::new(None),
@@ -3480,8 +3485,13 @@ impl Node {
                 }
             }
         }
-        if let Err(e) = self.store.keep_receipts(&owed) {
-            self.unwritten("receipts", &e);
+        match self.store.keep_receipts(&owed) {
+            Ok(nodes) if nodes.is_empty() => {}
+            Ok(nodes) => {
+                self.receipts_for.lock().unwrap().extend(nodes.iter().filter_map(|n| parse_key(n).ok()));
+                self.receipts_new.notify_one();
+            }
+            Err(e) => self.unwritten("receipts", &e),
         }
     }
 

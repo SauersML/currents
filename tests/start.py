@@ -37,6 +37,24 @@ currents.own_may_return = looked
 currents.main()
 """
 
+# The client, which says in the file LOOKED once it has said that it waits for another join or start.
+WAITS = """import os, sys
+sys.argv[0] = os.environ["CLIENT"]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+import currents
+class Errors:
+    def __init__(self, real):
+        self.real = real
+    def write(self, text):
+        if "waiting until it is done" in text:
+            open(os.environ["LOOKED"], "w").close()
+        return self.real.write(text)
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+sys.stderr = Errors(sys.stderr)
+currents.main()
+"""
+
 
 def main():
     a, work = suite_args("currents")
@@ -283,9 +301,14 @@ def main():
         one.start()
         wait_for(lambda: answers(ports["guest"][0]))
         time.sleep(2)  # its first run is over, and it asks
-        two = threading.Thread(target=lambda: started.extend(cl("guest", "start", "poppy", "--no-relay", *fresh("guest"))))
+        # The inviting node comes back only once this one has said that it waits: a client can need seconds to start.
+        script, looked = path("guest", "waits.py"), path("guest", "looked")
+        with open(script, "w") as f:
+            f.write(WAITS)
+        two = threading.Thread(target=lambda: started.extend(cl("guest", "start", "poppy", "--no-relay", *fresh("guest"), script=script, CLIENT=a.currents, LOOKED=looked)))
         two.start()
-        two.join(8)
+        wait_for(lambda: started or os.path.exists(looked), timeout=60)
+        two.join(1)
         waits = two.is_alive()
         rc, out = cl("host", "restart", "--bin", a.bin)
         one.join()

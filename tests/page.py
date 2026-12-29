@@ -998,6 +998,25 @@ def rows_keep_still(d):
     check("and when the pointer rests, the newest is first again", d.until(order + "[0] === " + json.dumps(a), 15), d.js("[%s, Date.now() - still, S.currents.map(r => r.id + ' ' + (r.last || {}).ts + ' ' + waitingOn(r))]" % order))
 
 
+def closed_before_it_was_seen(d):
+    """The browser tells which letters are in view a little later. By then the thread can be closed, or another one open."""
+    one, two = d.new("shut"), d.new("next")
+    d.letter("heron", one, "in view")
+    d.letter("heron", two, "in the other")
+    d.open(first="window.TOLD = []; { const Real = IntersectionObserver; window.IntersectionObserver = class extends Real { constructor(f, o) { super(f, o); TOLD.push(f); } }; }")
+    d.until("!!%s && !!%s" % (d.row(one), d.row(two)))
+    d.thread(one)
+    # The report as the browser gives it, for the letter in ONE; the page's error, or none.
+    d.js("window.LATE = TOLD.at(-1); window.IT = V.msgs.querySelector('.msg'); window.late = () => { try { LATE([{ isIntersecting: true, target: IT }]); return ''; } catch (e) { return String(e); } }; 1")
+    d.js("closeCurrent(); 1")
+    said = d.js("late()")
+    check("a thread closed before the browser tells what was in view: no error", said == "", said)
+    d.thread(two)
+    env = d.js("(() => { const e = IT.dataset.env; S.unseen.add(e); return e; })()")
+    said = d.js("late()")
+    check("  and with another thread open it counts for nothing there", said == "" and d.js("S.unseen.delete(%s)" % json.dumps(env)) is True, said)
+
+
 def pressed_while_it_changes(d):
     """What the node answers between press and release takes no click away: neither in the list nor in the head of a thread."""
     town, field = d.new("press"), d.new("other")
@@ -1145,7 +1164,7 @@ def where_from(d):
 
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
-              not_held_up, in_a_long_thread, rows_keep_still, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from]
+              not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from]
 
 
 def no_mail_yet(chrome, cl, at):

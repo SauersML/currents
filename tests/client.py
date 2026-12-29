@@ -3694,6 +3694,9 @@ def options_without_words(windows=False):
             said = run(*before, *moss, "--file=a b")[1]
             if "--as YOUR-NAME send --to NAME --file PATH\n" not in said or ("--take" in said) != (before[0] == "--ta"):
                 wrong.append("shortened before the command, not plain: %s: %s" % (before, said))
+        for before in (["--as", "fern"], ["--a=fern"], ["--a", "fern"], ["--t", "--a", "room"]):  # and `room` is `current` behind it
+            if im.present_words([*before, "room", "send"]) != [*before, "current", "send"]:
+                wrong.append("shortened before `room`: %s" % (before,))
         # Plain values: the line for the option, read back, has exactly what was typed, also as whom.
         for before in ([], ["--as", "fern"], ["--as=fern", "--take"]):
             for given, kept in ((["--file=/home/moss/a-b_c.pdf"], {"file": ["/home/moss/a-b_c.pdf"]}), (["--thread=t1", "--file=x"], {"thread": "t1", "file": ["x"]}),

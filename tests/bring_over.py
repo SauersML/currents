@@ -733,7 +733,7 @@ def no_room_at_all(h):
     check("no room from the middle on: it went back whole, and no note of a move is left", real == [h.old] and not left, (real, left))
     for args in (("restart",), ("--as", "moss", "whoami")):
         rc, out = h.cl(*args, fills="begin")
-        check("still no room: %s says so, and not that it runs" % args[-1], rc == 1 and "disk is full" in out and "can be read" not in out and "Traceback" not in out, out[-800:])
+        check("still no room: %s says so, and not that it runs" % args[-1], rc == 1 and "disk is full" in out and "at once: currents restart" in out and "can be read" not in out and "Traceback" not in out, out[-800:])
         check("still no room: %s adds no second node" % args[-1], len(h.running()) <= 1, h.running())
     rc, out = h.cl("restart")
     check("with room again the next restart does it", rc == 0, out[-800:])

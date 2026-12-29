@@ -358,7 +358,7 @@ def start_without_room(net):
     threading.Thread(target=lambda: said.extend(iter(node.proc.stdout.readline, b"")), daemon=True).start()
     words = lambda: b"".join(said).decode(errors="replace")
     wait_for(lambda: "starts by itself" in words() or node.proc.poll() is not None, timeout=30, every=0.2)
-    check("a node that finds no room says what is wrong and what helps", "the disk is full" in words() and "Make some room" in words(), words()[-1500:])
+    check("a node that finds no room says what is wrong and what helps", "the disk is full" in words() and "Make some room" in words() and "tries at once" in words() and "currents restart" in words(), words()[-1500:])
     time.sleep(12)  # it has looked for room once by then
     check("it waits, says it once, and answers nobody", node.proc.poll() is None and words().count("can't start") == 1 and not node._up(), words()[-1500:])
     if node.proc.poll() is None:

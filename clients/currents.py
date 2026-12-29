@@ -4345,7 +4345,7 @@ def make_room(config):
 NO_START = "this computer's disk is full, or this user has no room left on it, and without room the node can't start. The mail that is here is left as it is"
 
 
-BY_ITSELF = ". Make some room, and it starts by itself"
+BY_ITSELF = ". Make some room, and it starts by itself, after some minutes at most. To try at once: currents restart"
 
 
 def room_to_start(config, size=64 << 10):

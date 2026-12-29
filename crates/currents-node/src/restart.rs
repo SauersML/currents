@@ -57,7 +57,7 @@ const PAUSE: Duration = Duration::from_secs(30);
 /// program waits for the room and then starts anew. Returns if it cannot.
 pub async fn once_there_is_room(e: &anyhow::Error, folder: &std::path::Path) {
     tracing::error!("this node can't start: the disk is full, or this user or program has reached its limit. The mail in {} is left as it is. \
-                     Make some room, and the node starts by itself. If it is a limit on this program (ulimit -f): currents restart ({e:#})", folder.display());
+                     Make some room, and the node starts by itself, after some minutes at most. This tries at once, and helps if it is a limit on this program (ulimit -f): currents restart ({e:#})", folder.display());
     let tried = std::env::var(TRIED).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
     tokio::time::sleep(before_next(tried)).await;
     while crate::store::still_no_room(folder) { tokio::time::sleep(LOOK).await; }

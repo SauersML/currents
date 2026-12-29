@@ -203,6 +203,19 @@ def uninstalled():
     fresh()
     rc, said = cl("restart")
     check("before it is taken off: brought over, and the job runs", rc == 0 and waited(lambda: len(running(JOBS)[0]) == 1, 60), said)
+    for _ in range(20):  # as after a window that took the job down with it
+        for p in running(JOBS)[1]:
+            subprocess.run(["taskkill", "/F", "/PID", str(p)], capture_output=True)
+        if not running(JOBS)[1]:
+            break
+        time.sleep(0.5)
+    again = ("--as", "moss", "notify", "attach", "--queue", "--codex", os.path.join(KEPT, "codex.cmd"), "codex", THREADS["moss"])
+    rc, said = cl(*again)
+    check("attach starts the job at once, not at the next login", rc == 0 and waited(lambda: len(running(JOBS)[0]) == 1, 30), (said, running(JOBS)))
+    was = running(JOBS)[0]
+    rc, said = cl(*again)
+    time.sleep(5)
+    check("a second attach leaves that one", rc == 0 and running(JOBS)[0] == was, (said, was, running(JOBS)))
     rc, said = cl("setup", "--remove")
     check("setup --remove", rc == 0, said)
     check("the job's entry is gone, and the job and the waiters have ended", waited(lambda: not running(JOBS)[1] and not running(WAITERS)[1], 30) and JOB not in entries(),

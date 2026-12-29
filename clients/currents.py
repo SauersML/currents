@@ -6412,6 +6412,24 @@ def stop_keeper(*folders):
     return ended or any(by_number) or notify_job()
 
 
+def keeper_runs(folder):
+    # Whether a job has FOLDER's lock, also one of a version that wrote no number into it.
+    try:
+        with open(os.path.join(folder, "notify", "keep.lock"), "rb", buffering=0) as f:
+            if os.name == "nt":
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
 def start_keeper():
     subprocess.Popen([sys.executable, *isolation(), os.path.abspath(__file__), "notify", "keep"], creationflags=0x8 | 0x200,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -14599,8 +14617,8 @@ def wake_thread(ident, key):
 
 
 def queue_waiters_anew():
-    # On Windows Codex takes a window's waiter down with the window, and the job (notify keep) starts it only at the next
-    # login. So the next window's tool server does: a thread opened anew is woken before its agent has used a tool.
+    # On Windows Codex takes a window's waiter down with the window, and the job (notify keep) too if it was started from there.
+    # So the next window's tool server starts the waiter: a thread opened anew is woken before its agent has used a tool.
     for name, t in attached_targets().items():
         if t.get("harness") == "codex" and t.get("via") == "queue" and not waiter_pid(name, "push") and not notify_is_off(name):
             start_push(name)
@@ -14627,6 +14645,7 @@ NOTIFY_KEEP = 10  # seconds between its looks
 def cmd_notify_keep(a):
     os.makedirs(os.path.join(DIR, "notify"), mode=0o700, exist_ok=True)
     lock = os.fdopen(os.open(os.path.join(DIR, "notify", "keep.lock"), os.O_RDWR | os.O_CREAT, 0o600), "r+b", buffering=0)
+    looks = 0
     while True:  # one at a time: a second one waits for the first to end
         try:
             if os.name == "nt":
@@ -14637,6 +14656,9 @@ def cmd_notify_keep(a):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except OSError:
+            looks += 1
+            if os.name == "nt" and looks == 3:
+                return  # two attaches at once started it: left waiting, it would run on after `notify off` ended the first
             time.sleep(NOTIFY_KEEP)
     with contextlib.suppress(OSError):  # who has it, for end_keeper: always as long, so that nothing of an earlier one is left
         lock.seek(0)
@@ -14723,6 +14745,8 @@ def install_notify_job():
         quiet = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
         line = subprocess.list2cmdline([quiet if os.path.exists(quiet) else sys.executable] + argv[1:])
         _run_key(lambda w, k: w.SetValueEx(k, label, 0, w.REG_SZ, line))
+        if not keeper_runs(DIR):
+            start_keeper()  # Windows starts it at the next login only
         return "Windows"
     if sys.platform == "darwin":
         import plistlib
@@ -14824,6 +14848,7 @@ def remove_notify_job():
         old = _crontab() or b""
         if b"# " + label.encode() in old.split(b"\n"):
             _write_crontab(_without_job(old, label))
+            end_keeper(DIR)  # cron starts it and doesn't end it
 
 
 # ---- notify status: which session new mail wakes, and if it doesn't, why and what to do ----

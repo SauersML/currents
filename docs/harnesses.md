@@ -301,8 +301,9 @@ session, and if the session did not take it, put the cursor back before that mai
 a minute). One waiter per agent: a newer attach replaces it; `notify off` ends it. A waiter that ended, by a restart of
 the computer too, is started again by a job, `notify keep`: one for each Currents folder, set up by the first attach and
 removed by the last `notify off` (launchd `org.currents.notify`, a systemd user unit, cron, or an entry in Windows' Run key).
-Where no job can be set up, attach says so. On Windows a Codex thread's waiter ends with its window, and the entry in the
-Run key works at the next login only; so the mail tools of the next Codex window start the waiters that are missing.
+Where no job can be set up, attach says so. On Windows attach also starts the job itself, as the entry in the Run key works
+at the next login only. A Codex thread's waiter ends there with its window, and so does a job that was started from it; so
+the mail tools of the next Codex window start the waiters that are missing.
 
 The mail tools attach a Codex thread by themselves. Codex names the thread in each call, and a turn that `codex exec`
 began, so such a thread is left alone. A thread that takes another name is attached under that one.

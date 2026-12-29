@@ -3828,8 +3828,12 @@ fn missing_indexes(db: &Connection) -> Result<Vec<&'static str>> {
     Ok(missing)
 }
 
+fn first_read(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+}
+
 fn readable(db: &Connection) -> bool {
-    db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get::<_, i64>(0)).is_ok()
+    first_read(db).is_ok()
 }
 
 /// The store opened under its key (SQLCipher: pages, WAL and journal encrypted). A store from a build before this one
@@ -3843,17 +3847,28 @@ fn open_keyed(full: &Path, flags: rusqlite::OpenFlags, keys: &StoreKeys) -> Resu
         db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         Ok(db)
     };
+    // SQLite makes the file beside the log before it reads. Where there is no room for that, neither the log nor the key is at fault, and
+    // nobody may be told to move the log aside: the newest letters are in it.
+    let folder = full.parent().unwrap_or(full);
+    let but_for_room = |e: rusqlite::Error| -> Result<()> {
+        let e = anyhow::Error::from(e);
+        if no_room(&e) || still_no_room(folder) { Err(e) } else { Ok(()) }
+    };
     // Not tried on a store in the clear: it can only fail there, and SQLCipher logs three errors for it.
     if in_the_clear(full) != Some(true) {
         let db = open()?;
         set_key(&db, keys)?;
-        if readable(&db) {
-            db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-            return Ok(db);
+        match first_read(&db) {
+            Ok(_) => {
+                db.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+                return Ok(db);
+            }
+            Err(e) => but_for_room(e)?,
         }
     }
     let plain = open()?;
-    if !readable(&plain) {
+    if let Err(e) = first_read(&plain) {
+        but_for_room(e)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_URI;
         let alone = Connection::open_with_flags(sqlite_file_uri(full, "immutable=1"), flags)?; // without the log
         set_key(&alone, keys)?;

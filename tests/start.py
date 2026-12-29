@@ -309,7 +309,7 @@ def main():
         two.start()
         wait_for(lambda: started or os.path.exists(looked), timeout=60)
         two.join(1)
-        waits = two.is_alive()
+        waits = two.is_alive() and os.path.exists(looked)
         rc, out = cl("host", "restart", "--bin", a.bin)
         one.join()
         two.join()

@@ -566,13 +566,13 @@ def main():
         for b in birds:
             letter("moss", "begin %s\n%s\nend %s" % (b, ("%s \"and\" less\n" % b) * 150, b))
         open(full, "w").close()
-        for how, tools, way in (("tool", True, "the tool get with id "), ("command", False, "currents get ")):
+        for how, tools, way in (("tool", True, "the tool (get)"), ("command", False, "currents (get ID)")):
             rc, out = on_full("read", "--latest", "5", tools=tools)
-            ids = re.search(r"not shown: .*: " + way + "(.+)", out)
+            ids = re.search(r"not shown: .*: one at a time, with " + way + ": (.+)", out)
             check("a long answer on a full disk, by %s: what fits, and the ids of the others" % how, rc == 0 and ids and out.count("disk is full") == 1
                   and "Traceback" not in out, out[-900:])
-            texts = [on_full("get", x, tools=tools) for x in (ids[1].split(", ") if ids else [])]
-            check("each of them can be got", texts and all(r == 0 for r, _ in texts) and all(any("end " + b in t for t in [out] + [t for _, t in texts]) for b in birds),
+            texts = [on_full(*(ids[1].replace("ID", x) if "ID" in ids[1] else ids[1] + " " + x).split(), tools=tools) for x in (ids[2].split(", ") if ids else [])]
+            check("each of them can be got, as it is printed", len(texts) > 1 and all(r == 0 for r, _ in texts) and all(any("end " + b in t for t in [out] + [t for _, t in texts]) for b in birds),
                   [t[-200:] for _, t in texts])
         os.unlink(full)
 

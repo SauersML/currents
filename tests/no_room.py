@@ -16,22 +16,29 @@ import time
 
 from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
 
-# The client, for which no new file finds room if its name begins as the file CURRENTS_TEST_FULL says ("" is every file).
+# The client, for which no new file finds room if its name begins as the file CURRENTS_TEST_FULL says ("" is every file). "all": nor can a
+# file that is there be written over, as where the file system puts each change into new room.
 CLIENT = """import errno, importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("currents", sys.argv[1])
 im = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(im)
 real = im.write_private
-def write_private(path, *args, **more):
+def now():
     try:
         with open(os.environ["CURRENTS_TEST_FULL"]) as f:
-            full = f.read()
+            return f.read()
     except FileNotFoundError:
-        full = None
-    if full is not None and os.path.basename(path).startswith(full):
+        return None
+def write_private(path, *args, **more):
+    full = now()
+    if full is not None and (full == "all" or os.path.basename(path).startswith(full)):
         raise OSError(errno.ENOSPC, "No space left on device", path)
     return real(path, *args, **more)
-im.write_private = write_private
+def write(*args, real=os.write):
+    if now() == "all":
+        raise OSError(errno.ENOSPC, "No space left on device")
+    return real(*args)
+im.write_private, os.write = write_private, write
 sys.argv = sys.argv[1:]
 im.main()
 """
@@ -73,6 +80,12 @@ def main():
     def cursor(name):
         found = [n for n in os.listdir(folder) if n.startswith("watch-") and "-%s-notify" % name in n and n.endswith(".last")]
         return im.read_cursor(os.path.join(folder, found[0])) if found else 0
+
+    def moved_past(name):
+        # Another waiter of NAME claims a later letter.
+        with open(os.path.join(folder, "identities", name + ".json")) as f:
+            ident = json.load(f)
+        return wait_for(lambda: im.notify_claim(ident, im.start_cursor(ident, "notify")[0])[0], timeout=20)[0]
 
     def ready(name):
         cl("--as", name, "whoami")
@@ -159,6 +172,13 @@ def main():
         time.sleep(2)
         os.unlink(full)
         once("Pi didn't take a letter, on a full disk: it comes again", pi, "a second bittern")
+        letter("alice.pi", "a drum in the reeds")
+        mail = pi.next("mail")
+        fills_up("all")
+        pi.say(type="nack", batch=mail.get("batch"))
+        time.sleep(2)
+        os.unlink(full)
+        once("Pi didn't take a letter, on a disk that takes nothing at all: it comes again", pi, "a drum in the reeds")
         letter("alice.pi", "a third bittern")
         mail = pi.next("mail")
         fills_up()
@@ -181,6 +201,22 @@ def main():
         os.unlink(full)
         code.say(type="open", session=sid, take=True, front=True, dir=work)
         once("its session was closed with a letter open, on a full disk: opened again it gets it", code, "a fourth bittern")
+        for what, how in (("on a disk that takes nothing at all", "a kettle on the moor"), ("after another waiter had claimed a later letter", "a lantern on the moor")):
+            letter("alice.code", how)
+            mail = code.next("mail")
+            check("OpenCode's plugin gets another letter", how in mail.get("text", ""), mail)
+            if "disk" in what:
+                fills_up("all")
+            else:
+                letter("alice.code", "later than the lantern")
+                check("a later letter is claimed by another", moved_past("alice.code"))
+            code.say(type="close", session=sid)
+            time.sleep(3)
+            if os.path.exists(full):
+                os.unlink(full)
+            code.say(type="open", session=sid + "b", take=True, front=True, dir=work)
+            code.say(type="open", session=sid, take=True, front=True, dir=work)
+            once("its session was closed %s: the letter comes" % what, code, how)
         fills_up("out-")
         letter("alice.code", "a fifth bittern")
         time.sleep(6)

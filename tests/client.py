@@ -1101,7 +1101,7 @@ def current_wake():
     assert [m["id"] for m in got] == ["m202", "m203"], got
     to_me.append(msg(204, current="dm:alice+bob", to="alice"))
     assert [m["id"] for m in im.notify_claim(ident, path)[0]] == ["m204"], "the hook's claim"
-    im.notify_unclaim(claims)
+    assert [c[0] for c in im.notify_unclaim(claims)] == [path], "and the caller hears that its own letters didn't go back"
     assert im.notify_claim(ident, path)[0] == [], "the hook's claim stands: nothing comes twice"
     got, _ = im.current_chatter(ident, "dana/lab", 20)
     assert [m["id"] for m in got] == ["m202"], "the current's own cursor, untouched by the hook, goes back: %s" % got
@@ -6636,6 +6636,28 @@ def push_that_fails():
         assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
         run(target, *[no() for _ in range(5)])
         assert im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[0] is False
+        # The conversation is open, and its hook claims later letters before the waiter gives its own back: it still brings that one, once.
+        cursor, pushed, looks, real = os.path.join(d, "watch-hook.last"), [], [], load()
+        real.DIR, real.notify_log = d, im.notify_log
+        im.notify_unclaim, was = real.notify_unclaim, (im.notify_unclaim, im.notify_wait, im.waiter_slot)
+        real.write_private(cursor, "0")
+        def look(*a, claims, **k):
+            looks.append(1)
+            if real.read_cursor(cursor) >= mail["seq"]:
+                return None
+            real.write_private(cursor, "5")
+            claims.append((cursor, 0, 5))
+            return [mail], False
+        def push(target, text, wake=None):
+            pushed.append(text)
+            if len(pushed) == 1:
+                real.write_private(cursor, "7")
+            return len(pushed) > 1
+        im.notify_wait, im.PUSH["antigravity"] = look, push
+        im.waiter_slot = lambda name, kind: (lambda: len(looks) > 3, lambda: None)
+        im.cmd_notify_push(types.SimpleNamespace(as_="t.alice"))
+        assert len(pushed) == 2 and real.read_cursor(cursor) == 7, (len(pushed), real.read_cursor(cursor))
+        im.notify_unclaim, im.notify_wait, im.waiter_slot = was
         # agy's own words about a key that only a shell has: the job at login, which starts the waiters, has none.
         key = lambda: im.Fail('agy exited 1: modelProvider is set to "gemini" in settings.json, but the GEMINI_API_KEY environment variable is '
                               'not set. Set GEMINI_API_KEY to your Gemini API key, or remove "modelProvider" from settings.json to use the default backend.')

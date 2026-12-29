@@ -9033,8 +9033,11 @@ def give(ident, msgs, compact=False, newest=False):
         if batch:
             how = ("the tool read with batch %s" if env_var("TOOLS") else "currents read --batch %s") % batch
         else:
-            how = ("the tool get with id %s" if env_var("TOOLS") else "currents get %s") % ", ".join(_name(m["id"]) for m in rest[:50]) \
-                + (" and %d more" % (len(rest) - 50) if len(rest) > 50 else "")
+            ids, some = [_name(m["id"]) for m in rest], 1
+            while some < min(len(ids), 50) and len(", ".join(ids[:some + 1])) <= room // 8:  # they too count for Codex's limit
+                some += 1
+            how = ("the tool get with id " if env_var("TOOLS") else "currents get ") + ids[0] if len(ids) == 1 else "one at a time, with %s: %s%s" % (
+                "the tool get" if env_var("TOOLS") else "currents get ID", ", ".join(ids[:some]), " and %d more" % (len(ids) - some) if len(ids) > some else "")
         print("%d %s not shown: Codex would cut a longer answer. %s: %s" % (
             len(rest), ("older one is" if len(rest) == 1 else "older ones are") if newest else "more is" if len(rest) == 1 else "more are",
             "It" if len(rest) == 1 else "They", how))
@@ -11800,16 +11803,19 @@ def _left(until):
 def notify_unclaim(claims, msgs=None):
     # A notice the session did not take: each cursor its claims moved (CLAIMS: notify_collect's (path, before, after),
     # the notify cursor's and those of currents set to all) goes back to where the claim found it, unless something
-    # claimed past it since: that mail is the later claim's, and going back would announce it twice. Only ever back.
+    # claimed past it since: going back would announce the later claim's mail twice, so what lies before stays the caller's. Only ever back.
     # MSGS: only these were not taken (Pi's bridge leaves out what the session already showed): no further back than
-    # just before the first of them. Returns the claims that could not go back, as on a full disk: only the caller still has those letters.
+    # just before the first of them. Returns the claims that didn't go back, for that or for a full disk: only the caller still has those letters.
     floor, stay = min(m["seq"] for m in msgs) - 1 if msgs else None, []
     for path, before, after in claims:
         to = before if floor is None else max(before, floor)
         try:
             with _CursorLock(path):
-                if to < after and read_cursor(path) == after:
+                at = read_cursor(path)
+                if to < after == at:
                     write_cursor(path, to)
+                elif to < after < at:
+                    stay.append((path, before, after))
         except (Fail, OSError) as e:
             notify_log("put back %s: %s" % (os.path.basename(path), e))
             stay.append((path, before, after))
@@ -15702,7 +15708,15 @@ class SessionsBridge:
                 if not str(e).startswith("404 "):
                     raise
             # One of them is gone from the node: the others come again as new mail.
-        notify_unclaim(claims)
+        claims, msgs = notify_unclaim(claims), []
+        for mid in out["ids"] if claims else ():  # no other look would find these: this session gets those that are there
+            try:
+                msgs.append(message(ident, mid))
+            except Fail as e:
+                if not str(e).startswith("404 "):
+                    raise
+        if msgs:
+            return msgs, out["more"], claims
         os.unlink(path)
         return None
 
@@ -15711,11 +15725,19 @@ class SessionsBridge:
         ids = [m["id"] for m in msgs]
         batch = hashlib.sha256("\n".join([sid, _addr(ident["name"])] + ids).encode()).hexdigest()[:24]
         path, delay = self.out_path(ident["name"]), 1
-        try:
-            write_private(path, json.dumps({"session": sid, "ids": ids, "more": more, "claims": claims}))
-        except OSError:
-            notify_unclaim(claims)
-            raise
+        while True:
+            try:
+                write_private(path, json.dumps({"session": sid, "ids": ids, "more": more, "claims": claims}))
+                break
+            except OSError:
+                claims = notify_unclaim(claims)
+                if not claims:
+                    if os.path.exists(path):  # from before: these letters come as new mail now
+                        os.unlink(path)
+                    raise
+                if self.closed.is_set() or over():
+                    raise
+            s["stop"].wait(5)
         while True:
             self.say(type="mail", session=sid, batch=batch, name=ident["name"], ids=ids, text=notify_text(ident, msgs, more))
             while True:
@@ -15733,8 +15755,8 @@ class SessionsBridge:
             if self.closed.is_set():
                 return False
             if msg["type"] == "close" or over():
-                notify_unclaim(claims)
-                os.unlink(path)
+                if not notify_unclaim(claims):
+                    os.unlink(path)  # else it stays, for left_over
                 return False
 
 
@@ -15778,6 +15800,7 @@ def cmd_notify_bridge(a):
             return False
 
     threading.Thread(target=read_answers, daemon=True).start()
+    kept = [], None  # claims that didn't go back, and their letters: no other look would find them
     shown, delay = set(), 1  # the messages Pi took: a cursor put back (or rewound) does not show them twice
     while not closed.is_set() and not notify_is_off(name):
         if name_elsewhere(name, "pi"):
@@ -15787,9 +15810,9 @@ def cmd_notify_bridge(a):
         try:
             say(type="state", state="owner")
             while True:
-                claims = []
-                got = notify_wait(ident, lambda: closed.is_set() or superseded() or name_elsewhere(name, "pi"), time.time() + NOTIFY_WAIT,
-                                  stop=closed, claims=claims)
+                (claims, got), kept = kept, ([], None)
+                got = got or notify_wait(ident, lambda: closed.is_set() or superseded() or name_elsewhere(name, "pi"), time.time() + NOTIFY_WAIT,
+                                         stop=closed, claims=claims)
                 if not got:
                     if closed.is_set() or superseded() or notify_is_off(name) or name_elsewhere(name, "pi"):
                         break
@@ -15804,7 +15827,8 @@ def cmd_notify_bridge(a):
                     shown.update(m["id"] for m in fresh)
                     delay = 1
                 else:  # back before only what Pi has not taken; the rest stays shown, past the cursor
-                    notify_unclaim(claims, fresh)
+                    claims = notify_unclaim(claims, fresh)
+                    kept = claims, got if claims else None
                 if took:
                     continue
                 if took is None:

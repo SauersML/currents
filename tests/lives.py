@@ -1754,7 +1754,9 @@ class Talk:
             return self.again(began)
         gives = {"to": (True, False), "from": (False, True), "with": (True, True)}[s["way"]]
         x = End(w, self.a, "open", self.name, "--" + s["way"], self.b, given=self.lines("a") if gives[0] else None)
-        opened, took = x.says("is open", OPENS_IN), time.time() - began
+        if w.plant == "live never opens":
+            x.p.send_signal(signal.SIGSTOP)
+        opened, took = x.says("is open", w.story.get("opens", OPENS_IN)), time.time() - began
         if opened and took > OPENS_SLOWLY:
             w.slow.append("#%d, %s and %s (%s): open only after %.1f s" % (s["id"], self.a, self.b, s["way"], took))
             w.say("  SLOW: " + w.slow[-1])
@@ -2272,7 +2274,7 @@ def pool_of(a, stories, root):
 PLANTS = {"lost": "a letter is lost", "double": "a letter came twice", "reader": "one too many reads it", "removed": "one too many reads it",
           "said no": "said no, and it went out", "blocked": "one too many reads it", "put out": "one too many reads it", "receipt": "a writer is told wrong", "reaction": "a reaction is wrong",
           "order": "out of order", "members": "the members differ", "live lost": "a live line is wrong", "live twice": "a live line is wrong",
-          "live whole": "a live end is told wrong", "live stuck": "a live end waits for ever", "live seen": "a stranger is let in", "live left": "a live connection stays", "file": "a file is wrong", "guard": "past the guard", "wake lost": "a wake stays out", "wake again": "a wake comes again",
+          "live whole": "a live end is told wrong", "live stuck": "a live end waits for ever", "live never opens": "a live end waits for ever", "live seen": "a stranger is let in", "live left": "a live connection stays", "file": "a file is wrong", "guard": "past the guard", "wake lost": "a wake stays out", "wake again": "a wake comes again",
           "traceback": "a traceback", "data": "a node starts without its data", "start": "a node doesn't start", "memory": "memory grows",
           "adder": "a member doesn't know it", "linked": "a member doesn't know it", "in between": "a letter is lost"}
 
@@ -2380,7 +2382,7 @@ def main():
             return
         if a.prove:
             stories = [dict(s, clocks=clocks) for s in (example(), put_out(False), put_out(True), two_apart(False), two_apart(True), two_apart(True, True))]
-            stories += [dict(put_out(False) if p == "put out" else two_apart(p != "adder") if p in ("adder", "linked", "in between") else example(), clocks=clocks, plant=p) for p in PLANTS]
+            stories += [dict(put_out(False) if p == "put out" else two_apart(p != "adder") if p in ("adder", "linked", "in between") else example(), clocks=clocks, plant=p, **({"opens": 10} if p == "live never opens" else {})) for p in PLANTS]
             a.patience = min(a.patience, 25)
             weather = one(dict(example(), clocks=clocks, weather=True), a, root)
             failed += bool(weather["falls"])

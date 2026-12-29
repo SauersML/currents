@@ -1043,6 +1043,16 @@ def pressed_while_it_changes(d):
                 press("the files button above a thread", "document.querySelector('#main .filesbtn')", by, "/ui/api/messages?", "!!document.querySelector('.reader')")
                 d.key("Escape", 27)
     d.size()
+    # The page's own drawing waits, too, and every end of a press lets it go on, also one without a click.
+    d.js("S.cur && closeCurrent(); 1")
+    begin = "listEl.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }))"
+    name = "S.names = { ...S.names, threads: { ...(S.names.threads || {}), [S.currents[0].id]: 'named %d' }}; renderList()"
+    for i, (what, end) in enumerate((("the finger scrolls", "document.body.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true }))"), ("a menu opens", "document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))"),
+                                     ("it is let go elsewhere", "document.documentElement.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))"), ("the window is left", "dispatchEvent(new Event('blur'))"))):
+        shown = "listEl.innerText.includes('named %d')" % i
+        before = d.js("(() => { %s; %s; return %s; })()" % (begin, name % i, shown))
+        d.js(end + "; 1")
+        check("a press draws nothing in the list, and when %s it is drawn" % what, before is False and d.until(shown, 3), before)
 
 
 def from_letter_to_letter(d):

@@ -11,6 +11,7 @@ login. Only on Windows the installer writes the user's own Path, too: there test
 a computer that is thrown away afterwards.
 """
 import argparse
+import atexit
 import glob
 import hashlib
 import os
@@ -116,6 +117,7 @@ def main():
     if a.workdir:
         os.makedirs(a.workdir, exist_ok=True)
     work = tempfile.mkdtemp(prefix="broken off ", dir=os.path.abspath(a.workdir) if a.workdir else None)
+    atexit.register(shutil.rmtree, work, ignore_errors=True)   # also when a check stops all
     dist = os.path.abspath(a.dist) if a.dist else dist_of(a.bin, a.currents, os.path.join(work, "dist"))
     home = os.path.join(work, "home")
     os.mkdir(home)
@@ -128,6 +130,8 @@ def main():
     name = "install.ps1" if WINDOWS else "install.sh"
     with open(os.path.join(REPO, name), encoding="utf-8", newline="") as f:
         text = f.read().replace("\r\n", "\n")
+    if not WINDOWS:   # a Mac's mktemp makes it in the user's own temp folder, whatever TMPDIR says, and an installer that is ended leaves it there
+        text = once(text, "tmp=$(mktemp -d) ||", 'tmp=$(mktemp -d "$TMPDIR/tmp.XXXXXX") ||')
     script, ending = os.path.join(work, name), os.path.join(work, "ending-" + name)
     for path, t in ((script, text), (ending, with_steps(text))):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -210,6 +214,10 @@ def main():
             print("%s %s: %d steps, and the whole exchange goes through" % ("PASS" if good else "FAIL", way, step - 1), flush=True)
             continue
         ended = code == (ENDED if WINDOWS else -9)
+        left = [] if WINDOWS else glob.glob(os.path.join(glob.escape(work), "tmp.*"))
+        assert left or WINDOWS or not ended, "what the ended installer had downloaded isn't in this play's own folder"
+        for d in left:   # 50 MB each time
+            shutil.rmtree(d, ignore_errors=True)
         hurt = not whole()
         if not os.path.exists(python):   # between the two renames: the old one comes back even if the next run gets no further, as without a network
             code, again = install(script, signed, PIP_INDEX_URL="http://127.0.0.1:9/simple", PIP_RETRIES="0")

@@ -1071,13 +1071,19 @@ try {
     $before = $was -eq "islandmail"
     foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
     & $clear
+    $back = @{}   # where each was moved to
     foreach ($exe in $node, $oldNode) {
         $aside = "$exe.old"
         for ($n = 2; Test-Path -LiteralPath $aside; $n++) { $aside = "$exe.old$n" }
-        if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
+        if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside }; $back[$exe] = $aside }
     }
-    Again { Move-Item -LiteralPath $ready -Destination $node }
-    if ($before) { Again { Copy-Item $node $oldNode } }
+    try {
+        Again { Move-Item -LiteralPath $ready -Destination $node }
+        if ($before) { Again { Copy-Item $node $oldNode } }
+    } catch {
+        foreach ($exe in $back.Keys) { Move-Item -LiteralPath $back[$exe] -Destination $exe -Force -ErrorAction SilentlyContinue }
+        throw
+    }
     & $clear  # nothing stays of a program that doesn't run
     Again { Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force }
     # Beside it first: whole or not at all, as on a full disk.

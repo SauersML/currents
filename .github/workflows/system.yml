@@ -331,6 +331,12 @@ jobs:
           # Its first node, with a letter.
           $islandmail = "$HOME\.local\bin\islandmail.cmd"
           & $islandmail start moss --no-relay --listen 127.0.0.1:18701 --api 127.0.0.1:18702 --no-notify | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            # v0.4.4 gives up when its new node takes over 2 seconds for an answer. The same line again goes on from there.
+            echo "v0.4.4 gave up at its first start; once more"
+            Start-Sleep -Seconds 10
+            & $islandmail start moss --no-relay --listen 127.0.0.1:18701 --api 127.0.0.1:18702 --no-notify | Out-Null
+          }
           if ($LASTEXITCODE -ne 0) { throw "the old release does not start" }
           $env:ISLANDMAIL_URL = "http://127.0.0.1:18702"
           & $islandmail --as moss send --to moss "the kettle sings" | Out-Null

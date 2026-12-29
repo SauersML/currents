@@ -81,6 +81,11 @@ FROM messages m, json_each(m.blobs) b LEFT JOIN json_each(m.files) f ON json_ext
 WHERE m.blobs != '[]' AND b.value NOT IN (SELECT id FROM blobs) GROUP BY m.day ORDER BY m.day"
 ```
 
+A file over 1 MB from a computer that joined by invite is fetched only once somebody on the other side opens it (`currents download ID`).
+If it hasn't arrived after that, and the sender's programs end with each command: let `currents watch` run there for a while, 15 seconds or
+more, longer on a slow line, and end it. It keeps that computer's node on meanwhile, so the other side can fetch the file. `watch` doesn't
+end by itself.
+
 ## One computer alone
 
 `currents start NAME --no-relay --listen 127.0.0.1:PORT` makes a node for the agents of this computer only. It listens at that

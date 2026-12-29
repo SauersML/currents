@@ -166,7 +166,12 @@ def main():
             f.write(re.sub(r"(?m)^Version: .*$", "Version: 1.0.0", said, count=1))
         os.rename(info[0], os.path.join(os.path.dirname(info[0]), "cffi-1.0.0.dist-info"))
 
-    failed, done = 0, {}
+    def end(user):
+        if user:
+            user.stdin.close()
+            user.wait()
+
+    failed, done, between = 0, {}, set()
     code, said = install(script, dist)
     assert code == 0 and whole(), said
     ways = {"the whole folder": 3, "while a program runs from it": 8} if WINDOWS else {"in one step": 4, "in two steps": 8}   # at least so many steps
@@ -178,13 +183,9 @@ def main():
         if way == "while a program runs from it":
             user = subprocess.Popen([python, "-I", "-c", "import sys; print('runs', flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work)
             user.stdout.readline()
-        try:
-            code, said = install(ending, dist, BREAK_AT=str(step), **({"TWO_STEPS": "1"} if way == "in two steps" else {}))
-        finally:
-            if user:
-                user.stdin.close()
-                user.wait()
+        code, said = install(ending, dist, BREAK_AT=str(step), **({"TWO_STEPS": "1"} if way == "in two steps" else {}))
         if code == 0:   # there are no more steps
+            end(user)
             done[way] = step - 1
             good = step - 1 >= ways[way] and whole()
             failed += not good
@@ -192,7 +193,14 @@ def main():
             continue
         ended = code == (ENDED if WINDOWS else -9)
         hurt = not whole()
-        code, again = install(script, signed)
+        if not os.path.exists(python):   # between the two renames: the old one comes back even if the next run gets no further, as without a network
+            code, again = install(script, signed, PIP_INDEX_URL="http://127.0.0.1:9/simple", PIP_RETRIES="0")
+            back = code != 0 and run([client(), "--help"])[0] == 0
+            failed += not back
+            between.add(way)
+            print("%s %s, ended before step %d: the client runs again after a run without a network%s" % ("PASS" if back else "FAIL", way, step, "" if back else "\n" + again[-1500:]), flush=True)
+        code, again = install(script, signed)   # USER still runs, as somebody's agent does
+        end(user)
         ok = ended and code == 0 and "not checked who built" not in again and whole(same)
         failed += not ok
         print("%s %s, ended before step %d%s: the next run repairs it%s" % ("PASS" if ok else "FAIL", way, step, ", when the client didn't run or was older" if hurt else "",
@@ -201,9 +209,10 @@ def main():
             shutil.rmtree(venv, ignore_errors=True)
             code, said = install(script, dist)
             assert code == 0 and whole(), said
-    if len(done) != len(ways):
-        failed += 1
-        print("FAIL not every way came to its end: %s" % done)
+    # One step is really one, so with fewer places to end it; and only the way with two renames has a moment without an environment.
+    right = len(done) == len(ways) and between == {"the whole folder" if WINDOWS else "in two steps"} and (WINDOWS or done["in one step"] < done["in two steps"])
+    failed += not right
+    print("%s each way is the one it should be: steps %s, without an environment in between: %s" % ("PASS" if right else "FAIL", done, sorted(between)))
     shutil.rmtree(work, ignore_errors=True)
     print("%d failed" % failed)
     return 1 if failed else 0

@@ -898,6 +898,8 @@ GET_PACKAGES
 
 WHAT_FOR="It is for checking the signature; nothing was changed. "
 [ -z "$FROM" ] || [ -n "$TAG" ] || [ -f "$FROM/release.sigstore.json" ] || WHAT_FOR="Nothing was changed. "
+# An exchange of the client's environment that was cut off between its two steps: the client runs again, whatever comes of this installation.
+if [ ! -e "$SHARE/venv" ] && [ -e "$SHARE/venv.old" ]; then mv "$SHARE/venv.old" "$SHARE/venv"; fi
 begin program get_program
 begin python get_python
 begin files get_if_there SHA256SUMS release.sigstore.json currents.py requirements.txt pi-currents.ts opencode-currents.js
@@ -966,8 +968,6 @@ own_python() {
     local lib new="$venv.new"
     if ! cmp -s "$tmp/requirements.txt" "$tmp/requirements-check.txt"; then how=other; fi   # another release than this script's
     [ "$how" != there ] || return 0
-    # An exchange that was cut off between its two steps.
-    if [ ! -e "$venv" ] && [ -e "$venv.old" ]; then mv "$venv.old" "$venv"; fi
     trap "rm -rf $(printf %q "$new")" EXIT   # half of a new one, or the one that was exchanged
     rm -rf "$new"
     case "$how" in packages|venv) new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there || { rm -rf "$new"; how=other; } ;; esac

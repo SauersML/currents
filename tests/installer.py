@@ -300,7 +300,7 @@ def old_one_answers(work, script):
     check("(stopped between the two: only the kept one is there)", rc != 0 and "venv.old" in left and "venv" not in left, (rc, out, left))
     program("python3", no_venv)
     arrives(os.path.join(os.path.dirname(os.path.dirname(venv)), "tmp"))
-    p = subprocess.run(["bash", "-c", text.replace(stops, "").replace("how=packages", "how=old")], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
+    p = subprocess.run(["bash", "-c", "SHARE='%s'\n%s\n" % (os.path.dirname(venv), re.search(r"(?m)^if \[ ! -e \"\$SHARE/venv\" \].*$", script)[0]) + text.replace(stops, "").replace("how=packages", "how=old")], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180,
                        env=dict(os.environ, PATH=tools))
     check("stopped between the two steps: the next installation puts the old one back, though it can't make a new one", p.returncode != 0 and "can't make an environment" in p.stdout and answers(venv) == "1", (p.stdout, answers(venv)))
     # In one step there is no moment without an environment.

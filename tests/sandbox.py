@@ -89,6 +89,8 @@ class Place:
     def __init__(self, work, name, number, password, served):
         self.name = name
         here, there = "10.77.%d.1" % number, "10.77.%d.2" % number
+        # The system takes a deleted namespace apart a little later, and until then its cable still has its name.
+        subprocess.run(["ip", "link", "delete", "v" + name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         sh("ip", "netns", "add", name)
         sh("ip", "link", "add", "v" + name, "type", "veth", "peer", "name", "eth0", "netns", name)
         sh("ip", "addr", "add", here + "/30", "dev", "v" + name)
@@ -348,11 +350,11 @@ def main():
                 got = go(me + "read")
                 if rc or got[0] or not in_time(got) or "to %s, number %d." % (name, n) not in got[1]:
                     wrong.append("read %d: %s%s" % (n, said, got[1]))
-                got = go(me + "send --to %s 'to %s, number %d.'" % (inviter, inviter, n))
+                got = go(me + "send --to %s 'to %s from %s, number %d.'" % (inviter, inviter, name, n))
                 if got[0] or not in_time(got) or "delivered to %s's computer" % inviter not in got[1]:
                     wrong.append("send %d: %s" % (n, got[1]))
             there_now = inviter_runs(me + "read --to-me --peek --latest 60")[1]
-            check("ten turns: each letter is there in its own turn, both ways", not wrong and all(there_now.count("to %s, number %d." % (inviter, n)) == 1
+            check("ten turns: each letter is there in its own turn, both ways", not wrong and all(there_now.count("to %s from %s, number %d." % (inviter, name, n)) == 1
                   for n in range(10)), "\n".join(wrong)[-3000:] + there_now[-1500:])
             told = re.findall(r"mail from (\S+) \[agent:[^\n]*\n> joined with your invite", there_now)   # others may have joined just before
             check("  whoever invited was told, once", told.count(name) == 1, there_now[-3000:])

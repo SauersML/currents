@@ -126,6 +126,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0  # with the tags, for tests/pi_releases.py
       - run: python3 .github/embed_check.py --check
+      - run: python3 .github/install_parts.py  # each step of the installation is played in some part
       - run: python3 tests/draft_release.py
       - run: python3 tests/pi_releases.py
       - run: |

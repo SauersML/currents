@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 
-from two_nodes import Network, check, report, req, suite_args, wait_for
+from two_nodes import Network, check, not_played, report, req, suite_args, wait_for
 
 SHIM = r"""
 #define _GNU_SOURCE
@@ -57,9 +57,7 @@ AGENTS = ["ash", "elm", "fir", "oak"]
 def main():
     a, work = suite_args("currents")
     if not sys.platform.startswith("linux") or not shutil.which("cc"):
-        print("LEFT OUT: this needs Linux and a C compiler", flush=True)
-        check("nothing to do here", True)
-        report(work)
+        not_played("this needs Linux and a C compiler", work)
     source, shim, disk, count = (os.path.join(work, n) for n in ("disk.c", "disk.so", "disk", "flushes"))
     with open(source, "w") as f:
         f.write(SHIM)

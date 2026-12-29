@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 
+import suite_end
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
 failed = []
@@ -612,6 +614,7 @@ def main():
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as work:
                 windows(base, work, exe)
     print("%d failed" % len(failed))
+    suite_end.reached()
     return 1 if failed else 0
 
 

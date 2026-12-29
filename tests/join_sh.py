@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from two_nodes import check, client_module, free_port, report, suite_args, wait_for
+from two_nodes import check, client_module, free_port, not_played, report, suite_args, wait_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIVES = 90  # seconds an invite of the last part is good for: a slow computer has to have joined by then
@@ -27,8 +27,7 @@ LIVES = 90  # seconds an invite of the last part is good for: a slow computer ha
 def main():
     a, work = suite_args("currents")
     if os.name == "nt":
-        print("join.sh is for macOS and Linux")
-        report(work)
+        not_played("join.sh is for macOS and Linux", work)
     im = client_module()
     ports = {}
 

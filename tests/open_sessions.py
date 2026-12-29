@@ -17,7 +17,7 @@ import sys
 import uuid
 
 from names import Tools
-from two_nodes import check, client_env, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, free_port, not_played, report, run_client, suite_args, wait_for
 
 SAID = "since the update every session has a name of its own"
 
@@ -35,8 +35,7 @@ class OldTools(Tools):
 def main():
     a, work = suite_args("currents")
     if os.name == "nt":
-        print("0.5.2 set up no mail tools on Windows")
-        return
+        not_played("0.5.2 set up no mail tools on Windows", work)
     api, udp = free_port(), free_port(socket.SOCK_DGRAM)
     folder, home = os.path.join(work, "client"), os.path.join(work, "home")
     share, bin_dir = os.path.join(home, ".local", "share", "currents"), os.path.join(home, ".local", "bin")

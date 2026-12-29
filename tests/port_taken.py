@@ -163,15 +163,20 @@ def main():
             said = "it started"
         except im.NodeStopped as e:
             said = str(e)
-        check("a node that gives no reason: its exit code is said, and no older reason", said == "it gave no reason (exit code 2)", said)
+        check("a node that gives no reason: its exit code is said, and no older reason", said.startswith("it gave no reason (exit code 2); the last in its log: ")
+              and "sEq" not in said, said)
         if not WINDOWS:
             silent = os.path.join(work, "silent-node")
-            for how, words in (("kill -9 $$", "signal 9"), ("exit 101", "exit code 101")):
+            for how, words in (("kill -9 $$", "it gave no reason (signal 9)"), ("exit 101", "it gave no reason (exit code 101)"),
+                               # What the system says of a program that it can't run, and an internal error, whose second line says what it was.
+                               ("echo 'libc.so.6: version GLIBC_9 not found'; exit 1", "it gave no reason (exit code 1); the last in its log: libc.so.6: version GLIBC_9 not found"),
+                               ("printf 'ERROR internal error, please report it: panicked at a.rs:1:2:\\nout of bounds\\n'; exit 101",
+                                "internal error, please report it: panicked at a.rs:1:2: out of bounds (exit code 101)")):
                 with open(silent, "w") as f:
                     f.write("#!/bin/sh\n[ \"$1\" = run ] || exec %s \"$@\"\n%s\n" % (shlex.quote(a.bin), how))
                 os.chmod(silent, 0o755)
                 rc, out, _ = cl("restart", "--bin", silent)
-                check("  restart says it, too: %s" % words, rc == 1 and "the node stopped at start: it gave no reason (%s). Run this again" % words in out, (rc, out))
+                check("  restart says it, too: %s" % words, rc == 1 and "the node stopped at start: %s. Run this again" % words in out, (rc, out))
         with open(trust, "wb") as f:
             f.write(was)
         rc, out, _ = cl("restart", "--bin", a.bin)

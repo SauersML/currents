@@ -4350,8 +4350,12 @@ def why_ended(proc, config):
         return " ".join(error[2][-2000:].split())[:400]
     code = proc.returncode
     how = "signal %d" % -code if code < 0 else "exit code %s" % (code if code < 1 << 16 else "0x%08X" % code)  # as Windows names a crash
-    fault = re.search(r"internal error, please report it: (.*)", said)
-    return "%s (%s)" % (fault[0].strip()[:400] if fault else "it gave no reason", how)
+    said = " ".join(re.sub(r"\x1b\[[0-9;]*m", "", said[-4000:]).split())
+    fault = said.rfind("internal error, please report it: ")
+    if fault >= 0:
+        return "%s (%s)" % (said[fault:][:400], how)
+    # What the system says of a program that it can't run has no "Error: " before it.
+    return "it gave no reason (%s)%s" % (how, said and "; the last in its log: " + said[-300:])
 
 
 def setting_up(config):

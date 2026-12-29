@@ -6649,7 +6649,8 @@ def check_old_name():
     if plan or renewals() or old_programs():
         return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
     if os.path.isdir(old) and not arrived(old, new):
-        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over: %s" % why_it_stays(), None
+        why = why_it_stays()
+        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over" + (": " + why if why else ""), None
     return None
 
 
@@ -6676,7 +6677,8 @@ def old_programs():
 
 def cmd_old_paths(a=None):
     # For the installer: what stands under the old name beside this client's folder leads here from now on, so that hooks, scripts and
-    # open sessions with those paths run this version. What is in the way can be gone a moment later: a few tries, within two seconds.
+    # open sessions with those paths run this version. What is in the way can be gone a moment later: a few tries over two seconds
+    # (longer on Windows, as write_text waits for a file that is open).
     for wait in (0.3, 0.6, 1.1, None):
         try:
             return lead_here()

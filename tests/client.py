@@ -3198,6 +3198,23 @@ def reset_before_the_answer():
     print("ok: a connection that is reset before the answer: what only reads is asked again, nothing else")
 
 
+def why_the_old_folder_stays():
+    # `check` gives the reason where there is one, and never "None".
+    im = load()
+    with tempfile.TemporaryDirectory() as home:
+        old, new = os.path.join(home, ".islandmail"), os.path.join(home, ".currents")
+        os.makedirs(os.path.join(old, "node"))
+        with open(os.path.join(old, "node", "config.json"), "w") as f:
+            f.write("{}")
+        im.old_and_new, im.of_others, im.env_var = lambda: (old, new), lambda _: True, lambda _: None
+        im.starts_at_login, im.renewals, im.old_programs = lambda *_: [], lambda: [], lambda: []
+        for im.DIR, reason in ((old, "belongs to another user"), (new, None)):
+            kind, text, todo = im.check_old_name()
+            assert (kind, todo) == ("note", None) and "None" not in text, text
+            assert reason in text if reason else text.endswith("can't be brought over"), text
+    print("ok: check says why a folder under the old name stays, and nothing where it doesn't know")
+
+
 def stopped_until_it_comes_back():
     """`currents stop` says when the node comes back by itself, and its mark counts no longer once cron has started it with the computer."""
     im = load()
@@ -7041,3 +7058,4 @@ if __name__ == "__main__":
     refused_in_a_restart()
     started_this_moment()
     stopped_until_it_comes_back()
+    why_the_old_folder_stays()

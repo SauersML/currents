@@ -24,7 +24,7 @@ import threading
 import time
 
 from names import Tools
-from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, free_port, not_played, report, run_client, suite_args, wait_for
 
 T1, T2, T3, T4 = ("01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "01a25ded-1111-7db2-a084-a364f372aaaa",
                   "01a25ded-2222-7db2-a084-a364f372bbbb")
@@ -154,7 +154,7 @@ def main():
         os.unlink(slot)
 
         if os.name == "nt":
-            report(work)  # the rest needs unix sockets
+            not_played("the rest needs unix sockets", work)
         env["PATH"] = os.pathsep.join([os.path.join(codex, "tmp", "arg0", "codex-arg0abc"), env["PATH"]])  # as Codex starts servers
         server = AppServer(codex)
         server.start()

@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""What tests/run.py says of suites that end in each way, played with small stand-ins: only one that came to its end and shows no FAIL is ok
+and noted as passed. No node is started.
+
+  python3 tests/round.py --bin NODE --currents CLIENT [--workdir DIR]
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+from two_nodes import check, report, suite_args
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+START = "import os, sys, two_nodes\na, work = two_nodes.suite_args('currents')\n"
+GOOD = {
+    "whole": START + "two_nodes.check('one', True)\ntwo_nodes.report(work)",
+    "not_here": START + "two_nodes.not_played('no such system', work)",
+    "own_end": "import suite_end\nprint('ok: one')\nsuite_end.reached()",
+}
+BAD = {
+    "red": (START + "two_nodes.check('one', False)\ntwo_nodes.report(work)", "exit 1"),
+    "falls": (START + "raise ValueError('fell')", "exit 1"),
+    "ends": ("import os\nos._exit(5)", "exit 5"),
+    "missing": (None, "exit 2"),
+    # These four end with 0, all the same.
+    "returns_early": (START + "two_nodes.check('one', True)", "exit 0, but it did not come to its end"),
+    "returns_after_fail": (START + "two_nodes.check('one', False)", "exit 0, but it says: FAIL one"),
+    "own_fail": ("import suite_end\nprint('FAIL two')\nsuite_end.reached()", "exit 0, but it says: FAIL two"),
+    "by_a_child": ("import suite_end, subprocess, sys\nsubprocess.run([sys.executable, '-c', 'import suite_end; suite_end.reached()'],\n"
+                   "               cwd=__import__('os').path.dirname(__file__))", "exit 0, but it did not come to its end"),
+    "falls_in_finally": (START + "try:\n    two_nodes.check('one', True)\n    raise ValueError('fell')\nfinally:\n    two_nodes.report(work)", "exit 1"),
+}
+
+
+def main():
+    a, work = suite_args("currents")
+    tests, temp = os.path.join(work, "tests"), os.path.join(work, "t")
+    os.makedirs(tests)
+    os.mkdir(temp)
+    for f in ("run.py", "suite_end.py", "work_folder.py", "two_nodes.py", "alone.py", "one_process.py"):
+        shutil.copy(os.path.join(HERE, f), tests)
+    for name, text in [*GOOD.items(), *((n, t) for n, (t, _) in BAD.items() if t)]:
+        with open(os.path.join(tests, name + ".py"), "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+
+    def play(jobs, names):
+        note = os.path.join(work, "note")
+        p = subprocess.run([sys.executable, os.path.join(tests, "run.py"), "--bin", a.bin, "--jobs", str(jobs), "--passed", note, *names],
+                           env=dict(os.environ, TMPDIR=temp, TEMP=temp, TMP=temp), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+        with open(note) as f:
+            return p.returncode, p.stdout.decode(errors="replace").replace("\r\n", "\n"), set(f.read().split())
+
+    def shown(name, ok, out):   # what the round inside says, only if it is needed, and never at the start of a line: this suite is read, too
+        check(name, ok, "" if ok else "\n" + "\n".join("     | " + x for x in out.splitlines()[-40:]))
+
+    for jobs in (1, 4):
+        rc, out, noted = play(jobs, [*GOOD, *BAD])
+        said = dict(re.findall(r"^== (\w+): (.*) in \d+ s$", out, re.M))
+        for name in GOOD:
+            check("%s, %d at once: ok" % (name, jobs), said.get(name) == "ok" and name in noted, said.get(name))
+        for name, (_, why) in BAD.items():
+            check("%s, %d at once: failed (%s)" % (name, jobs, why), said.get(name) == "FAILED (%s)" % why and name not in noted, said.get(name))
+        shown("%d at once: the round is red and names them all" % jobs, rc == 1 and "%d suites, %d failed: " % (len(GOOD) + len(BAD), len(BAD)) in out, out)
+        shown("%d at once: it shows what a suite says" % jobs, "PASS one" in out and "not played here: no such system" in out, out)
+        rc, out, noted = play(jobs, list(GOOD))
+        shown("%d at once: only good ones, and the round is green" % jobs, rc == 0 and "%d suites, 0 failed" % len(GOOD) in out and noted == set(GOOD), out)
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

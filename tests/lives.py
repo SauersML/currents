@@ -16,6 +16,7 @@ What happens to the network and the disk needs Linux and a C compiler (tests/liv
 node; elsewhere those steps are left out. Everything is on loopback, in folders of its own.
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import suite_end
 import argparse
 import concurrent.futures
 import datetime
@@ -2354,7 +2355,8 @@ def main():
             json.dump(r, f)
         return
     if os.name == "nt":
-        return print("lives.py plays its worlds on macOS and Linux only")
+        suite_end.reached()
+        return print("not played here: lives.py plays its worlds on macOS and Linux only")
     root = tempfile.mkdtemp(prefix="lives-")
     if sys.platform == "linux" and not a.shim and shutil.which("cc"):
         a.shim = os.path.join(root, "lives.so")
@@ -2419,6 +2421,7 @@ def main():
         shutil.rmtree(root, ignore_errors=True)
         if a.workdir:
             os.makedirs(a.workdir, exist_ok=True)
+    suite_end.reached()
     sys.exit(1 if failed else 0)
 
 

@@ -9,6 +9,7 @@ Everything is throwaway: node keys and agent identities in --workdir.
 Needs `websockets` (pip) for the MCPL check; skipped if missing.
 """
 import alone  # noqa: F401 - first: a home folder of its own
+import suite_end
 import work_folder
 import argparse
 import http.client
@@ -210,7 +211,14 @@ def report(work):
         return
     if not failed:
         work_folder.passed(work)
+    suite_end.reached()
     sys.exit(1 if failed else 0)
+
+
+def not_played(why, work):
+    # For a suite, or the rest of one, that leaves on purpose: it says so, and what it checked before counts.
+    print("not played here: " + why, flush=True)
+    report(work)
 
 
 def client_env(client_dir, port, **extra):

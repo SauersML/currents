@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 
-from two_nodes import check, report, suite_args
+from two_nodes import check, not_played, report, suite_args
 
 TEXTS = {"several lines": "first\nsecond\n\nfourth", "a backslash at the end": "in C:\\my dir\\", "letters": "gr\u00fc\u00dfe \U0001F44B \u4f60\u597d", "nothing": ""}
 # In a console of its own, as Ctrl-C reaches every program of one: starts EXE, presses it once the client is ready, notes the exit code.
@@ -38,7 +38,7 @@ QUOTES = {"quotes": 'she said "yes"', "quotes over two lines": 'he said "a\nb" t
 def main():
     a, work = suite_args()
     if os.name != "nt":
-        report(work)
+        not_played("this is about what is typed on Windows", work)
     home = os.path.join(work, "Zo\u00eb O'Neil")
     folder, share = os.path.join(home, ".local", "bin"), os.path.join(home, ".local", "share", "currents")
     os.makedirs(folder)

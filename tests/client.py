@@ -3,6 +3,7 @@
 reconnects. Run: python3 tests/client.py"""
 import alone  # noqa: F401 - first: a home folder of its own
 from in_time import in_time
+import suite_end
 import argparse
 import ast
 import importlib.util
@@ -7161,3 +7162,4 @@ if __name__ == "__main__":
     started_this_moment()
     stopped_until_it_comes_back()
     why_the_old_folder_stays()
+    suite_end.reached()

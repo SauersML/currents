@@ -2374,11 +2374,12 @@ impl Store {
     }
 
     /// The same sender's identical message within the repeat window (a client resending after a dropped answer).
-    pub fn repeat(&self, who: &Caller, since_ts: &str, to: &str, thread: &str, text: &str, reply_to: Option<&str>) -> Result<Option<Row>> {
+    /// Of the same `kind`: a post with the words of one's own change to the current is a new one.
+    pub fn repeat(&self, who: &Caller, kind: &str, since_ts: &str, to: &str, thread: &str, text: &str, reply_to: Option<&str>) -> Result<Option<Row>> {
         // One that was not sent (`held`) is none: the same words again are a new letter.
         row_by(&self.read(), &format!("sender_sub = ? AND sender = ? AND agent_key = ? AND ts > ? AND recipient = ? \
-               AND thread = ? AND text = ? AND reply_to IS ? AND files = '[]' AND {} ORDER BY id DESC LIMIT 1", crate::held::NOT_KEPT),
-               params![MAX_TEXT, who.sub, who.name, who.key, since_ts, to, thread, text, reply_to])
+               AND thread = ? AND text = ? AND reply_to IS ? AND kind = ? AND files = '[]' AND {} ORDER BY id DESC LIMIT 1", crate::held::NOT_KEPT),
+               params![MAX_TEXT, who.sub, who.name, who.key, since_ts, to, thread, text, reply_to, kind])
     }
 
     /// Records an agent token's jti as used. Ok(false): it was used before (a replay). Rows are kept until the token

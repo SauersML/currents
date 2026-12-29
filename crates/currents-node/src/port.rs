@@ -43,7 +43,7 @@ pub fn open(held: TcpSocket, addr: SocketAddr) -> anyhow::Result<TcpListener> {
 /// What to say when `addr` is taken: by whom, if that can be known, and what to do.
 pub fn taken(addr: SocketAddr) -> String {
     let node = node_at(addr);
-    let who = match (holder(addr.port()), &node) {
+    let who = match (holder(addr), &node) {
         (Some(p), Some(v)) => format!("{p}, a Currents node ({v})"),
         (Some(p), None) => p,
         (None, Some(v)) => format!("a Currents node ({v})"),
@@ -71,24 +71,54 @@ fn node_at(addr: SocketAddr) -> Option<String> {
     Some(build.into())
 }
 
-/// The program that listens on TCP `port`, and its process number. None: it is another user's, or nothing here can tell.
-fn holder(port: u16) -> Option<String> {
+/// The program that listens where `addr` is, and its process number. None: it is another user's, or nothing here can tell.
+fn holder(addr: SocketAddr) -> Option<String> {
     let (pid, name) = if cfg!(windows) {
-        let list = output(Command::new("netstat").args(["-ano", "-p", "TCP"]))?;
-        let pid: u32 = list.lines().filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            // Proto, local, foreign (port 0: it listens), state (in the system's language), process
-            (f.len() == 5 && f[1].ends_with(&format!(":{port}")) && f[2].ends_with(":0")).then(|| f[4].parse().ok())?
-        }).next()?;
+        let pid = in_netstat(&output(Command::new("netstat").args(["-ano", "-p", if addr.is_ipv4() { "TCP" } else { "TCPv6" }]))?, addr)?;
         let task = output(Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]))?;
         (pid, task.trim().split('"').nth(1)?.to_string())
     } else {
-        let list = output(Command::new("lsof").args(["+c0", "-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"]))?;
-        let field = |c: char| list.lines().find_map(|l| l.strip_prefix(c));
-        (field('p')?.parse().ok()?, field('c')?.to_string())
+        in_lsof(&output(Command::new("lsof").args(["+c0", "-nP", &format!("-iTCP:{}", addr.port()), "-sTCP:LISTEN", "-Fpctn"]))?, addr)?
     };
     let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
     Some(format!("{name} (process {pid})"))
+}
+
+/// How well a listener at `at` (as the tools write it, * for every address) explains that `addr` is taken: 0 is that very address. None: it
+/// has only the number in common, as another program can have it at another address.
+fn explains(at: &str, v6: bool, addr: SocketAddr) -> Option<u8> {
+    let (host, port) = at.rsplit_once(':')?;
+    if port.parse() != Ok(addr.port()) { return None; }
+    if at.parse() == Ok(addr) { return Some(0); }
+    // One that listens at every IPv6 address can have those of IPv4, too.
+    if !["*", "0.0.0.0", "[::]"].contains(&host) || addr.is_ipv6() && !v6 { return None; }
+    Some(if v6 == addr.is_ipv6() { 1 } else { 2 })
+}
+
+/// The process that has `addr`, in what `netstat -ano` prints.
+fn in_netstat(list: &str, addr: SocketAddr) -> Option<u32> {
+    list.lines().filter_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        // Proto, local, foreign (port 0: it listens), state (in the system's language), process
+        if f.len() != 5 || !f[2].ends_with(":0") { return None; }
+        Some((explains(f[1], f[1].starts_with('['), addr)?, f[4].parse().ok()?))
+    }).min_by_key(|(how, _)| *how).map(|(_, pid)| pid)
+}
+
+/// The process that has `addr` and its name, in what `lsof -Fpctn` prints: a line for each field, those of a process before its sockets'.
+fn in_lsof(list: &str, addr: SocketAddr) -> Option<(u32, String)> {
+    let (mut pid, mut name, mut v6, mut found) = (None, "", false, Vec::new());
+    for l in list.lines() {
+        let mut rest = l.chars();
+        match (rest.next(), rest.as_str()) {
+            (Some('p'), p) => (pid, name) = (p.parse().ok(), ""),
+            (Some('c'), c) => name = c,
+            (Some('t'), t) => v6 = t == "IPv6",
+            (Some('n'), at) => found.extend(explains(at, v6, addr).zip(pid).map(|(how, pid)| (how, pid, name))),
+            _ => {}
+        }
+    }
+    found.into_iter().min_by_key(|(how, ..)| *how).map(|(_, pid, name)| (pid, name.to_string()))
 }
 
 /// What `c` prints, if it is done within three seconds.
@@ -173,6 +203,69 @@ mod tests {
         // Every system CI runs on has the tool for it. On a busy one it can take longer than `output` waits.
         let me = format!("(process {})", std::process::id());
         assert!(said.contains(&me) || (0..9).any(|_| taken(addr).contains(&me)), "{said}");
+    }
+
+    /// The other program of `of_two_programs_on_one_number_the_right_one_is_named`: it holds the address in HOLD_FOR_TEST until its input ends.
+    #[test]
+    fn holds_a_port_for_another_test() {
+        let Ok(at) = std::env::var("HOLD_FOR_TEST") else { return };
+        let _l = std::net::TcpListener::bind(at).unwrap();
+        println!("\nheld");
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    }
+
+    #[test]
+    fn of_two_programs_on_one_number_the_right_one_is_named() {
+        use std::io::BufRead;
+        // The same number at another address of this computer. A Mac has 127.0.0.1 alone, and ::1.
+        let other = if cfg!(target_os = "macos") { "[::1]" } else { "127.0.0.2" };
+        for _ in 0..20 {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mine = l.local_addr().unwrap();
+            let theirs: SocketAddr = format!("{other}:{}", mine.port()).parse().unwrap();
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "port::tests::holds_a_port_for_another_test", "--nocapture"]).env("HOLD_FOR_TEST", theirs.to_string())
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+            let held = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok).any(|l| l == "held");
+            if held {
+                for (addr, pid) in [(mine, std::process::id()), (theirs, child.id())] {
+                    // On a busy computer the tool can take longer than `output` waits: then nobody is named, and never the other one.
+                    let wants = format!("(process {pid})");
+                    let said = (0..9).map(|_| taken(addr)).find(|s| s.contains("(process ")).unwrap_or_default();
+                    assert!(said.contains(&wants), "{addr} is held by {pid}: {said}");
+                }
+            }
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            if held { return; }  // else somebody else has that number there: another one
+        }
+        panic!("no number was free at both addresses");
+    }
+
+    #[test]
+    fn who_has_a_port_is_read_from_what_each_system_prints() {
+        let at = |a: &str| -> SocketAddr { a.parse().unwrap() };
+        let lsof = "p20\ncother\nf3\ntIPv6\nn[::1]:8787\np31\ncfar\nf5\ntIPv4\nn192.0.2.7:8787\np40\ncnode\nf9\ntIPv4\nn127.0.0.1:8787\n";
+        let named = |list: &str, a: &str| in_lsof(list, at(a)).map(|(pid, name)| format!("{name} {pid}"));
+        assert_eq!(named(lsof, "127.0.0.1:8787").as_deref(), Some("node 40"));
+        assert_eq!(named(lsof, "[::1]:8787").as_deref(), Some("other 20"));
+        assert_eq!(named(lsof, "127.0.0.2:8787"), None, "nobody rather than the wrong one");
+        assert_eq!(named(lsof, "127.0.0.1:878"), None);
+        // One that listens at every address has this one, too, unless another has this very one.
+        let every = "p7\ncall6\nf3\ntIPv6\nn*:8787\np8\ncall4\nf3\ntIPv4\nn*:8787\n";
+        assert_eq!(named(every, "127.0.0.1:8787").as_deref(), Some("all4 8"));
+        assert_eq!(named(every, "[::1]:8787").as_deref(), Some("all6 7"));
+        assert_eq!(named(&format!("{every}{lsof}"), "127.0.0.1:8787").as_deref(), Some("node 40"));
+        assert_eq!(named("p7\ncall6\nf3\ntIPv6\nn*:8787\n", "127.0.0.1:8787").as_deref(), Some("all6 7"));
+        assert_eq!(named("p8\ncall4\nf3\ntIPv4\nn*:8787\n", "[::1]:8787"), None);
+
+        let netstat = "\r\nAktive Verbindungen\r\n\r\n  Proto  Lokale Adresse  Remoteadresse  Status  PID\r\n\
+            \x20 TCP    192.0.2.7:8787    0.0.0.0:0          ABHÖREN      31\r\n  TCP    127.0.0.1:8787    127.0.0.1:50311    HERGESTELLT  32\r\n\
+            \x20 TCP    127.0.0.1:8787    0.0.0.0:0          ABHÖREN      40\r\n  TCP    0.0.0.0:18787     0.0.0.0:0          ABHÖREN      41\r\n";
+        assert_eq!(in_netstat(netstat, at("127.0.0.1:8787")), Some(40));
+        assert_eq!(in_netstat(netstat, at("127.0.0.2:8787")), None);
+        assert_eq!(in_netstat(&netstat.replace("0.0.0.0:18787", "0.0.0.0:8787"), at("127.0.0.2:8787")), Some(41));
+        assert_eq!(in_netstat("  TCP    [::]:8787    [::]:0    LISTENING    50\r\n  TCP    [::1]:8787    [::]:0    LISTENING    51\r\n", at("[::1]:8787")), Some(51));
     }
 
     #[test]

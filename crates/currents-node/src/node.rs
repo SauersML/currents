@@ -1852,7 +1852,7 @@ impl Node {
         let sending = repeatable.then(|| self.sending.lock().unwrap());
         if repeatable {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
-            if let Some(row) = self.store.repeat(who, &since, &to, &thread, &text, meta.reply_to.as_deref())?
+            if let Some(row) = self.store.repeat(who, crate::store::Extra::of(&meta_raw, &meta).kind, &since, &to, &thread, &text, meta.reply_to.as_deref())?
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
                 // Often sent again because no answer came.
                 let no_way = self.without_way(&row, &agents);
@@ -5646,7 +5646,7 @@ pub(crate) mod tests {
         };
         assert!(node.store.get(row.id, &viewer).unwrap().is_some());
         assert_eq!(node.store.query(&Default::default(), &viewer, 100).unwrap().0.len(), 1);
-        assert!(node.store.repeat(&viewer, "", "all", "t", "padded keys", None).unwrap().is_some());
+        assert!(node.store.repeat(&viewer, "mail", "", "all", "t", "padded keys", None).unwrap().is_some());
     }
 
     #[test]
@@ -6588,6 +6588,28 @@ pub(crate) mod tests {
             let got = node.receipts_json(&l);
             let finns = got.as_array().unwrap().iter().find(|r| r["to"] == "h.finn").unwrap();
             assert!(finns["delivered"].is_string() && finns["read"].is_null(), "{got}");
+        }
+    }
+
+    /// It was taken for the change sent again: answered as sent, and written nowhere.
+    #[test]
+    fn a_post_with_the_words_of_ones_own_change_is_written() {
+        use currents_core::current::{Event, History};
+        let (node, _, _, _) = homes();
+        let [eve] = callers(&node, ["h.eve"]);
+        for (private, id) in [(true, "h.eve/shut"), (false, "h.eve/open")] {
+            let create = Event::Create { private, history: History::Full, topic: String::new(), members: vec!["dana".into()] };
+            let change = node.current_send(&eve, id, json!({ "text": "the beans" }), Some(&create)).unwrap();
+            let post = node.current_send(&eve, id, json!({ "text": "the beans" }), None).unwrap();
+            assert_eq!((change.row.kind.as_str(), post.row.kind.as_str(), post.repeated), ("event", "post", false), "{id}");
+            assert_ne!(change.row.env_id, post.row.env_id);
+            // The post sent again, as after an answer that got lost, is still that post, also after another change with its words.
+            let again = node.current_send(&eve, id, json!({ "text": "the beans" }), None).unwrap();
+            assert!(again.repeated && again.row.env_id == post.row.env_id, "{id}");
+            node.current_send(&eve, id, json!({ "text": "the beans" }), Some(&Event::Add { members: vec!["h.finn".into()] })).unwrap();
+            node.current_send(&eve, id, json!({ "text": "the beans" }), Some(&Event::Remove { members: vec!["h.finn".into()] })).unwrap();
+            let again = node.current_send(&eve, id, json!({ "text": "the beans" }), None).unwrap();
+            assert!(again.repeated && again.row.env_id == post.row.env_id, "{id}");
         }
     }
 

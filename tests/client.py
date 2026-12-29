@@ -3317,13 +3317,9 @@ def refused_in_a_restart():
             f.write('{"api_listen": "127.0.0.1:9"}')
         ended = subprocess.Popen([sys.executable, "-c", ""])
         ended.wait()
-
-        def noted(pid):
-            with open(os.path.join(d, "node", "node.pid"), "w") as f:
-                f.write("%d\n" % pid)
-        noted(ended.pid)
+        with open(os.path.join(d, "node", "node.pid"), "w") as f:
+            f.write("%d\n" % ended.pid)
         im.default_config, im.MAIL, im.known_nodes, im.service_file = lambda: config, "http://127.0.0.1:9", lambda: {"http://127.0.0.1:9": "k"}, lambda c: None
-        im.runs_node = lambda c: im.started_pid(c) == os.getpid()  # this program stands for the new node
         im.STARTS_NODE, im.REFUSED_WAIT = False, 20
         asked, up = [], threading.Event()
 
@@ -3356,9 +3352,7 @@ def refused_in_a_restart():
                     held.set()
                     time.sleep(1.5)
                     if comes:
-                        noted(os.getpid())  # as a restart does, before it lets go: ASK may have been refused just before
                         up.set()
-            noted(ended.pid)
             t = threading.Thread(target=restarts)
             t.start()
             held.wait()

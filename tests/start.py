@@ -22,6 +22,22 @@ import time
 from two_nodes import check, client_env, client_module, free_port, report, run, run_client, suite_args, wait_for
 
 
+# The client, which says in the file LOOKED once it has met a refusal and found that the node may come back.
+LOOKS = """import os, sys
+sys.argv[0] = os.environ["CLIENT"]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+import currents
+real = currents.own_may_return
+def looked():
+    may = real()
+    if may:
+        open(os.environ["LOOKED"], "w").close()
+    return may
+currents.own_may_return = looked
+currents.main()
+"""
+
+
 def main():
     a, work = suite_args("currents")
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("a", "b", "beside b", "c", "d")}
@@ -29,10 +45,10 @@ def main():
     def path(host, *names):
         return os.path.join(work, host, "client", *names)
 
-    def cl(host, *args):
+    def cl(host, *args, script=a.currents, **more):
         # The node's folder is the default one inside CURRENTS_DIR, as for a newcomer who names no --config.
-        env = client_env(path(host), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"))
-        return run_client(a.currents, env, *args, timeout=150)
+        env = client_env(path(host), ports[host][0], CLAUDE_CONFIG_DIR=os.path.join(work, host, "claude"), **more)
+        return run_client(script, env, *args, timeout=150)
 
     def fresh(host):  # the options that keep two hosts apart on one machine, and all of them off the usual port
         api, udp = ports[host]
@@ -119,21 +135,23 @@ def main():
         def meanwhile(*args):
             stop("a")
             wait_for(lambda: not answers(ports["a"][0]))
-            # In the node's place a program that ends after a while, as the old node does in a restart. It is still there when the
-            # command first finds that nobody answers: on a busy Windows machine that takes 3 s, two of them for the refusal.
-            # It is known as the node: on Windows by its program's name, elsewhere by its command line.
-            stand_in, got = path("a", "currents-node"), []
-            if os.name == "nt":
-                old = subprocess.Popen([a.bin, "kel"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # reads until the end
-                threading.Timer(9, old.stdin.close).start()
-            else:
-                with open(stand_in, "w") as f:
-                    f.write("import time; time.sleep(3)")
-                old = subprocess.Popen([sys.executable, stand_in, "run", path("a", "node", "config.json")])
+            # In the node's place a program that ends as the old node does in a restart, but only once the command has met the refusal
+            # and seen it: on a busy machine that takes seconds. It is known as the node: on Windows by its program's name, elsewhere by
+            # its command line.
+            stand_in, looks, looked, got = path("a", "currents-node"), path("a", "looks.py"), path("a", "looked"), []
+            for file, text in ((stand_in, "import sys; sys.stdin.read()"), (looks, LOOKS)):
+                with open(file, "w") as f:
+                    f.write(text)
+            if os.path.exists(looked):
+                os.remove(looked)
+            argv = [a.bin, "kel"] if os.name == "nt" else [sys.executable, stand_in, "run", path("a", "node", "config.json")]
+            old = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # reads until the end
             with open(path("a", "node", "node.pid"), "w") as f:
                 f.write("%d\n" % old.pid)
-            t = threading.Thread(target=lambda: got.append(cl("a", *args)))
+            t = threading.Thread(target=lambda: got.append(cl("a", *args, script=looks, CLIENT=a.currents, LOOKED=looked)))
             t.start()
+            wait_for(lambda: got or os.path.exists(looked), timeout=60)
+            old.stdin.close()
             old.wait()
             time.sleep(1)
             waited = not got

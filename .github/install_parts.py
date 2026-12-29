@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The job `install` in system.yml is played in parts on Windows, and each step's `if` says in which. A step that fits no part would run
-nowhere, and nothing would be red. Here it is: also when a step names a part that there isn't, or has an `if` this can't read.
+nowhere, or one for every system not on Windows, and nothing would be red. Here it is: also when a step names a part that there isn't, or has an `if` this can't read.
 
   python3 .github/install_parts.py [system.yml]
 """
@@ -52,6 +52,8 @@ def wrong(text):
         try:
             if not any(runs(cond, *at) for at in where):
                 said.append("%s: runs nowhere: %s" % (name, cond))
+            elif not re.search(r"runner\.os|inputs\.asset", cond) and not any(runs(cond, *at) for at in where if at[0] == "Windows"):
+                said.append("%s: is for every system, and runs in no part on Windows: %s" % (name, cond))
         except ValueError as e:
             said.append("%s: its `if` can't be read here, from %r on" % (name, str(e)))
     return said, windows, steps
@@ -63,7 +65,8 @@ def main():
     said, parts, steps = wrong(text)
     # The check itself: each of these mistakes has to be seen.
     for a, b in () if said else (("matrix.part == 'update'", "matrix.part == 'updates'"), ("startsWith(matrix.part, 'after ')", "startsWith(matrix.part, 'since ')"),
-                 ("matrix.part == 'install'", "matrix.part == 'install' && matrix.part == 'update'"), ("matrix.part == 'install'", "contains(matrix.part, 'install')")):
+                 ("matrix.part == 'install'", "matrix.part == 'install' && matrix.part == 'update'"), ("matrix.part == 'install'", "contains(matrix.part, 'install')"),
+                                    ("matrix.part != 'update' && !startsWith(matrix.part, 'after ')", "matrix.part == 'all'")):
         if a not in text or len(wrong(text.replace(a, b, 1))[0]) <= len(said):
             said.append("this check doesn't see it when %s becomes %s" % (a, b))
     for line in said:

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Windows: an update on a disk that fills up. A small disk of its own (a VHD) holds the home folder; with less and less room left on it
+install.ps1 brings a next version. Either all of that is there, or everything is as it was and runs, and the disk is named. With room the
+same line again installs it.
+
+  python tests/full_disk_windows.py DIST [INSTALLER]      DIST: a build's files, as for -From. INSTALLER: another install.ps1 than this one's
+Needs an administrator, for the disk. For a computer that is thrown away afterwards (CI): it writes to the user's PATH.
+"""
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NODE = "currents-node-x86_64-windows.exe"
+MB = 1 << 20
+failed = 0
+
+
+def check(what, ok, more=""):
+    global failed
+    failed += not ok
+    print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n     %s" % (more,)), flush=True)
+
+
+def diskpart(work, *lines):
+    path = os.path.join(work, "diskpart.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    p = subprocess.run(["diskpart", "/s", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=300)
+    assert p.returncode == 0, p.stdout
+
+
+def next_version(dist, to):
+    """DIST with another client and another program, which run as well."""
+    shutil.copytree(dist, to)
+    for name in ("currents.py", NODE):
+        with open(os.path.join(to, name), "ab") as f:
+            f.write(b"\n# the next version\n")
+    if os.path.exists(os.path.join(to, NODE + ".xz")):
+        os.unlink(os.path.join(to, NODE + ".xz"))
+    with open(os.path.join(to, "SHA256SUMS"), "w") as f:
+        for name in sorted(os.listdir(to)):
+            if name != "SHA256SUMS":
+                with open(os.path.join(to, name), "rb") as g:
+                    f.write("%s  %s\n" % (hashlib.sha256(g.read()).hexdigest(), name))
+    return to
+
+
+def main():
+    dist = os.path.abspath(sys.argv[1])
+    script = os.path.abspath(sys.argv[2]) if sys.argv[2:] else os.path.join(REPO, "install.ps1")
+    work = tempfile.mkdtemp(prefix="full disk ")
+    letter = next(c for c in "RSTUVW" if not os.path.exists(c + ":\\"))
+    disk, vhd = letter + ":\\", os.path.join(work, "small.vhdx")
+    diskpart(work, 'create vdisk file="%s" maximum=900 type=expandable' % vhd, "attach vdisk", "create partition primary", "format fs=ntfs quick label=small", "assign letter=%s" % letter)
+    try:
+        play(dist, script, work, disk)
+    finally:
+        diskpart(work, 'select vdisk file="%s"' % vhd, "detach vdisk")
+    print("%d failed" % failed)
+    return 1 if failed else 0
+
+
+def play(dist, script, work, disk):
+    home, fill = os.path.join(disk, "home"), os.path.join(disk, "fill")
+    bins, share = os.path.join(home, ".local", "bin"), os.path.join(home, ".local", "share", "currents")
+    os.makedirs(os.path.join(home, ".islandmail"))   # a computer that had the old name gets the most files
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("CURRENTS", "ISLANDMAIL", "PIP_", "UV_", "PSMODULEPATH"))}
+    env.update(HOME=home, USERPROFILE=home, HOMEDRIVE=disk[:2], HOMEPATH=home[2:], TEMP=work, TMP=work)
+    second = next_version(dist, os.path.join(work, "next"))
+
+    def run(argv, **more):
+        with open(os.path.join(work, "said"), "wb+") as f:
+            code = subprocess.run(argv, env=dict(env, **more), cwd=work, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=900).returncode
+            f.seek(0)
+            return code, f.read().decode("utf-8", "replace")
+
+    def install(*options, **more):
+        return run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *options], **more)
+
+    def files():
+        got = {}
+        for at, folders, names in os.walk(os.path.join(home, ".local")):
+            folders[:] = [d for d in folders if d not in ("venv", "__pycache__")]
+            for name in names:
+                with open(os.path.join(at, name), "rb") as f:
+                    got[os.path.relpath(os.path.join(at, name), home)] = hashlib.sha256(f.read()).hexdigest()
+        return got
+
+    def leave(room):
+        """So many bytes stay free on the small disk."""
+        for n in range(20):
+            free = shutil.disk_usage(disk).free
+            if free <= room + 4096:
+                break
+            subprocess.run(["fsutil", "file", "createnew", "%s%d" % (fill, n), str(max(1, free - room))], stdout=subprocess.DEVNULL)
+        return shutil.disk_usage(disk).free
+
+    def make_room():
+        for name in os.listdir(disk):
+            if name.startswith("fill"):
+                os.unlink(os.path.join(disk, name))
+
+    def runs():
+        return [n for n in ("currents.exe", "currents.cmd", "islandmail.exe", "islandmail.cmd", "currents-node.exe", "islandmail-node.exe")
+                if not os.path.exists(os.path.join(bins, n)) or run([os.path.join(bins, n), "--version" if "node" in n else "--help"])[0] != 0]
+
+    code, said = install("-From", dist)
+    check("the first version, with room", code == 0 and not runs(), said)
+    first = files()
+    code, said = install("-From", second)
+    new = files()
+    check("the next version, with room", code == 0 and not runs() and new.keys() == first.keys() and new != first, (said, sorted(first.keys() ^ new.keys())))
+    size = os.path.getsize(os.path.join(dist, NODE))
+    print("     the program has %.1f MB" % (size / MB), flush=True)
+
+    def words(what, said):
+        said = re.sub(r"\s+", " ", said)
+        check("%s: the disk is named, and nothing else is given as the reason" % what, "no room left on the disk with " + disk in said
+              and not re.search("mismatch|has that file open|open in a browser", said), said[-1500:])
+
+    stopped = 0
+    for room in (0, 200 << 10, 1500 << 10, size // 2, size + 300 * 1024, size + 3 * MB, 2 * size + 3 * MB, 3 * size + 3 * MB, 4 * size + 20 * MB):
+        code, said = install("-From", dist)
+        check("(the first version again)", code == 0 and files() == first, said)
+        free = leave(room)
+        what = "%.1f MB free" % (free / MB)
+        code, said = install("-From", second)
+        now = files()
+        if code == 0:
+            check("%s: the next version is there" % what, now == new and not runs(), (sorted(now), runs()))
+        else:
+            stopped += 1
+            check("%s: everything is as it was" % what, now == first, sorted(n for n in now.keys() | first.keys() if now.get(n) != first.get(n)))
+            words(what, said)
+        broken = runs()
+        check("%s: every command runs" % what, not broken, broken)
+        make_room()
+        code, said = install("-From", second)
+        check("%s, then room: the same line again installs it" % what, code == 0 and files() == new and not runs(), said[-1500:])
+    check("it was stopped for want of room, and once it wasn't", 0 < stopped < 9, stopped)
+
+    # The temporary folder is on the full disk: the downloads are cut off.
+    other = os.path.join(disk, "tmp")
+    os.mkdir(other)
+    was = files()
+    for what, room, options in (("copied", 2 * MB, ("-From", second)), ("downloaded", 2 * MB, ("-Tag", "v0.5.13"))):
+        leave(room)
+        code, said = install(*options, TEMP=other, TMP=other)
+        check("no room for what is %s: everything is as it was" % what, code != 0 and files() == was and not runs(), said[-1500:])
+        words("no room for what is %s" % what, said)
+        make_room()
+        check("no room for what is %s: nothing is left" % what, not os.listdir(other), os.listdir(other))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

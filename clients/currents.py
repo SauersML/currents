@@ -5391,6 +5391,7 @@ def cmd_restart(a):
     config = os.path.abspath(a.config or default_config())
     use_node(node_config(config)[1])
     old, alone = what_is_old() if not a.config else (None, False)
+    stays = why_it_stays() if not a.config and not old else None
     if old and (by_hand or not alone) and out_of_reach(old):
         sys.stderr.write("currents: what is here under the old name stays for now: %s. The next `currents restart` where you are logged in brings it over\n" % NO_SYSTEMD)
         old = None
@@ -5407,12 +5408,14 @@ def cmd_restart(a):
             print("the node runs again")
         if done is not None:
             return renew_programs()
-        old = None  # it could not even be prepared: a restart as always
+        old, stays = None, None  # it could not even be prepared: a restart as always
     with setting_up(config):  # no other command starts it meanwhile
         restart_node(a, config)
     if old:
         sys.stderr.write("currents: this installation is from before the new name and partly set up by hand, so it stays as it is. To bring it over: "
                          "currents restart --bring-over\n")
+    if stays:
+        sys.stderr.write("currents: what is here under the old name stays for now: %s\n" % stays)
     if not a.config and not env_var("DIR"):
         renew_programs()
 
@@ -5742,6 +5745,21 @@ def what_is_old():
         return None, False  # what is written anew would be theirs
     by_hand = bool(env_var("DIR")) or os.path.islink(old) and folder or len(starts) > 1 or any(s["now"] is None for s in starts)
     return {"old": old, "new": new, "folder": folder, "starts": starts}, by_hand
+
+
+def why_it_stays():
+    # Why what_is_old has no plan for the old folder, though it is this installation's; None where there is nothing to say.
+    old, new = old_and_new()
+    if not os.path.isdir(old) or arrived(old, new) or os.path.realpath(DIR) != os.path.realpath(old):
+        return None
+    if of_others(old):
+        return "~/%s belongs to another user" % OLD_FOLDER
+    if os.name != "nt":
+        import pwd
+        with contextlib.suppress(KeyError):
+            if os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir) != os.path.realpath(os.path.expanduser("~")):
+                return "HOME is %s here, which isn't your own home folder, and the node's start at login belongs to that one" % os.path.expanduser("~")
+    return "what starts the node at login can't be asked from here"
 
 
 def moving_path():
@@ -6594,6 +6612,10 @@ def renewals():
 
 def renew_programs():
     done, rules = [], False
+    try:
+        cmd_old_paths()  # the installer does it, too; again here, if it couldn't
+    except (Fail, OSError, ValueError) as e:
+        sys.stderr.write("currents: the programs under the old name could not be led to the new ones (%s). Once more: currents restart\n" % _one_line(e)[:400])
     for what, step in renewals():
         try:
             step()
@@ -6623,30 +6645,58 @@ def check_old_name():
                 "To bring it over", "currents restart --bring-over")
     if plan and out_of_reach(plan):
         return "note", "this installation is from before the new name. It goes on, and stays as it is for now: %s. To bring it over, where you are logged in" % NO_SYSTEMD, "currents restart"
-    if plan or renewals():
+    if plan or renewals() or old_programs():
         return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
     if os.path.isdir(old) and not arrived(old, new):
-        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over", None
+        return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over: %s" % why_it_stays(), None
     return None
 
 
-def cmd_old_paths(a):
-    # For the installer: what stands under the old name beside this client's folder leads here from now on, so that hooks, scripts and
-    # open sessions with those paths run this version.
+def old_share():
+    # (this client's folder, the one under the old name beside it, or None where there is none)
     share = os.path.dirname(os.path.abspath(__file__))
     old = os.path.join(os.path.dirname(share), OLD_NAME)
-    if os.path.basename(share) != "currents" or not os.path.isdir(old) or same_place(old, share):
-        return
-    for name in ("currents.py", OLD_NAME + ".py", "currents_mcp.py", OLD_NAME + "_mcp.py"):
+    return share, old if os.path.basename(share) == "currents" and os.path.isdir(old) and not same_place(old, share) else None
+
+
+def old_programs():
+    # [(path, what it says, what it is to say)] of the programs under the old name that don't lead here yet.
+    old, out = old_share()[1], []
+    for name in ("currents.py", OLD_NAME + ".py", "currents_mcp.py", OLD_NAME + "_mcp.py") if old else ():
         path = os.path.join(old, name)
-        if not os.path.lexists(path):
-            continue
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        tools = name.endswith("_mcp.py")
+        if os.path.lexists(path):
+            text, stub = None, OLD_PATH_STUB % {"tools": name.endswith("_mcp.py")}
+            with contextlib.suppress(OSError), open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            if text != stub:
+                out.append((path, text, stub))
+    return out
+
+
+def cmd_old_paths(a=None):
+    # For the installer: what stands under the old name beside this client's folder leads here from now on, so that hooks, scripts and
+    # open sessions with those paths run this version. What is in the way can be gone a moment later: a few tries, within two seconds.
+    for wait in (0.3, 0.6, 1.1, None):
+        try:
+            return lead_here()
+        except OSError:
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
+def lead_here():
+    share, old = old_share()
+    if not old:
+        return
+    for path, text, stub in old_programs():
+        if text is None:
+            with open(path, encoding="utf-8", errors="replace") as f:  # says why it can't be read
+                text = f.read()
+        tools = path.endswith("_mcp.py")
         if tools and "runpy" not in text and not os.path.lexists(path + ".before"):
             shutil.copy2(path, path + ".before")  # for a version whose client has no mail tools (--tag, to go back)
-        write_text(path, OLD_PATH_STUB % {"tools": tools})
+        write_text(path, stub)
     for name in ("requirements.txt", "check_release.py", "pi-currents.ts", "pi-%s.ts" % OLD_NAME):
         with contextlib.suppress(FileNotFoundError):
             _while_open_elsewhere(os.unlink, os.path.join(old, name))
@@ -6659,6 +6709,8 @@ def cmd_old_paths(a):
             os.rename(path, os.path.join(aside, name))
         except OSError:  # Windows, and a program from there runs: it stays, and the next update tries again
             os.rmdir(aside)
+            if os.name != "nt":
+                raise
             continue
         try:
             if os.name == "nt":
@@ -6668,6 +6720,10 @@ def cmd_old_paths(a):
                 os.symlink(os.path.join("..", "currents", name), path)
         except OSError:
             os.rename(os.path.join(aside, name), path)
+            os.rmdir(aside)
+            if os.name != "nt":
+                raise
+            continue
         shutil.rmtree(aside, ignore_errors=True)
 
 

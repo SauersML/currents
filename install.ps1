@@ -1030,7 +1030,8 @@ try {
     # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
     if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
         if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "old-paths")) -ne 0) {
-            Write-Host "note: the old folder ~\.local\share\islandmail stays as it is"
+            # `currents update` shows only the lines that begin so.
+            Write-Host "currents: the programs under the old name could not be led to the new ones ($("$LastLine" -replace '^currents: ', '')). Once more: currents restart"
         }
     }
 

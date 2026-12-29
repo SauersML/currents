@@ -1003,11 +1003,6 @@ EOF
     fi
 fi
 
-# Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
-if [ -d "$HOME/.local/share/islandmail" ] && grep -q '"old-paths"' "$SHARE/currents.py"; then
-    "$venv/bin/python" -I "$SHARE/currents.py" old-paths || say "note: the old folder ~/.local/share/islandmail stays as it is"
-fi
-
 # As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
 start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
 cat > "$BIN_DIR/currents" <<EOF
@@ -1040,6 +1035,13 @@ fi
 "$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 finish own "making the client's Python environment"
 compile_client
+# Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version. Not before the client's
+# Python is there. `currents update` shows of all this only the lines that begin with "currents: ".
+if [ -d "$HOME/.local/share/islandmail" ] && grep -q '"old-paths"' "$SHARE/currents.py"; then
+    why=$("$venv/bin/python" -I "$SHARE/currents.py" old-paths 2>&1) || { why=${why##*$'\n'}
+        why="currents: the programs under the old name could not be led to the new ones (${why#currents: }). Once more: currents restart"; }
+    [ -z "$why" ] || say "$why"
+fi
 # join.sh starts the client next, and sees whether it runs.
 [ -n "${CURRENTS_STEP:-}" ] || "$BIN_DIR/currents" --help >/dev/null || die "the installed currents client does not run"
 

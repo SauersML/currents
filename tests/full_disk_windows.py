@@ -26,12 +26,12 @@ def check(what, ok, more=""):
     print("%s %s%s" % ("PASS" if ok else "FAIL", what, "" if ok else "\n     %s" % (more,)), flush=True)
 
 
-def diskpart(work, *lines):
+def diskpart(work, *lines, must=True):
     path = os.path.join(work, "diskpart.txt")
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
     p = subprocess.run(["diskpart", "/s", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=300)
-    assert p.returncode == 0, p.stdout
+    assert p.returncode == 0 or not must, p.stdout
 
 
 def next_version(dist, to):
@@ -60,7 +60,7 @@ def main():
     try:
         play(dist, script, work, disk)
     finally:
-        diskpart(work, 'select vdisk file="%s"' % vhd, "detach vdisk")
+        diskpart(work, 'select vdisk file="%s"' % vhd, "detach vdisk", must=False)
     print("%d failed" % failed)
     return 1 if failed else 0
 
@@ -105,16 +105,17 @@ def play(dist, script, work, disk):
             if name.startswith("fill"):
                 os.unlink(os.path.join(disk, name))
 
-    def runs():
-        return [n for n in ("currents.exe", "currents.cmd", "islandmail.exe", "islandmail.cmd", "currents-node.exe", "islandmail-node.exe")
+    def broken():
+        return [n for n in commands
                 if not os.path.exists(os.path.join(bins, n)) or run([os.path.join(bins, n), "--version" if "node" in n else "--help"])[0] != 0]
 
     code, said = install("-From", dist)
-    check("the first version, with room", code == 0 and not runs(), said)
     first = files()
+    commands = sorted(os.path.basename(n) for n in first if n.endswith((".exe", ".cmd")))   # before v0.5.14 there was no islandmail.exe
+    check("the first version, with room", code == 0 and {"currents.exe", "currents.cmd", "currents-node.exe", "islandmail-node.exe"} <= set(commands) and not broken(), said)
     code, said = install("-From", second)
     new = files()
-    check("the next version, with room", code == 0 and not runs() and new.keys() == first.keys() and new != first, (said, sorted(first.keys() ^ new.keys())))
+    check("the next version, with room", code == 0 and not broken() and new.keys() == first.keys() and new != first, (said, sorted(first.keys() ^ new.keys())))
     size = os.path.getsize(os.path.join(dist, NODE))
     print("     the program has %.1f MB" % (size / MB), flush=True)
 
@@ -132,16 +133,16 @@ def play(dist, script, work, disk):
         code, said = install("-From", second)
         now = files()
         if code == 0:
-            check("%s: the next version is there" % what, now == new and not runs(), (sorted(now), runs()))
+            check("%s: the next version is there" % what, now == new and not broken(), (sorted(now), broken()))
         else:
             stopped += 1
             check("%s: everything is as it was" % what, now == first, sorted(n for n in now.keys() | first.keys() if now.get(n) != first.get(n)))
             words(what, said)
-        broken = runs()
-        check("%s: every command runs" % what, not broken, broken)
+        bad = broken()
+        check("%s: every command runs" % what, not bad, bad)
         make_room()
         code, said = install("-From", second)
-        check("%s, then room: the same line again installs it" % what, code == 0 and files() == new and not runs(), said[-1500:])
+        check("%s, then room: the same line again installs it" % what, code == 0 and files() == new and not broken(), said[-1500:])
     check("it was stopped for want of room, and once it wasn't", 0 < stopped < 9, stopped)
 
     # The temporary folder is on the full disk: the downloads are cut off.
@@ -151,7 +152,7 @@ def play(dist, script, work, disk):
     for what, room, options in (("copied", 2 * MB, ("-From", second)), ("downloaded", 2 * MB, ("-Tag", "v0.5.13"))):
         leave(room)
         code, said = install(*options, TEMP=other, TMP=other)
-        check("no room for what is %s: everything is as it was" % what, code != 0 and files() == was and not runs(), said[-1500:])
+        check("no room for what is %s: everything is as it was" % what, code != 0 and files() == was and not broken(), said[-1500:])
         words("no room for what is %s" % what, said)
         make_room()
         check("no room for what is %s: nothing is left" % what, not os.listdir(other), os.listdir(other))

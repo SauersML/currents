@@ -357,8 +357,9 @@ def programs_stay(work, script):
 def windows(base, work, exe):
     script = text_of("install.ps1").replace("$Quiet = 30 ", "$Quiet = 3 ")
     m = re.search(r"(?ms)^function Start-Download.*?^# A release file on its way", script)
+    room = re.search(r"(?ms)^function Full-Disk.*?^function No-Room[^\n]*\n", script)
     put = re.search(r"(?ms)^function Try-Again.*?^\}\n.*?^function Put-Packages.*?^\}", script)
-    head = "$ErrorActionPreference = 'Stop'\nfunction Die([string]$m) { Write-Host \"error: $m\"; exit 1 }\n" + (m[0] if m else "") + "\n"
+    head = "$ErrorActionPreference = 'Stop'\nfunction Die([string]$m) { Write-Host \"error: $m\"; exit 1 }\n" + (room[0] if room else "") + (m[0] if m else "") + "\n"
 
     def run(name, body):
         path = os.path.join(work, name + ".ps1")

@@ -126,6 +126,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0  # with the tags, for tests/pi_releases.py
       - run: python3 .github/embed_check.py --check
+      - run: python3 .github/install_parts.py  # each step of the installation is played in some part
       - run: python3 tests/draft_release.py
       - run: python3 tests/pi_releases.py
       - run: |
@@ -440,11 +441,10 @@ jobs:
               if bash install.sh --from dist; then exit 1; fi
               [ -z "$(ls -A "$HOME")" ] ;;
           esac
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: ./.github/actions/hand-over
         with:
           name: release-files
           path: dist/
-          if-no-files-found: error
 
   # A pushed tag v* drafts a release from those files. It becomes public only when a person publishes it:
   # gh release edit TAG --draft=false

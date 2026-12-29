@@ -8,7 +8,7 @@ key is the same, the old paths lead to the new folder, and exactly one node runs
 
 launchctl, systemctl, crontab and claude are stand-ins on PATH: the system's own would act on the real user's home.
 
-  python3 tests/bring_over.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+  python3 tests/bring_over.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR] [--half 1|2]
 """
 import hashlib
 import json
@@ -423,6 +423,7 @@ class Home:
         return not os.path.lexists(path)
 
     def run_old(self):
+        p = None
         if self.by == "launchd":
             subprocess.run(["launchctl", "bootstrap", "gui/1", self.file], env=self.env, check=True)
         elif self.by == "systemd":
@@ -436,7 +437,13 @@ class Home:
                 f.write("%d\n" % p.pid)
         up, _ = wait_for(lambda: self.cl("--as", "moss", "whoami")[0] == 0, timeout=60, every=0.5)
         if not up:
-            check("the old node runs", False, self.cl("--as", "moss", "whoami")[1])
+            said = self.cl("--as", "moss", "whoami")[1]
+            try:
+                with open(os.path.join(self.old, "node", "node.log"), encoding="utf-8", errors="replace") as f:
+                    log = f.read()[-3000:]
+            except OSError as e:
+                log = str(e)
+            check("the old node runs", False, "%s; ended with %s, running %s; its log: %s" % (said, p and p.poll(), self.running(), log))
 
     def running(self):
         # The processes that run a node of this home.
@@ -481,7 +488,13 @@ class Home:
                 os.kill(p, getattr(signal, "SIGKILL", signal.SIGTERM))
             except OSError:
                 pass
-        wait_for(lambda: not self.running(), timeout=20)
+        # A node that is killed may answer for a moment longer than its process is to be seen, and the next one ends at once if somebody does.
+        wait_for(lambda: not self.running() and not self.answers(), timeout=20)
+
+    def answers(self):
+        with socket.socket() as s:
+            s.settimeout(1)
+            return s.connect_ex(("127.0.0.1", self.api)) == 0
 
     # What has to hold.
     def whole(self, what, folder=None):
@@ -1372,68 +1385,79 @@ def two_at_once(h):
     h.whole("three at once: all of it is there")
 
 
+def others(a, work, kinds, homes):
+    by_hand = homes["v0.5.0"]
+    if not MAC and not WINDOWS:
+        os.makedirs(os.path.join(work, "cron"))
+        h = homes["cron"] = Home(a, os.path.join(work, "cron"), "v0.4.4", "cron")
+        ordinary(h, "v0.4.4, by cron")
+        h.stop_all()
+    nobody_starts_it(by_hand)
+    login_meanwhile(by_hand)
+    if not WINDOWS:
+        os.makedirs(os.path.join(work, "linked"))
+        h = homes["linked"] = Home(a, os.path.join(work, "linked"), "v0.5.8", kinds[0], by_link=True)
+        ordinary(h, "a home reached by a link")
+        killed(h, ["linked", "renamed", "moved"])
+        h.stop_all()
+    other_folder(by_hand)
+    if not WINDOWS:
+        other_user(by_hand)
+        one_rule(by_hand)
+        join_line(by_hand)
+        no_room_at_all(by_hand)
+        too_little_room(by_hand)
+    by_hand.stop_all()
+
+
+def the_first(h):
+    login = h.by in ("launchd", "systemd")
+    killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked")) and (login or s not in ("put", "preparing start"))] + ["renamed"]
+           + ["enabled"] * (h.by == "systemd"))
+    killed_back(h, [s for s in BACK if login or s != "back-put"])
+    changed_meanwhile(h)
+    start_changed(h)
+    no_bus(h)
+    made_meanwhile(h)
+    undone_and_made(h)
+    only_login(h)
+    goes_wrong(h)
+    waiters_job(h)
+    if not WINDOWS and login:
+        service_without_room(h)
+    held_by_others(h)
+    no_note(h)
+    if h.by in ("launchd", "systemd"):
+        own_service(h)
+    other_ways(h)
+    letters_meanwhile(h)
+    tools_by_hand(h)
+    two_at_once(h)
+
+
 def main():
-    a, work = suite_args("currents")
+    a, work = suite_args("currents", half=0)  # the two halves can run side by side; together they are all of it
     kinds = ["hand"] if WINDOWS else [KIND, "hand"] + ([] if MAC else ["cron"])
-    homes = []
+    homes = {}
     try:
+        # The first home alone is half of it: all that goes wrong is played there.
         for i, version in enumerate(("v0.4.4", "v0.5.0", "v0.5.8", "v0.5.10")):
+            if a.half and a.half != (2 if i == 0 else 1):
+                continue
             by = kinds[i % len(kinds)] if i < 2 else kinds[0]
             os.makedirs(os.path.join(work, version))
             h = Home(a, os.path.join(work, version), version, by)
-            homes.append(h)
+            homes[version] = h
             ordinary(h, "%s, by %s" % (version, by))
             if version != "v0.4.4":
                 h.stop_all()
-        if not MAC and not WINDOWS:
-            os.makedirs(os.path.join(work, "cron"))
-            homes.append(Home(a, os.path.join(work, "cron"), "v0.4.4", "cron"))
-            ordinary(homes[-1], "v0.4.4, by cron")
-            homes[-1].stop_all()
-        nobody_starts_it(homes[1])
-        login_meanwhile(homes[1])
-        if not WINDOWS:
-            os.makedirs(os.path.join(work, "linked"))
-            homes.append(Home(a, os.path.join(work, "linked"), "v0.5.8", kinds[0], by_link=True))
-            ordinary(homes[-1], "a home reached by a link")
-            killed(homes[-1], ["linked", "renamed", "moved"])
-            homes[-1].stop_all()
-        other_folder(homes[1])
-        if not WINDOWS:
-            other_user(homes[1])
-            one_rule(homes[1])
-            join_line(homes[1])
-        homes[1].stop_all()
-        h = homes[0]
-        login = h.by in ("launchd", "systemd")
-        killed(h, [s for s in STEPS if not (WINDOWS and s in ("held", "linked")) and (login or s not in ("put", "preparing start"))] + ["renamed"]
-               + ["enabled"] * (h.by == "systemd"))
-        killed_back(h, [s for s in BACK if login or s != "back-put"])
-        changed_meanwhile(h)
-        start_changed(h)
-        no_bus(h)
-        made_meanwhile(h)
-        undone_and_made(h)
-        only_login(h)
-        goes_wrong(h)
-        waiters_job(h)
-        if not WINDOWS:
-            if login:
-                service_without_room(h)
-            h.stop_all()
-            no_room_at_all(homes[1])
-            too_little_room(homes[1])
-            homes[1].stop_all()
-        held_by_others(h)
-        no_note(h)
-        if h.by in ("launchd", "systemd"):
-            own_service(h)
-        other_ways(h)
-        letters_meanwhile(h)
-        tools_by_hand(h)
-        two_at_once(h)
+        if a.half != 1:
+            the_first(homes["v0.4.4"])
+            homes["v0.4.4"].stop_all()
+        if a.half != 2:
+            others(a, work, kinds, homes)
     finally:
-        for h in homes:
+        for h in homes.values():
             h.stop_all()
     report(work)
 

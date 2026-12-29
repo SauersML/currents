@@ -15,7 +15,9 @@ import http.client
 import http.server
 import json
 import os
+import platform
 import re
+import select
 import shutil
 import socket
 import struct
@@ -30,46 +32,77 @@ from two_nodes import check, client_env, free_port, report, run_client, suite_ar
 
 PICTURE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4siQBiBggFAA5fgfhdg73uAAAAABJRU5ErkJggg==")  # 2 x 2
 CHROMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
-           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] \
+    + [os.path.join(os.environ[v], "Google", "Chrome", "Application", "chrome.exe") for v in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if os.environ.get(v)]
 
 
 def find_chrome():
-    if os.name == "nt":
-        return None  # no pipes to a program there
     named = os.environ.get("CURRENTS_CHROME")
     return named or next((p for p in map(shutil.which, CHROMES) if p), None)
 
 
 class Chrome:
     """A Chrome without a window, with a profile of its own, that reaches nothing but this computer. It is told what to do
-    over two pipes (its file numbers 3 and 4), one JSON object after the other, each followed by a zero byte."""
+    over two pipes (its file numbers 3 and 4), one JSON object after the other, each followed by a zero byte. On Windows,
+    where Python can't wait for a pipe with a time limit, over a port of this computer that it picks itself (needs `websockets`)."""
 
     def __init__(self, exe, folder):
-        (theirs_in, self.out), (self.back, theirs_out) = os.pipe(), os.pipe()
-        # The shell puts the pipes where Chrome looks for them: Python can only hand them on under their own numbers.
-        words = [exe, "--headless=new", "--remote-debugging-pipe", "--user-data-dir=" + folder, "--no-first-run",
+        words = [exe, "--headless=new", "--remote-debugging-" + ("port=0" if os.name == "nt" else "pipe"), "--user-data-dir=" + folder, "--no-first-run",
                  "--no-default-browser-check", "--use-mock-keychain", "--password-store=basic", "--disable-background-networking",
                  "--disable-component-update", "--disable-sync", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                  "--window-size=1200,900"] + (["--no-sandbox"] if sys.platform == "linux" else []) + ["about:blank"]
+        self.buf, self.n, self.said, self.session, self.target, self.web = b"", 0, [], None, None, None
+        quiet = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "env": dict(os.environ, HOME=folder, USERPROFILE=folder)}
+        if os.name == "nt":
+            # In a home without this folder Chrome can't tell whether the profile is a person's usual one, and then takes no orders.
+            os.makedirs(os.path.join(folder, "AppData", "Local"))
+            from websockets.sync.client import connect
+            self.proc = subprocess.Popen(words, **quiet)
+            def where():
+                try:
+                    with open(os.path.join(folder, "DevToolsActivePort")) as f:
+                        port, path = f.read().split()
+                    return "ws://127.0.0.1:%s%s" % (port, path)
+                except (OSError, ValueError):  # not written yet, or half
+                    return None
+            at = wait_for(where, timeout=60, every=0.2)[0]
+            if not at:
+                raise RuntimeError("Chrome names no port; ended with %s" % self.proc.poll())
+            self.web = connect(at, max_size=None, compression=None)
+            return
+        (theirs_in, self.out), (self.back, theirs_out) = os.pipe(), os.pipe()
+        # The shell puts the pipes where Chrome looks for them: Python can only hand them on under their own numbers.
         self.proc = subprocess.Popen(["/bin/bash", "-c", 'exec "$@" 3<&%d 4>&%d' % (theirs_in, theirs_out), "chrome", *words],
-                                     pass_fds=(theirs_in, theirs_out), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, env=dict(os.environ, HOME=folder))
+                                     pass_fds=(theirs_in, theirs_out), **quiet)
         os.close(theirs_in)
         os.close(theirs_out)
-        self.buf, self.n, self.said, self.session, self.target = b"", 0, [], None, None
+
+    def tell(self, text):
+        if self.web:
+            self.web.send(text)
+        else:
+            os.write(self.out, text.encode() + b"\0")
+
+    def hear(self, timeout=120):
+        """The next thing Chrome says. One that says nothing for so long doesn't hold the suite up for ever."""
+        if self.web:
+            return self.web.recv(timeout=timeout)
+        while b"\0" not in self.buf:
+            if not select.select([self.back], [], [], timeout)[0]:
+                raise TimeoutError("Chrome says nothing for %d seconds" % timeout)
+            got = os.read(self.back, 1 << 20)
+            if not got:
+                raise RuntimeError("Chrome ended")
+            self.buf += got
+        raw, self.buf = self.buf.split(b"\0", 1)
+        return raw
 
     def call(self, method, session=None, **params):
         self.n += 1
         ask = {"id": self.n, "method": method, "params": params, **({"sessionId": session} if session else {})}
-        os.write(self.out, json.dumps(ask).encode() + b"\0")
+        self.tell(json.dumps(ask))
         while True:
-            while b"\0" not in self.buf:
-                got = os.read(self.back, 1 << 20)
-                if not got:
-                    raise RuntimeError("Chrome ended")
-                self.buf += got
-            raw, self.buf = self.buf.split(b"\0", 1)
-            m = json.loads(raw)
+            m = json.loads(self.hear())
             if m.get("method") in ("Log.entryAdded", "Runtime.exceptionThrown", "Runtime.consoleAPICalled"):
                 self.said.append(json.dumps(m["params"])[:300])
             if m.get("id") == self.n:
@@ -131,8 +164,11 @@ class Chrome:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
-        os.close(self.out)
-        os.close(self.back)
+        if self.web:
+            self.web.close()
+        else:
+            os.close(self.out)
+            os.close(self.back)
 
 
 def page_from(path, api):
@@ -1309,6 +1345,8 @@ def main():
 
         if not exe:
             print("LEFT OUT: no Chrome here, so the page itself was not tested", flush=True)
+            if os.environ.get("GITHUB_ACTIONS") == "true" and not (sys.platform == "linux" and platform.machine() == "aarch64"):
+                check("GitHub's machines have Chrome, all but the ARM ones with Linux", False)
             return work
         chrome.open(url)
 

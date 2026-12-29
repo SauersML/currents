@@ -403,6 +403,9 @@ pub struct Node {
     pub(crate) pull_heard: Mutex<HashMap<PublicKey, i64>>,
     /// When each peer last had everything that this node has for it, letters and receipts.
     pub(crate) fetched: Mutex<HashMap<PublicKey, i64>>,
+    /// When a peer last asked for certificates and keys, and of its last fetch that ended, when it did so: it has what was here by then.
+    pub(crate) certs_asked: Mutex<HashMap<PublicKey, i64>>,
+    pub(crate) has_certs_of: Mutex<HashMap<PublicKey, i64>>,
     /// When this program went on after it had stood still, with the computer or the sandbox it is in.
     pub(crate) thawed: Mutex<Option<std::time::Instant>>,
     /// Milliseconds since 1970 at the last look whether it stood still, once a second; 0 before the first.
@@ -651,6 +654,8 @@ impl Node {
             nudge: tokio::sync::Notify::new(),
             pull_heard: Mutex::new(HashMap::new()),
             fetched: Mutex::new(HashMap::new()),
+            certs_asked: Mutex::new(HashMap::new()),
+            has_certs_of: Mutex::new(HashMap::new()),
             thawed: Mutex::new(None),
             ticked: Default::default(),
             gives_receipts: Mutex::new(HashMap::new()),

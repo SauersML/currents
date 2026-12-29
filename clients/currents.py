@@ -2493,12 +2493,12 @@ FETCH_WAIT = 20  # seconds after a start of the node, for what waits at other co
 _behind = ""  # why mail may be missing here although the node runs
 
 
-def sync_now(ident, secs, tell=True):
+def sync_now(ident, secs, tell=True, **more):
     # The node fetches what waits at other computers and lets them fetch what waits here, for SECS at most: how many there are, how many it
     # reached. None: it is older than 0.5.10 and can't. TELL: they hear at once that something waits here; a letter that was just written has
     # told them, and each follows only some such hints a minute.
     try:
-        return http("POST", MAIL + "/api/sync", {"secs": secs, "tell": tell}, {"Authorization": "Bearer " + token_for(ident)}, timeout=secs + 15)
+        return http("POST", MAIL + "/api/sync", {"secs": secs, "tell": tell, **more}, {"Authorization": "Bearer " + token_for(ident)}, timeout=secs + 15)
     except Fail as e:
         if str(e).startswith(("404 ", "405 ")):
             return None
@@ -8248,6 +8248,7 @@ def join_network(a, config, inv):
                 ident, mine = first_identity(name, network)
                 made = made or mine
             certify(ident)
+            keyed = int(time.time() * 1000)  # whoever fetches from now on gets the key
             idents.append(ident)
         except Fail as e:
             notes.append("could not certify %s yet (%s); the first send does it" % (name, e))
@@ -8324,8 +8325,12 @@ def join_network(a, config, inv):
         if out["from"] and env_var("JOIN_SH") != "2":
             tell_inviter(ident, out["from"])
         # The new key goes there, too, before whatever may end the node when this command is done: without it nobody can write here.
+        got = None
         with contextlib.suppress(Fail, OSError, HTTPException, ValueError):
-            sync_now(ident, 10)
+            got = sync_now(ident, 10, since=keyed)
+        if key_waits(got):
+            sys.stderr.write(key_not_taken(out["from"]))
+            sys.stderr.flush()
     if ident:
         threading.Thread(target=tell).start()
     join_notify(a, ident)
@@ -8334,6 +8339,20 @@ def join_network(a, config, inv):
     if not (ident and show_welcome(ident, out["from"] or "")):
         print("next: %scurrents send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
     print("done: you are %s" % names)
+
+
+def key_waits(got):
+    # Whether the new key is still here alone, by what a sync says. An inviting computer before 0.5.0 fetches when it likes and not when it is
+    # told, and doesn't say whether it has the key: then nothing is said, though the first letter from there may be refused for a while.
+    # A node here before 0.5.18 doesn't say which it is: then only where nobody was reached.
+    return bool(got and got["peers"] and not got.get("taken", got["gave"]) and (got.get("told") or not got["fetched"]))
+
+
+def key_not_taken(inviter):
+    # join.sh shows this line, too: it knows it by its first words.
+    return ("currents: no word yet that %s has taken your key. Until it has, nobody there can write to you. It is offered again by itself%s\n"
+            % ("%s's computer" % _name(inviter) if inviter else "the computer of whoever invited you",
+               " whenever a command runs here" if nothing_wakes() else " while this computer is on"))
 
 
 def tell_inviter(ident, inviter):

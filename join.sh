@@ -360,6 +360,8 @@ else
     esac
     left=$(tail -n "+$((lines + 1))" "$LOG" | sed -n 's/^currents: \(this computer had a network of its own.*\)/\1/p')
     [ -z "$left" ] || say "$left"
+    left=$(tail -n "+$((lines + 1))" "$LOG" | sed -n 's/^currents: \(no word yet that .* has taken your key.*\)/\1/p')
+    [ -z "$left" ] || say "$left"
 fi
 [ -n "$NAME" ] || die "joined, but found no identity for ${NAMES[*]:-this host} in $IM/identities"
 # Every client call below talks to this host's node, wherever its API listens.

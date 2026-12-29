@@ -4667,6 +4667,58 @@ def the_nodes_line():
     print("ok: the node is known by its whole command line, not by any that names its config")
 
 
+def the_inviter_lacks_the_key():
+    # The join says so when the inviter's computer hasn't taken the new key, and nothing where that can't be known.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config, trust = os.path.join(d, "config.json"), os.path.join(d, "members.json")
+        for path, text in ((config, "{}"), (trust, '{"network": "n"}')):
+            with open(path, "w") as f:
+                f.write(text)
+        im.DIR, im.MAIL = d, "http://127.0.0.1:9"
+        im.node_exe = lambda a: "currents-node"
+        im.read_invite = lambda exe, text: {"names": ["moss"], "network": "n", "relay": [], "for_key_prefix": ""}
+        im.node_config = lambda c: (None, {"api_listen": "127.0.0.1:9"}, None, trust)
+        im.bring_up = lambda *a, **k: True
+        im.owner_step = lambda *a, **k: {"names": ["moss"], "from": "fern", "joined": True, "added_name": False, "unreachable": None,
+                                         "inviter": {"name": "fern", "key": "ed25519:x"}, "relay": {"invite": [], "node": []}}
+        im.node_info = lambda: {"network": "n", "node": "ed25519:y"}
+        im.first_identity = lambda name, network: ({"name": name}, True)
+        im.certify = im.set_main_name = im.autostart_after = im.join_notify = im.tell_inviter = lambda *a: None
+        im.show_welcome = lambda *a: True
+
+        def gone(*a, **k):
+            raise im.Fail("cannot reach the node")
+        def sync(**k):
+            return {"peers": 1, "fetched": 1, "gave": 0, **k}
+        for got, sandbox, says in ((sync(told=1, taken=0), False, "by itself while this computer is on"), (sync(told=1, taken=0), True, "whenever a command runs here"),
+                                   (sync(fetched=0, told=0, taken=0), False, "no word yet"), (sync(fetched=0), False, "no word yet"),   # a node here from before 0.5.18
+                                   (sync(told=0, taken=0), False, ""),   # an inviter that follows no hint
+                                   (sync(told=1, taken=1), False, ""),   # it fetched just before
+                                   (sync(gave=1, told=1, taken=0), False, "no word yet"),   # its fetch ended after the key was made, and began before
+                                   (sync(), False, ""), (sync(gave=1), False, ""), (sync(peers=0, fetched=0), False, ""), (None, False, ""), (gone, False, "")):
+            im.sync_now = got if got is gone else lambda *a, got=got, **k: got
+            im.nothing_wakes = lambda sandbox=sandbox: sandbox
+            err, before = io.StringIO(), set(threading.enumerate())
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                im.cmd_join(im.argparse.Namespace(config=config, invite="im1xyz", put_aside=False, put_back=None, reuse_identity=False, lookalike=None, api=None, wait=5, bin=None, no_notify=False))
+                for t in set(threading.enumerate()) - before:
+                    t.join(20)
+            assert says in err.getvalue() and ("no word yet that fern's computer has taken your key" in err.getvalue()) is bool(says), (got, err.getvalue())
+
+    # join.sh keeps what the client says in its log, and shows this line of it.
+    if shutil.which("bash") and os.name != "nt":
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "join.sh"), encoding="utf-8") as f:
+            shows = "".join(x + "\n" for x in f.read().split("\n") if x.strip().startswith("left=") or x.strip().startswith('[ -z "$left" ]'))
+        with tempfile.TemporaryDirectory() as d:
+            for inviter in ("fern", ""):
+                with open(os.path.join(d, "log"), "w") as f:
+                    f.write("an earlier line\nsomething else\n" + im.key_not_taken(inviter))
+                said = subprocess.run(["bash", "-c", "say() { printf '%s\\n' \"$1\"; }\nlines=1 LOG=$1\n" + shows, "x", os.path.join(d, "log")], capture_output=True, text=True).stdout
+                assert "currents: " + said == im.key_not_taken(inviter), said
+    print("ok: a join says when the inviter hasn't taken the key, and not where that isn't known")
+
+
 def an_unconfirmed_letter():
     # In a sandbox a send waits for word that the letter arrived. Where none comes, it says that the same letter still goes out by itself.
     im = load()
@@ -7340,6 +7392,7 @@ if __name__ == "__main__":
     another_with_the_nodes_number()
     the_nodes_line()
     a_letter_with_a_large_file()
+    the_inviter_lacks_the_key()
     the_refused_letter()
     an_unconfirmed_letter()
     nothing_wakes_a_shell()

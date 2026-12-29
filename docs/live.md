@@ -18,7 +18,8 @@ currents live open work --with bob                 # both ways
 ```
 
 `live open` and `live join` connect their own stdin and stdout, so any program goes at either end with an ordinary
-pipe. The command exits 0 when everything arrived and 1 when the connection was cut, and says why. With a program after `--`
+pipe. Only what the other side sends goes to stdout. What the command itself says, such as `connected with bob`, goes to stderr; a
+program that shows the two one after the other may show the first line above it. The command exits 0 when everything arrived and 1 when the connection was cut, and says why. With a program after `--`
 (next) that ran to its end, it exits as that program did.
 
 For a program that both reads and writes, name it after `--`:

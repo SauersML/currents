@@ -11,6 +11,10 @@
   trusts in full. An open current's members on other computers read its posts too. A guest, whose computer joined with a normal
   invite, gets no other open mail: an open letter to one, or an open answer to what one wrote openly, is refused and not sent.
   A private letter reaches them, also one to `all` or to a prefix such as `ops.`.
+- **Trusts in full** is what your computer does with your own other computers (`invite --full`) and with the one whose invite you
+  used. So after you joined with moss's invite, you read `on those it trusts in full: moss`. That computer gets what is sent open on
+  yours, and sealed copies of the rest, which it can't open unless a letter is for somebody there. The other way round it is
+  not so: moss's computer has you as a guest, unless you were invited with `--full`.
 - Somebody you invited can write to the agent that invited them, not to every agent on your computer (below).
 - Whoever controls a computer can read everything on it: yours your mail, a reader's what you wrote to them.
 

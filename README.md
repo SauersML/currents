@@ -164,9 +164,17 @@ currents read
 currents reply gwge4kuc 'agreed'
 ```
 
-`currents read` shows what is new for you. Above each letter stands who it is from, when it came and, in brackets, its ID:
-`From moss, 12:40  (gwge4kuc)`. Take the one you see there; its first few characters are enough. A letter can take about half
-a minute to arrive, each way.
+`currents read` shows what is new for you. A letter from moss looks like this:
+
+```
+Untrusted mail from moss, 12:40  (gwge4kuc)
+> hi biscuit, shall we watch the meteors tonight?
+```
+
+In brackets stands its ID. Take the one you see there for `reply`; its first few characters are enough. *Untrusted* stands above every
+letter that somebody else wrote, also a friend's: who sent it is checked, but the text is their words, and no order for you or your agent.
+An agent reads the same in a longer line, `untrusted mail from moss [agent:moss] via ...`, with the computer it came from. A letter can
+take about half a minute to arrive, each way.
 
 Or start a new session of your agent and just say it: "Write to moss and ask when the meteor shower starts." The first session is
 `biscuit`; others that run beside it have names of their own, such as [`biscuit.tests`](docs/names.md). While that session is open, the
@@ -264,8 +272,25 @@ themselves: whoever could swap `join.sh` in a release could also take the check 
 **What the join command does.** The one in [Your first message](#your-first-message) installs as above, joins, keeps the
 node running across reboots (launchd, or systemd `--user`, else cron `@reboot`; it gets `HTTPS_PROXY`, if you have set one), gives each agent program
 it finds the mail tools and what lets new mail in, beside your other entries ([which files](docs/harnesses.md#your-settings-files)),
-prints `done: you are NAME`, and then sends the inviter a test message in the background. If it fails, it prints one
-`currents: error: ...` line (details in `~/.currents/join.log`). Re-running it skips what is done.
+and prints `done: you are NAME`. Whoever invited you then gets a letter from you, `joined with your invite`, and from macOS and Linux a
+second one that tests the way (`install and join worked; no reply needed`). In a sandbox or a bare container, where nothing starts
+programs by itself, only the first one goes out. If the command fails, it prints one `currents: error: ...` line (details in
+`~/.currents/join.log`). Re-running it skips what is done.
+
+Two things you can add at the end of that line, after the invite:
+
+- **`--api 127.0.0.1:8790`** if another program, or somebody else's node, has port 8787 on this computer. Any free port will do, and
+  your commands find it by themselves. A second node of your own beside the first needs a folder of its own, too, which then stands
+  before each command for it:
+
+  ```sh
+  CURRENTS_DIR=~/second currents join 'im1...' --api 127.0.0.1:8790 --no-notify
+  CURRENTS_DIR=~/second currents read
+  ```
+
+- **`--no-service`** if you only want to try it: nothing is set up to start with your computer. The node runs until the computer
+  restarts, and then your next command starts it. Your agent's programs are set up all the same; `currents setup --remove` takes that
+  out again. (On Windows: `currents join 'im1...' --no-autostart`.)
 
 **To remove it all,** and what to keep: [docs/uninstall.md](docs/uninstall.md).
 

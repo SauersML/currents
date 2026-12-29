@@ -4296,23 +4296,19 @@ def the_nodes_line():
 
 
 def the_refused_letter():
-    # A letter to somebody who is let in and whose key is missing: the refusal says what this computer knows of theirs.
+    # A letter to somebody who is let in and whose key is missing: the refusal says no more than what is known, and what helps.
     im = load()
     im.KEY_WAIT, im._trust_file = 0, lambda: (None, {"nodes": [{"names": ["wren"]}]})
     im.relays_refused, im.joined_yet, im.names_of_open_invites = lambda: ([], 0), lambda ident: True, set
-    this = {"names": ["wren"], "this_node": True, "reached_ago": 1, "joined_ago": 1}
-    for more, says in (({}, "hasn't been reached yet"), ({"reached_ago": None, "joined_ago": None}, "hasn't been reached yet"),
-                       ({"reached_ago": None, "joined_ago": 12}, "they joined with your invite 12 s ago, and no contact with their computer is known since this computer's node started, or they have ended it"),
-                       ({"reached_ago": 400, "joined_ago": 300}, "they joined with your invite 5 minutes ago"),
-                       ({"reached_ago": 3, "joined_ago": 12}, "their computer, last reached 3 s ago, has given no key of theirs")):
-        im.api = lambda ident, method, path, *a, **k: {"names": [{"name": "moss"}], "nodes": [this, {"names": ["wren"], "this_node": False, **more}, {"names": ["fern"], "this_node": False, "reached_ago": 0}]}
-        try:
-            with contextlib.redirect_stderr(io.StringIO()):
-                im.check_known({"name": "moss"}, ["wren"])
-            raise AssertionError("a letter without a key went out")
-        except im.Fail as e:
-            assert says in str(e) and str(e).startswith("nothing was sent: wren is let in, but "), (more, str(e))
-    print("ok: a letter refused for want of a key says what is known of that computer")
+    im.api = lambda ident, method, path, *a, **k: {"names": [{"name": "moss"}]}
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            im.check_known({"name": "moss"}, ["wren"])
+        raise AssertionError("a letter without a key went out")
+    except im.Fail as e:
+        assert str(e) == ("wren's key isn't here: it hasn't come yet, or they have ended it. Nothing was sent. Try again in a minute; if it stays so, "
+                          "ask them to run: currents check. Without a relay, exchange keys first with currents exchange wren"), str(e)
+    print("ok: a letter refused for want of a key says what helps, and no more than is known")
 
 
 def nothing_wakes_a_shell():

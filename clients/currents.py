@@ -1821,27 +1821,6 @@ def names_of_open_invites():
         return set()
 
 
-def why_no_key(ident, name):
-    # What this computer's node knows of the computer that NAME is let in from, whose key isn't here. One before 0.5.14 doesn't say.
-    try:
-        there = [n for n in api(ident, "GET", "/api/readers")["nodes"] if not n["this_node"] and _addr(name) in map(_addr, n["names"] or [])]
-        reached, joined = (min((n[k] for n in there if n.get(k) is not None), default=None) for k in ("reached_ago", "joined_ago"))
-    except (Fail, OSError, HTTPException, ValueError, LookupError, TypeError, AttributeError):
-        reached = joined = None
-    if reached is not None and (joined is None or reached <= joined):
-        return "their computer, last reached %s ago, has given no key of theirs, or they have ended it" % seconds_span(reached), ""
-    if joined is not None:
-        # The node keeps in memory alone when it reached whom, so after its own restart it doesn't know of earlier contact.
-        return ("no key of theirs is here: they joined with your invite %s ago, and no contact with their computer is known since this computer's "
-                "node started, or they have ended it" % seconds_span(joined),
-                ". A new key comes when their computer is on; from a sandbox that ends every program with the turn, when a command runs there again")
-    return "their computer hasn't been reached yet, or they have ended their key", ""
-
-
-def seconds_span(s):
-    return "%d s" % s if s < 120 else ago_span(s * 1000)
-
-
 def check_known(ident, names):
     # Before a letter goes out: a name this node knows nobody by would get nothing, and the sender no error.
     def look():
@@ -1892,10 +1871,8 @@ def check_known(ident, names):
                         raise ProxyRefuses(refused_said("nothing was sent, not connected yet", refused, of, BY_FILE % n))
                     raise Fail("nothing was sent, not connected yet: the computer of whoever invited you hasn't answered. "
                                "Run your join line again, when that computer is on: %s. What is in the way: currents check" % JOIN_AGAIN)
-                why, more = why_no_key(ident, n)
-                raise Fail("nothing was sent: %s is let in, but %s, so there "
-                           "is none to seal a letter with%s. Try again when %s shows them. Without a relay, exchange keys first with currents exchange %s"
-                           % (n, why, more, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`", n))
+                raise Fail("%s's key isn't here: it hasn't come yet, or they have ended it. Nothing was sent. Try again in a minute; if it stays so, "
+                           "ask them to run: currents check. Without a relay, exchange keys first with currents exchange %s" % (n, n))
             if _addr(n) in names_of_open_invites():
                 raise Fail("nothing was sent: %s hasn't used the invite yet. Once they have, %s shows them" % (
                     n, "the tool who" if _in_tools or env_var("TOOLS") else "`currents who`"))

@@ -6392,6 +6392,77 @@ mod tests {
         Ok(())
     }
 
+    /// The other node's program is ended in the middle of an attachment, without a word, and runs again, as in a sandbox after each command:
+    /// nobody acknowledges anything on the old connection. The new program may live for a second or two, so it is asked almost at once.
+    #[test]
+    fn a_program_that_was_ended_in_the_middle_of_an_attachment_is_asked_at_once_when_it_is_back() -> Result<()> {
+        const WHOLE: [u8; 40] = [7; 40];
+        /// Sends a part of the attachment and then nothing more, or all of it.
+        #[derive(Debug)]
+        struct Peer { whole: bool, asked: mpsc::UnboundedSender<()> }
+        impl ProtocolHandler for Peer {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let req = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&req).map_err(AcceptError::from_err)?;
+                    let blob = matches!(req, Req::Blob { .. });
+                    if blob { let _ = self.asked.send(()); }
+                    if blob && !self.whole {
+                        send.write_all(b"{\"blob\":\"").await.map_err(AcceptError::from_err)?;
+                        conn.closed().await;
+                        return Ok(());
+                    }
+                    let resp = Resp { blob: blob.then(|| currents_core::b64u(&WHOLE)), ..Default::default() };
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let new = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+        let (here, there) = (new()?, new()?);
+        let (me, other) = (Seed::generate(), Seed::generate());
+        let list = on_loopback(&[&me, &other], "olga");
+        let (mine, addr) = (list.nodes[0].addrs[0].clone(), list.nodes[1].addrs[0].parse::<SocketAddrV4>()?);
+        let mut nodes = stopped(std::slice::from_ref(&list), std::slice::from_ref(&me), &[])?;
+        nodes[0].2.sync_secs = 600; // a round of its own would come too late to help
+        let node = nodes[0].0.clone();
+        let whole = blake3::hash(&WHOLE).to_hex().to_string();
+        node.store.conn().execute("INSERT INTO pending_blobs VALUES (?1)", [&whole])?;
+        let (asked, mut was_asked) = mpsc::unbounded_channel();
+        let starts = |whole, asked: mpsc::UnboundedSender<()>| {
+            let key = SecretKey::from_bytes(other.bytes());
+            async move {
+                until("the port is free", || is_free(addr)).await;
+                let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled).secret_key(key).bind().await?;
+                anyhow::Ok(Router::builder(peer).accept(SYNC_ALPN, Peer { whole, asked }).spawn())
+            }
+        };
+        let first = there.block_on(starts(false, asked.clone()))?;
+        let nodes = here.block_on(running(nodes))?;
+        node.pull.lock().unwrap().insert(other.public());
+        node.pull_due.notify_one();
+        here.block_on(async { tokio::time::timeout(Duration::from_secs(60), was_asked.recv()).await }).expect("asked for the attachment");
+        there.shutdown_background(); // ended: nothing of it goes out any more
+        std::mem::forget(first);
+        std::thread::sleep(Duration::from_secs(1));
+        let again = new()?;
+        let second = again.block_on(starts(true, asked))?;
+        let began = std::time::Instant::now();
+        again.block_on(async {
+            let id = EndpointId::from_bytes(&me.public())?;
+            let conn = second.endpoint().connect(addr_of(id, &[mine], &[]), SYNC_ALPN).await?;
+            call(&conn, &list.network, &Req::Pull).await?;
+            anyhow::Ok(())
+        })?;
+        while !node.store.holds_blob(&whole)? && began.elapsed() < Duration::from_secs(60) { std::thread::sleep(Duration::from_millis(20)); }
+        let took = began.elapsed();
+        again.block_on(second.shutdown())?;
+        here.block_on(async { for (_, net) in nodes { net.shutdown().await?; } anyhow::Ok(()) })?;
+        assert!(took < Duration::from_millis(1800), "the attachment is there after {took:?}");
+        Ok(())
+    }
+
     /// A peer whose copy of an attachment is not what its id says, which can be 100 MiB, is not asked for it at every
     /// sync. The other attachments it has still come.
     #[tokio::test(flavor = "multi_thread")]

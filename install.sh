@@ -54,13 +54,55 @@ case "$os/$arch" in
     *) die "no prebuilt binary for $os/$arch; build from source: cargo build --locked --release -p currents-node" ;;
 esac
 
-tmp=$(mktemp -d)
+tmp=$(mktemp -d) || die "no folder for the downloads could be made in ${TMPDIR:-/tmp}; the line before this one says why. If that disk is full, make some room (200 MB are enough), then run the same again"
 case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
-tidy() {   # also what is still downloading, when another part has failed
-    local pid
-    for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
-    rm -rf "$tmp"
+full_disk() {   # the folder on whose disk there is no room for one more MB; false if there is
+    local at no
+    for at in "$tmp" ${staged:+"$SHARE"}; do
+        [ -w "$at" ] || continue   # that is another reason
+        no=""
+        { head -c 1048576 /dev/zero >"$at/.room"; } 2>/dev/null || no=1
+        rm -f "$at/.room"
+        # `return 0`, not `return`: in a trap that would be the status from before it.
+        if [ -n "$no" ]; then if [ "$at" = "$tmp" ]; then at="${tmp%/*}"; fi; echo "$at"; return 0; fi
+    done
+    return 1
 }
+cut_off() { ! full_disk >/dev/null || exit 77; }   # what came is wrong only for want of room: tidy says that by the 77, also when what was cut off is gone again
+replace() {   # the new file $1 takes the place of $2. The old one is $2.was until all are in their places
+    rm -rf "$2.was"
+    if [ -L "$2" ] || ! ln "$2" "$2.was" 2>/dev/null; then
+        if [ -e "$2" ] || [ -L "$2" ]; then mv -f "$2" "$2.was" || return 1; fi
+    fi
+    placed=$((placed + 1))
+    places[placed]=$2
+    mv -f "$1" "$2"
+}
+take_back() {   # an exchange that didn't come to its end: the programs and the client's environment as they were before
+    local to kept=""
+    for ((; placed > 0; placed--)); do
+        to=${places[placed]}
+        if [ "$to" -ef "$to.was" ]; then rm -f "$to.was"   # it is still in its place
+        elif [ -e "$to.was" ] || [ -L "$to.was" ]; then mv -f "$to.was" "$to" || kept="$kept $to.was"
+        else rm -f "$to"; fi
+    done
+    [ "$changing" != programs ] || rm -rf "$SHARE/__pycache__"   # Python makes it again
+    if [ -e "$tmp/exchanged" ] && [ -e "$venv.old" ]; then
+        { mv "$venv.old" "$venv.new" && exchange "$venv.new" "$venv" && rm -rf "$venv.old"; } || kept="$kept $venv.old"
+    fi
+    if [ -n "$kept" ]; then printf 'currents install: not all of the old version could be put back, so Currents may not start until you run the same again. What is kept:%s\n' "$kept" >&2
+    elif [ "$changing" = programs ]; then printf 'currents install: nothing was changed, the installed version goes on\n' >&2; fi
+}
+tidy() {   # also what is still downloading, when another part has failed
+    local rc=$? pid at
+    for pid in $(jobs -p); do { kill -- "-$pid" || kill "$pid"; wait "$pid"; } 2>/dev/null || true; done   # each with all it started: see begin
+    [ -z "$changing" ] || take_back || true
+    # What failed can have had other words for it, or none: on a full disk also the file with the reason is empty.
+    if [ "$rc" != 0 ] && { at=$(full_disk) || { [ "$rc" = 77 ] && at="${staged:+$SHARE}" && at="${at:-${tmp%/*}}"; }; }; then printf 'currents install: there is no room left on the disk with %s. Make some (200 MB are enough), then run the same again\n' "$at" >&2; fi
+    rm -rf "$tmp" ${staged:+"$staged" "$new_node" "$new_command"}
+}
+staged="" new_node="" new_command=""   # where the new programs lie until all of them are whole; not the user's variables: tidy deletes these
+changing="" placed=0 places=()   # what tidy has to put back
 trap tidy EXIT
 
 # Python, pip and uv take modules and settings from the current folder, which may be anybody's repository: all is done in
@@ -83,12 +125,12 @@ begin() {
     printf -v "pid_$name" %s "$!"
 }
 finish() {
-    local pid="pid_$1"
+    local pid="pid_$1" rc
     step "$2"
-    wait "${!pid}" || { cat "$tmp/$1.said" >&2; [ -z "${3:-}" ] || printf 'currents install: %s\n' "$3" >&2; exit 1; }
+    wait "${!pid}" || { rc=$?; cat "$tmp/$1.said" >&2; [ -z "${3:-}" ] || printf 'currents install: %s\n' "$3" >&2; [ "$rc" = 77 ] || rc=1; exit "$rc"; }
 }
 
-no_download() { die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
+no_download() { cut_off; die "could not download from $base. Does github.com open in a browser here? Behind a company proxy, set HTTPS_PROXY to it, then run the same line again"; }
 get() {  # release files, into $tmp
     local f one
     for f in "$@"; do
@@ -166,6 +208,7 @@ need_python() {  # why there is no Python for the client, and what helps
 }
 
 no_package() {
+    cut_off
     die "could not get the Python package 'cryptography' from pypi.org: $(grep -v '^ *$' "$tmp/pip.log" | tail -n 1 | sed 's/^ *//'). ${WHAT_FOR}Behind a company proxy: set HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (PIP_INDEX_URL, for uv UV_INDEX_URL)"
 }
 
@@ -177,7 +220,7 @@ find_python() {  # $py: a Python for the client
 }
 right_python() { "$py" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 9))' || need_python "Currents needs Python 3.9 or newer; $py is older or does not run"; }
 
-# A Python environment in $1 with what pip is told after it (uv when present: much faster than venv + pip). Never a
+# A Python environment in $1, where nothing is yet, with what pip is told after it (uv when present: much faster than venv + pip). Never a
 # cryptography that would have to be compiled: an older version with a ready-made package instead.
 make_venv() {
     local venv="$1" py f conf hashes=()
@@ -190,15 +233,12 @@ make_venv() {
         done
         # Whatever those say. Releases before v0.5.3 have no hashes in their list.
         ! grep -qs -e --hash= "${2:-}" || hashes=(--require-hashes)
-        [ -x "$venv/bin/python" ] || uv venv -q "${conf[@]}" --python "${UV_PYTHON:-~=3.9}" "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
+        uv venv -q "${conf[@]}" --python "${UV_PYTHON:-~=3.9}" "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
         uv pip install -q "${conf[@]}" --python "$venv/bin/python" --only-binary cryptography ${hashes[@]+"${hashes[@]}"} "$@" 2>"$tmp/pip.log" || no_package
     else
         find_python
         right_python
-        # One that was cut off while it was made has a python and no pip, and one from uv or from the files below never had it.
-        if ! "$venv/bin/python" -I -B -m pip --version >/dev/null 2>&1; then
-            "$py" -I -B -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
-        fi
+        "$py" -I -B -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
         "$venv/bin/python" -I -B -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
     fi
 }
@@ -227,7 +267,8 @@ unpack_packages() {
 get_python() {
     local own="$SHARE/venv/bin/python" py="" usable=""
     if "$own" -I -B "$tmp/get_packages.py" there 2>/dev/null; then echo there >"$tmp/how"; return; fi
-    if "$own" -I -B -c 'from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null; then usable=1; fi
+    if "$own" -I -B -c 'from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split(".")[0]) < 42)' 2>/dev/null &&
+        "$own" -I -B "$tmp/get_packages.py" whole 2>/dev/null; then usable=1; fi
     if ! command -v uv >/dev/null; then
         if [ -n "$usable" ]; then py=$(find_python >/dev/null 2>&1; echo "$py") || true; else find_python; fi
         if [ -n "$py" ] && unpack_packages; then echo "packages $py" >"$tmp/how"; return; fi
@@ -710,13 +751,16 @@ cat >"$tmp/get_packages.py" <<'GET_PACKAGES'
     python get_packages.py list              the address of each file that this Python needs, a line each
     python get_packages.py unpack FROM TO    those files, downloaded into the folder FROM, checked and unpacked into TO
     python get_packages.py fetch TO          both: downloads them itself, for Windows
-    python get_packages.py there             whether this Python has these versions already
+    python get_packages.py there             whether this Python has these versions already, each file as it was published
+    python get_packages.py whole             the same for whatever versions it has
 
 Exit code 3: there is no file here for this Python or system, so pip or uv has to find one. install.sh and install.ps1 carry a
 copy of this file; .github/pin_requirements.py writes FILES from clients/requirements.txt. Each line there is a file's name and
 its BLAKE2b-256, which is also its address, so that what is unpacked is exactly the file that was written down here.
 pycparser is left out: cffi needs it for reading C, which the client doesn't do.
 """
+import base64
+import csv
 import hashlib
 import io
 import os
@@ -847,15 +891,33 @@ def fetch(files, to):
 
 
 def there(files):
+    """Whether this Python has the packages FILES, whole (PyPy, which brings cffi itself, may say no: then it is made anew). After an exchange that was cut off, as by a power cut, the versions can be right
+    and the files of two versions, or missing: so each file is compared with the hash in its package's own list."""
     from importlib import metadata
     try:
         import cryptography.hazmat.bindings._rust  # noqa: F401 - whether it loads
-        return all(metadata.version(name.split("-")[0]) == name.split("-")[1] for name, _ in files)
-    except (ImportError, metadata.PackageNotFoundError):
+        for name, _ in files:
+            package, version = name.split("-")[:2]
+            found = list(metadata.distributions(name=package))
+            versions = {d.version for d in found}
+            if len(versions) != 1 or version not in ("any", *versions):
+                return False
+            # Its list, read here: Python's own reading of it leaves out files that are missing. Commands beside python aren't needed.
+            listed = [(row[0], *row[1].split("=", 1)) for row in csv.reader(found[0].read_text("RECORD").splitlines()) if row[1] and not row[0].startswith("..")]
+            if not listed:
+                return False
+            for path, kind, value in listed:
+                with open(found[0].locate_file(path), "rb") as f:
+                    if base64.urlsafe_b64encode(hashlib.new(kind, f.read()).digest()).rstrip(b"=").decode() != value:
+                        return False
+        return True
+    except Exception:  # whatever half a package leads to
         return False
 
 
 def main(what, *folders):
+    if what == "whole":
+        return 0 if there([("cryptography-any", ""), ("cffi-any", "")]) else 1
     files = needed()
     if files is None:
         return 3
@@ -878,6 +940,8 @@ GET_PACKAGES
 
 WHAT_FOR="It is for checking the signature; nothing was changed. "
 [ -z "$FROM" ] || [ -n "$TAG" ] || [ -f "$FROM/release.sigstore.json" ] || WHAT_FOR="Nothing was changed. "
+# An exchange of the client's environment that was cut off between its two steps: the client runs again, whatever comes of this installation.
+if [ ! -e "$SHARE/venv" ] && [ -e "$SHARE/venv.old" ]; then mv "$SHARE/venv.old" "$SHARE/venv"; fi
 begin program get_program
 begin python get_python
 begin files get_if_there SHA256SUMS release.sigstore.json currents.py requirements.txt pi-currents.ts opencode-currents.js
@@ -902,7 +966,7 @@ right_sum() {
     local want
     want=$(listed "$1")
     [ -n "$want" ] || die "SHA256SUMS has no line for $1"
-    [ "$(sum "$tmp/$1")" = "$want" ] || die "checksum mismatch for $1: refusing to install"
+    [ "$(sum "$tmp/$1")" = "$want" ] || { cut_off; die "checksum mismatch for $1: refusing to install"; }
 }
 for f in "${FILES[@]}"; do right_sum "$f"; done
 say "  checksums match SHA256SUMS"
@@ -939,22 +1003,31 @@ EOF
     right_sum "$PROGRAM"
 fi
 
-# The client's private Python environment.
+# The client's private Python environment. The one that is in use is never worked in: a new one is made beside it, looked at, and only then
+# takes its place. Whatever fails before that, the installed client goes on with the one it has.
 venv="$SHARE/venv"
 own_python() {
-    local lib new="$venv"
+    local lib new="$venv.new"
     if ! cmp -s "$tmp/requirements.txt" "$tmp/requirements-check.txt"; then how=other; fi   # another release than this script's
-    case "$how" in
-        there) return ;;
-        packages|venv)   # beside one that is there already
-            [ ! -e "$venv" ] || { new="$venv.new"; rm -rf "$new"; }
-            if new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there; then
-                [ "$new" = "$venv" ] || { rm -rf "$venv.old"; mv "$venv" "$venv.old"; mv "$new" "$venv"; rm -rf "$venv.old"; }
-                return
-            fi
-            rm -rf "$new" ;;
-    esac
-    make_venv "$venv" -r "$tmp/requirements.txt"
+    [ "$how" != there ] || return 0
+    trap "rm -rf $(printf %q "$new")" EXIT   # half of a new one
+    rm -rf "$new"
+    case "$how" in packages|venv) new_python "$new" && "$new/bin/python" -I -B "$tmp/get_packages.py" there || { rm -rf "$new"; how=other; } ;; esac
+    case "$how" in packages|venv) ;; *) make_venv "$new" -r "$tmp/requirements.txt" ;; esac
+    "$new/bin/python" -I -B -c 'from cryptography import x509' || die "the new Python environment for the client does not run"
+    if [ -e "$venv" ]; then { : >"$tmp/exchanged" && exchange "$new" "$venv"; } || { rm -f "$tmp/exchanged"; false; }; else mv "$new" "$venv"; fi || die "the new Python environment could not take its place at $venv"
+}
+exchange() {  # folder $1 takes the place of $2, and $2 is $2.old then: it stays until the programs are exchanged, too
+    rm -rf "$2.old"
+    [ ! -e "$2.old" ] || return 1   # else the old one would go into it
+    trap '' INT TERM HUP   # not in the middle
+    # In one step, where the system and the disk can: there is no moment without an environment, also if the computer goes off.
+    ! "$1/bin/python" -I -B -c 'import ctypes, os, sys
+a, b = map(os.fsencode, sys.argv[1:])
+c = ctypes.CDLL(None)
+sys.exit(1 if (c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)) else 0)' "$1" "$2" 2>/dev/null || { mv "$1" "$2.old"; return $?; }   # not `return`: see full_disk
+    mv "$2" "$2.old" || return 1
+    mv "$1" "$2" || { rm -rf "$2"; mv "$2.old" "$2"; return 1; }
 }
 new_python() {
     # The one made for the check goes on as the client's: its python finds what is beside it, wherever it is.
@@ -965,54 +1038,87 @@ new_python() {
         && mv "$tmp/packages"/* "$lib/"
 }
 compile_client() {
-    # Its compiled form, in a folder that only the user can write to, and with the hash of the client that it is of: Python looks at that
-    # at each start, so a client that has changed is never run in its old form. Without it Python makes one itself.
-    rm -rf "$SHARE/__pycache__"
-    (umask 077; mkdir -p "$SHARE/__pycache__") && chmod 700 "$SHARE/__pycache__" || return 0
-    "$venv/bin/python" -I -B -c 'import py_compile, sys; py_compile.compile(sys.argv[1], invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)' \
-        "$SHARE/currents.py" >/dev/null 2>&1 || true
+    # The compiled form of the client in folder $1, which will be the one in $SHARE. In a folder that only the user can write to, and with the
+    # hash of the client that it is of: Python looks at that at each start, so a client that has changed is never run in its old form.
+    # Without it Python makes one itself.
+    # On a full disk Python writes half of it and says nothing, and no command would run then: so it is read again. False if it isn't whole.
+    local at="$1"
+    rm -rf "$at/__pycache__"
+    (umask 077; mkdir -p "$at/__pycache__") && chmod 700 "$at/__pycache__" || return 0
+    "$venv/bin/python" -I -B -c 'import marshal, os, py_compile, sys
+try:
+    made = py_compile.compile(sys.argv[1], dfile=sys.argv[2], invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+except OSError as e:
+    sys.exit(int(e.errno in (27, 28, 69, 122)))
+if made:
+    try:
+        with open(made, "rb") as f:
+            f.seek(16)
+            marshal.load(f)
+    except (EOFError, ValueError, TypeError):
+        os.unlink(made)
+        sys.exit(1)' "$at/currents.py" "$SHARE/currents.py" >/dev/null 2>&1
 }
+put() { cp "$1" "$2.new" && mv -f "$2.new" "$2" || { rm -f "$2.new"; die "$2 could not be written"; }; }   # whole or not at all, as on a full disk
 mkdir -p "$BIN_DIR" "$SHARE"
+# All that needs room is written beside what is there, and takes its place only when the last of it is whole: on a full disk the
+# programs that are here go on.
+unchanged="The installed programs were not changed"
+staged="$SHARE/.new" new_node="$BIN_DIR/.currents-node.new" new_command="$BIN_DIR/.currents.new"
+rm -rf "$staged"
+mkdir "$staged" && cp "$tmp/requirements.txt" "$staged/" && cp "$tmp/$CLIENT" "$staged/currents.py" \
+    && cp "$tmp/check_release.py" "$staged/" || die "the client could not be written to $SHARE. $unchanged"   # `currents update` checks the next release's installer with it before that runs
+[ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$staged/" || die "$PI could not be written to $SHARE. $unchanged"
+if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
+    mkdir -p "$SHARE/opencode-currents" && cp "$tmp/$OPENCODE" "$staged/index.js" || die "$OPENCODE could not be written to $SHARE. $unchanged"
+fi
+# As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
+start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
+cat > "$new_command" <<EOF || die "the command could not be written to $BIN_DIR. $unchanged"
+#!/bin/sh
+# Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
+PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
+EOF
+chmod 755 "$new_command"
+# The program has to run here before it takes the place of the one that does.
+cp "$tmp/$PROGRAM" "$new_node" && chmod 755 "$new_node" || die "the program could not be written to $BIN_DIR. $unchanged"
+"$new_node" --version || die "this release's currents-node does not run on this system (the lines before this one say why), so the installed programs were not changed. On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
 # Waited for at once: what follows needs it, and without it the programs that are here stay in use.
+changing=environment
 begin own own_python
 finish own "making the client's Python environment" "the installed programs were not changed"
-# Rename over the old binary: a running node keeps its open copy.
-cp "$tmp/$PROGRAM" "$BIN_DIR/.currents-node.new"
-chmod 755 "$BIN_DIR/.currents-node.new"
-mv -f "$BIN_DIR/.currents-node.new" "$BIN_DIR/currents-node"
-cp "$tmp/requirements.txt" "$SHARE/"
-cp "$tmp/$CLIENT" "$SHARE/currents.py"
-cp "$tmp/check_release.py" "$SHARE/"   # `currents update` checks the next release's installer with it before that runs
-[ ! -f "$tmp/$PI" ] || cp "$tmp/$PI" "$SHARE/"
-if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
-    mkdir -p "$SHARE/opencode-currents"
-    cp "$tmp/$OPENCODE" "$SHARE/opencode-currents/index.js"
-fi
+compile_client "$staged" || { printf 'currents install: %s\n' "the client could not be written to $SHARE. $unchanged" >&2; exit 77; }
+# From here on nothing needs room. Rename over the old binary: a running node keeps its open copy. If one can't take its place, all of them
+# and the environment are put back: the next release's client may want other packages than this one.
+changing=programs
+no_place() { die "$1 could not take its place"; }
+replace "$new_node" "$BIN_DIR/currents-node" || no_place "$BIN_DIR/currents-node"
+[ ! -f "$staged/index.js" ] || replace "$staged/index.js" "$SHARE/opencode-currents/index.js" || no_place "$SHARE/opencode-currents/index.js"
+rm -rf "$SHARE/__pycache__" || no_place "$SHARE/__pycache__"
+[ ! -d "$staged/__pycache__" ] || mv "$staged/__pycache__" "$SHARE/" || no_place "$SHARE/__pycache__"
+for f in "$staged"/*; do replace "$f" "$SHARE/${f##*/}" || no_place "$SHARE/${f##*/}"; done
+replace "$new_command" "$BIN_DIR/currents" || no_place "$BIN_DIR/currents"
+changing=""
+for f in "${places[@]}"; do rm -rf "$f.was"; done
+rm -rf "$venv.old" || true
+rm -rf "$staged"
 # The mail tools were a file of their own once; entries in Claude Code and Codex that start it get the client's. The file
 # is kept, and comes back with a version whose client has no mail tools (--tag, to go back).
 was=currents_mcp.py
 if [ -e "$SHARE/$was" ]; then
     if grep -q 'add_parser("mcp"' "$SHARE/currents.py"; then
         grep -q 'sys.argv\[1:\] + \["mcp"\]' "$SHARE/$was" || cp "$SHARE/$was" "$SHARE/$was.before"
-        cat >"$SHARE/$was" <<'EOF'
+        cat >"$tmp/$was" <<'EOF'
 import os, runpy, sys
 client = os.path.join(os.path.dirname(os.path.abspath(__file__)), "currents.py")
 sys.argv = [client] + sys.argv[1:] + ["mcp"]
 runpy.run_path(client, run_name="__main__")
 EOF
+        put "$tmp/$was" "$SHARE/$was"
     elif [ -e "$SHARE/$was.before" ]; then
         mv -f "$SHARE/$was.before" "$SHARE/$was"
     fi
 fi
-
-# As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
-start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
-cat > "$BIN_DIR/currents" <<EOF
-#!/bin/sh
-# Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
-PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
-EOF
-chmod 755 "$BIN_DIR/currents"
 
 # The old commands, as other names of these two: only where something from before the new name is, or a version from then is
 # installed. A link or a script of the user's own under such a name stays theirs.
@@ -1034,8 +1140,6 @@ else
     ln -sf currents "$f.new" && mv -f "$f.new" "$f"
 fi
 
-"$BIN_DIR/currents-node" --version || die "the installed currents-node does not run on this system (the lines before this one say why). On Linux it needs glibc, so not Alpine; there, build it from source: https://github.com/$REPO#run-a-node-by-hand"
-compile_client
 # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
 # `currents update` shows of all this only the lines that begin with "currents: ".
 if [ -d "$HOME/.local/share/islandmail" ] && grep -q '"old-paths"' "$SHARE/currents.py"; then

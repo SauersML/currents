@@ -6824,6 +6824,18 @@ def programs_are_looked_for_on_path_only():
     print("ok: agent programs are looked for on PATH only")
 
 
+def a_damaged_package():
+    """Half a file in the package cryptography, as after an installation that was cut off: the client names what mends it, and shows no Python error."""
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, "cryptography"))
+        for name, text in (("__init__.py", ""), ("exceptions.py", "def (")):
+            with open(os.path.join(d, "cryptography", name), "w") as f:
+                f.write(text)
+        p = subprocess.run([sys.executable, load().__file__, "--version"], env=dict(os.environ, PYTHONPATH=d, HOME=d, USERPROFILE=d), capture_output=True, encoding="utf-8", timeout=60)
+        assert p.returncode == 1 and "cryptography is damaged here (SyntaxError). To mend it, the installer" in p.stderr and "Traceback" not in p.stderr, (p.returncode, p.stderr)
+    print("ok: a damaged package cryptography: the client says what mends it")
+
+
 def the_word_ID():
     # `currents reply ID 'text'`, typed as the pages print it, answers nobody, also where a letter's ID begins with "id".
     im, asked = load(), []
@@ -7063,6 +7075,7 @@ if __name__ == "__main__":
     programs_are_looked_for_on_path_only()
     nothing_foreign_starts_with_the_client()
     python_without_a_cryptography_of_its_own()
+    a_damaged_package()
     the_word_ID()
     leaves_and_blocks()
     current_remove_of()

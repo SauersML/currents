@@ -8,6 +8,7 @@ program of that name that isn't ours stays.
 
 At the end it prints how long a call takes with the .cmd of v0.5.9 and with currents.exe.
 """
+import glob
 import hashlib
 import json
 import os
@@ -178,6 +179,83 @@ def main():
         starts("again", NEW)
         check("nothing is left of the way there and back", there() == NEW, there())
 
+    # Stopped in the middle of the exchange of the packages, as by a power cut: some of another version, some of this one. The same line again mends it.
+    lib, python = os.path.join(share, "venv", "Lib", "site-packages"), os.path.join(share, "venv", "Scripts", "python.exe")
+    older = os.path.join(work, "older")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--only-binary", ":all:", "--target", older, "cryptography==48.0.1"], check=True, timeout=300)
+
+    def mix_files():   # the versions are right, half of the files aren't
+        for n in ("__init__.py", "utils.py", "fernet.py"):
+            shutil.copyfile(os.path.join(older, "cryptography", n), os.path.join(lib, "cryptography", n))
+
+    def mix_packages():   # cryptography of the other version, cffi of this one, and what was moved aside
+        for n in os.listdir(lib):
+            if n.startswith("cryptography"):
+                shutil.rmtree(os.path.join(lib, n))
+        for n in os.listdir(older):
+            if n.startswith("cryptography"):
+                shutil.copytree(os.path.join(older, n), os.path.join(lib, n))
+        os.makedirs(os.path.join(share, "old"), exist_ok=True)
+
+    def nothing_there():   # the old ones are moved away, the new ones not there yet
+        for n in os.listdir(lib):
+            shutil.rmtree(os.path.join(lib, n)) if os.path.isdir(os.path.join(lib, n)) else os.unlink(os.path.join(lib, n))
+    # It is used, and Python writes files of its own: with the same line again it stays the same environment.
+    run([python, "-I", "-c", "import cffi, compileall, cryptography.x509, sys; compileall.compile_dir(sys.argv[1], quiet=1)", os.path.join(lib, "cryptography")])
+    with open(os.path.join(share, "venv", "mark"), "w"):
+        pass
+    install("this build once more", ours, "-From", dist)
+    check("an environment that is whole stays", os.path.exists(os.path.join(share, "venv", "mark")), os.listdir(os.path.join(share, "venv")))
+    for what, mix in (("half of the files", mix_files), ("one package", mix_packages), ("no package", nothing_there)):
+        def whole():
+            return run([python, "-I", "-B", os.path.join(REPO, "clients", "get_packages.py"), "there"])[0] == 0
+        before = whole()
+        mix()
+        check("stopped in the middle, %s: seen as not whole" % what, before and not whole(), before)
+        install("stopped in the middle, %s: the same line again" % what, ours, "-From", dist)
+        check("  the packages are whole again", whole(), sorted(os.listdir(lib)))
+        check("  and nothing is left beside them", not [n for n in ("old", "venv.old", "venv.new") if os.path.exists(os.path.join(share, n))], os.listdir(share))
+        starts("  after it", NEW)
+
+    # An agent's mail tools run on from the environment that an update has replaced: that one stays, in part, while they run. A second update
+    # meanwhile goes through and leaves no third. The next installation, or the next `currents restart`, takes it away once nobody uses it.
+    def left():
+        return sorted(n for n in os.listdir(share) if n == "old" or n.startswith("venv"))
+
+    def in_use():
+        p = subprocess.Popen([python, "-I", "-B", "-c", "import sys, _cffi_backend, cryptography.x509; print('runs', flush=True); sys.stdin.read()"], env=env, cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert p.stdout.readline().strip() == b"runs"
+        return p
+
+    def older_one():   # its packages count as another version's, so that all is exchanged; none of these files is in use
+        for n in glob.glob(os.path.join(glob.escape(lib), "cryptography-*.dist-info", "RECORD")):
+            os.unlink(n)
+    for how in ("installation", "restart"):
+        users = [in_use()]
+        try:
+            older_one()
+            install("a program runs from the environment: an update", ours, "-From", dist)
+            check("  the packages are whole, and the old environment is still there", whole() and left() == ["venv", "venv.old"], left())
+            users.append(in_use())   # and one from the new one
+            older_one()
+            install("  a second update, while both are in use", ours, "-From", dist)
+            check("  the packages are whole, and there is no third environment", whole() and not set(left()) - {"venv", "venv.old", "old"}, left())
+            install("  a third, with nothing to exchange", ours, "-From", dist)
+            check("  still no third environment", whole() and not set(left()) - {"venv", "venv.old", "old"}, left())
+            check("  the programs run on", all(p.poll() is None for p in users))
+        finally:
+            for p in users:
+                p.stdin.close()
+                p.wait()
+        check("  something of the old one is left until then", "venv.old" in left(), left())
+        if how == "installation":
+            install("  the next installation, once nobody uses it", ours, "-From", dist)
+        else:   # the node of times() starts again with it, and is stopped at once
+            print("     restart: %s" % (run([path("currents.exe"), "restart"]),), flush=True)
+            print("     stop: %s" % (run([path("currents.exe"), "stop"]),), flush=True)
+        check("  the %s has taken the old environment away" % how, left() == ["venv"] and whole(), left())
+        starts("  after it", NEW)
+
     os.rename(os.path.join(share, "currents.py"), os.path.join(work, "aside.py"))
     code, said = run([path("currents.exe"), "whoami"])
     check("without currents.py it says to install again", code == 1 and "Install again" in said, (code, said))
@@ -210,6 +288,14 @@ def main():
     os.unlink(path("islandmail.exe"))
     install("without it", ours, "-From", dist)
     check("islandmail.exe is ours again", there() == NEW, there())
+    user = in_use()   # taken off with an old environment that had to stay
+    try:
+        older_one()
+        install("a program runs from the environment: an update", ours, "-From", dist)
+    finally:
+        user.stdin.close()
+        user.wait()
+    check("  the old one is there", "venv.old" in left(), left())
 
     with open(os.path.join(REPO, "docs", "uninstall.md"), encoding="utf-8") as f:
         lines = [x for x in f.read().split("## 3.")[1].split("```powershell")[1].split("```")[0].splitlines() if x.strip()]

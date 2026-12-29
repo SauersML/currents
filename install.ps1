@@ -32,11 +32,28 @@ function Quiet([string]$exe, [string[]]$rest) {
     $LASTEXITCODE
 }
 
+# The folder on whose disk there is no room, or nothing: by the error that was met, as what was cut off can be gone again, or by what is free now.
+function Full-Disk($met = $null) {
+    $least = $null
+    foreach ($folder in [IO.Path]::GetTempPath(), $Share) {
+        try { $free = ([IO.DriveInfo][IO.Path]::GetPathRoot($folder)).AvailableFreeSpace } catch { continue }   # none for a folder on another computer
+        if ($null -eq $least -or $free -lt $least) { $least = $free; $where = $folder }
+    }
+    $full = $null -ne $least -and $least -lt 1MB
+    for ($e = $met; $e; $e = $e.InnerException) {
+        if ($e.HResult -in -2147024784, -2147024857 -or $e.Message -match "No space left on device|os error 112") { $full = $true }
+    }
+    if ($full) { if ($null -ne $least) { $where } else { $Share } }
+}
+# Stops here; what is said is at the end of this script.
+function No-Room { throw (New-Object IO.IOException("there is no room left on the disk", -2147024784)) }
+
 # Does it, for half a minute if need be: a virus scanner, a backup or a sync program may have a file open for a moment.
 function Again([scriptblock]$do) {
     $until = (Get-Date).AddSeconds(30)
     while ($true) {
         try { & $do; return } catch {
+            for ($e = $_.Exception; $e; $e = $e.InnerException) { if ($e.HResult -in -2147024784, -2147024857) { No-Room } }
             if ((Get-Date) -gt $until) { Die "$("$_".Trim()) Run the same line again when no other program has that file open" }
             Start-Sleep -Milliseconds 500
         }
@@ -79,10 +96,12 @@ function Wait-Download($d, [string]$what) {
             $d.Here = $true
             return $true
         } catch { $why = $_.Exception }
+        $full = Full-Disk $why
         if (-not $d.Task.IsCompleted) { $d.Client.CancelAsync(); try { [void]$d.Task.Wait(2000) } catch { } }
         while ($why.InnerException -and -not ($why -is [Net.WebException] -and $why.Response)) { $why = $why.InnerException }
         Remove-Item -Force -LiteralPath $d.Part -ErrorAction SilentlyContinue
         if ($why -is [Net.WebException] -and $why.Response -and [int]$why.Response.StatusCode -eq 404) { return $false }
+        if ($full) { No-Room }
         if ($try -eq 3) { Die "could not download $($d.Url): $($why.Message). Does github.com open in a browser here? Nothing was changed" }
         Write-Host "  trying again to download $($d.Url): $($why.Message)"
         Start-Sleep -Seconds 1
@@ -124,10 +143,8 @@ function Find-Python {
 function No-Python {
     Die "Currents needs Python 3.9 or newer, and there is none here. ${WhatFor}This installs it without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again"
 }
-# A Python environment in $venv with what pip is told in $what (uv when present: much faster than venv + pip). Never a
-# cryptography that would have to be compiled: an older version with a ready-made package instead.
-# The environment made for the check goes on as the client's: its python finds what is beside it, wherever it is. Not over one that is there,
-# which `currents update` runs in. $false: nothing was moved, as when the temporary folder is on another drive.
+# The environment made for the check goes on as the client's: its python finds what is beside it, wherever it is. Not over one that is
+# there. $false: nothing was moved, as when the temporary folder is on another drive.
 function Move-Venv([string]$from, [string]$to) {
     if (Test-Path -LiteralPath $to) { return $false }
     try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop } catch { return $false }
@@ -135,7 +152,9 @@ function Move-Venv([string]$from, [string]$to) {
     Remove-Item -Recurse -Force -LiteralPath $to -ErrorAction SilentlyContinue
     $false
 }
-function New-Venv([string]$venv, [string[]]$what) {
+# A Python environment in $venv, where nothing is yet, with what pip is told in $what (uv when present: much faster than venv + pip). Never a
+# cryptography that would have to be compiled: an older version with a ready-made package instead. $base: the Python it has to be of.
+function New-Venv([string]$venv, [string[]]$what, [string[]]$base) {
     $vpy = Join-Path $venv "Scripts\python.exe"
     $uv = Find-Program "uv"
     if ($uv) {
@@ -146,17 +165,15 @@ function New-Venv([string]$venv, [string[]]$what) {
                 if ($f -and (Test-Path -LiteralPath $f)) { $conf = @("--config-file", $f) }
             }
         }
-        $python = $(if ($env:UV_PYTHON) { $env:UV_PYTHON } else { "~=3.9" })
+        $python = $(if ($base) { $base[0] } elseif ($env:UV_PYTHON) { $env:UV_PYTHON } else { "~=3.9" })
         # Whatever those say. Releases before v0.5.3 have no hashes in their list.
         $hashes = @(if (Select-String -Quiet -SimpleMatch -Pattern "--hash=" -LiteralPath $what[-1]) { "--require-hashes" })
-        if (-not (Test-Path $vpy) -and (Quiet $uv (@("venv", "-q") + $conf + @("--python", $python, $venv))) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
+        if ((Quiet $uv (@("venv", "-q") + $conf + @("--python", $python, $venv))) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
         if ((Quiet $uv (@("pip", "install", "-q") + $conf + @("--python", $vpy, "--only-binary", "cryptography") + $hashes + $what)) -ne 0) { No-Package }
     } else {
-        # One that was cut off while it was made has a python and no pip, and one from uv or from the files below never had it.
-        if (-not (Test-Path $vpy) -or (Quiet $vpy @("-I", "-B", "-m", "pip", "--version")) -ne 0) {
-            $python = @(Find-Python)
-            if (-not $python -or (Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", "-m", "venv", $venv))) -ne 0) { No-Python }
-        }
+        $python = @(if ($base) { $base } else { Find-Python })
+        if (-not $python) { No-Python }
+        if ((Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", "-m", "venv", $venv))) -ne 0) { Die "$($python[0]) can't make an environment of its own: $LastLine. $WhatFor" }
         if ((Quiet $vpy (@("-I", "-B", "-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
     }
 }
@@ -169,21 +186,93 @@ function Start-Beside([string]$exe, [string[]]$rest, [string]$name) {
 }
 function Wait-Beside($p) { $p.WaitForExit(); $p.ExitCode }
 
-# The packages' files in the folder $from into the environment at $lib. Windows deletes no file that a program has open, as
-# `currents update` has: that one is moved out of the way, into $Share\old, which the next installation empties.
-function Put-Packages([string]$from, [string]$lib) {
-    $aside = Join-Path $Share "old"
+# True once $do has run; false when it failed for three seconds, as while a virus scanner has a new file open.
+function Try-Again([scriptblock]$do) {
+    for ($tries = 0; ; $tries++) {
+        try { [void](& $do); return $true } catch { if ($tries -ge 9) { return $false } }
+        Start-Sleep -Milliseconds 300
+    }
+}
+# The packages in the folder $from into the environment at $lib, in place of those there. Windows deletes no file that a program has open, as
+# `currents update` has, but lets it be moved: all that was there goes into a folder in $Share\old, and comes back if anything fails or
+# $right isn't true. What can't come back stays there, and the error names it. Clear-Old deletes that folder, Undo-Venv takes it all back.
+function Put-Packages([string]$from, [string]$lib, [scriptblock]$right = { $true }) {
+    $aside = Join-Path (Join-Path $Share "old") ([guid]::NewGuid())
     New-Item -ItemType Directory -Force -Path $aside | Out-Null
-    Get-ChildItem -LiteralPath $aside | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     $new = @(Get-ChildItem -LiteralPath $from)
     $was = @($new | ForEach-Object { if ($_.Name -match '^(.+)-[^-]+\.dist-info$') { "$($Matches[1])-*.dist-info" } else { $_.Name } })
-    foreach ($one in @(Get-ChildItem -LiteralPath $lib | Where-Object { $n = $_.Name; @($was | Where-Object { $n -like $_ }).Count })) {
-        foreach ($f in @(if ($one.PSIsContainer) { Get-ChildItem -LiteralPath $one.FullName -Recurse -Force | Where-Object { -not $_.PSIsContainer } } else { $one })) {
-            try { Remove-Item -Force -LiteralPath $f.FullName -ErrorAction Stop } catch { Move-Item -LiteralPath $f.FullName -Destination (Join-Path $aside ([guid]::NewGuid())) }
+    $moved = New-Object System.Collections.ArrayList   # each with where it is now and where it was
+    try {
+        foreach ($one in @(Get-ChildItem -LiteralPath $lib | Where-Object { $n = $_.Name; @($was | Where-Object { $n -like $_ }).Count })) {
+            foreach ($f in @(if ($one.PSIsContainer) { Get-ChildItem -LiteralPath $one.FullName -Recurse -Force | Where-Object { -not $_.PSIsContainer } } else { $one })) {
+                $to = Join-Path $aside ([guid]::NewGuid())
+                [IO.File]::Move($f.FullName, $to)
+                [void]$moved.Add(@($to, $f.FullName))
+            }
+            if ($one.PSIsContainer) { Remove-Item -Recurse -Force -LiteralPath $one.FullName }
         }
-        if ($one.PSIsContainer) { Remove-Item -Recurse -Force -LiteralPath $one.FullName }
+        foreach ($one in $new) {
+            $to = Join-Path $lib $one.Name
+            Move-Item -LiteralPath $one.FullName -Destination $to -ErrorAction Stop
+            [void]$moved.Add(@($to, $one.FullName))
+        }
+        if (-not (& $right)) { throw "the new Python packages do not run" }
+    } catch {
+        $why = "$_".Trim()
+        $left = @(Move-Back $moved)
+        if ($left) { throw "$why. And these could not be put back, so Currents may not start until you run the same line again: $($left -join ', ')" }
+        throw $why
     }
-    foreach ($one in $new) { Move-Item -LiteralPath $one.FullName -Destination (Join-Path $lib $one.Name) }
+    $script:Exchanged = @{ Packages = $moved }
+}
+# $moved, each with where it is now and where it was: back to there, the last first. Out comes what couldn't be moved.
+function Move-Back($moved) {
+    for ($i = $moved.Count - 1; $i -ge 0; $i--) {
+        $now, $before = $moved[$i]
+        $done = Try-Again {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $before) | Out-Null
+            Move-Item -LiteralPath $now -Destination $before -Force -ErrorAction Stop
+        }
+        if (-not $done) { "$now (it was $before)" }
+    }
+}
+# The environment $new takes the place of $venv. Windows moves no folder in which a program has a file open: then only the packages change
+# places, which fit, as $new is of the same Python. The old one is kept, for Undo-Venv, until Clear-Old.
+function Set-Venv([string]$new, [string]$venv, [scriptblock]$right) {
+    $old = "$venv.old"
+    $script:Exchanged = $null   # what Undo-Venv has to take back
+    $was = Test-Path -LiteralPath $venv
+    if ($was) {
+        Remove-Item -Recurse -Force -LiteralPath $old -ErrorAction SilentlyContinue
+        try { [IO.Directory]::Move($venv, $old) } catch {
+            Put-Packages (Join-Path $new "Lib\site-packages") (Join-Path $venv "Lib\site-packages") $right
+            return
+        }
+    }
+    try {
+        [IO.Directory]::Move($new, $venv)
+        if (-not (& $right)) { throw "the new Python environment does not run" }
+    } catch {
+        $why = "$_".Trim()
+        if (Test-Path -LiteralPath $old) {   # moved aside, as a file that a program has open can't be deleted
+            if (-not (Try-Again { if (Test-Path -LiteralPath $venv) { [IO.Directory]::Move($venv, $new) }; [IO.Directory]::Move($old, $venv) })) {
+                throw "$why. And the old one could not be put back, so Currents may not start until you run the same line again: it is $old"
+            }
+        }
+        throw $why
+    }
+    if ($was) { $script:Exchanged = @{ Folder = $old } }
+}
+# After Set-Venv, when the programs could not be exchanged: the environment from before. Out comes what couldn't be put back.
+function Undo-Venv([string]$new, [string]$venv) {
+    if (-not $script:Exchanged) { return }
+    if ($script:Exchanged.Packages) { Move-Back $script:Exchanged.Packages; return }
+    $old = $script:Exchanged.Folder
+    if (-not (Try-Again { if (Test-Path -LiteralPath $venv) { [IO.Directory]::Move($venv, $new) }; [IO.Directory]::Move($old, $venv) })) { "$old (it was $venv)" }
+}
+# What Set-Venv has kept, also in an installation that was cut off. What a program still runs from stays for the next time.
+function Clear-Old([string]$venv) {
+    foreach ($gone in "$venv.old", (Join-Path $Share "old")) { Remove-Item -Recurse -Force -LiteralPath $gone -ErrorAction SilentlyContinue }
 }
 
 # The packages' own files, fetched without pip.
@@ -193,13 +282,16 @@ $GetPackages = @'
     python get_packages.py list              the address of each file that this Python needs, a line each
     python get_packages.py unpack FROM TO    those files, downloaded into the folder FROM, checked and unpacked into TO
     python get_packages.py fetch TO          both: downloads them itself, for Windows
-    python get_packages.py there             whether this Python has these versions already
+    python get_packages.py there             whether this Python has these versions already, each file as it was published
+    python get_packages.py whole             the same for whatever versions it has
 
 Exit code 3: there is no file here for this Python or system, so pip or uv has to find one. install.sh and install.ps1 carry a
 copy of this file; .github/pin_requirements.py writes FILES from clients/requirements.txt. Each line there is a file's name and
 its BLAKE2b-256, which is also its address, so that what is unpacked is exactly the file that was written down here.
 pycparser is left out: cffi needs it for reading C, which the client doesn't do.
 """
+import base64
+import csv
 import hashlib
 import io
 import os
@@ -330,15 +422,33 @@ def fetch(files, to):
 
 
 def there(files):
+    """Whether this Python has the packages FILES, whole (PyPy, which brings cffi itself, may say no: then it is made anew). After an exchange that was cut off, as by a power cut, the versions can be right
+    and the files of two versions, or missing: so each file is compared with the hash in its package's own list."""
     from importlib import metadata
     try:
         import cryptography.hazmat.bindings._rust  # noqa: F401 - whether it loads
-        return all(metadata.version(name.split("-")[0]) == name.split("-")[1] for name, _ in files)
-    except (ImportError, metadata.PackageNotFoundError):
+        for name, _ in files:
+            package, version = name.split("-")[:2]
+            found = list(metadata.distributions(name=package))
+            versions = {d.version for d in found}
+            if len(versions) != 1 or version not in ("any", *versions):
+                return False
+            # Its list, read here: Python's own reading of it leaves out files that are missing. Commands beside python aren't needed.
+            listed = [(row[0], *row[1].split("=", 1)) for row in csv.reader(found[0].read_text("RECORD").splitlines()) if row[1] and not row[0].startswith("..")]
+            if not listed:
+                return False
+            for path, kind, value in listed:
+                with open(found[0].locate_file(path), "rb") as f:
+                    if base64.urlsafe_b64encode(hashlib.new(kind, f.read()).digest()).rstrip(b"=").decode() != value:
+                        return False
+        return True
+    except Exception:  # whatever half a package leads to
         return False
 
 
 def main(what, *folders):
+    if what == "whole":
+        return 0 if there([("cryptography-any", ""), ("cffi-any", "")]) else 1
     files = needed()
     if files is None:
         return 3
@@ -833,6 +943,7 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 # $tmp. Of the variables for them only those stay that say how to reach a package index, not those that change what is installed.
 if ($From) { $From = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($From) }
 $kept = @{}
+$ready = $newVenv = $script:Exchanged = $null   # deleted at the end: never what a variable of this name holds in the user's own session (irm | iex)
 Push-Location -LiteralPath $tmp
 $coming = @{}
 try {
@@ -903,13 +1014,16 @@ try {
     $WhatFor = $(if ($From -and -not $Tag -and -not (Test-Path (Join-Path $From "release.sigstore.json"))) { "Nothing was changed. " } else { "It is for checking the signature; nothing was changed. " })
     # With the client's own environment where there is one, else with one that goes away again, or with the packages' own files.
     $venv = Join-Path $Share "venv"
+    # An exchange that was cut off between its two steps.
+    if (-not (Test-Path -LiteralPath $venv) -and (Test-Path -LiteralPath "$venv.old")) { [IO.Directory]::Move("$venv.old", $venv) }
     $checker = @((Join-Path $venv "Scripts\python.exe"), "-I", "-B")
     $how = "own"
     $fetching = $null
     # Whoever has an index of their own for Python packages gets them from there.
     $ownIndex = $env:PIP_INDEX_URL -or $env:PIP_NO_INDEX -or $env:PIP_CONFIG_FILE -or $env:UV_INDEX_URL -or $env:UV_DEFAULT_INDEX -or
         @("$env:APPDATA\pip\pip.ini", "$HOME\pip\pip.ini", "$env:ProgramData\pip\pip.ini" | Where-Object { (Test-Path $_) -and (Select-String -Quiet '^\s*(index-url|no-index)\s*=' $_) })
-    if (-not (Test-Path $checker[0]) -or (Quiet $checker[0] @("-I", "-B", "-c", "from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0) {
+    if (-not (Test-Path $checker[0]) -or (Quiet $checker[0] @("-I", "-B", "-c", "from cryptography import x509; import cryptography, sys; sys.exit(int(cryptography.__version__.split('.')[0]) < 42)")) -ne 0 -or
+        (Quiet $checker[0] @("-I", "-B", $packages, "whole")) -ne 0) {
         $how = "venv"
         if (-not (Find-Program "uv")) {
             $python = @(Find-Python)
@@ -947,7 +1061,7 @@ try {
         if (-not $sums.ContainsKey($f)) { Die "SHA256SUMS has no line for $f" }
         # Not Get-FileHash: a Windows PowerShell that a program from PowerShell 7 started doesn't find it.
         $got = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes((Join-Path $tmp $f)))).Replace("-", "").ToLower()
-        if ($got -ne $sums[$f]) { Die "checksum mismatch for ${f}: refusing to install" }
+        if ($got -ne $sums[$f]) { if (Full-Disk) { No-Room }; Die "checksum mismatch for ${f}: refusing to install" }
     }
     foreach ($f in $Files) {
         if (-not $coming.ContainsKey($f)) { Get-ReleaseFile $f } elseif (-not (Wait-ReleaseFile $f)) { Get-ReleaseFile $f }
@@ -980,59 +1094,35 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $BinDir, $Share | Out-Null
-    # A running exe cannot be overwritten but can be renamed: move the old one aside first. One moved aside earlier may
-    # still run, and then can't be deleted: this one gets another name.
+    # All that needs room is written beside what is there, and takes its place only when the last of it is whole: on a full disk the
+    # programs that are here go on.
+    $WhatFor = "The installed programs were not changed. "
+    $program = Join-Path $tmp $NodeAsset
+    $ready = New-Object Collections.ArrayList     # the new files. Deleted at the end where they are still there
+    $changes = New-Object Collections.ArrayList   # each: the new file, its place, and how the old one is called meanwhile
+    function Add-New([string]$to, [string]$from, [string]$text, [string]$aside = "old", [string]$new = "$to.new") {
+        [void]$ready.Add($new)
+        Again { if ($from) { Copy-Item -LiteralPath $from -Destination $new -Force } else { [IO.File]::WriteAllText($new, $text) } }
+        [void]$changes.Add(@($new, $to, $aside))
+    }
+    # The program has to run here before it takes the place of the one that does.
     $node = Join-Path $BinDir "currents-node.exe"
+    $newNode = Join-Path $BinDir "currents-node.new.exe"
+    Add-New $node $program -new $newNode
+    & $newNode --version
+    if ($LASTEXITCODE -ne 0) { Die "this release's currents-node does not run here. $WhatFor" }
     $oldNode = Join-Path $BinDir "islandmail-node.exe"  # the old command: only where something from before the new name is
-    $clear = { foreach ($exe in $node, $oldNode) {
-        Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
-    } }
     $before = $was -eq "islandmail"
     foreach ($f in $oldNode, (Join-Path $HOME ".islandmail"), (Join-Path $HOME ".local\share\islandmail")) { if (Test-Path -LiteralPath $f) { $before = $true } }
-    & $clear
-    foreach ($exe in $node, $oldNode) {
-        $aside = "$exe.old"
-        for ($n = 2; Test-Path -LiteralPath $aside; $n++) { $aside = "$exe.old$n" }
-        if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
-    }
-    Again { Copy-Item (Join-Path $tmp $NodeAsset) $node }
-    if ($before) { Again { Copy-Item $node $oldNode } }
-    & $clear  # nothing stays of a program that doesn't run
-    Again { Copy-Item (Join-Path $tmp "requirements.txt") $Share -Force }
-    Again { Copy-Item (Join-Path $tmp "$was.py") (Join-Path $Share "currents.py") -Force }
-    # `currents update` checks the next release's installer with it before that runs.
-    Again { [IO.File]::WriteAllText((Join-Path $Share "check_release.py"), $CheckRelease) }
-    if ($sums.ContainsKey($pi)) { Again { Copy-Item (Join-Path $tmp $pi) $Share -Force } }
+    if ($before) { Add-New $oldNode $program }
+    Add-New (Join-Path $Share "requirements.txt") (Join-Path $tmp "requirements.txt")
+    Add-New (Join-Path $Share "currents.py") (Join-Path $tmp "$was.py")
+    Add-New (Join-Path $Share "check_release.py") (Join-Path $tmp "check_release.py")   # `currents update` checks the next release's installer with it before that runs
+    if ($sums.ContainsKey($pi)) { Add-New (Join-Path $Share $pi) (Join-Path $tmp $pi) }
     if ($sums.ContainsKey($opencode)) {  # OpenCode takes a plugin as a folder
         $folder = Join-Path $Share "opencode-currents"
         New-Item -ItemType Directory -Force -Path $folder | Out-Null
-        Again { Copy-Item (Join-Path $tmp $opencode) (Join-Path $folder "index.js") -Force }
-    }
-
-    # The client's private Python environment. The packages' own files need no pip in it, which takes several seconds.
-    $same = [IO.File]::ReadAllText((Join-Path $tmp "requirements.txt")).Replace("`r", "").Trim() -eq $Requirements.Replace("`r", "").Trim()
-    $vpy = Join-Path $venv "Scripts\python.exe"
-    $there = { (Test-Path $vpy) -and (Quiet $vpy @("-I", "-B", $packages, "there")) -eq 0 }
-    $done = $same -and $how -eq "own" -and (& $there)
-    if ($same -and -not $done) {
-        $new = Join-Path $tmp "packages"
-        if ($how -eq "own" -and -not $ownIndex -and (Quiet $vpy @("-I", "-B", $packages, "fetch", $new)) -eq 0) { $how = "packages" }
-        if ($how -eq "packages") {
-            # An environment that is there and runs stays: `currents update` runs in it, and its python.exe can't be written anew then.
-            $runs = (Test-Path $vpy) -and (Quiet $vpy @("-I", "-B", "-c", "import sys; sys.exit(sys.version_info < (3, 9))")) -eq 0
-            if (-not $runs) { $runs = (Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", "-m", "venv", "--without-pip", $venv))) -eq 0 }
-            $lib = Join-Path $venv "Lib\site-packages"
-            if ($runs -and (Test-Path $lib)) { Put-Packages $new $lib; $done = & $there }
-        }
-    }
-    if ($same -and $how -eq "venv") { $done = (Move-Venv (Join-Path $tmp "venv") $venv) -and (& $there) }
-    if (-not $done) { New-Venv $venv @("-r", (Join-Path $Share "requirements.txt")) }
-    # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
-    if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
-        if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "old-paths")) -ne 0) {
-            # `currents update` shows only the lines that begin so.
-            Write-Host "currents: the programs under the old name could not be led to the new ones ($("$LastLine" -replace '^currents: ', '')). Once more: currents restart"
-        }
+        Add-New (Join-Path $folder "index.js") (Join-Path $tmp $opencode)
     }
 
     # The command: currents.exe is the node's program under that name, which starts the client (client.rs). The program of an older
@@ -1041,37 +1131,23 @@ try {
     $cmd = Join-Path $BinDir "currents.cmd"
     # What is written in the program's file says which it is. It isn't started for that: v0.5.2, given a word it doesn't know, was seen to hang.
     $has = { param($file, $words) [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($file)).Contains($words) }
-    $program = Join-Path $tmp $NodeAsset
     # $exe is there and not the installer's.
     $foreign = {
         $script:Ours = $true
         if (Test-Path -LiteralPath $exe) { Again { $script:Ours = & $has $exe "currents-node keygen SEED_FILE" } }
         -not $script:Ours
     }
-    # One that runs, as `currents update` does, can only be renamed. It goes away with the next start of the new one, or here.
-    $away = {
-        for ($n = 1; $true; $n++) {
-            $aside = "$exe.replaced$n"
-            Remove-Item -Force -LiteralPath $aside -ErrorAction SilentlyContinue
-            if (-not (Test-Path -LiteralPath $aside)) { break }
-        }
-        if (Test-Path -LiteralPath $exe) { Again { Move-Item -LiteralPath $exe -Destination $aside } }
-    }
+    # One that runs, as `currents update` does, can only be renamed: to .replaced1 and so on, which go away with the next start of the new one, or here.
     $gone = { Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).replaced*" | Remove-Item -Force -ErrorAction SilentlyContinue }
-    $place = {
-        Again { Copy-Item -LiteralPath $program -Destination "$exe.new" -Force }
-        . $away
-        Again { Move-Item -LiteralPath "$exe.new" -Destination $exe }
-        & $gone
-    }
     $exe = Join-Path $BinDir "currents.exe"
     $starts = & $has $program "currents.exe starts the client"
     $ours = -not (& $foreign)
     if (-not $ours) {
         Write-Host "note: $exe is not the installer's, so it stays as it is, and ``currents`` starts that program, not Currents. To have Currents there, move it away and install again. Until then the command is $cmd"
     }
+    & $gone
     if ($starts -and $ours) {
-        & $place
+        Add-New $exe $program -aside "replaced"
         # Lines that name currents.cmd go on working.
         $wrapper = "@rem For lines that name this file, installed by install.ps1. The command is currents.exe beside it.`r`n@`"%~dp0currents.exe`" %*`r`n"
     } else {
@@ -1080,25 +1156,105 @@ try {
             "set `"PATH=%~dp0;%PATH%`"`r`nfor %%I in (`"%~dp0..\share\currents`") do set `"CURRENTS_SHARE=%%~fI`"`r`n" +
             "`"%CURRENTS_SHARE%\venv\Scripts\python.exe`" -I `"%CURRENTS_SHARE%\currents.py`" %*`r`n"
     }
-    Again { [IO.File]::WriteAllText($cmd, $wrapper) }
-    if ($ours -and -not $starts) { . $away; & $gone }   # it would go before the .cmd
+    Add-New $cmd -text $wrapper -aside "replaced"
+    if ($ours -and -not $starts) { [void]$changes.Add(@("", $exe, "replaced")) }   # it goes away: it would go before the .cmd
     # The old name, only on a computer that had it. Until v0.5.13 this .cmd came to every computer: there it stays, and nothing more by that name comes.
     $oldCmd = Join-Path $BinDir "islandmail.cmd"
     if (-not $before -and -not (Test-Path -LiteralPath $oldCmd)) {
     } elseif ((Test-Path $oldCmd) -and -not (Select-String -Quiet -SimpleMatch "installed by install.ps1" $oldCmd)) {
         Write-Host "note: $oldCmd is not the installer's, so it stays as it is"
     } else {
-        Again { [IO.File]::WriteAllText($oldCmd, "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0$(if ($starts -and $ours) { "currents.exe" } else { "currents.cmd" })`" %*`r`n") }
+        Add-New $oldCmd -text "@rem The old name of currents, installed by install.ps1.`r`n@`"%~dp0$(if ($starts -and $ours) { "currents.exe" } else { "currents.cmd" })`" %*`r`n" -aside "replaced"
     }
     $exe = Join-Path $BinDir "islandmail.exe"
     if ($before) {
         if (& $foreign) { Write-Host "note: $exe is not the installer's, so it stays as it is" }
-        elseif (& $has $program "islandmail.exe does too") { & $place }
-        else { . $away; & $gone }   # an older release: it would go before the .cmd, and start a node
+        else {
+            & $gone
+            if (& $has $program "islandmail.exe does too") { Add-New $exe $program -aside "replaced" }
+            else { [void]$changes.Add(@("", $exe, "replaced")) }   # an older release: it would go before the .cmd, and start a node
+        }
     }
 
-    & $node --version
-    if ($LASTEXITCODE -ne 0) { Die "the installed currents-node does not run" }
+    # The client's private Python environment. The one that is in use is never worked in: a new one is made beside it, looked at, and only
+    # then takes its place. The packages' own files need no pip in it, which takes several seconds.
+    $same = [IO.File]::ReadAllText((Join-Path $tmp "requirements.txt")).Replace("`r", "").Trim() -eq $Requirements.Replace("`r", "").Trim()
+    $vpy = Join-Path $venv "Scripts\python.exe"
+    $newVenv = "$venv.new"
+    $runs = { param($python) (Test-Path $python) -and $(if ($same) { Quiet $python @("-I", "-B", $packages, "there") } else { Quiet $python @("-I", "-B", "-c", "from cryptography import x509") }) -eq 0 }
+    if (-not ($same -and $how -eq "own" -and (& $runs $vpy))) {
+        Remove-Item -Recurse -Force -LiteralPath $newVenv -ErrorAction SilentlyContinue
+        $newPy = Join-Path $newVenv "Scripts\python.exe"
+        # Of the same Python as the one that is there, if that runs.
+        $base = @(if ((Test-Path $vpy) -and (Quiet $vpy @("-I", "-B", "-c", "import sys; sys.exit(sys.version_info < (3, 9))")) -eq 0) { $vpy })
+        $done = $false
+        if ($same -and $how -eq "venv" -and -not $base) { $done = (Move-Venv (Join-Path $tmp "venv") $newVenv) -and (& $runs $newPy) }
+        elseif ($same) {
+            $files = Join-Path $tmp "packages"
+            if ($how -eq "own" -and -not $ownIndex -and (Quiet $vpy @("-I", "-B", $packages, "fetch", $files)) -eq 0) { $how = "packages" }
+            if ($how -eq "packages") {
+                $by = @(if ($base) { $base } else { $python })
+                if ((Quiet $by[0] (@($by | Select-Object -Skip 1) + @("-I", "-B", "-m", "venv", "--without-pip", $newVenv))) -eq 0) {
+                    Copy-Item (Join-Path $files "*") (Join-Path $newVenv "Lib\site-packages") -Recurse
+                    $done = & $runs $newPy
+                }
+            }
+        }
+        if (-not $done) {
+            Remove-Item -Recurse -Force -LiteralPath $newVenv -ErrorAction SilentlyContinue
+            New-Venv $newVenv @("-r", (Join-Path $tmp "requirements.txt")) $base
+            if (-not (& $runs $newPy)) { Die "the new Python environment for the client does not run: $LastLine. $WhatFor" }
+        }
+        try { Set-Venv $newVenv $venv { & $runs $vpy } } catch { Die "the new Python environment could not take its place: $("$_".Trim()). $WhatFor" }
+    }
+    # From here on nothing needs room. A running exe cannot be overwritten but can be renamed: each old file is moved aside first. One moved
+    # aside earlier may still run, and then can't be deleted: this one gets another name. If one can't take its place, all are as
+    # they were, the environment, too: the next release's client may want other packages than this one.
+    $clear = { foreach ($exe in $node, $oldNode) {
+        Get-ChildItem -LiteralPath $BinDir -Filter "$(Split-Path -Leaf $exe).old*" | Remove-Item -Force -ErrorAction SilentlyContinue
+    } }
+    & $clear
+    $moved = New-Object Collections.ArrayList   # each: the place, and where the old one is now
+    try {
+        foreach ($change in $changes) {
+            $new, $to, $word = $change
+            $aside = ""
+            if (Test-Path -LiteralPath $to) {
+                for ($n = 1; $true; $n++) {
+                    $free = "$to.$word$n"
+                    Remove-Item -Force -LiteralPath $free -ErrorAction SilentlyContinue
+                    if (-not (Test-Path -LiteralPath $free)) { break }
+                }
+                Again { Move-Item -LiteralPath $to -Destination $free }
+                $aside = $free
+            }
+            [void]$moved.Add(@($to, $aside))
+            if ($new) { Again { Move-Item -LiteralPath $new -Destination $to } }
+        }
+    } catch {
+        $moved.Reverse()
+        foreach ($m in $moved) {
+            Remove-Item -Force -LiteralPath $m[0] -ErrorAction SilentlyContinue
+            if ($m[1]) { Move-Item -LiteralPath $m[1] -Destination $m[0] -Force -ErrorAction SilentlyContinue }
+        }
+        $left = @($moved | Where-Object { $_[1] -and (Test-Path -LiteralPath $_[1]) } | ForEach-Object { "$($_[1]) (it was $($_[0]))" }) + @(Undo-Venv $newVenv $venv)
+        if ($left) { Write-Host "currents install: these could not be put back, so Currents may not start until you run the same line again: $($left -join ', ')" -ForegroundColor Red }
+        else { Clear-Old $venv; Write-Host "currents install: nothing was changed, the installed version goes on" -ForegroundColor Red }
+        throw
+    }
+    foreach ($m in $moved) { if ($m[1]) { Remove-Item -Force -LiteralPath $m[1] -ErrorAction SilentlyContinue } }   # nothing stays of a program that doesn't run
+    & $clear
+    Clear-Old $venv
+    $WhatFor = ""
+
+    # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
+    if ((Test-Path (Join-Path $HOME ".local\share\islandmail")) -and (Select-String -Quiet -SimpleMatch '"old-paths"' (Join-Path $Share "currents.py"))) {
+        if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "old-paths")) -ne 0) {
+            # `currents update` shows only the lines that begin so.
+            Write-Host "currents: the programs under the old name could not be led to the new ones ($("$LastLine" -replace '^currents: ', '')). Once more: currents restart"
+        }
+    }
+
     $help = Start-Beside (Join-Path $venv "Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "--help") "help"   # beside the next, which can take a second
 
     # The user's own Path as it is written: [Environment] would put in what each %VARIABLE% stands for today, for good.
@@ -1159,11 +1315,16 @@ try {
         Write-Host ""
         Write-Host "An invite that comes later is no trouble: currents join takes it, and a network that nobody has used gives way."
     }
+} catch {
+    # What failed can have had other words for it.
+    $full = Full-Disk $_.Exception
+    if ($full) { Write-Host "currents install: there is no room left on the disk with $full. ${WhatFor}Make some (300 MB are enough), then run the same line again" -ForegroundColor Red }
+    throw
 } finally {
     # What still downloads when something else failed ends first: a file that is open can't be deleted.
     foreach ($d in $coming.Values) { if ($d.Client) { $d.Client.CancelAsync() } }
     foreach ($d in $coming.Values) { if ($d.Client) { try { [void]$d.Task.Wait(2000) } catch { }; $d.Client.Dispose() } }
     foreach ($n in $kept.Keys) { [Environment]::SetEnvironmentVariable($n, $kept[$n]) }  # this may be the user's own session (irm | iex)
     Pop-Location
-    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    foreach ($left in @($tmp, $newVenv) + @($ready)) { if ($left) { Remove-Item -Recurse -Force -LiteralPath $left -ErrorAction SilentlyContinue } }
 }

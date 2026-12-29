@@ -132,6 +132,8 @@ except ImportError:
         sys.exit("currents: this Python has no package cryptography of its own (one in your user folder or on PYTHONPATH isn't read here). To mend it, " + NO_PACKAGE)
     sys.exit("currents: this file alone lacks the Python package cryptography. The installer brings all it needs, without a build: "
              "https://github.com/SauersML/currents#install (or for this file alone: python3 -m pip install cryptography)")
+except Exception as e:  # half a package, or files of two versions, as when the computer went off during an installation
+    sys.exit("currents: the Python package cryptography is damaged here (%s). To mend it, " % type(e).__name__ + NO_PACKAGE)
 
 
 _isolated = {}  # python: whether it finds cryptography with -I
@@ -5384,8 +5386,18 @@ def store_free(config, secs):
             time.sleep(0.1)
 
 
+def clear_old_environment():
+    # On Windows the installer can't delete the Python environment from before while a program runs from it, as `currents update` itself does.
+    # Whatever is still in use stays for the next time. Only by a client that runs from the new one: so that one is whole.
+    share = os.path.dirname(os.path.abspath(__file__))
+    if os.name == "nt" and same_place(sys.prefix, os.path.join(share, "venv")):
+        for name in ("venv.old", "old"):
+            shutil.rmtree(os.path.join(share, name), ignore_errors=True)
+
+
 def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
+    clear_old_environment()
     by_hand = getattr(a, "bring_over", False)
     if by_hand and a.config:
         raise Fail("--bring-over is for the folder of this user, not for a --config")

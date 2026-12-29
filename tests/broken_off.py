@@ -51,13 +51,23 @@ def with_steps(text):
     if WINDOWS:
         text = once(text, "function Put-Packages(", "$script:steps = 0\nfunction Step { $script:steps++; if (\"$script:steps\" -eq $env:BREAK_AT) { [Environment]::Exit(%d) } }\n"
                     "function Put-Packages(" % ENDED)
-        text = once(text, "        foreach ($f in @(if ($one.PSIsContainer)", "        Step\n        foreach ($f in @(if ($one.PSIsContainer)")
-        text = once(text, "        if ($one.PSIsContainer) { Remove-Item -Recurse", "        Step\n        if ($one.PSIsContainer) { Remove-Item -Recurse")
-        return once(text, "foreach ($one in $new) { Move-Item", "foreach ($one in $new) { Step; Move-Item")
-    text = once(text, "own_python() {\n", "steps=0\nStep() { steps=$((steps + 1)); [ \"$steps\" != \"${BREAK_AT:-}\" ] || { kill -9 $$; exit 1; }; }\nown_python() {\n")
+        # The packages alone, as while a program runs from the environment.
+        text = once(text, "            foreach ($f in @(if ($one.PSIsContainer)", "            Step\n            foreach ($f in @(if ($one.PSIsContainer)")
+        text = once(text, "            if ($one.PSIsContainer) { Remove-Item -Recurse", "            Step\n            if ($one.PSIsContainer) { Remove-Item -Recurse")
+        text = once(text, "        foreach ($one in $new) {\n", "        foreach ($one in $new) {\n            Step\n")
+        # The whole folder.
+        text = once(text, "        try { [IO.Directory]::Move($venv, $old) } catch {", "        Step\n        try { [IO.Directory]::Move($venv, $old) } catch {")
+        text = once(text, "        [IO.Directory]::Move($new, $venv)\n", "        Step\n        [IO.Directory]::Move($new, $venv)\n        Step\n")
+        return once(text, "    foreach ($gone in $old, ", "    Step\n    foreach ($gone in $old, ")
+    # Both shells are ended, so that nothing tidies up, as when the power goes.
+    text = once(text, "own_python() {\n", "steps=0\nStep() { steps=$((steps + 1)); [ \"$steps\" != \"${BREAK_AT:-}\" ] || { kill -9 $$; sh -c 'kill -9 $PPID'; sleep 5; }; }\nown_python() {\n")
     text = once(text, 'mv "$tmp/packages"/* "$lib/"\n', 'for p in "$tmp/packages"/*; do Step; mv "$p" "$lib/"; done\n')
-    return once(text, '{ rm -rf "$venv.old"; mv "$venv" "$venv.old"; mv "$new" "$venv"; rm -rf "$venv.old"; }',
-                '{ Step; rm -rf "$venv.old"; Step; mv "$venv" "$venv.old"; Step; mv "$new" "$venv"; Step; rm -rf "$venv.old"; }')
+    # In one step, and in two as where the system or the disk can't do that.
+    text = once(text, '    ! "$1/bin/python" -I -B -c \'import ctypes', '    Step\n    [ -n "${TWO_STEPS:-}" ] || ! "$1/bin/python" -I -B -c \'import ctypes')
+    text = once(text, 'then exchange "$new" "$venv"; else', 'then exchange "$new" "$venv" && Step; else')
+    text = once(text, '    rm -rf "$2.old"\n    [ ! -e "$2.old" ]', '    Step\n    rm -rf "$2.old"\n    [ ! -e "$2.old" ]')
+    text = once(text, '    mv "$2" "$2.old" || return 1\n    mv "$1" "$2" ||', '    Step\n    mv "$2" "$2.old" || return 1\n    Step\n    mv "$1" "$2" ||')
+    return once(text, 'return 1; }\n    rm -rf "$2.old"\n', 'return 1; }\n    Step\n    rm -rf "$2.old"\n')
 
 
 def main():
@@ -117,28 +127,44 @@ def main():
             f.write(re.sub(r"(?m)^Version: .*$", "Version: 1.0.0", said, count=1))
         os.rename(info[0], os.path.join(os.path.dirname(info[0]), "cffi-1.0.0.dist-info"))
 
-    failed = 0
+    failed, done = 0, {}
     code, said = install(script, dist)
     assert code == 0 and whole(), said
-    for step in range(1, 100):
+    ways = {"the whole folder": 3, "while a program runs from it": 8} if WINDOWS else {"in one step": 4, "in two steps": 8}   # at least so many steps
+    for way, step in ((w, n) for w in ways for n in range(1, 100)):
+        if way in done:
+            continue
         make_older()
-        code, said = install(ending, dist, BREAK_AT=str(step))
+        user = None
+        if way == "while a program runs from it":
+            user = subprocess.Popen([python, "-I", "-c", "import sys; print('runs', flush=True); sys.stdin.read()"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=work)
+            user.stdout.readline()
+        try:
+            code, said = install(ending, dist, BREAK_AT=str(step), **({"TWO_STEPS": "1"} if way == "in two steps" else {}))
+        finally:
+            if user:
+                user.stdin.close()
+                user.wait()
         if code == 0:   # there are no more steps
-            break
+            done[way] = step - 1
+            good = step - 1 >= ways[way] and whole()
+            failed += not good
+            print("%s %s: %d steps, and the whole exchange goes through" % ("PASS" if good else "FAIL", way, step - 1), flush=True)
+            continue
         ended = code == (ENDED if WINDOWS else -9)
         hurt = not whole()
         code, again = install(script, signed)
         ok = ended and code == 0 and "not checked who built" not in again and whole(same)
         failed += not ok
-        print("%s ended before step %d%s: the next run repairs it%s" % ("PASS" if ok else "FAIL", step, ", when the client didn't run or was older" if hurt else "",
+        print("%s %s, ended before step %d%s: the next run repairs it%s" % ("PASS" if ok else "FAIL", way, step, ", when the client didn't run or was older" if hurt else "",
                                                                          "" if ok else "\n" + said[-1500:] + "\n----\n" + again[-1500:]), flush=True)
         if not ok:
             shutil.rmtree(venv, ignore_errors=True)
             code, said = install(script, dist)
             assert code == 0 and whole(), said
-    enough = step > 8   # 9 on a Mac, 11 on Linux, 15 on Windows: as many as there are packages, and four renames or removals
-    print("%s %d steps, and the whole exchange goes through" % ("PASS" if enough and whole() else "FAIL", step - 1))
-    failed += not (enough and whole())
+    if len(done) != len(ways):
+        failed += 1
+        print("FAIL not every way came to its end: %s" % done)
     shutil.rmtree(work, ignore_errors=True)
     print("%d failed" % failed)
     return 1 if failed else 0

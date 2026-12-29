@@ -386,7 +386,7 @@ def fetch(files, to):
 
 
 def there(files):
-    """Whether this Python has the packages FILES, whole. After an exchange that was cut off, as by a power cut, the versions can be right
+    """Whether this Python has the packages FILES, whole (PyPy, which brings cffi itself, may say no: then it is made anew). After an exchange that was cut off, as by a power cut, the versions can be right
     and the files of two versions, or missing: so each file is compared with the hash in its package's own list."""
     from importlib import metadata
     try:

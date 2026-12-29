@@ -6371,6 +6371,60 @@ mod tests {
         net_a.shutdown().await
     }
 
+    /// Counts who dials it, and closes each connection.
+    #[derive(Debug, Clone, Default)]
+    struct Dialled(Arc<AtomicU64>);
+
+    impl ProtocolHandler for Dialled {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            self.0.fetch_add(1, Relaxed);
+            conn.close(0u32.into(), b"done");
+            Ok(())
+        }
+    }
+
+    /// A guest that opens one connection after another, says on each that it has something, and answers no question there: the inviting
+    /// node dials it all the same, after `SAID_ON_TRIES` of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_answers_on_none_of_its_connections_is_dialled() -> Result<()> {
+        let (a, c) = (Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&c, &a], "dana");
+        list.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into()] }];
+        let of = |s: &Seed| -> Result<SocketAddrV4> { Ok(list.nodes.iter().find(|n| n.key == fmt_key(&s.public())).unwrap().addrs[0].parse()?) };
+        let (at_a, at_c) = (of(&a)?, of(&c)?);
+        let dialled = Dialled::default();
+        let peer = endpoint_builder(false, false).bind_addr(at_c)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer.clone()).accept(SYNC_ALPN, dialled.clone()).spawn();
+        let (_, net) = running(stopped(std::slice::from_ref(&list), std::slice::from_ref(&a), &[])?).await?.pop().unwrap();
+        let asked = Arc::new(AtomicU64::new(0));
+        let speaks = tokio::spawn({
+            let (asked, network) = (asked.clone(), list.network.clone());
+            let to = EndpointAddr::new(EndpointId::from_bytes(&a.public()).unwrap()).with_ip_addr(at_a.into());
+            async move {
+                let mut open = Vec::new();
+                loop {
+                    let conn = peer.connect(to.clone(), SYNC_ALPN).await.unwrap();
+                    let _ = call(&conn, &network, &Req::Pull).await;
+                    let asked = asked.clone();
+                    open.push(tokio::spawn(async move {
+                        let mut held = Vec::new();
+                        while let Ok(question) = conn.accept_bi().await { asked.fetch_add(1, Relaxed); held.push(question); }
+                    }));
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+        });
+        until("it is asked on its own connection", || asked.load(Relaxed) > 0).await;
+        let before = dialled.0.load(Relaxed);
+        let soon = tokio::time::timeout(Duration::from_secs(30), until("it is dialled", || dialled.0.load(Relaxed) > before)).await;
+        assert!(soon.is_ok(), "not dialled in 30 s, asked on {} of its connections", asked.load(Relaxed));
+        speaks.abort();
+        net.shutdown().await?;
+        router.shutdown().await?;
+        Ok(())
+    }
+
     /// More letters in a minute than hints that are followed at once: each is there soon all the same, not with the next periodic sync.
     #[tokio::test(flavor = "multi_thread")]
     async fn many_letters_of_a_guest_in_a_minute_arrive_soon() -> Result<()> {

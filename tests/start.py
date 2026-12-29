@@ -40,6 +40,7 @@ currents.main()
 
 def main():
     a, work = suite_args("currents")
+    im = client_module()
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("a", "b", "beside b", "c", "d")}
 
     def path(host, *names):
@@ -148,6 +149,8 @@ def main():
             old = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # reads until the end
             with open(path("a", "node", "node.pid"), "w") as f:
                 f.write("%d\n" % old.pid)
+            # A program that has just begun may still show another command line, and the client gives it only half a second for that.
+            wait_for(lambda: im.runs_node(path("a", "node", "config.json")), timeout=30)
             t = threading.Thread(target=lambda: got.append(cl("a", *args, script=looks, CLIENT=a.currents, LOOKED=looked)))
             t.start()
             wait_for(lambda: got or os.path.exists(looked), timeout=60)

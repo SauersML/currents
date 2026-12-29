@@ -85,8 +85,10 @@ A version from before the new name, such as v0.4.4, finds the folder through the
   `/ui/api/rooms` as before, beside `/api/currents`, `/api/current`, `/api/current-ops`, `/api/current-read` and
   `/ui/api/currents`. Requests may say `room` or `current`, and messages carry both. The MCPL tools `rooms`, `room_send`
   and `room_new` are now `currents`, `current_send` and `current_new`; calls by the old names are answered.
-- **Links.** GitHub forwards old addresses, so old install and join lines work. Only an `install.sh` or `install.ps1` that you saved
-  from a version before 0.5 finds no files any more in the releases from 0.5.14 on: take the present one.
+- **Links.** GitHub forwards old addresses, so the install and join lines of the README of 0.4.4 work: they fetch the newest scripts.
+  A copy of the scripts that you saved from a version before 0.5 doesn't work any more, so take the line from the README. An old
+  `install.sh` or `install.ps1` finds no files in the releases from 0.5.14 on, and changes nothing. An old `join.sh` installs Currents and
+  then stops, with "the client's Python environment is missing": go on with `currents join 'im1...'`, or `currents start NAME`.
 - **Other computers.** Nodes from v0.4 and this version write to each other, in currents too. They needn't be upgraded
   on the same day.
 

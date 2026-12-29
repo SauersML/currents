@@ -259,6 +259,8 @@ class Home:
                 os.chmod(os.path.join(tools, n), 0o755)
         clean = {k: v for k, v in os.environ.items() if not re.match(r"CURRENTS_|ISLANDMAIL_|CLAUDE|CODEX|PI_|OPENCODE|ANTIGRAVITY|XDG_|AI_AGENT|HTTPS?_PROXY|https?_proxy", k)}
         self.env = dict(clean, HOME=self.dir, USERPROFILE=self.dir, STAND_IN=self.state, PATH=os.pathsep.join([self.bin, tools, clean["PATH"]]))
+        if WINDOWS:  # the registry is the real user's, also for a pretend home: its entry for the waiters' job is not this home's
+            self.env["CURRENTS_NOTIFY_LABEL"] = "org.currents.notify.pretend-%d" % self.api
         rc, out = self.cl("start", "moss", "--no-relay", "--listen", "127.0.0.1:%d" % self.udp, "--api", "127.0.0.1:%d" % self.api, "--no-notify")
         check("%s, %s: a home with the old folder" % (version, by), rc == 0 and os.listdir(self.old) and not os.path.lexists(self.new), "" if rc == 0 else out)
         self.cl("--as", "moss.tea", "whoami")
@@ -374,7 +376,7 @@ class Home:
     def fresh(self, run=True):
         self.stop_all()
         if os.path.lexists(self.dir):
-            if not wait_for(lambda: self.gone(self.dir), timeout=30)[0]:
+            if not wait_for(lambda: self.end_jobs() or self.gone(self.dir), timeout=30)[0]:
                 check("nothing of the last run holds this home", False, self.held())
                 wait_for(lambda: self.gone(self.dir), timeout=120)
         shutil.copytree(self.kept, self.dir, symlinks=True)
@@ -436,7 +438,20 @@ class Home:
             return any(os.path.exists(os.path.join(self.state, n + ".enabled")) for n in ("islandmail-node", "currents-node"))
         return self.by != "launchd" or bool(login_files(self))
 
+    def jobs(self):
+        # Windows: the waiters' jobs of this home, by the lock that they have open. Their command line doesn't say whose they are.
+        locks = [os.path.join(d, "notify", "keep.lock") for d in (self.old, self.new)] if WINDOWS else []
+        return sorted({int(x.split()[0]) for x in holders([f for f in locks if os.path.isfile(f)]) if re.match(r"\d+ python", x, re.I)})
+
+    def end_jobs(self):
+        for p in self.jobs():
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
+
     def stop_all(self):
+        self.end_jobs()
         for f in os.listdir(self.state):
             if f.endswith(".run"):
                 try:
@@ -452,14 +467,6 @@ class Home:
             except OSError:
                 pass
         wait_for(lambda: not self.running(), timeout=20)
-        if os.name == "nt":  # a move starts the job that keeps waiters running again, where Windows has it at login, as after real_login_windows.py
-            locks = {os.path.realpath(os.path.join(self.dir, f, "notify", "keep.lock")) for f in (".islandmail", ".currents")}
-            for one in holders([f for f in locks if os.path.exists(f)]):
-                pid = one.split()[0]
-                line = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter 'ProcessId=%s').CommandLine" % pid],
-                                      capture_output=True, text=True, errors="replace").stdout.strip() if pid.isdigit() else ""
-                if line.endswith("notify keep"):
-                    os.kill(int(pid), signal.SIGTERM)
 
     # What has to hold.
     def whole(self, what, folder=None):
@@ -731,6 +738,23 @@ def goes_wrong(h):
               and len([k for k in before if k.startswith(("Library", ".config"))]) == len([k for k in h.picture() if k.startswith(("Library", ".config"))]))
         rc, out = h.cl("restart")
         h.whole("%s failed: the next restart brings it over" % what)
+
+
+def waiters_job(h):
+    # The job that keeps waiters running has a file in the folder open, and Windows moves no such folder.
+    if not WINDOWS:
+        return
+    h.fresh()
+    subprocess.Popen([sys.executable, *ISOLATED, h.a.currents, "notify", "keep"], env=h.env, cwd=h.work, creationflags=0x8 | 0x200,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check("the waiters' job runs in the old folder", wait_for(h.jobs, timeout=30)[0])
+    before = h.jobs()
+    rc, out = h.cl("restart")
+    check("the waiters' job runs: the restart brings the folder over", rc == 0 and "under Currents" in out, out[-600:])
+    h.whole("the waiters' job runs: all of it is there")
+    check("and the job runs again, once", wait_for(lambda: len(h.jobs()) == 1 and h.jobs() != before, timeout=30)[0], (before, h.jobs()))
+    h.fresh()
+    check("a new home has no job of the last one", not h.jobs(), h.jobs())
 
 
 def held_by_others(h):
@@ -1266,6 +1290,7 @@ def main():
         undone_and_made(h)
         only_login(h)
         goes_wrong(h)
+        waiters_job(h)
         held_by_others(h)
         no_note(h)
         if h.by in ("launchd", "systemd"):

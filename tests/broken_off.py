@@ -93,7 +93,7 @@ def with_steps(text):
     # In one step, and in two as where the system or the disk can't do that.
     text = once(text, '    ! "$1/bin/python" -I -B -c \'import ctypes', '    Step\n    [ -n "${TWO_STEPS:-}" ] || ! "$1/bin/python" -I -B -c \'import ctypes')
     text = once(text, '&& exchange "$new" "$venv"; }', '&& exchange "$new" "$venv" && Step; }')
-    text = once(text, '2>/dev/null || { mv "$1" "$2.old"; return; }', '2>/dev/null || { Step; mv "$1" "$2.old"; return; }')
+    text = once(text, '2>/dev/null || { mv "$1" "$2.old"; return $?; }', '2>/dev/null || { Step; mv "$1" "$2.old"; return $?; }')
     text = once(text, '    rm -rf "$2.old"\n    [ ! -e "$2.old" ]', '    Step\n    rm -rf "$2.old"\n    [ ! -e "$2.old" ]')
     text = once(text, '    mv "$2" "$2.old" || return 1\n    mv "$1" "$2" ||', '    Step\n    mv "$2" "$2.old" || return 1\n    Step\n    mv "$1" "$2" ||')
     # The programs, one after the other, and what is cleared away then.

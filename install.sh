@@ -1025,7 +1025,7 @@ exchange() {  # folder $1 takes the place of $2, and $2 is $2.old then: it stays
     ! "$1/bin/python" -I -B -c 'import ctypes, os, sys
 a, b = map(os.fsencode, sys.argv[1:])
 c = ctypes.CDLL(None)
-sys.exit(1 if (c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)) else 0)' "$1" "$2" 2>/dev/null || { mv "$1" "$2.old"; return; }
+sys.exit(1 if (c.renamex_np(a, b, 2) if sys.platform == "darwin" else c.renameat2(-100, a, -100, b, 2)) else 0)' "$1" "$2" 2>/dev/null || { mv "$1" "$2.old"; return $?; }   # not `return`: see full_disk
     mv "$2" "$2.old" || return 1
     mv "$1" "$2" || { rm -rf "$2"; mv "$2.old" "$2"; return 1; }
 }

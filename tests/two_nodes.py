@@ -145,12 +145,12 @@ def wait_for(fn, timeout=20, every=0.2):
 
 
 def open_again(path, mode="r", secs=5):
-    """open() for a file that a running node replaces, as its trust file: in that instant Windows refuses it to everybody else."""
+    """open() for a file that is there and that another program replaces, as a node its trust file: in that instant Windows refuses it, or doesn't find it."""
     until = time.monotonic() + secs
     while True:
         try:
             return open(path, mode)
-        except PermissionError:
+        except (PermissionError, FileNotFoundError):
             if os.name != "nt" or time.monotonic() > until:
                 raise
         time.sleep(0.01)

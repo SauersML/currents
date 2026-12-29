@@ -91,7 +91,8 @@ impl Node {
         let (list, agents) = (self.members.read().unwrap().clone(), self.agents());
         let b = self.brought(current)?.ok_or_else(none)?;
         let mut nodes: BTreeSet<String> = b.by.values().filter(|(_, who)| same(who, agent)).map(|(node, _)| node.clone()).collect();
-        if b.state.is_member(agent) { nodes.extend(members::named(&agents, agent).flat_map(|a| a.homes.iter().map(fmt_key))); }
+        // Also of one who has left since, with those that it brought in still there.
+        if !nodes.is_empty() || b.state.is_member(agent) { nodes.extend(members::named(&agents, agent).flat_map(|a| a.homes.iter().map(fmt_key))); }
         for n in &nodes {
             if self.one_of_ours(n, &list)? {
                 return Err(ApiError::new(400, format!("nobody was removed: {agent} is on a computer of your own. Name whom you mean: currents current remove {current} @NAME")));
@@ -137,7 +138,11 @@ impl Node {
                 if self.store.has_setting(&keys[keys.len() - 1])? { continue }
                 let (place, arg) = if plain(current) { (current.as_str(), current.as_str()) }
                     else { ("a current of yours whose name is not shown here (currents list has it)", "CURRENT") };
-                let all = self.all_of(current, agent)?.names.len();
+                // One of these that has no answer, as where AGENT is on a computer of one's own, too, doesn't keep back the others.
+                let all = match self.all_of(current, agent) {
+                    Ok(out) => out.names.len(),
+                    Err(e) => { tracing::warn!("places in {current}: {}", e.message); continue }
+                };
                 let too = if b.state.is_member(agent) { format!(", {agent} too") } else { String::new() };
                 let text = format!("{agent}'s computer has brought {brought} names into {place} that are at home there or not known here. {} If that is right for you, there is nothing to do. \
                     To take out all {all} of that computer{too}: currents current remove {arg} --of {agent} (it shows them first, and removes nobody without --yes)",

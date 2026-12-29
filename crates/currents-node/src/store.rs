@@ -1333,7 +1333,7 @@ impl Store {
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
         db.execute_batch(crate::held::TABLE)?;
-        db.execute_batch(crate::put_back::TABLE)?;
+        crate::put_back::init(&db)?;
         grants.store(db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE k = ?) OR NOT EXISTS (SELECT 1 FROM grants)", [GRANTS_SORTED], |r| r.get(0))?,
                      std::sync::atomic::Ordering::Release);
         let mut free = (0..=READERS).map(|_| {
@@ -4298,6 +4298,11 @@ impl Store {
 
     pub fn set_mark(&self, key: &str) -> Result<()> {
         self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [key])?;
+        Ok(())
+    }
+
+    pub fn clear_mark(&self, key: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM settings WHERE k = ?", [key])?;
         Ok(())
     }
 

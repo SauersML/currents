@@ -415,6 +415,33 @@ def makers_key(s):  # moss takes wren out after the copy, and has a new key then
     s.check("wren got nothing", not got, got)
 
 
+def leavers_key(s):  # wren leaves after the copy, and gives up the key it did that with: on fern's computer that never counts
+    k = lambda n: os.path.join(s.dir, "wren-%d.json" % n)
+    wren = lambda *w: s.net.client("c", *w, timeout=150, PATH=os.path.dirname(os.path.abspath(a.bin)) + os.pathsep + os.environ["PATH"], **s.env)
+    rc, out = wren("identity", "incept", "--next-out", k(1), "--no-witnesses")
+    log = lambda h: s.query(h, "SELECT count(*) FROM kel_objects")[0]
+    s.check("wren has a log of its keys, and fern's computer knows it", rc == 0 and wait_for(lambda: log("b") >= 1, timeout=60, every=1)[0], out)
+    s.take_copy()
+    s.between()
+    rc, out = s.cl("wren", "current", "leave", P)
+    s.check("wren left", rc == 0 and wait_for(lambda: all("wren" not in s.members(n) for n in ("moss", "dana", "fern")), timeout=60, every=1)[0], out)
+    rc, out = wren("identity", "rotate", "--compromised", "--rotation-key", k(1), "--next-out", k(2), "--wait", "90")
+    s.check("wren has a new key", rc == 0 and "rotated to" in out, out)
+    s.check("dana's computer knows of it", wait_for(lambda: log("d") >= 2, timeout=60, every=1)[0])
+    s.put_back()
+    s.check("noticed", wait_for(lambda: noticed(s), timeout=60, every=1)[0])
+    time.sleep(15)  # more than two questions to each computer
+    t = ["words %d after it" % i for i in range(4)]
+    rc, out = s.send(t[0])
+    s.check("held, and it says what to do", rc != 0 and "wren left " + P in out and "current remove %s @wren" % P in out and "--to-these " in out, out)
+    rc, out = s.cl("moss", "current", "remove", P, "@wren")
+    s.check("moss takes wren out", rc == 0, out)
+    s.check("fern is free by itself", wait_for(lambda: s.send(t[1])[0] == 0, timeout=90, every=2)[0], s.send(t[2])[1][-700:])
+    s.check("dana reads fern", s.send(t[3])[0] == 0 and wait_for(lambda: s.has("dana", t[3]), timeout=60, every=2)[0])
+    got = [x for x in t if s.has("wren", x)]
+    s.check("wren got nothing", not got, got)
+
+
 def vouched_adds(s):  # wren, for whom only moss vouches, adds lark after the copy
     s.take_copy()
     rc, out = s.cl("wren", "current", "add", P, "@lark")
@@ -745,6 +772,7 @@ stories = [(came_back, dict(name="no key files")), (came_back, dict(name="with k
            (ended_key, dict(name="a change under an ended key", lark=True)), (ended_key, dict(name="a change under an ended key with key files", keys=True, lark=True)),
            *((makers_key, dict(name="moss's new key by %s%s" % (key, " with key files" if keys else ""), key=key, keys=keys))
              for key in ("rotate", "revoke", "compromised") for keys in (False, True)),
+           (leavers_key, dict(name="wren left and has a new key")), (leavers_key, dict(name="wren left and has a new key, with key files", keys=True)),
            (vouched_adds, dict(name="a vouched member adds", lark=True, vouched=True)),
            (second_only, dict(name="only moss's second one knows", two="moss")), (busy, dict(name="moss writes to others")),
            (came_back, dict(name="an open one with vouched members", open=True, vouched=True))]

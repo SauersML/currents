@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use currents_core::addr::norm;
-use currents_core::current::{creator_of, dm_pair, Event, Meta};
+use currents_core::current::{creator_of, dm_pair, Event, Meta, KNOWN_ADDS};
 use currents_core::envelope::Envelope;
 use currents_core::keys::{fmt_key, PublicKey};
 use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
@@ -19,9 +19,9 @@ use rusqlite::{params, OptionalExtension};
 
 use crate::encryption_keys::EncryptionKeys;
 use crate::node::{ApiError, Node};
-use crate::store::Store;
+use crate::store::{Step, Store};
 
-pub(crate) const TABLE: &str = "
+const TABLE: &str = "
     -- Each sign that this node's folder was put back (`put_back`), and when it was seen here.
     CREATE TABLE IF NOT EXISTS put_back (n INTEGER PRIMARY KEY AUTOINCREMENT, sign TEXT NOT NULL UNIQUE, at INTEGER NOT NULL);
     -- The last sign after which it is known again who is in a current.
@@ -34,11 +34,19 @@ pub(crate) const TABLE: &str = "
     CREATE TABLE IF NOT EXISTS node_key_before (node TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
     -- Changes that were shut here and opened after such a sign, until those in the current have heard of them.
     CREATE TABLE IF NOT EXISTS put_back_opened (env_id TEXT PRIMARY KEY) WITHOUT ROWID;
-    -- Whom the maker of a current took out by a removal that opened and doesn't count here, and when it was written.
+    -- Whom the maker of a current took out by a removal that opened and doesn't count here, or who left by such a letter, and when it was written.
     CREATE TABLE IF NOT EXISTS put_back_refused (env_id TEXT NOT NULL, current TEXT NOT NULL, name TEXT NOT NULL, ts TEXT NOT NULL,
         PRIMARY KEY (env_id, name)) WITHOUT ROWID;
     -- The keys that a node itself showed for one interval, in order; each when it differs from the last.
     CREATE TABLE IF NOT EXISTS node_keys_shown (n INTEGER PRIMARY KEY AUTOINCREMENT, node TEXT NOT NULL, epoch INTEGER NOT NULL, x TEXT NOT NULL);";
+
+pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(TABLE)?;
+    // What the removal says besides (`Meta`). One that v0.5.17 noted lacks it.
+    let _ = db.execute("ALTER TABLE put_back_refused ADD COLUMN meta TEXT", []);
+    Ok(())
+}
+
 /// Changes in one answer.
 pub(crate) const PAGE: usize = 500;
 /// The newest interval that this node had a key for.
@@ -71,8 +79,11 @@ pub(crate) struct Hold {
     pub missing: Vec<String>,
     /// Two computers use this node's key.
     pub twins: bool,
-    /// Whom its maker took out by a removal that doesn't count here. If there are any, nobody's answer is missing.
+    /// Whom its maker took out by a removal that doesn't count here, or who left by such a letter. If there are any, nobody's answer is missing.
     pub refused: Vec<String>,
+    /// The members who have no key any more, so that nothing is sealed to them and nobody can answer for them. If only these are left to
+    /// wait for, too few of the others have answered to go without them.
+    pub keyless: Vec<String>,
 }
 
 impl Store {
@@ -158,16 +169,35 @@ impl Store {
     fn note_refused_removal(&self, id: &str, r: &Removal) -> Result<()> {
         let mut db = self.conn();
         let tx = db.transaction()?;
-        for name in &r.names { tx.execute("INSERT OR IGNORE INTO put_back_refused (env_id, current, name, ts) VALUES (?, ?, ?, ?)", params![id, r.current, name, r.ts])?; }
+        for name in &r.names {
+            tx.execute("INSERT INTO put_back_refused (env_id, current, name, ts, meta) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET meta = excluded.meta",
+                       params![id, r.current, name, r.ts, r.meta])?;
+        }
         tx.commit()?;
         Ok(())
     }
 
-    /// Whom removals that didn't count here took out of `current`: (name, when that was written).
-    fn refused_in(&self, current: &str) -> Result<Vec<(String, String)>> {
+    /// The removals by the maker of `current` that didn't count here, and the letters by which somebody left it.
+    fn refused_in(&self, current: &str) -> Result<Refused> {
         let db = self.read();
-        let mut st = db.prepare_cached("SELECT name, ts FROM put_back_refused WHERE current = ?")?;
-        let out = st.query_map([current], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let mut st = db.prepare_cached("SELECT env_id, name, ts, meta FROM put_back_refused WHERE current = ? ORDER BY ts, env_id")?;
+        let rows: Vec<(String, String, String, Option<String>)> = st.query_map([current], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Refused::default();
+        for (id, name, ts, meta) in rows {
+            let Some(mut meta) = meta.and_then(|m| Meta::stored(&m).ok()).filter(|m| matches!(m.event, Some(Event::Remove { .. } | Event::Leave {}))) else { out.bare.push((name, ts)); continue };
+            let by = if matches!(meta.event, Some(Event::Leave {})) {
+                out.left.insert(name.clone());
+                name
+            } else {
+                // One by an older node doesn't say what it knew: then it knew nothing, so that nobody counts as in who may be out.
+                meta.ext.entry(KNOWN_ADDS.into()).or_insert_with(|| serde_json::json!([]));
+                out.taken.insert(name);
+                creator_of(current).unwrap_or_default().to_string()
+            };
+            if out.steps.iter().any(|s| s.0 == id) { continue; }
+            out.steps.push((id, ts, by, serde_json::to_string(&meta)?, String::new(), 0, i64::MAX));
+        }
         Ok(out)
     }
 
@@ -356,17 +386,21 @@ impl Node {
         Ok(agents.iter().filter(|a| norm(&a.name) == maker).flat_map(|a| a.homes.iter().copied()).collect())
     }
 
-    /// Those in `current`, as far as known here, each with the nodes that are their homes; none of those at home here.
-    fn homes_in(&self, current: &str) -> Result<Vec<(String, HashSet<PublicKey>)>> {
-        let Some(state) = self.current_state(current)? else { return Ok(vec![]) };
+    /// Those in `current`, as far as known here, each with the nodes that are their homes; none of those at home here. And those for whom
+    /// there is no key here: nothing is sealed to them.
+    #[allow(clippy::type_complexity)]
+    fn homes_in(&self, current: &str) -> Result<(Vec<(String, HashSet<PublicKey>)>, HashSet<String>)> {
+        let Some(state) = self.current_state(current)? else { return Ok(Default::default()) };
         let list = self.members.read().unwrap().clone();
         let mut agents = self.agents();
         agents.extend(self.current_vouched(current, &list)?);
         let me = self.me();
-        Ok(state.members.keys().map(|n| {
+        let keyless = state.members.keys().filter(|n| !agents.iter().any(|a| norm(&a.name) == **n)).cloned().collect();
+        let homes = state.members.keys().map(|n| {
             let homes: HashSet<PublicKey> = agents.iter().filter(|a| norm(&a.name) == *n).flat_map(|a| a.homes.iter().copied()).collect();
             (n.clone(), homes)
-        }).filter(|(_, homes)| !homes.contains(&me)).collect())
+        }).filter(|(_, homes)| !homes.contains(&me)).collect();
+        Ok((homes, keyless))
     }
 
     /// Whether posts of an open current are sealed to anybody besides those whom this computer trusts in full: members on guests'
@@ -390,14 +424,15 @@ impl Node {
         let refused = self.refused_removals(current)?;
         if refused.is_empty() { return Ok(None); }
         let since = self.store.put_back_last()?.map_or(0, |(_, at)| at);
-        Ok(Some(Hold { since, missing: vec![], twins: false, refused }))
+        Ok(Some(Hold { since, missing: vec![], twins: false, refused, keyless: vec![] }))
     }
 
-    /// Who is in `current` here only because a removal by its maker doesn't count on this computer, as when the maker's key has
-    /// ended since. For the others they are out. That is over when the maker takes them out or adds them once more, or they leave.
+    /// Who is in `current` here only because a removal by its maker, or the letter by which they left, doesn't count on this computer, as when
+    /// its writer's key has ended since. For the others they are out: whoever isn't in it by the same events with that removal among them (`fold`). So it is over when
+    /// somebody who is in it there adds them once more, too. It can be somebody whom no such removal names: whom one that is out let in.
     pub(crate) fn refused_removals(&self, current: &str) -> Result<Vec<String>> {
         let refused = self.store.refused_in(current)?;
-        if refused.is_empty() { return Ok(vec![]); }
+        if refused.steps.is_empty() && refused.bare.is_empty() { return Ok(vec![]); }
         let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(vec![]) };
         if !state.private() && !self.has_guests(current, &state)? { return Ok(vec![]); }
         let (maker, steps) = (creator_of(current).map(norm), self.store.event_steps(current)?);
@@ -409,49 +444,102 @@ impl Node {
                 _ => false,
             }
         });
-        let names: std::collections::BTreeSet<String> = refused.into_iter().filter(|(n, ts)| state.is_member(n) && !settled(n, ts)).map(|(n, _)| n).collect();
+        // Of one that is noted without what it says only this is known: it is over when its maker names them again, or they leave.
+        let mut names: std::collections::BTreeSet<String> = refused.bare.into_iter().filter(|(n, ts)| state.is_member(n) && !settled(n, ts)).map(|(n, _)| n).collect();
+        if !refused.steps.is_empty() {
+            if let Some((theirs, _)) = self.current_states_with(current, &[], &refused.steps)? {
+                names.extend(state.members.keys().filter(|n| !theirs.is_member(n)).cloned());
+            }
+        }
         Ok(names.into_iter().collect())
     }
 
+    /// Why `names`, from `refused_removals`, are out of `current` for the others.
+    pub(crate) fn why_out(&self, current: &str, names: &[String]) -> Result<Out> {
+        let (refused, mut out) = (self.store.refused_in(current)?, Out::default());
+        for n in names {
+            let of = if refused.taken.contains(n) || refused.bare.iter().any(|(b, _)| b == n) { &mut out.taken } else if refused.left.contains(n) { &mut out.left } else { &mut out.let_in };
+            of.push(n.clone());
+        }
+        Ok(out)
+    }
+
+    /// Since when `name`, who was taken out of `current` or left at `ts`, was out for the others: a removal by the maker that didn't count
+    /// here can have said it before. `steps`: the events here.
+    fn out_since(&self, current: &str, name: &str, ts: &str, refused: &Refused, steps: &[Step]) -> Result<String> {
+        let maker = creator_of(current).map(norm);
+        let let_in = |after: &str| steps.iter().any(|s| s.1.as_str() > after && s.1.as_str() < ts && Some(norm(&s.2)) == maker
+            && matches!(Meta::stored(&s.3).ok().and_then(|m| m.event), Some(Event::Add { members } | Event::Create { members, .. }) if members.iter().any(|m| norm(m) == name)));
+        let mut since = refused.bare.iter().filter(|(n, t)| n == name && t.as_str() < ts && !let_in(t)).map(|(_, t)| t.as_str()).min().unwrap_or(ts).to_string();
+        let Some(first) = refused.steps.iter().map(|s| s.1.as_str()).min() else { return Ok(since) };
+        let times: Vec<&str> = steps.iter().chain(&refused.steps).map(|s| s.1.as_str()).filter(|t| *t >= first && *t < ts)
+            .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        if let Some((_, then)) = self.current_states_with(current, &times, &refused.steps)? {
+            // Back from there, as long as they weren't in it.
+            if let Some((t, _)) = times.iter().zip(&then).rev().take_while(|(_, s)| !s.is_member(name)).last() { since = since.min(t.to_string()); }
+        }
+        Ok(since)
+    }
+
     /// Whether, and why, it is still asked who is in `current`.
-    fn hold_until_heard(&self, current: &str) -> Result<Option<Hold>> {
-        let Some((n, since)) = self.store.put_back_last()? else { return Ok(None) };
-        if dm_pair(current).is_some() { return Ok(None); }
+    pub(crate) fn hold_until_heard(&self, current: &str) -> Result<Option<Hold>> {
+        Ok(self.asked_in(current)?.0)
+    }
+
+    /// The same, and whether it goes on without members who have no key any more. Then nothing is held, but this node may still lack a change
+    /// that only they knew, and it is held again as soon as one of them has a key.
+    fn asked_in(&self, current: &str) -> Result<(Option<Hold>, bool)> {
+        let Some((n, since)) = self.store.put_back_last()? else { return Ok((None, false)) };
+        if dm_pair(current).is_some() { return Ok((None, false)); }
         let late: HashSet<String> = self.store.to_ask()?.into_iter().filter(|(_, first)| *first < now_millis() - ASK_WAIT).map(|(k, _)| k).collect();
         let settled = self.store.number("SELECT n FROM put_back_settled WHERE current = ?", current)? >= n;
-        if settled && late.is_empty() { return Ok(None); }
-        let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(None) };
-        if !state.private() && !self.has_guests(current, &state)? { return Ok(None); }
-        let (mut homes, maker, me) = (self.homes_in(current)?, self.maker_homes(current)?, self.me());
+        if settled && late.is_empty() { return Ok((None, false)); }
+        let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok((None, false)) };
+        if !state.private() && !self.has_guests(current, &state)? { return Ok((None, false)); }
+        let ((mut homes, keyless), maker, me) = (self.homes_in(current)?, self.maker_homes(current)?, self.me());
         if settled {
             // Who made it takes others out, nobody else: a shut letter of another computer hides no removal but that of its own agent.
             let missing: Vec<String> = if maker.is_empty() {
                 homes.into_iter().filter(|(_, homes)| homes.iter().any(|h| late.contains(&fmt_key(h)))).map(|(name, _)| name).collect()
             } else if maker.iter().any(|h| late.contains(&fmt_key(h))) { creator_of(current).map(norm).into_iter().collect() } else { vec![] };
-            return Ok((!missing.is_empty()).then_some(Hold { since, missing, twins: false, refused: vec![] }));
+            return Ok(((!missing.is_empty()).then_some(Hold { since, missing, twins: false, refused: vec![], keyless: vec![] }), false));
         }
         // At home here and elsewhere: they can have taken somebody out there.
         let others: HashSet<PublicKey> = maker.iter().copied().filter(|h| *h != me).collect();
         if maker.contains(&me) && !others.is_empty() { homes.extend(creator_of(current).map(|c| (norm(c), others))); }
         let mut missing = Vec::new();
+        // The nodes that have answered for each.
+        let mut answers: Vec<(String, HashSet<PublicKey>, Vec<PublicKey>)> = Vec::new();
         for (name, homes) in homes {
-            let mut heard = 0;
-            for h in &homes {
-                let waits = maker.is_empty() || maker.contains(h);
-                let h = fmt_key(h);
-                if !(waits && late.contains(&h)) && self.store.number("SELECT n FROM put_back_heard WHERE node = ?", &h)? >= n { heard += 1; }
+            let mut heard = Vec::new();
+            for node in &homes {
+                let (waits, h) = (maker.is_empty() || maker.contains(node), fmt_key(node));
+                if !(waits && late.contains(&h)) && self.store.number("SELECT n FROM put_back_heard WHERE node = ?", &h)? >= n { heard.push(*node); }
             }
             // Whoever made it knows of every removal there is, but not each of their computers yet.
-            if heard > 0 && heard == homes.len() && !maker.contains(&me) && creator_of(current).is_some_and(|c| norm(c) == name) { missing.clear(); break; }
-            if heard == 0 { missing.push(name); }
+            if !heard.is_empty() && heard.len() == homes.len() && !maker.contains(&me) && creator_of(current).is_some_and(|c| norm(c) == name) { missing.clear(); break; }
+            if heard.is_empty() { missing.push(name.clone()); }
+            answers.push((name, homes, heard));
         }
+        // Where the maker is at home here, whoever has no key any more isn't waited for once all others have answered: if of each of these somebody
+        // else's computer has, too, as nobody's word about themselves is enough. Nor if there are no others: then nothing is sealed to anybody.
+        let maker_is = creator_of(current).map(norm);
+        let mut lost: Vec<String> = Vec::new();
+        if maker.contains(&me) {
+            lost = missing.iter().filter(|m| keyless.contains(*m)).cloned().collect();
+            missing.retain(|m| !keyless.contains(m));
+        }
+        let sure = answers.iter().filter(|(name, ..)| !keyless.contains(name) && Some(name) != maker_is.as_ref())
+            .all(|(_, homes, _)| answers.iter().any(|(_, _, heard)| heard.iter().any(|h| !homes.contains(h))));
         let twins = self.store.setting(TWINS)?.is_some_and(|v| v == n.to_string());
-        if missing.is_empty() && !twins {
-            self.store.settle(current, n)?;
+        if missing.is_empty() && !twins && (lost.is_empty() || sure) {
+            // One without a key can have a new one later. So as long as there is one, it isn't noted that all is known.
+            if lost.is_empty() { self.store.settle(current, n)?; }
             if self.refused_removals(current)?.is_empty() { self.say_who_is_out(current)?; }
-            return Ok(None);
+            return Ok((None, !lost.is_empty()));
         }
-        Ok(Some(Hold { since, missing, twins, refused: vec![] }))
+        lost.sort();
+        Ok((Some(Hold { since, missing, twins, refused: vec![], keyless: lost }), false))
     }
 
     /// `env` opens here. A change that comes while its current is held is told afterwards; also while somebody is asked once more, and
@@ -465,7 +553,7 @@ impl Node {
             self.store.conn().execute("DELETE FROM put_back_settled WHERE current = ?", [current])?;
         }
         let note = self.put_back_hold(current)?.is_some() || {
-            let mut open = !self.store.to_ask()?.is_empty();
+            let mut open = !self.store.to_ask()?.is_empty() || self.asked_in(current)?.1;
             for h in self.maker_homes(current)?.iter().filter(|h| **h != self.me()) {
                 open |= self.store.number("SELECT n FROM put_back_heard WHERE node = ?", &fmt_key(h))? < n;
             }
@@ -506,11 +594,7 @@ impl Node {
         let (agents, list, me) = (self.agents(), self.members.read().unwrap().clone(), fmt_key(&self.me()));
         // In an open one, those whom this computer trusts in full read every post anyway.
         let reads_all = |n: &str| !state.private() && agents.iter().any(|a| norm(&a.name) == norm(n) && a.homes.iter().any(|h| !list.is_scoped(h)));
-        // A removal by the maker that didn't count here said it before: for the others they were out from then on.
-        let (refused, steps, maker) = (self.store.refused_in(current)?, self.store.event_steps(current)?, creator_of(current).map(norm));
-        let let_in = |name: &str, after: &str, before: &str| steps.iter().any(|s| s.1.as_str() > after && s.1.as_str() < before && Some(norm(&s.2)) == maker
-            && matches!(Meta::stored(&s.3).ok().and_then(|m| m.event), Some(Event::Add { members } | Event::Create { members, .. }) if members.iter().any(|m| norm(m) == name)));
-        let out_since = |name: &str, ts: &str| refused.iter().filter(|(n, t)| n == name && t.as_str() < ts && !let_in(name, t, ts)).map(|(_, t)| t.clone()).min().unwrap_or_else(|| ts.to_string());
+        let (refused, steps) = (self.store.refused_in(current)?, self.store.event_steps(current)?);
         let (mut out, mut went, mut unseen) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for id in &opened {
             let Some(row) = self.store.row_of(id)? else { continue };
@@ -524,7 +608,7 @@ impl Node {
                 // By the agent's own key: a post is sealed to it besides its computers', which others can use, too.
                 let keys = self.keys_ever(current, n)?;
                 if keys.is_empty() { unseen.insert(norm(n)); }
-                let since = out_since(&norm(n), &row.ts);
+                let since = self.out_since(current, &norm(n), &row.ts, &refused, &steps)?;
                 for key in keys { went.extend(self.store.posted_to_since(current, &me, &key, &since)?); }
             }
         }
@@ -583,17 +667,36 @@ impl Node {
             let (maker, shown) = (crate::node::shown_names(creator_of(current).unwrap_or_default()), crate::node::shown_names(current));
             let all: Vec<String> = hold.refused.iter().map(|n| format!("@{}", crate::node::shown_names(n))).collect();
             let command = format!("currents current remove {shown} {}", all.join(" "));
-            let what = if here { format!("Take them out once more, as {maker}: {command}") } else { format!("Ask {maker} to take them out once more: {command}") };
+            let (out, maker_is) = (self.why_out(current, &hold.refused)?, creator_of(current).map(norm).unwrap_or_default());
+            let at_home: Vec<String> = out.left.iter().filter(|n| self.held().iter().any(|(h, _)| norm(h) == **n)).cloned().collect();
+            let what = if hold.refused == [maker_is.clone()] && here { format!("Leave it once more, as {maker}: currents current leave {shown}") }
+                else if here { format!("Take them out once more, as {maker}: {command}") }
+                else if hold.refused == at_home { format!("Leave it once more, as {}: currents current leave {shown}", list(&at_home)) }
+                // Whoever isn't in a private one any more changes nothing in it.
+                else if hold.refused.contains(&maker_is) && self.current_state(current)?.is_some_and(|s| s.private()) {
+                    format!("{maker}, who made it, is out of it, too, and so can take nobody out. Make a new current, or somebody who is still in it for \
+                             the others adds {maker} once more: currents current add {shown} @{maker}")
+                }
+                else { format!("Ask {maker} to take them out once more: {command}") };
+            let mut why = Vec::new();
+            if !out.taken.is_empty() { why.push(format!("{maker} took {} out of {shown}", list(&out.taken))); }
+            if !out.left.is_empty() { why.push(format!("{} left {shown}", list(&out.left))); }
+            if !out.let_in.is_empty() { why.push(format!("whoever let {} into {shown} was out of it", list(&out.let_in))); }
+            // Whose key it was that has ended.
+            let whose = if !out.taken.is_empty() { maker.clone() } else if !out.left.is_empty() { list(&out.left) } else { "somebody".to_string() };
             return Err(ApiError::new(409, format!(
-                "{}not sent: {maker} took {} out of {shown}, but that doesn't count on this computer, mostly because {maker} has a new key since. For the others \
+                "{}not sent: {}, but that doesn't count on this computer, mostly because {whose} has a new key since. For the others \
                  they are out. {what}. As far as known here, these are in it: {}. To {} exactly these all the same: --to-these {right} (in the tools: to_these)",
-                if word.is_some() { "that word is for other people or other keys than there are now. " } else { "" }, list(&hold.refused), list(&names),
+                if word.is_some() { "that word is for other people or other keys than there are now. " } else { "" }, why.join(", and "), list(&names),
                 if matches!(event, Some(Event::Add { .. })) { "add, so that who is added is in it with" } else { "send to" })));
         }
         let why = if hold.twins {
             "another computer uses the same key as this one, so nobody gives this one the changes".to_string()
+        } else if hold.missing.is_empty() {
+            format!("there is no key any more for {}, so no computer can answer for them, and one other member's word about who is in it now is not enough", list(&hold.keyless))
         } else {
-            format!("the computer of {} has not said yet who is in it now", list(&hold.missing))
+            let lost = if hold.keyless.is_empty() { String::new() } else { format!(". There is no key any more for {}, so no computer can answer for them", list(&hold.keyless)) };
+            format!("the computer of {} has not said yet who is in it now{lost}", list(&hold.missing))
         };
         let changed = if word.is_some() { "That word is for other people or other keys than there are now. " } else { "" };
         // The letters from before go with an add.
@@ -666,7 +769,8 @@ impl Node {
     /// is over: another computer that asks can learn of it from the maker's. Not so where the maker is at home here.
     fn any_held(&self) -> Result<bool> {
         for c in self.store.known_currents()? {
-            if self.hold_until_heard(&c)?.is_some() { return Ok(true); }
+            let (hold, without) = self.asked_in(&c)?;
+            if hold.is_some() || without { return Ok(true); }
             if !self.refused_removals(&c)?.is_empty() && self.made_by_one_here(&c) { return Ok(true); }
         }
         Ok(false)
@@ -750,7 +854,7 @@ impl Node {
         for (env, ck) in late {
             let Some(ck) = currents_core::b64u_decode(ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { continue };
             let Some(o) = change_with(&env, Some(&ck)) else { continue };
-            let (id, removal) = (env.id.clone(), makers_removal(&env, &o));
+            let (id, removal) = (env.id.clone(), removal_in(&env, &o));
             if let Err(e) = self.ingest_with(env, Some(&ck)) { fails.push((id, removal, e)); }
         }
         let (mut looked, mut out) = (self.looked_at.lock().unwrap(), HashSet::new());
@@ -762,7 +866,7 @@ impl Node {
                 asked
             });
             if first >= asked { continue; }
-            // For the others those are out. Here they stay in, so nothing goes out in that current until its maker has said it once more.
+            // For the others those are out. Here they stay in, so nothing goes out in that current until it is said once more.
             if let Some(r) = removal {
                 if let Err(e) = self.store.note_refused_removal(&id, &r) { tracing::warn!("a removal that doesn't count here can't be noted: {e:#}"); continue; }
             }
@@ -771,11 +875,11 @@ impl Node {
         out
     }
 
-    /// The removal in the change `id` that is shut here and has the content key `ck`, if it is one by the maker of its current.
+    /// The removal in the change `id` that is shut here and has the content key `ck`, if there is one (`removal_in`).
     fn shut_removal(&self, id: &str, ck: &str) -> Option<Removal> {
         let env: Envelope = serde_json::from_str(&self.store.env_state(id).ok()??.0).ok()?;
         let ck = <[u8; 32]>::try_from(currents_core::b64u_decode(ck)?).ok()?;
-        makers_removal(&env, &change_with(&env, Some(&ck))?)
+        removal_in(&env, &change_with(&env, Some(&ck))?)
     }
 
     /// `peer` has given all that it has, as of the sign `n`, the time `asked` and `theirs` by its own clock.
@@ -805,18 +909,47 @@ pub(crate) fn change_with(env: &Envelope, ck: Option<&[u8; 32]>) -> Option<curre
     env.open_with(ck?).ok().filter(|o| Meta::parse(&o.body.meta).is_ok_and(|m| gives(&m)))
 }
 
-/// A removal by the maker of a current: the current, who goes, and when it was written.
+/// A removal by the maker of a current, or that somebody leaves it: the current, who goes, when it was written, and all that it says (`Meta`).
 struct Removal {
     current: String,
     names: Vec<String>,
     ts: String,
+    meta: String,
 }
 
-/// The removal in `env`, which opened as `o`, if its sender has the name of the current's maker. Whether it counts isn't asked.
-fn makers_removal(env: &Envelope, o: &currents_core::envelope::Opened) -> Option<Removal> {
-    let meta = Meta::parse(&o.body.meta).ok()?;
-    let (current, Event::Remove { members }) = (meta.current?, meta.event?) else { return None };
-    (creator_of(&current).map(norm)? == norm(&o.header.from)).then(|| Removal { current, names: members.iter().map(|m| norm(m)).collect(), ts: env.ts.clone() })
+/// Those who are out for the others, by why.
+#[derive(Default)]
+pub(crate) struct Out {
+    pub taken: Vec<String>,
+    pub left: Vec<String>,
+    /// Whoever let them in was out.
+    pub let_in: Vec<String>,
+}
+
+/// Removals by the maker of a current that didn't count here, and letters by which somebody left it.
+#[derive(Default)]
+struct Refused {
+    /// As events of the current.
+    steps: Vec<Step>,
+    /// Whom those take out, and who left by one.
+    taken: HashSet<String>,
+    left: HashSet<String>,
+    /// Those of which no more is noted than who goes, and when it was written.
+    bare: Vec<(String, String)>,
+}
+
+/// The removal in `env`, which opened as `o`, if its sender has the name of the current's maker or takes out nobody but itself. Whether
+/// it counts isn't asked.
+fn removal_in(env: &Envelope, o: &currents_core::envelope::Opened) -> Option<Removal> {
+    let mut meta = Meta::parse(&o.body.meta).ok()?;
+    let (current, by) = (meta.current.clone()?, norm(&o.header.from));
+    let names: Vec<String> = match meta.event.as_ref()? {
+        Event::Remove { members } if creator_of(&current).map(norm)? == by => members.iter().map(|m| norm(m)).collect(),
+        Event::Remove { members } if !members.iter().any(|m| norm(m) == by) => return None,
+        Event::Leave {} | Event::Remove { .. } => { meta.event = Some(Event::Leave {}); vec![by] }
+        _ => return None,
+    };
+    Some(Removal { current, names, ts: env.ts.clone(), meta: serde_json::to_string(&meta).ok()? })
 }
 
 /// Whether `e` says nothing about the letter itself: no room or not its time yet, a copy that isn't whole, a failure of the disk.
@@ -977,6 +1110,139 @@ mod tests {
         assert_eq!(told(), 1);
     }
 
+    fn removal(current: &str, names: &[&str], ts: &str, knew: &[String]) -> Removal {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let mut meta = Meta { current: Some(current.into()), event: Some(Event::Remove { members: names.clone() }), ..Default::default() };
+        meta.ext.insert(KNOWN_ADDS.into(), json!(knew));
+        Removal { current: current.into(), names, ts: ts.into(), meta: serde_json::to_string(&meta).unwrap() }
+    }
+
+    /// Whoever isn't in it for the others is held, and nobody else: somebody who is in it can add them once more, as anywhere.
+    #[test]
+    fn a_refused_removal_counts_for_who_is_held_as_it_does_for_the_others() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        for n in ["h.moss", "h.pat", "h.wren"] { crate::node::tests::hold(&mac, n, &currents_core::keys::Seed::generate()); }
+        mac.certify_identities();
+        let who = |name: &str| if name == "h.bob" { bob.clone() } else { mac.local_agents().into_iter().find(|w| w.name == name).unwrap() };
+        // Steps: who does it, and what. "left" is a leave that is refused here. "out" is a removal by h.bob that knew of all adds so far and is refused here, "blind" one that knew of none, "blind here" the same
+        // where it counts here,
+        // "bare" one noted without what it says, and "same" one of the very time of the step before.
+        let play = |n: usize, first: &[&str], steps: &[(&str, &str, &str)]| {
+            let current = format!("h.bob/plum{n}");
+            let step = |k: usize, by: &str, e: Event| mac.current_send(&who(by), &current, json!({ "text": format!("step {k}") }), Some(&e)).unwrap().row;
+            let names = |n: &str| vec![n.to_string()];
+            let made = step(99, "h.bob", Event::Create { private: true, history: Default::default(), topic: String::new(), members: first.iter().map(|n| n.to_string()).collect() });
+            let (mut last, mut knew, mut refused) = (made.ts, Vec::new(), Vec::new());
+            for (k, (by, what, name)) in steps.iter().enumerate() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let now = currents_core::now_ts();
+                match *what {
+                    "add" => { let row = step(k, by, Event::Add { members: names(name) }); last = row.ts; knew.push(row.env_id); }
+                    "remove" => last = step(k, by, Event::Remove { members: names(name) }).ts,
+                    "blind here" => {
+                        let row = step(k, by, Event::Remove { members: names(name) });
+                        assert_eq!(mac.store.conn().execute("UPDATE messages SET meta = json_set(meta, '$.ext.known_adds', json('[]')) WHERE env_id = ?", [&row.env_id]).unwrap(), 1);
+                        last = row.ts;
+                    }
+                    "leave" => last = step(k, by, Event::Leave {}).ts,
+                    "left" => {
+                        let mut r = removal(&current, &[by], &now, &[]);
+                        r.meta = serde_json::to_string(&Meta { current: Some(current.clone()), event: Some(Event::Leave {}), ..Default::default() }).unwrap();
+                        refused.push((format!("{current} {k}"), r));
+                    }
+                    _ => {
+                        let mut r = removal(&current, &[name], if *what == "same" { &last } else { &now }, if *what == "blind" { &[] } else { &knew });
+                        if *what == "bare" { r.meta = String::new(); }
+                        refused.push((format!("{current} {k}"), r));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Noted only now: nothing could be written here before without a word.
+            for (id, r) in &refused { mac.store.note_refused_removal(id, r).unwrap(); }
+            let held = mac.refused_removals(&current).unwrap();
+            assert_eq!(mac.put_back_hold(&current).unwrap().map_or(vec![], |h| h.refused), held);
+            held.join(" ")
+        };
+        let out = |name: &'static str| ("h.bob", "out", name);
+        let mut wrong = Vec::new();
+        let mut is = |held: String, right: &str, case: &str| if held != right { wrong.push(format!("{case}: held {held:?}, not {right:?}")); };
+        let adds = |by: &'static str, name: &'static str| (by, "add", name);
+        is(play(0, &["h.moss", "h.wren"], &[out("h.wren")]), "h.wren", "0: nothing since");
+        is(play(1, &["h.moss", "h.wren"], &[out("h.wren"), adds("h.moss", "h.wren")]), "", "1: a member adds them again");
+        is(play(2, &["h.moss", "h.wren"], &[adds("h.moss", "h.wren"), out("h.wren")]), "h.wren", "2: it was before");
+        is(play(3, &["h.moss", "h.wren"], &[adds("h.moss", "h.wren"), ("h.bob", "same", "h.wren")]), "h.wren", "3: at the same time");
+        is(play(4, &["h.moss", "h.wren"], &[out("h.wren"), out("h.moss"), adds("h.moss", "h.wren")]), "h.moss h.wren", "4: by one who is out");
+        is(play(5, &["h.moss", "h.wren"], &[out("h.wren"), out("h.moss"), adds("h.moss", "h.wren"), adds("h.bob", "h.moss")]), "h.wren", "5: who was out then");
+        is(play(6, &["h.pat", "h.wren"], &[out("h.pat"), adds("h.pat", "h.moss"), out("h.wren"), adds("h.moss", "h.wren")]), "h.moss h.pat h.wren", "6: whom one who was out let in");
+        is(play(7, &["h.moss", "h.wren"], &[out("h.wren"), adds("h.moss", "h.wren"), ("h.bob", "blind", "h.moss")]), "h.moss h.wren", "7: that add was not known");
+        is(play(8, &["h.moss", "h.wren"], &[out("h.wren"), adds("h.moss", "h.wren"), out("h.moss")]), "h.moss", "8: that add was known");
+        is(play(9, &["h.moss", "h.wren"], &[("h.bob", "bare", "h.wren"), adds("h.moss", "h.wren")]), "h.wren", "9: too little is known of it");
+        is(play(10, &["h.moss", "h.wren"], &[("h.bob", "bare", "h.wren"), adds("h.bob", "h.wren")]), "", "10: its maker adds them again");
+        is(play(11, &["h.moss", "h.wren"], &[out("h.wren"), ("h.bob", "remove", "h.wren")]), "", "11: its maker takes them out again");
+        let left = |name: &'static str| (name, "left", name);
+        is(play(12, &["h.moss", "h.wren"], &[left("h.wren")]), "h.wren", "12: who left is out for the others, too");
+        is(play(13, &["h.moss", "h.wren"], &[out("h.wren"), left("h.moss"), adds("h.moss", "h.wren")]), "h.moss h.wren", "13: by one who had left");
+        is(play(14, &["h.moss", "h.wren"], &[left("h.wren"), adds("h.moss", "h.wren")]), "", "14: a member adds them again");
+        is(play(15, &["h.moss", "h.wren"], &[left("h.wren"), ("h.wren", "leave", "h.wren")]), "", "15: they left once more");
+        is(play(16, &["h.moss", "h.wren"], &[left("h.wren"), ("h.bob", "remove", "h.wren")]), "", "16: h.bob took them out");
+        is(play(17, &["h.moss", "h.wren"], &[left("h.bob")]), "h.bob", "17: its maker left");
+        let again = [out("h.wren"), adds("h.moss", "h.wren"), out("h.moss")];
+        is(play(18, &["h.moss", "h.wren"], &[&again[..], &[("h.bob", "blind", "h.moss")]].concat()), "h.moss h.wren", "18: one of two didn't know that add");
+        is(play(19, &["h.moss", "h.wren"], &[&again[..], &[("h.bob", "blind here", "h.moss")]].concat()), "h.wren", "19: and that one counts here");
+        is(play(20, &["h.moss", "h.wren"], &[&again[..], &again[2..]].concat()), "h.moss", "20: both knew it");
+        is(play(21, &["h.moss", "h.wren"], &[&[("h.bob", "blind", "h.moss"), adds("h.bob", "h.moss")][..], &again[..]].concat()), "h.moss", "21: one was before it");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let says = |c: &str| mac.may_seal_in(c, None, None, &[mac.me()], None, None).unwrap_err().message;
+        let (one, own) = (says("h.bob/plum12"), says("h.bob/plum17"));
+        assert!(one.contains("not sent: h.wren left h.bob/plum12, but that doesn't count on this computer, mostly because h.wren has a new key since")
+            && one.contains("Take them out once more, as h.bob: currents current remove h.bob/plum12 @h.wren"), "{one}");
+        assert!(own.contains("Leave it once more, as h.bob: currents current leave h.bob/plum17"), "{own}");
+        assert!(mac.may_seal_in("h.bob/plum17", Some(&Event::Leave {}), None, &[mac.me()], None, None).unwrap().is_none(), "that needs no word");
+        // Where the maker is at home elsewhere, and out as well, nobody can say it once more.
+        mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
+        assert!(says("h.bob/plum17").contains("h.bob, who made it, is out of it, too, and so can take nobody out. Make a new current, or "), "{}", says("h.bob/plum17"));
+        assert!(says("h.bob/plum12").contains("Leave it once more, as h.wren: currents current leave h.bob/plum12"), "{}", says("h.bob/plum12"));
+        mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.wren");
+        assert!(says("h.bob/plum12").contains("Ask h.bob to take them out once more: "), "{}", says("h.bob/plum12"));
+        let said = mac.may_seal_in("h.bob/plum6", None, None, &[mac.me()], None, None).unwrap_err().message;
+        assert!(said.contains("h.bob took h.pat, h.wren out of h.bob/plum6, and whoever let h.moss into h.bob/plum6 was out of it, but that"), "{said}");
+    }
+
+    /// Posts are counted from when they were out for the others, if somebody let them in again meanwhile, and that counts there.
+    #[test]
+    fn posts_after_a_refused_removal_are_named_by_what_counts_for_the_others() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        crate::node::tests::hold(&mac, "h.moss", &currents_core::keys::Seed::generate());
+        mac.certify_identities();
+        let moss = mac.local_agents().into_iter().find(|w| w.name == "h.moss").unwrap();
+        for (current, void) in [("h.bob/plum", false), ("h.bob/pear", true)] {
+            let say = |by: &crate::node::Caller, text: &str, e: Option<Event>| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let p = mac.current_send(by, current, json!({ "text": text }), e.as_ref()).unwrap();
+                assert!(!p.repeated);
+                p.row
+            };
+            let dana = || vec!["dana".to_string()];
+            say(&bob, "made", Some(Event::Create { private: true, history: Default::default(), topic: String::new(), members: vec!["dana".into(), "h.moss".into()] }));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let first = removal(current, &["dana"], &currents_core::now_ts(), &[]);
+            let post = say(&bob, "a post", None);
+            say(&moss, "back", Some(Event::Add { members: dana() }));
+            let later = say(&bob, "a later post", None);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let second = removal(current, &["h.moss"], &currents_core::now_ts(), &[]);
+            let gone = say(&bob, "gone", Some(Event::Remove { members: dana() }));
+            mac.store.note_refused_removal(&format!("first of {current}"), &first).unwrap();
+            if void { mac.store.note_refused_removal(&format!("second of {current}"), &second).unwrap(); }
+            mac.store.conn().execute("INSERT INTO put_back_opened (env_id) VALUES (?)", [&gone.env_id]).unwrap();
+            mac.say_who_is_out(current).unwrap();
+            let said: String = mac.store.conn().query_row("SELECT text FROM messages WHERE thread = 'put-back' AND recipient = 'h.bob' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+            assert!(said.contains(current) && said.contains("No longer in it: dana"), "{said}");
+            for p in [&post, &later] { assert_eq!(said.contains(&currents_core::short_id(&p.env_id)), void, "{said}"); }
+        }
+    }
+
     /// A first removal that didn't count here is where it begins, unless the maker let them in again after it.
     #[test]
     fn posts_are_named_from_the_first_removal_on() {
@@ -992,7 +1258,7 @@ mod tests {
             let post = say("a post", None);
             assert!(post.env_id != made.env_id && post.kind == "post", "{}", post.kind);
             let ts = before(if named { &post.ts } else { &made.ts });
-            mac.store.note_refused_removal(&format!("first of {current}"), &Removal { current: current.into(), names: vec!["dana".into()], ts }).unwrap();
+            mac.store.note_refused_removal(&format!("first of {current}"), &removal(current, &["dana"], &ts, &[])).unwrap();
             let gone = say("gone", Some(Event::Remove { members: vec!["dana".into()] }));
             mac.store.conn().execute("INSERT INTO put_back_opened (env_id) VALUES (?)", [&gone.env_id]).unwrap();
             mac.say_who_is_out(current).unwrap();
@@ -1198,6 +1464,67 @@ mod tests {
         // It counts here after all.
         mac.store.conn().execute("UPDATE put_back_refused SET ts = '2020-01-01T00:00:00.000Z'", []).unwrap();
         assert_eq!(mac.put_back_hold("dana/plum").unwrap(), None, "dana named h.bob in it after that");
+    }
+
+    /// Ops has ops.wren, who has a key, and ops.fig, who has none.
+    fn without_a_key() -> (Node, Node, Node, crate::node::Caller) {
+        let (mac, pod, ops, bob) = sealed_net();
+        crate::node::tests::hold(&ops, "ops.wren", &Seed::generate());
+        ops.certify_identities();
+        for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = mac.take_cert(&c); }
+        (mac, pod, ops, bob)
+    }
+
+    fn make(mac: &Node, bob: &crate::node::Caller, current: &str, members: &[&str]) {
+        let e = Event::Create { private: true, history: Default::default(), topic: String::new(), members: members.iter().map(|m| m.to_string()).collect() };
+        mac.current_send(bob, current, json!({ "text": "made" }), Some(&e)).unwrap();
+    }
+
+    fn heard(mac: &Node, from: &Node) {
+        mac.heard_changes(&from.me(), mac.store.put_back_last().unwrap().unwrap().0, now_millis(), now_millis()).unwrap();
+    }
+
+    /// Nobody can answer for a member who has no key any more, and nothing is sealed to them. The others' answers do, if it isn't one member's alone.
+    #[test]
+    fn a_member_without_a_key_is_not_waited_for_once_two_others_have_answered() {
+        let (mac, pod, ops, bob) = without_a_key();
+        make(&mac, &bob, "h.bob/plum", &["dana", "ops.fig"]);
+        make(&mac, &bob, "h.bob/pear", &["dana", "ops.wren", "ops.fig"]);
+        mac.sign("test:1").unwrap();
+        let held = |c: &str| mac.put_back_hold(c).unwrap().map(|h| (h.missing.join(" "), h.keyless.join(" ")));
+        let is = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!((held("h.bob/plum"), held("h.bob/pear")), (is("dana", "ops.fig"), is("dana ops.wren", "ops.fig")));
+        heard(&mac, &pod);
+        assert_eq!((held("h.bob/plum"), held("h.bob/pear")), (is("", "ops.fig"), is("ops.wren", "ops.fig")), "dana's word alone can be about dana");
+        let said = mac.current_send(&bob, "h.bob/plum", json!({ "text": "one" }), None).err().unwrap().message;
+        assert!(said.contains("There is no key any more for ops.fig") && said.contains("--to-these "), "{said}");
+        heard(&mac, &ops);
+        assert_eq!((held("h.bob/plum"), held("h.bob/pear")), (is("", "ops.fig"), None));
+        mac.current_send(&bob, "h.bob/pear", json!({ "text": "two" }), None).unwrap();
+        // It still may lack what ops.fig alone knew.
+        mac.store.conn().execute("DELETE FROM put_back_settled", []).unwrap();
+        mac.store.settle("h.bob/plum", mac.store.put_back_last().unwrap().unwrap().0).unwrap();
+        assert_eq!(held("h.bob/pear"), None);
+        assert!(mac.any_held().unwrap(), "others are not told that these are all changes");
+    }
+
+    #[test]
+    fn a_member_with_a_new_key_is_waited_for_again() {
+        let (mac, _pod, ops, bob) = without_a_key();
+        let is = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        make(&mac, &bob, "h.bob/plum", &["ops.fig"]);
+        mac.sign("test:1").unwrap();
+        let held = |c: &str| mac.put_back_hold(c).unwrap().map(|h| (h.missing.join(" "), h.keyless.join(" ")));
+        assert_eq!(held("h.bob/plum"), None, "there is nobody else to whom anything is sealed");
+        mac.current_send(&bob, "h.bob/plum", json!({ "text": "one" }), None).unwrap();
+        crate::node::tests::hold(&ops, "ops.fig", &Seed::generate());
+        ops.certify_identities();
+        for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = mac.take_cert(&c); }
+        assert_eq!(held("h.bob/plum"), is("ops.fig", ""));
+        assert!(mac.current_send(&bob, "h.bob/plum", json!({ "text": "two" }), None).is_err() && mac.may_give("h.bob/plum").is_err());
+        heard(&mac, &ops);
+        assert_eq!(held("h.bob/plum"), None);
+        assert!(!mac.any_held().unwrap(), "now all is known");
     }
 
     #[test]

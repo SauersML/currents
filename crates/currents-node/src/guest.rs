@@ -111,6 +111,22 @@ fn went(creator: &str, by: &str, m: &Meta) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Of what each removal in `more` says that it knew, only that stays which every other removal of the same writer says as well, if it can stand
+/// after it. Those in `more` don't count here by themselves, so alone they make no add count that another removal didn't know. A creator's node names
+/// all adds of those who go that it has, so of its own removals a later one knows what an earlier one did.
+fn known_to_all(id: &str, metas: &[Step], more: &[crate::store::Step], known: &mut HashMap<String, BTreeSet<String>>) {
+    let Some(creator) = creator_of(id) else { return };
+    let by: HashMap<&str, (&str, String)> = metas.iter().map(|(e, ts, from, _)| (e.as_str(), (ts.as_str(), norm(from)))).collect();
+    let removals: Vec<(&str, &str, Vec<String>, bool, BTreeSet<String>)> = metas.iter().filter(|(_, _, from, _)| same(from, creator))
+        .filter_map(|(e, ts, from, m)| Some((e.as_str(), ts.as_str(), went(creator, from, m)?, !m.after().is_empty(), known.get(e)?.clone()))).collect();
+    for r in more {
+        let Some(knew) = known.get_mut(&r.0) else { continue };
+        knew.retain(|add| by.get(add.as_str()).is_none_or(|(then, writer)| removals.iter()
+            // One that names what it comes after can stand after an add with a later date.
+            .filter(|(e, ts, out, names, _)| *e != r.0 && out.contains(writer) && (ts >= then || *names)).all(|(.., all)| all.contains(add))));
+    }
+}
+
 /// The posts, each after its parents.
 fn in_line(posts: &Posts) -> Vec<&str> {
     let (mut answers, mut open): (HashMap<&str, Vec<&str>>, HashMap<&str, usize>) = Default::default();
@@ -272,7 +288,7 @@ impl Node {
             let mut all = Vec::new();
             for current in currents.iter().filter(|c| creator_of(c).is_some_and(|m| same(m, &who.name))) {
                 let Some(s) = self.current_state(current)?.filter(|s| !s.private()) else { continue };
-                let Some((asked, ..)) = self.fold_current(current, false, true, &[])? else { continue };
+                let Some((asked, ..)) = self.fold_current(current, false, true, &[], &[])? else { continue };
                 // A name that no agent known here has reads nothing.
                 let names: Vec<String> = s.members.into_keys().filter(|m| !asked.is_member(m)
                     && members::named(&agents, m).next().is_some() && members::named(&agents, m).all(|a| !self.is_ours(a, &list))).collect();
@@ -569,32 +585,38 @@ impl Node {
     /// The same with the adds that made it so, of the same fold: whoever goes by who added somebody goes by the members, too.
     pub(crate) fn state_and_adds(&self, id: &str) -> Result<Option<(current::State, Arc<current::FoldAdds>)>> {
         let at = self.states_at();
-        crate::store::Kept::get(&self.states, crate::store::KEPT, at, id, || Ok(self.fold_current(id, false, false, &[])?.map(|(state, adds, ..)| (state, Arc::new(adds)))))
+        crate::store::Kept::get(&self.states, crate::store::KEPT, at, id, || Ok(self.fold_current(id, false, false, &[], &[])?.map(|(state, adds, ..)| (state, Arc::new(adds)))))
     }
 
     /// The same, and as it was at each of the times `then`.
     pub(crate) fn current_states(&self, id: &str, then: &[&str]) -> Result<Option<(current::State, Vec<Arc<current::State>>)>> {
-        Ok(self.fold_current(id, false, false, then)?.map(|(state, _, _, then)| (state, then)))
+        Ok(self.fold_current(id, false, false, then, &[])?.map(|(state, _, _, then)| (state, then)))
+    }
+
+    /// The same as if the events `more`, which are not among those here, were there and counted.
+    pub(crate) fn current_states_with(&self, id: &str, then: &[&str], more: &[crate::store::Step]) -> Result<Option<(current::State, Vec<Arc<current::State>>)>> {
+        Ok(self.fold_current(id, false, false, then, more)?.map(|(state, _, _, then)| (state, then)))
     }
 
     /// `current_state` as it counts for a guest's post, and whether a guest made the current. In such a one it is without
     /// the agents here that only another guest added.
     fn state_for_guests(&self, id: &str) -> Result<Option<(current::State, bool)>> {
-        Ok(self.fold_current(id, true, false, &[])?.map(|(state, _, by_guest, _)| (state, by_guest)))
+        Ok(self.fold_current(id, true, false, &[], &[])?.map(|(state, _, by_guest, _)| (state, by_guest)))
     }
 
-    /// AS_NEW: what guests added before there was the rule for it is asked what new adds are.
+    /// AS_NEW: what guests added before there was the rule for it is asked what new adds are. MORE: events that count besides those here.
     #[allow(clippy::type_complexity)]
-    fn fold_current(&self, id: &str, for_guests: bool, as_new: bool, then: &[&str]) -> Result<Option<(current::State, current::FoldAdds, bool, Vec<Arc<current::State>>)>> {
+    fn fold_current(&self, id: &str, for_guests: bool, as_new: bool, then: &[&str], more: &[crate::store::Step]) -> Result<Option<(current::State, current::FoldAdds, bool, Vec<Arc<current::State>>)>> {
         if current::dm_pair(id).is_some() {
             let state = current::fold(id, &mut []);
             return Ok(Some((state.clone(), Default::default(), false, vec![Arc::new(state); then.len()])));
         }
         let list = self.members.read().unwrap().clone();
-        let (rows, later) = self.counted_events(id, &list)?;
+        let (mut rows, later) = self.counted_events(id, &list)?;
         if rows.is_empty() {
             return Ok(None);
         }
+        for m in more { if !rows.iter().any(|r| r.0 == m.0) { rows.push(m.clone()); } }
         let (mut nodes, mut came) = (HashMap::new(), HashMap::new());
         let mut metas: Vec<(String, String, String, Meta)> = Vec::new();
         let mut received = HashMap::new();
@@ -605,7 +627,8 @@ impl Node {
             came.insert(e.clone(), row);
             metas.push((e, ts, from, m));
         }
-        let known = self.known_then(id, &metas, &came)?;
+        let mut known = self.known_then(id, &metas, &came)?;
+        if !more.is_empty() { known_to_all(id, &metas, more, &mut known); }
         let mut marks = self.store.event_marks(id, &[BY_GUEST, UNINVITED, UNINVITED_HERE])?;
         let creator = creator_of(id);
         let mut by_guest = false;

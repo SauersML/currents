@@ -83,6 +83,28 @@ pub struct Again {
     pub current: String,
     pub what: String,
     pub does: String,
+    /// The members that it names, or none: with `order` and `current` what is remembered of a line that was told (`Node::tell_again`), as its
+    /// words can change without anything new, say when somebody joins.
+    of: Vec<String>,
+}
+
+impl Again {
+    /// It says only that there is something: it is still asked who is in the current (`put_back`).
+    const WAITS: u8 = 4;
+
+    /// What is remembered once it was told, one for each member it names.
+    fn marks(&self) -> Vec<String> {
+        let one = |n: &str| format!("{}\n{}\n{n}", self.order, self.current);
+        if self.of.is_empty() { vec![one("")] } else { self.of.iter().map(|n| one(n)).collect() }
+    }
+
+    /// How its line in a notice begins, without what can change.
+    fn begins(&self) -> String {
+        match self.what.split_once(". In it now") {
+            Some((made, _)) => format!("- {made}. In it now"),
+            None => format!("- {}. Again: ", self.what),
+        }
+    }
 }
 
 /// By current, writer and member (normalized): the rows that don't go to that member by themselves, and why.
@@ -322,10 +344,19 @@ impl Node {
             }
             // Whom a removal by the maker took out that is refused here: for the others they are out.
             let refused = self.refused_removals(&current)?;
-            let once_more: &[String] = if same(maker, &who.name) { &refused } else { &[] };
-            if !own.iter().any(|(_, mine, _)| *mine) && once_more.is_empty() || crate::people::only_list(self, &current)?.is_some() { continue }
+            let why = self.why_out(&current, &refused)?;
+            // One's own leaving can be refused here as well. The others who left say that themselves.
+            let has_left = why.left.iter().any(|n| same(n, &who.name));
+            let (once_more, let_in) = if same(maker, &who.name) { (why.taken, why.let_in) } else { (vec![], vec![]) };
+            if !own.iter().any(|(_, mine, _)| *mine) && once_more.is_empty() && let_in.is_empty() && !has_left || crate::people::only_list(self, &current)?.is_some() { continue }
             let Some((state, adds)) = self.state_and_adds(&current)?.filter(|(s, _)| s.created) else { continue };
-            let mut say = |order, what: String, does: String| out.push(Again { order, current: current.clone(), what, does });
+            // While it is asked who is in it, somebody named to be added again can be one who was taken out since: so only that there is something.
+            let asked = self.hold_until_heard(&current)?.is_some();
+            let mut say = |order, what: String, does: String, of: &[String]| {
+                if !asked { return out.push(Again { order, current: current.clone(), what, does, of: of.to_vec() }); }
+                if out.last().is_some_and(|a: &Again| a.current == current) { return; }
+                out.push(Again { order: Again::WAITS, current: current.clone(), what: format!("something in {current}"), does: "once it is known who is in it".into(), of: vec![] });
+            };
             // Those that such a change names, unless a later one of that kind names them too.
             let left = |of: &dyn Fn(&Event) -> Vec<String>| {
                 let mut left = std::collections::BTreeSet::new();
@@ -344,8 +375,12 @@ impl Node {
                         && !view.of(maker).map_or(Ok(false), |l| void(l, env, ts))?;
                 }
                 if !done {
-                    say(1, format!("you left {current}"), format!("ask {maker}, who made it, to run: currents current remove {current} @{}", who.name));
+                    say(1, format!("you left {current}"), format!("ask {maker}, who made it, to run: currents current remove {current} @{}", who.name), &[]);
                 }
+                continue;
+            }
+            if has_left {
+                say(1, format!("you left {current}"), format!("currents current leave {current}"), &[]);
                 continue;
             }
             let made: Vec<(bool, bool)> = own.iter().filter(|(.., e)| matches!(e, Event::Create { .. })).map(|(late, mine, _)| (*late, *mine)).collect();
@@ -355,20 +390,25 @@ impl Node {
                 say(3, format!("you made {current}. In it now, besides you: {names}"),
                     // After a key that was given up the command names nobody: `who` has to choose them anew.
                     if given_up || at.is_empty() { format!("make a new one under another name, add those you want in it, and leave this one: currents current new NAME, then currents current leave {current}") }
-                    else { format!("make a new one under another name, with those you want in it, and leave this one: currents current new NAME {at}, then currents current leave {current}") });
+                    else { format!("make a new one under another name, with those you want in it, and leave this one: currents current new NAME {at}, then currents current leave {current}") }, &[]);
                 continue; // the new one has none of the other changes
             }
             let mut gone: Vec<String> = left(&|e| if let Event::Remove { members } = e { all(members) } else { vec![] }).into_iter().filter(|n| !state.is_member(n)).collect();
-            gone.extend_from_slice(once_more);
+            // Whom one that was out by such a removal had let in is out for the others, too.
+            gone.extend(once_more);
+            if !let_in.is_empty() {
+                let (names, at) = list(&let_in);
+                say(0, format!("{names} got into {current} by somebody who was out of it"), format!("currents current remove {current} {at}"), &let_in);
+            }
             if !gone.is_empty() {
                 let (names, at) = list(&gone);
-                say(0, format!("you took {names} out of {current}"), format!("currents current remove {current} {at}"));
+                say(0, format!("you took {names} out of {current}"), format!("currents current remove {current} {at}"), &gone);
             }
             let came: Vec<String> = left(&|e| if let Event::Add { members } = e { all(members) } else { vec![] })
                 .into_iter().filter(|n| state.is_member(n) && !refused.contains(n) && adds.stay.get(n).is_none_or(|ids| ids.iter().all(|id| missing.contains(id)))).collect();
             if !came.is_empty() {
                 let (names, at) = list(&came);
-                say(2, format!("you added {names} to {current}"), format!("currents current add {current} {at}"));
+                say(2, format!("you added {names} to {current}"), format!("currents current add {current} {at}"), &came);
             }
         }
         out.sort_by(|a, b| (a.order, &a.current).cmp(&(b.order, &b.current)));
@@ -377,7 +417,7 @@ impl Node {
 
     /// Tells each agent here once for each new key what `again` finds, without waking it. `looked`: whose key log was looked at in which state.
     /// Nothing is added to it later, as nobody signs with the earlier key any more; but on a computer whose folder was put back, one of its own changes can
-    /// open later. Then it looks again and tells what it hasn't told.
+    /// open later, and what is in a current is told only once it is known who is in it. Then it looks again and tells what it hasn't told.
     fn tell_again(&self, looked: &mut HashSet<(String, String)>) -> anyhow::Result<()> {
         let view = self.kel_view();
         // One that isn't written yet stays for the next look.
@@ -394,19 +434,38 @@ impl Node {
             if looked.contains(&state) { continue }
             let key = format!("again_told:{} {}", state.0, state.1);
             let was_told = self.store.has_setting(&key)?;
-            if !was_told || writers.contains(&state.0) {
+            let waits = format!("again_waits:{} {}", state.0, state.1);
+            let mut wait = false;
+            if !was_told || writers.contains(&state.0) || self.store.has_setting(&waits)? {
                 let all = self.again(&who)?;
-                let before = if was_told { self.store.told_again(&who.name)? } else { vec![] };
-                // By the line's whole beginning: one current's name can begin with another's. One whose name isn't shown counts as not told.
-                if all.iter().any(|a| !before.iter().any(|t| t.contains(&format!("- {}. Again: ", a.what)))) {
+                wait = all.iter().any(|a| a.order == Again::WAITS);
+                let mark = |m: String| format!("{key}\n{m}");
+                // v0.5.17 and before remembered only the notice. By the line's beginning: one current's name can begin with another's.
+                let before = if was_told && !self.store.has_setting(&mark(String::new()))? { self.store.told_again(&who.name)? } else { vec![] };
+                let mut keys = vec![key.clone(), mark(String::new())];
+                let mut new = Vec::new();
+                for a in all {
+                    let marks: Vec<String> = a.marks().into_iter().map(mark).collect();
+                    let mut told = before.iter().any(|t| t.contains(&a.begins()));
+                    if !told {
+                        told = true;
+                        for m in &marks { told = told && self.store.has_setting(m)?; }
+                    }
+                    keys.extend(marks);
+                    if !told { new.push(a); }
+                }
+                let all = new;
+                if wait { self.store.set_mark(&waits)?; }
+                if !all.is_empty() {
                     let lines: Vec<String> = all.iter().take(TELL_MOST).map(|a| if crate::wake::plain(&a.current) { format!("- {}. Again: {}", a.what, a.does) }
                         else { "- something in a current whose name is not shown here".into() }).collect();
                     let more = if all.len() > lines.len() { format!("\n- and {} more", all.len() - lines.len()) } else { String::new() };
                     let text = format!("{AGAIN}\n{}{more}\n{}What is left of this: currents identity show", lines.join("\n"), if given_up(log) { format!("{GIVEN_UP}\n") } else { String::new() });
-                    if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &who.name, &who.key, "new key", &text, &[key])? { let _ = self.events.send(n.id); }
+                    if let Some(n) = self.store.notice_once(&fmt_key(&self.me()), &who.name, &who.key, "new key", &text, &keys)? { let _ = self.events.send(n.id); }
                 }
+                if !wait { self.store.clear_mark(&waits)?; }
             }
-            looked.insert(state);
+            if !wait { looked.insert(state); }
         }
         self.store.again_looked(&due)?;
         Ok(())
@@ -2406,11 +2465,67 @@ mod tests {
         assert_eq!(told(&mac), 1);
         assert!(last().contains("- you took h.fig out of h.bob/plan2. Again: ") && !last().contains("out of h.bob/plan. "), "{}", last());
         opens(&removed[1]);
+        // Dana is in this one, and that computer is still asked who else is. Until it answers, the command would be refused.
+        let remove = Event::Remove { members: vec!["h.fig".into()] };
+        let goes = |current: &str| mac.may_seal_in(current, Some(&remove), None, &[mac.me()], None, None).is_ok();
+        assert!(goes("h.bob/plan2") && !goes(PLAN));
         assert_eq!(told(&mac), 2, "what is new is told, too");
-        assert!(last().contains("- you took h.fig out of h.bob/plan. Again: "), "{}", last());
+        assert!(last().contains("- something in h.bob/plan. Again: once it is known who is in it") && !last().contains("h.fig"), "{}", last());
+        let n = mac.asks_for_changes(&pod.me()).unwrap().unwrap();
+        mac.heard_changes(&pod.me(), n, currents_core::now_millis(), currents_core::now_millis()).unwrap();
+        again();
+        assert_eq!(told(&mac), 3, "and by name, once that is known");
+        assert!(goes(PLAN));
+        assert!(last().contains("- you took h.fig out of h.bob/plan. Again: ") && !last().contains("plan2"), "{}", last());
         opens(&removed[1]);
         again();
+        assert_eq!(told(&mac), 3, "and nothing twice");
+    }
+
+    /// While it is asked who is in a current after the folder was put back, only that there is something in it is told. The rest comes once that
+    /// is known, and nothing twice, also when a line has other words by then.
+    #[test]
+    fn what_a_new_key_leaves_behind_in_a_held_current_is_named_once_it_is_known_who_is_in_it() {
+        let (mac, pod, bob, _dana) = two();
+        for n in ["h.fig", "h.pear"] { hold(&mac, n, &Seed::generate()); }
+        mac.certify_identities();
+        mac.new_current(&bob, "tea", &["dana".into()], "", false).unwrap();
+        let since = moment();
+        for c in [PLAN, "h.bob/tea"] { mac.current_add(&bob, c, &["h.pear".into()]).unwrap(); }
+        mac.new_current(&bob, "pond", &["dana".into()], "", false).unwrap();
+        let bob = new_key(&mac, &pod, since, true);
+        mac.sign("test:1").unwrap();
+        let n = mac.asks_for_changes(&pod.me()).unwrap().unwrap();
+        for c in [PLAN, "h.bob/pond"] { mac.store.conn().execute("INSERT INTO put_back_settled (current, n) VALUES (?, ?)", rusqlite::params![c, n]).unwrap(); }
+        let beat = || {
+            let seen = std::mem::take(&mut mac.looked.lock().unwrap().again);
+            *mac.looked.lock().unwrap() = Looked { again: seen, ..Default::default() };
+            look(&mac);
+        };
+        let last = || -> String { mac.store.read().query_row("SELECT text FROM messages WHERE thread = 'new key' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap() };
+        beat();
+        assert_eq!(told(&mac), 1);
+        let first = last();
+        for line in ["- you added h.pear to h.bob/plan. Again: ", "- you made h.bob/pond. In it now, besides you: dana. Again: ", "- something in h.bob/tea. Again: once it is known who is in it"] {
+            assert!(first.contains(line), "{line}: {first}");
+        }
+        assert!(!first.contains("h.pear to h.bob/tea") && named(&mac, &bob).iter().all(|(_, does)| !does.contains("h.bob/tea")), "{first}");
+        mac.current_add(&bob, "h.bob/pond", &["h.fig".into()]).unwrap();
+        assert!(named(&mac, &bob).iter().any(|(what, _)| what.contains("h.bob/pond") && what.contains("h.fig")));
+        for _ in 0..2 { beat(); }
+        assert_eq!(told(&mac), 1, "nothing new: {}", last());
+        mac.heard_changes(&pod.me(), n, currents_core::now_millis(), currents_core::now_millis()).unwrap();
+        beat();
+        assert_eq!(told(&mac), 2);
+        assert!(last().contains("- you added h.pear to h.bob/tea. Again: currents current add h.bob/tea @h.pear") && !last().contains("h.bob/plan") && !last().contains("h.bob/pond"), "{}", last());
+        for _ in 0..2 { beat(); }
         assert_eq!(told(&mac), 2, "and nothing twice");
+        // The notice of v0.5.17, which remembered no line.
+        mac.store.conn().execute("DELETE FROM settings WHERE k LIKE 'again_told:%' AND instr(k, char(10)) > 0", []).unwrap();
+        mac.looked.lock().unwrap().again.clear();
+        for c in ["h.bob/pond", PLAN, "h.bob/tea"] { mac.store.set_mark(&format!("{AGAIN_DUE}{}", mac.store.event_steps(c).unwrap()[0].0)).unwrap(); }
+        beat();
+        assert_eq!(told(&mac), 2, "{}", last());
     }
 
     /// On a computer put back, a removal by the maker of a current can be refused, as its key has ended since (`put_back`). For the others those are out:
@@ -2431,6 +2546,50 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         mac.current_op(&bob, &json!({ "op": "remove", "current": PLAN, "members": ["h.pear"] })).unwrap();
         assert!(named(&mac, &bob).is_empty() && !members_at(&mac, PLAN).contains(&"h.pear".to_string()));
+    }
+
+    /// What the hold after a refused leave says of whoever made the current (`Node::may_seal_in`): once out of a private one they take nobody out,
+    /// until a member adds them again. In an open one they still do.
+    #[test]
+    fn who_made_a_current_and_left_it_takes_somebody_out_only_of_an_open_one() {
+        let (mac, _pod, bob, _dana) = two();
+        hold(&mac, "h.fig", &Seed::generate());
+        mac.certify_identities();
+        let fig = mac.local_agents().into_iter().find(|w| w.name == "h.fig").unwrap();
+        mac.new_current(&bob, "town", &["dana".into()], "", true).unwrap();
+        mac.current_add(&bob, PLAN, &["h.fig".into()]).unwrap();
+        let removes = |c: &str| mac.current_op(&bob, &json!({ "op": "remove", "current": c, "members": ["dana"] })).is_ok();
+        let is_in = |c: &str| members_at(&mac, c).contains(&"dana".to_string());
+        for c in [PLAN, "h.bob/town"] {
+            mac.current_op(&bob, &json!({ "op": "leave", "current": c })).unwrap();
+            assert!(is_in(c) && !members_at(&mac, c).contains(&"h.bob".to_string()));
+        }
+        assert!(!removes(PLAN) && is_in(PLAN));
+        assert!(removes("h.bob/town") && !is_in("h.bob/town"));
+        mac.current_add(&fig, PLAN, &["h.bob".into()]).unwrap();
+        assert!(removes(PLAN) && !is_in(PLAN));
+    }
+
+    /// Whoever left by a letter that is refused here is told to leave once more, and nothing else of that current.
+    #[test]
+    fn who_left_by_a_refused_letter_is_told_to_leave_once_more() {
+        let (mac, pod, bob, dana) = two();
+        for n in ["h.fig", "h.pear"] { hold(&mac, n, &Seed::generate()); }
+        mac.certify_identities();
+        pod.new_current(&dana, "pond", &["h.bob".into()], "", false).unwrap();
+        hand_on(&pod, &mac);
+        let since = moment();
+        for c in ["dana/pond", PLAN] { mac.current_add(&bob, c, &["h.pear".into()]).unwrap(); }
+        let bob = new_key(&mac, &pod, since, true);
+        assert!(named(&mac, &bob).iter().any(|(what, _)| what == "you added h.pear to dana/pond"));
+        let leaves = |current: &str, name: &str| mac.store.conn().execute("INSERT INTO put_back_refused (env_id, current, name, ts, meta) VALUES (?1 || ?2, ?1, ?2, ?3, ?4)",
+            [current, name, &now_ts(), &json!({ "room": current, "event": { "op": "leave" } }).to_string()]).unwrap();
+        leaves("dana/pond", "h.bob");
+        leaves(PLAN, "h.pear");
+        assert_eq!(named(&mac, &bob), [("you left dana/pond".to_string(), "currents current leave dana/pond".to_string())], "nor is h.pear to be added again, who left");
+        std::thread::sleep(Duration::from_millis(5));
+        mac.current_op(&bob, &json!({ "op": "leave", "current": "dana/pond" })).unwrap();
+        assert!(named(&mac, &bob).is_empty(), "{:?}", named(&mac, &bob));
     }
 
     /// The same where the making of the current has to be done again, too: the new one is not proposed with them.

@@ -578,7 +578,7 @@ mod tests {
     fn a_guard_gets_the_attachments_themselves() {
         let (mac, [_, eve, _], dir) = with_folder();
         set(&dir, "h.eve", r#"p=$(printf %s "$L" | sed 's/.*"path":"\([^"]*\)".*/\1/'); echo "$p" > path; if grep -q pearl "$p"; then echo "a pearl in it"; exit 1; fi"#);
-        let mut send = |name: &str, bytes: &[u8]| {
+        let send = |name: &str, bytes: &[u8]| {
             let f = mac.upload(&eve, name, "text/plain", bytes).unwrap()["id"].clone();
             why(mac.send(&eve, &json!({ "to": "dana", "text": "see this", "files": [f] })))
         };

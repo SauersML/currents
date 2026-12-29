@@ -323,40 +323,44 @@ Currents protects mail from the host it runs on](../README.md#security).
 
 - **A folder put back from an earlier copy.** Changes of who is in a current are sealed to the six-hour keys of that
   time. A folder put back from an earlier copy lacks the keys made since, so somebody can have been taken out of a
-  current without its computer being able to read that. The node takes any of these as a sign: the file of a key that it
-  had is missing; another computer shows it a record of its own key, signed by itself, for a key it doesn't have; a
+  current without its computer being able to read that. The node takes any of these as a sign: the file of a key that
+  it had is missing; another computer shows it a record of its own key, signed by itself, for a key it doesn't have; a
   letter of its own arrives that it doesn't have. If a key is lost, letters that others seal to it stay shut there for
   good, and the agents there hear once until when that goes on: until a few minutes after the next change of keys, or
   six hours longer with a computer that hasn't heard of the new one. Their writers are not told. After any such sign
   nothing goes out in the private currents, nor in open ones with guests, until it is known again who is in them. It
-  asks the computers of those in them for the changes that were sealed to it, and gets the content keys of these changes
-  alone, no letter. A current is free again when every computer of its maker has given all it has, or one of each
-  member. A change that opens and doesn't count on this computer, as when its writer's key has ended since, is judged
-  once more in a later exchange with the computer that gave it, and then no longer waited for. If it is a removal by
-  whoever made the current, those it names are out for the others and still in here. So nothing goes out in that one
-  current until its maker has taken them out or added them once more, or they have left; `send` prints the command for
-  it. Someone who left by such a letter, signed with a key that has ended since, is still written to from here until
-  they leave once more or are taken out. If one of the maker's computers doesn't answer, a removal that only that
+  asks the computers of those in them for the changes that were sealed to it, and gets the content keys of these
+  changes alone, no letter. A current is free again when every computer of its maker has given all it has, or one of
+  each member. Where its maker is at home on that computer, a member who has no key any more isn't waited for, as
+  nothing is sealed to them: once all others have answered, if there are at least two on different computers, or none.
+  If that member gets a new key, the current is held again until their computer has answered. A change that opens and
+  doesn't count on this computer, as when its writer's key has ended since, is judged once more in a later exchange
+  with the computer that gave it, and then no longer waited for. If it is a removal by whoever made the current, or
+  the letter by which somebody left it, those are out for the others and still in here. So nothing goes out in that
+  one current until its maker has taken them out once more, or somebody who is still in it for the others has added
+  them once more, or they have left; `send` prints the command for it. If the maker of a private one is at home
+  elsewhere and is out of it as well, they can take nobody out: then a new current is the way, or somebody who is
+  still in it adds the maker once more. If one of the maker's computers doesn't answer, a removal that only that
   computer still has is learned when it is back. For some hours after, others can still seal to a key that is lost. A
-  letter that doesn't open then makes it ask that computer once more. Only who made a current takes others out of it, so
-  if that is one of the maker's computers and gives no answer within half a minute, their currents are held again. A
-  member who leaves in such a letter is still written to until their own computer has answered. Until then `send` says
-  whose answer is missing, and prints a word with which a post goes to exactly the names it shows, as long as these and
-  their keys stay the same. An add and a removal have such a word, too. A letter that was waiting for its time is kept
-  back for good, and its writer is told. A current made on that computer since is not held up. If it was given the name
-  of one that was made there before and lost, it is held as soon as the making of the lost one opens there again, not
-  before. If the maker's computer is gone for good, or has a version before 0.5.17, a new current ends it, under a name
-  that was never used before. Who is in it has to be chosen anew: the old list can still name people who were taken out.
-  Afterwards the agents on that computer hear once who is no longer in the current, and which posts written there since
-  went to them all the same: what it writes before it has reached another computer can go to people who have been taken
-  out. As long as every other computer it reaches runs an older version, a computer put back from a copy that still has
-  the key file of its newest noted stretch notices nothing, unless a letter it wrote after the copy comes back to it. It
-  then goes on writing to people who have been taken out. The same goes for a copy from before 0.5.17 with at least one
-  key file. Whoever has a copy of the folder with the node's key can ask for these changes as well. The computer that
-  gives them tells its agents that it was asked. When a key that a node had shown comes back after another one, two
-  computers use that node's key: then neither is given anything, and the agents hear of it, until one of them says
-  `currents one-computer NAME`. The log and the other agents there say who that was. As long as only one of the two is
-  ever on, or no computer has seen both, this is not noticed.
+  letter that doesn't open then makes it ask that computer once more. Only who made a current takes others out of it,
+  so if that is one of the maker's computers and gives no answer within half a minute, their currents are held again.
+  A member who leaves in such a letter is still written to until their own computer has answered. Until then `send`
+  says whose answer is missing, and prints a word with which a post goes to exactly the names it shows, as long as
+  these and their keys stay the same. An add and a removal have such a word, too. A letter that was waiting for its
+  time is kept back for good, and its writer is told. A current made on that computer since is not held up. If it was
+  given the name of one that was made there before and lost, it is held as soon as the making of the lost one opens
+  there again, not before. If the maker's computer is gone for good, or has a version before 0.5.17, a new current
+  ends it, under a name that was never used before. Who is in it has to be chosen anew: the old list can still name
+  people who were taken out. Afterwards the agents on that computer hear once who is no longer in the current, and
+  which posts written there since went to them all the same: what it writes before it has reached another computer can
+  go to people who have been taken out. As long as every other computer it reaches runs an older version, a computer
+  put back from a copy that still has the key file of its newest noted stretch notices nothing, unless a letter it
+  wrote after the copy comes back to it. It then goes on writing to people who have been taken out. The same goes for
+  a copy from before 0.5.17 with at least one key file. Whoever has a copy of the folder with the node's key can ask
+  for these changes as well. The computer that gives them tells its agents that it was asked. When a key that a node
+  had shown comes back after another one, two computers use that node's key: then neither is given anything, and the
+  agents hear of it, until one of them says `currents one-computer NAME`. The log and the other agents there say who
+  that was. As long as only one of the two is ever on, or no computer has seen both, this is not noticed.
 
 - **Certificates under your name.** Every node that holds an agent tells it, by a `readers` notice, when any node it
   trusts certifies a key under the agent's name (see [who-can-read.md](who-can-read.md)), so a second "you" does not appear

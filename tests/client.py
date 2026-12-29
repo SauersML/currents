@@ -3342,26 +3342,41 @@ def refused_in_a_restart():
         except im.Refused:
             assert len(asked) == 1 and not im._SettingUp.mine, asked
         other = load()  # stands for another program
+        # The other one ends just between two looks of this one: after its second question was refused, and before it looks whether anybody
+        # restarts the node. By then the new program is noted, as `spawn_node` does it before the lock is given back.
+        looks, im.runs_node = im.own_being_set_up, lambda c: im.started_pid(c) == os.getpid()
         for comes in (True, False):
+            with open(os.path.join(d, "node", "node.pid"), "w") as f:
+                f.write("%d\n" % ended.pid)
             asked.clear()
             up.clear()
-            held = threading.Event()
+            held, twice = threading.Event(), threading.Event()
 
             def restarts():
                 with other.setting_up(config):
                     held.set()
-                    time.sleep(1.5)
+                    twice.wait(60)
                     if comes:
+                        with open(os.path.join(d, "node", "node.pid"), "w") as f:
+                            f.write("%d\n" % os.getpid())
                         up.set()
             t = threading.Thread(target=restarts)
+
+            def look():
+                if len(asked) > 1:
+                    twice.set()
+                    t.join()
+                return looks()
+            im.own_being_set_up = look
             t.start()
             held.wait()
-            began = time.monotonic()
             try:
-                assert im.when_back(ask) == "here" and comes and len(asked) > 1, asked
+                assert im.when_back(ask) == "here" and comes and len(asked) == 3, (comes, asked)
             except im.Refused:
-                assert not comes and 1 < time.monotonic() - began < 15, (comes, time.monotonic() - began, asked)  # `currents stop` had it
-            t.join()
+                assert not comes and len(asked) == 2, (comes, asked)  # `currents stop` had it
+            finally:
+                twice.set()
+                t.join()
     print("ok: a node that another command restarts is waited for, one that is off isn't")
 
 
@@ -4341,6 +4356,10 @@ def still_starting():
                 f.write("%d\n" % p.pid)
             if os.name == "nt":  # there a node is known by its program's name, and this one is Python
                 im.node_processes = lambda c: [p.pid]
+            # Just started it may still show another command line, and the client gives it only half a second for that.
+            until = time.monotonic() + 30
+            while not im.runs_node(config) and p.poll() is None and time.monotonic() < until:
+                time.sleep(0.05)
             said = join()
             assert said == "asked the node to join", said
         finally:
@@ -4464,10 +4483,12 @@ def another_with_the_nodes_number():
                 assert im.runs_node(config) is runs, (lines, runs)
             im.command_lines, im.proc_start = real
         if sys.platform.startswith("linux"):
-            thread = threading.Thread(target=time.sleep, args=(0.2,))
+            ends = threading.Event()
+            thread = threading.Thread(target=ends.wait, args=(60,))
             thread.start()
             noted(thread.native_id)
             assert im.proc_start(thread.native_id), "the system shows a thread as it shows a program"
+            threading.Timer(0.2, ends.set).start()
             assert im.runs_node(config) is False, "a thread that ended is taken for the node"
             thread.join()
     print("ok: whatever has the number of the node that ended is not taken for it, also when it ends just then")
@@ -4645,7 +4666,7 @@ def restarting():
     b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
     pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
-    posts, stolen, state = [], [], {"impostor": False, "cut": False, "hang_up": False, "proofs": 0, "refuse": 0}
+    posts, stolen, state = [], [], {"impostor": False, "cut": 0, "hang_up": False, "proofs": 0, "refuse": 0}
     lines = []  # the connections made to it
 
     class H(http.server.BaseHTTPRequestHandler):
@@ -4669,7 +4690,8 @@ def restarting():
 
         def do_POST(self):
             posts.append(self.rfile.read(int(self.headers["Content-Length"])))
-            if state["cut"]:
+            if state["cut"]:  # so many times
+                state["cut"] -= 1
                 self.close_connection = True
                 return
             if state["refuse"]:
@@ -4791,13 +4813,13 @@ def restarting():
         im.api = api
         assert len(posts) == 3 and not stolen, (posts, stolen)
         down()
-        up(impostor=False, cut=True)
+        up(impostor=False, cut=1)
         im._node_info.clear()
         fails((im.Fail, OSError))
         assert len(posts) == 4, posts  # it went out, so nobody sends it again
         down()
         # The connection ends between the proof and the letter: a failure, and no second try on another connection.
-        up(impostor=False, cut=False)
+        up(impostor=False, cut=0)
         im._node_info.clear()
         im.node_info()
         im._kept.__dict__.clear()
@@ -4809,13 +4831,10 @@ def restarting():
         # Only then: every other command has said above that it got no answer.
         im._node_info.clear()
         before, im._handover = len(posts), True
-        state.update(cut=True)
-        again = threading.Timer(1.0, lambda: state.update(cut=False))
-        again.start()
+        state.update(cut=2)
         try:
-            assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) > before + 1, posts
+            assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == before + 3, posts
         finally:
-            again.join()
             im._handover = False
         del posts[before:]
         # A proxy in the environment is for other addresses: nothing for the node goes there.

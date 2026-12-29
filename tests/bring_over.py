@@ -351,12 +351,24 @@ class Home:
     def fresh(self, run=True):
         self.stop_all()
         if os.path.lexists(self.dir):
-            wait_for(lambda: self.gone(self.dir), timeout=30)
+            if not wait_for(lambda: self.gone(self.dir), timeout=30)[0]:
+                check("nothing of the last run holds this home", False, self.held())
+                wait_for(lambda: self.gone(self.dir), timeout=120)
         shutil.copytree(self.kept, self.dir, symlinks=True)
         if self.by == "cron":
             shutil.copy2(os.path.join(self.work, "crontab-kept"), os.path.join(self.state, "crontab"))
         if run:
             self.run_old()
+
+    def held(self):
+        # What can't be removed, and the programs that may hold it: on Windows a file or a folder that a program has open stays.
+        left = [os.path.join(d, f) for d, ds, fs in os.walk(self.dir) for f in fs or ([] if ds else [""])]
+        if not WINDOWS:
+            return left[:20]
+        said = subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'python|-node|currents|cmd|bash' } | "
+                               "ForEach-Object { \"$($_.ProcessId) of $($_.ParentProcessId) since $($_.CreationDate): $($_.CommandLine)\" }"],
+                              capture_output=True, text=True, errors="replace").stdout
+        return left[:20], said.splitlines()
 
     @staticmethod
     def gone(path):

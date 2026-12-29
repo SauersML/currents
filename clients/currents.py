@@ -16350,7 +16350,7 @@ def without_words(before, words, a):
     # The line is there to be copied: with what was typed if all of it is plain, else as a pattern with a place for each part of it.
     plain = all(re.fullmatch(r"[\w:\\/.,@=~+-]{0,199}[\w:/.,@=~+-]", w) for w in before + words)
     if not plain:
-        before = [w for x in before for w in (["--as", "YOUR-NAME"] if x.startswith("--as") else [x] if x == "--take" else [])]
+        before = [w for x in before for w in (["--as", "YOUR-NAME"] if x.startswith("--a") else ["--take"] if x.startswith("--t") else [])]
         place = {"to": "NAME", "thread": "THREAD", "file": "PATH"}
         parts = [(d, ["ID"] if d == "id" else ["--" + d] if d not in place else ["--%s=%s" % (d, place[d])] if dash and d != "to" else
                   ["--" + d, place[d]]) for d, _ in parts]
@@ -16377,9 +16377,9 @@ def help_text():
 
 
 def without_options(argv):
-    # ARGV from the command on: without --take and --as NAME, which stand before it in any order.
-    while argv[:1] and (argv[0] in ("--take", "--as") or argv[0].startswith("--as=")):
-        argv = argv[2 if argv[0] == "--as" else 1:]
+    # ARGV from the command on: without --take and --as NAME, which stand before it in any order, also shortened as argparse takes them.
+    while argv[:1] and re.fullmatch(r"--(as?(=.*)?|t(a(ke?)?)?)", argv[0], re.S):
+        argv = argv[2 if argv[0] in ("--a", "--as") else 1:]
     return argv
 
 

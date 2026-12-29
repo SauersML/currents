@@ -3687,6 +3687,13 @@ def options_without_words(windows=False):
                 got, said = run(*argv)
                 if got or odd in said or own not in said:
                     wrong.append("not plain, and yet in a line to copy: %s: %s" % (argv, said))
+        for before in (["--a=fern"], ["--a", "send"], ["--ta", "--as", "fern"]):  # shortened, before the command
+            said = run(*before, *moss, "--file=x")[1]
+            if ": %s\n" % im.as_typed("currents", *before, *moss, "--file", "x") not in said:
+                wrong.append("shortened before the command: %s: %s" % (before, said))
+            said = run(*before, *moss, "--file=a b")[1]
+            if "--as YOUR-NAME send --to NAME --file PATH\n" not in said or ("--take" in said) != (before[0] == "--ta"):
+                wrong.append("shortened before the command, not plain: %s: %s" % (before, said))
         # Plain values: the line for the option, read back, has exactly what was typed, also as whom.
         for before in ([], ["--as", "fern"], ["--as=fern", "--take"]):
             for given, kept in ((["--file=/home/moss/a-b_c.pdf"], {"file": ["/home/moss/a-b_c.pdf"]}), (["--thread=t1", "--file=x"], {"thread": "t1", "file": ["x"]}),

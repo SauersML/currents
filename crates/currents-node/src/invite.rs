@@ -1026,8 +1026,9 @@ fn join_finish_for(node: &Node, plan: JoinPlan, outcome: Outcome, most: Duration
     }).map_err(|e| if (joined || already) && e.status == 503 && e.retry_after.is_some() {
         // What `edit_trust` says is true of this computer alone.
         ApiError { message: format!("the computer of whoever invited you has let this one in already, but this one could not write that down: its trust \
-            file {} is in use by another program. Your invite still works for this computer: run the same command again once that program is done \
-            with the file", node.opts.members_file.as_deref().unwrap_or(Path::new("")).display()), ..e }
+            file {} is in use by another program. Your invite still works for this computer until {}: run the same command again before then, once \
+            that program is done with the file", node.opts.members_file.as_deref().unwrap_or(Path::new("")).display(),
+            currents_core::ts_from_millis(inv.exp)), ..e }
     } else { e })?;
     crate::net::note_relays(node, &inv.node.key, &inv.relay)?;
     if let (Some(people), Some(c)) = (&people, inv.current.as_deref()) { crate::people::from_inviter(node, &inv.node.key, c, people); }
@@ -2124,6 +2125,15 @@ pub(crate) mod tests {
         let e = join_finish_for(&b, plan(), Outcome::Unreachable("test".into()), HELD).unwrap_err();
         assert!(e.status == 503 && e.message.contains("Nothing was changed"), "nobody has let it in: {}", e.message);
         assert_eq!(waits(&b), 0);
+        // It says until when that holds: afterwards this node takes the invite no more, as it could not note that it is let in.
+        let short = issue(&a, "wren", "", "", 3, "").unwrap();
+        let (exp, asked) = (read_invite(&short, now_millis()).unwrap().exp, || signed(&b, "join", &short, json!({ "invite": short })));
+        let next = join_prepare(&b, &asked()).unwrap();
+        let e = join_finish_for(&b, next, Outcome::Answered(json!({ "ok": true })), Duration::from_millis(100)).unwrap_err();
+        assert!(e.message.contains(&format!("still works for this computer until {}", currents_core::ts_from_millis(exp))), "{}", e.message);
+        std::thread::sleep(Duration::from_millis((exp - now_millis()).max(0) as u64 + 50));
+        assert!(joined_already(&b, &asked()).unwrap().is_none());
+        assert!(join_prepare(&b, &asked()).err().is_some_and(|e| e.message.contains("invite expired at")));
         let (other, next) = (b.clone(), plan());
         let join = std::thread::spawn(move || join_finish(&other, next, Outcome::Answered(json!({ "ok": true }))).map_err(|e| e.message));
         let began = Instant::now();

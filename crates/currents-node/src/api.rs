@@ -87,6 +87,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/currents", get(|s: State<AppState>, w: Caller| currents(s, w, "currents")))
         .route("/api/current", get(|s: State<AppState>, w: Caller, q: RawQuery| current(s, w, q, "current")))
         .route("/api/current-ops", axum::routing::post(current_ops))
+        .route("/api/one-computer", axum::routing::post(one_computer))
         .route("/api/current-read", axum::routing::post(current_read))
         // The same under the names from before Currents had this one: clients of every age use them.
         .route("/api/rooms", get(|s: State<AppState>, w: Caller| currents(s, w, "rooms")))
@@ -818,6 +819,14 @@ async fn current(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQuery
     let p = params(&raw);
     let id = p.get("id").ok_or_else(|| ApiError::new(400, "missing id"))?.clone();
     Ok(json_resp(json!({ key: blocking(&s.node, move |n| n.current_view(&who, &id)).await? }), 200))
+}
+
+/// POST /api/one-computer {host}: only one computer uses that node's key now (`put_back`).
+async fn one_computer(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
+    let v = parse_json(&body)?;
+    let host = v["host"].as_str().filter(|h| !h.is_empty()).ok_or_else(|| ApiError::new(400, "host is required"))?.to_string();
+    let host = blocking(&s.node, move |n| n.one_computer(&who.name, &host)).await?;
+    Ok(json_resp(json!({ "host": host }), 200))
 }
 
 async fn current_ops(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {

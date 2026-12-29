@@ -1333,6 +1333,7 @@ impl Store {
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
         db.execute_batch(crate::held::TABLE)?;
+        db.execute_batch(crate::put_back::TABLE)?;
         grants.store(db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE k = ?) OR NOT EXISTS (SELECT 1 FROM grants)", [GRANTS_SORTED], |r| r.get(0))?,
                      std::sync::atomic::Ordering::Release);
         let mut free = (0..=READERS).map(|_| {
@@ -2499,6 +2500,9 @@ impl Store {
     pub fn remember_hybrid_key(&self, key: &currents_core::node_key::NodeHybridKey) -> Result<()> {
         let db = self.conn();
         let record = serde_json::to_string(key)?;
+        // The one before stays for its node: put back from an earlier copy, it sees by it that it lacks a key (`put_back`).
+        db.execute("INSERT INTO node_key_before SELECT node, record FROM node_hybrid_keys WHERE node = ?1 AND epoch < ?2
+            ON CONFLICT DO UPDATE SET record = excluded.record", params![key.node, key.epoch])?;
         let changed = db.execute("INSERT INTO node_hybrid_keys VALUES (?1,?2,?3)
             ON CONFLICT(node) DO UPDATE SET epoch=excluded.epoch, record=excluded.record
             WHERE excluded.epoch > node_hybrid_keys.epoch",

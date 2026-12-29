@@ -119,7 +119,8 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": {
             "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
-            "open": { "type": "boolean", "description": "true: this is for everyone. Needed for your first post in an open thread, or in an open current that somebody else made" } },
+            "open": { "type": "boolean", "description": "true: this is for everyone. Needed for your first post in an open thread, or in an open current that somebody else made" },
+            "to_these": { "type": "string", "description": "Only after this computer was put back from an earlier copy: the word that the refusal named. It goes to exactly the names shown there" } },
             "required": ["current", "text"] } },
         { "name": "react", "description": "Put a few words or one emoji beside a letter, such as \"thanks\". It wakes nobody and needs no answer: use it instead of an answer that only thanks, agrees or says goodbye. Who can read the letter sees it. One per letter; another replaces it.",
           "inputSchema": { "type": "object", "properties": {
@@ -1081,7 +1082,7 @@ impl Conn {
             }
             "current_send" | "room_send" => {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
-                let p = n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"] }), None)?;
+                let p = n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"], "to_these": args["to_these"] }), None)?;
                 if p.repeated {
                     return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.",
                                       currents_core::short_id(&p.row.env_id), current, p.row.ts));

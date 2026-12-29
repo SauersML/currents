@@ -152,6 +152,11 @@ enum Req {
     Receipts { ack: Vec<crate::store::ReceiptKey>, #[serde(default, skip_serializing_if = "Option::is_none")] since: Option<String> },
     /// Key event log objects after a position from an earlier answer (only peers that sent `kel_more` are asked).
     Kel { after: i64 },
+    /// From a node whose folder was put back from an earlier copy (`put_back`), to peers that name "gives_changes": the ids of the
+    /// changes of private currents that were sealed to it, after a position from an earlier answer.
+    Changes { after: i64 },
+    /// The content keys of some of these.
+    ChangeKeys { ids: Vec<String> },
 }
 
 const ANCHOR_DAYS_PER_REQ: usize = 16;
@@ -201,6 +206,21 @@ struct Resp {
     /// More objects follow from this position (ask with `kel`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kel_more: Option<i64>,
+    /// For `certs`: the last key records of the asker itself that this node has, so that it sees if it lacks a key (`put_back`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    yours: Vec<currents_core::node_key::NodeHybridKey>,
+    /// For `changes`: (whether these are all there are, whether two computers use the asker's key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    whole: Option<(bool, bool)>,
+    /// For `changes`: more follow after this position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes_more: Option<i64>,
+    /// When these changes were looked up, by the clock of the node that gives them (ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes_at: Option<i64>,
+    /// For `changekeys`: (id, content key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    change_keys: Vec<(String, String)>,
     /// For `get`: how many of the requested ids this answer covers (the rest did not fit; ask again for them).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     taken: Option<usize>,
@@ -1200,6 +1220,9 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Certs | Req::CertsSince { .. } => {
             let at;
             (r, at) = trust_part(node, peer, scope.as_ref(), true)?;
+            if r.hybrid_key.is_some() { node.key_goes_to(peer); }
+            // Only to the whole question, which is the first one after each start of the asker.
+            let yours = if since.is_none() { node.store.key_records_of(&currents_core::keys::fmt_key(peer))? } else { vec![] };
             if scope.is_some() || node.accepts_pull.lock().unwrap().contains(peer) {
                 r.seen = seen_by(node, &r, &at, &served)?;
             }
@@ -1222,7 +1245,16 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
                 let mut given = node.keys_given.lock().unwrap();
                 r.keys_mark = Some(given.leave_new(peer, since.as_deref(), at, &mut r.hybrid_key, &mut r.hybrid_keys, &mut r.kems));
             }
+            r.yours = yours;
         }
+        Req::Changes { after } => {
+            r.changes_at = Some(currents_core::now_millis()); // before the look
+            match node.changes_for(peer, after)? {
+                Some((ids, more, whole)) => (r.ids, r.changes_more, r.whole) = (ids, more, Some((whole, false))),
+                None => r.whole = Some((false, true)),
+            }
+        }
+        Req::ChangeKeys { ids } => r.change_keys = node.change_keys(peer, &ids)?,
         Req::Kel { after } => if scope.is_none() {
             let (kel, last, more) = node.store.kel_page(after)?;
             (r.kel, r.kel_more) = (kel, more.then_some(last));
@@ -1333,7 +1365,7 @@ fn seen_by(node: &Node, trust: &Resp, at: &key_records::Id, served: &crate::stor
 /// take them as mail) and "day_anchors" (it takes the `anchors` and `dayids` requests).
 /// "pull" accepts a prompt to sync instead of waiting for the periodic timer.
 /// "anchor_ts" understands `anchor::digest_with_ts` so earlier signing times for the same anchor converge.
-const CAPS: [&str; 5] = ["receipts", "fetches_receipts", "day_anchors", "pull", "anchor_ts"];
+const CAPS: [&str; 6] = ["receipts", "fetches_receipts", "day_anchors", "pull", "anchor_ts", "gives_changes"];
 
 impl Resp {
     /// Says `caps` at `now`: as the list and, before v1 closes, as the booleans builds before it read.
@@ -1401,6 +1433,7 @@ fn max_resp(req: &Req) -> usize {
         Req::Ids { .. } | Req::DayIds { .. } => 256 << 10,
         Req::Receipts { .. } => 512 << 10,
         Req::CertsFor { .. } => 4 << 20,
+        Req::Changes { .. } | Req::ChangeKeys { .. } => 1 << 20,
         Req::Kel { .. } => (4 * crate::kel::SYNC_PAGE_BYTES.div_ceil(3) + (1 << 20)).max(8 << 20),
         Req::Anchors { .. } => 16 << 20,
         Req::Certs | Req::CertsSince { .. } => 64 << 20,
@@ -1994,7 +2027,11 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             tracing::warn!("refused encryption key from {}: {e:#}", peer.fmt_short());
         }
     }
+    if let Err(e) = node.own_records(&trust.yours, network) { tracing::warn!("this node's own key records at {}: {e:#}", peer.fmt_short()); }
     if let Some(record) = &trust.hybrid_key {
+        if record.verify(peer.as_bytes(), network, currents_core::now_millis()).is_ok() {
+            if let Err(e) = node.key_shown(peer.as_bytes(), record.epoch, &record.x25519) { tracing::warn!("keeping which key a peer showed: {e:#}"); }
+        }
         if let Err(e) = record.verify(peer.as_bytes(), network, currents_core::now_millis())
             .and_then(|_| node.store.remember_hybrid_key(record)) {
             tracing::warn!("refused hybrid encryption key from {}: {e:#}", peer.fmt_short());
@@ -2111,6 +2148,8 @@ struct Kept {
     look: Option<Look>,
     /// It was said that days of this peer are left out.
     days_told: bool,
+    /// It answers questions about changes of currents (`put_back`). An older one is never asked, and its line gets quiet.
+    gives_changes: bool,
 }
 
 /// A look through a peer's days, from the newest back, that needs more than MAX_ID_PAGES: the next session goes on in `day`
@@ -2588,6 +2627,8 @@ impl Ctx {
         // A scoped peer's anchors do not count (`full_node_keys`), so it is not asked about them.
         let day_anchors = trust.can("day_anchors", now) && !node.members.read().unwrap().is_scoped(peer.as_bytes());
         let anchor_ts = trust.can("anchor_ts", now);
+        let gives_changes = trust.can("gives_changes", now);
+        kept.gives_changes = gives_changes;
         let (key, fetches_receipts) = (currents_core::keys::fmt_key(peer.as_bytes()), trust.can("fetches_receipts", now));
         block_in_place(|| crate::people::heard(node, peer.as_bytes(), &trust.people));
         node.note_known_as(peer.as_bytes(), std::mem::take(&mut trust.known_as));
@@ -2816,6 +2857,7 @@ impl Ctx {
         added += store(held).await?; // also when the peer stopped answering halfway
         block_in_place(|| take_early(node, &mut early, &peer));
         fetched?;
+        if gives_changes { self.take_changes(&conn, &network, &peer).await?; }
         // Receipts last, once this exchange brought the certificates and mail they refer to. One fetch per sync,
         // whether or not anything is held, acknowledging the last: the exchange looks the same.
         if fetches_receipts && !node.opts.no_receipts {
@@ -2889,6 +2931,54 @@ impl Ctx {
         Ok(added)
     }
 
+    /// After this node's folder was put back from an earlier copy: the changes of private currents that are shut here.
+    async fn take_changes(&self, conn: &Connection, network: &str, peer: &EndpointId) -> Result<()> {
+        let node = &self.node;
+        let Some(n) = block_in_place(|| node.asks_for_changes(peer.as_bytes()))? else { return Ok(()) };
+        let (mut after, mut all, asked, mut theirs) = (0, true, currents_core::now_millis(), None);
+        for _ in 0..MAX_ID_PAGES {
+            let page = call(conn, network, &Req::Changes { after }).await?;
+            let (whole, two) = page.whole.context("missing answer on changes")?;
+            theirs = theirs.or(page.changes_at);
+            if two { return block_in_place(|| node.heard_of_two(n)); }
+            anyhow::ensure!(page.ids.len() <= crate::put_back::PAGE && page.ids.iter().all(|id| currents_core::envelope::is_id(id)), "invalid page of changes");
+            let (absent, _) = block_in_place(|| node.changes_lacking(&page.ids))?;
+            let (mut rest, mut refused) = (absent.as_slice(), std::collections::HashMap::new());
+            while !rest.is_empty() {
+                let resp = call(conn, network, &Req::Get { ids: rest.to_vec() }).await?;
+                let taken = resp.taken.context("missing envelope count")?;
+                anyhow::ensure!((1..=rest.len()).contains(&taken) && resp.envelopes.len() <= taken, "invalid envelope count");
+                let envs = resp.envelopes.iter().map(|raw| serde_json::from_str::<Envelope>(raw)).collect::<Result<Vec<_>, _>>()?;
+                anyhow::ensure!(envs.iter().all(|e| rest[..taken].contains(&e.id)), "unsolicited envelope");
+                let (n, src) = (node.clone(), source(peer));
+                refused.extend(tokio::task::spawn_blocking(move || -> Result<Vec<(String, Envelope)>> {
+                    take_in_order(&n, envs.clone(), &src);
+                    let (absent, _) = n.changes_lacking(&envs.iter().map(|e| e.id.clone()).collect::<Vec<_>>())?;
+                    Ok(envs.into_iter().filter(|e| absent.contains(&e.id)).map(|e| (e.id.clone(), e)).collect())
+                }).await??);
+                rest = &rest[taken..];
+            }
+            let (_, shut) = block_in_place(|| node.changes_lacking(&page.ids))?;
+            let ids: Vec<String> = shut.iter().chain(refused.keys()).cloned().collect();
+            let mut looked = Default::default();
+            if !ids.is_empty() {
+                let mut keys = call(conn, network, &Req::ChangeKeys { ids: ids.clone() }).await?.change_keys;
+                keys.retain(|(id, _)| ids.contains(id));
+                looked = block_in_place(|| node.open_changes(peer.as_bytes(), asked, &keys, refused));
+            }
+            let (absent, shut) = block_in_place(|| node.changes_lacking(&page.ids))?;
+            all &= whole && absent.iter().chain(&shut).all(|id| looked.contains(id));
+            match page.changes_more {
+                Some(next) => { anyhow::ensure!(next > after, "non-increasing changes_more"); after = next; }
+                None => {
+                    if all { block_in_place(|| node.heard_changes(peer.as_bytes(), n, asked, theirs.unwrap_or(0)))?; }
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Fetches the receipts `peer` holds for this node and acknowledges the last ones. With `since`, whether nothing else
     /// has changed there either.
     async fn take_receipts(&self, conn: &Connection, network: &str, peer: &EndpointId, since: Option<String>) -> Result<bool> {
@@ -2905,9 +2995,10 @@ impl Ctx {
     }
 
     /// Whether a sync would ask `peer` for something it had all along: a letter that was put off (a writer over its share,
-    /// no room) and may be taken now, or an attachment.
+    /// no room) and may be taken now, an attachment, or the changes of currents after this folder was put back.
     fn still_wants(&self, peer: &EndpointId, kept: &Kept) -> Result<bool> {
         let (node, source, now) = (&self.node, source(peer), std::time::Instant::now());
+        if kept.gives_changes && node.asks_for_changes(peer.as_bytes())?.is_some() { return Ok(true); }
         for id in kept.compared.values().flat_map(|c| &c.left) {
             if !node.refused_from(&source, id) && !node.store.has(id)? { return Ok(true); }
         }
@@ -3105,6 +3196,7 @@ impl Retiring {
 /// Moves to the current epoch's encryption keys.
 pub(crate) fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys, network: &str, now: i64) -> Result<()> {
     let (classical, hybrid) = keys.rotate(&node.seed, network, now)?;
+    node.note_newest_key(hybrid.epoch, &hybrid.x25519)?;
     // Before the new key is taken as done (`chores`): an error here is tried again soon, not in six hours.
     *node.epoch_keys.write().unwrap() = keys.retained()?;
     node.forget_ended_keys();
@@ -3119,6 +3211,7 @@ pub(crate) fn rotate(node: &Node, keys: &crate::encryption_keys::EncryptionKeys,
 fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<()>>> {
     let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
     let network = node.members.read().unwrap().network.clone();
+    node.look_for_missing_keys(&keys)?;
     rotate(node, &keys, &network, currents_core::now_millis())?;
     let mut tasks = Vec::new();
 
@@ -3141,6 +3234,21 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
             for from in tokio::task::spawn_blocking(move || crate::invite::inviters(&n)).await.unwrap_or_default() {
                 let (n, of) = (held.clone(), from.clone());
                 running.entry(from).or_insert_with(|| tokio::task::spawn_blocking(move || crate::invite::complete_held_of(&n, &of)));
+            }
+        }
+    }));
+
+    // After this node's folder was put back: who was taken out, as soon as it is known here (`put_back`).
+    let late = node.clone();
+    tasks.push(tokio::spawn(async move {
+        let mut seen = Vec::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let (n, before) = (late.clone(), std::mem::take(&mut seen));
+            match tokio::task::spawn_blocking(move || n.say_late_changes(&before)).await {
+                Ok(Ok(now)) => seen = now,
+                Ok(Err(e)) => tracing::warn!("telling who was taken out of a current: {e:#}"),
+                Err(e) => tracing::warn!("telling who was taken out of a current: {e}"),
             }
         }
     }));
@@ -5939,6 +6047,39 @@ mod tests {
         assert!(net_a.sync.asked.lock().unwrap().iter().any(|(_, what)| what == "Days"));
         net_a.shutdown().await?;
         net_c.shutdown().await
+    }
+
+    /// After a folder was put back nothing new says that there is something to ask for: a quiet connection is asked all the same, and
+    /// gets quiet again after the answer. One to a node that gives no changes stays quiet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changes_are_asked_for_on_a_quiet_connection() -> Result<()> {
+        let (_, nodes) = inviter_and_guest()?;
+        let mut nodes = running(nodes).await?;
+        let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+        until("it became quiet", || is_quiet(&net_a, 5) && is_quiet(&net_c, 5)).await;
+        nc.sign("test:1")?;
+        assert!(nc.asks_for_changes(&na.me())?.is_some());
+        let heard = async { while nc.asks_for_changes(&na.me()).unwrap().is_some() { tokio::time::sleep(Duration::from_millis(200)).await; } };
+        assert!(tokio::time::timeout(Duration::from_secs(120), heard).await.is_ok(), "it was not asked");
+        net_c.sync.asked.lock().unwrap().clear();
+        until("quiet after the answer", || is_quiet(&net_c, 5)).await;
+        net_a.shutdown().await?;
+        net_c.shutdown().await
+    }
+
+    /// A node makes its key of a new interval up to half a minute late. A question before that gave its peer none.
+    #[test]
+    fn a_question_before_there_is_a_key_of_now_gives_none() {
+        let (mac, pod, _ops, _bob) = crate::node::tests::sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let ask = || answer(&mac, &pod.me(), &serde_json::to_vec(&(&network, Req::Certs)).unwrap()).unwrap();
+        let given = || mac.own_key_given.lock().unwrap().contains_key(&pod.me());
+        let key = mac.hybrid_key.write().unwrap().take();
+        ask();
+        assert!(!given());
+        *mac.hybrid_key.write().unwrap() = key;
+        ask();
+        assert!(given());
     }
 
     /// A guest's program that was ended without a word and runs again, as in a sandbox after each command: the inviting node still has the old

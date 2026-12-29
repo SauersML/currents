@@ -2210,6 +2210,9 @@ mod vouched_tests {
                              "meta": json!({ "room": "h.bob/plan", "event": event }).to_string() })).unwrap()
     }
 
+    /// A letter that a test signs with a node's own key would mean that the node's folder was put back (`put_back`).
+    fn nothing_put_back(n: &Node) { n.store.conn().execute("DELETE FROM put_back", []).unwrap(); }
+
     fn written(n: &Node) -> Vec<Envelope> {
         let raw: Vec<String> = n.store.conn().prepare("SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id")
             .unwrap().query_map([fmt_key(&n.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
@@ -2527,6 +2530,7 @@ mod vouched_tests {
             pause();
             let known = add("juniper", now_millis());
             n.mac.ingest(known).unwrap();
+            nothing_put_back(&n.mac);
             pause();
             let between = now_millis();
             pause();
@@ -3006,6 +3010,7 @@ mod vouched_tests {
                     if sealed == "all" { to.extend([n.heron.key.as_str(), &figs, &n.dana.key, &dana_node]); }
                     let _ = n.mac.ingest(craft(&n, node, &agent, by, &format!("agent:{by}"), "all", "h.heron/team",
                                                r#"{"room":"h.heron/team","event":{"op":"add","members":["dana"]}}"#, "added", &to));
+                    nothing_put_back(&n.mac);
                     let state = n.mac.current_state("h.heron/team").unwrap().unwrap();
                     assert_eq!(state.is_member("dana"), comes, "{case}");
                     assert!(["h.heron", "h.fig", "ops.eve"].iter().all(|m| state.is_member(m)), "{case}");
@@ -3068,6 +3073,7 @@ mod vouched_tests {
         is("no add of its writer is here", "tea");
         let heron = n.mac.held().into_iter().find(|(name, _)| name == "h.heron").unwrap().1;
         change(&n.mac.seed, &heron, "h.heron", json!({ "op": "add", "members": ["dana"] }), t + 200);
+        nothing_put_back(&n.mac);
         is("the add is here", "cake");
         dana("pie", t + 400);
         is("a guest that is in it", "pie");

@@ -398,6 +398,7 @@ impl Node {
         };
         if items.is_empty() { return Ok(no()?) } // none of them can be shown to the guard
         let (to, meta) = if by_vouch { (current_to(current), Some(current)) } else { (name.to_string(), None) };
+        self.may_give(current)?;
         self.post_grants_to(who, json!({ "to": to, "thread": current, "mode": "private" }), meta, &items, None, Some(&keys))?;
         self.gone(leaves);
         tracing::info!("{current}: {name} got the keys of {} letters of {}, as its own key came later", items.len(), who.name);
@@ -533,6 +534,7 @@ impl Node {
         let sealed_to = if self.guarded(&who.name) { keys()? } else { vec![] };
         let leaves = self.history_may_go(who, current, &[name.to_string()], &sealed_to, items)?;
         let (to, meta) = if by_vouch { (current_to(current), Some(current)) } else { (name.to_string(), None) };
+        self.may_give(current)?;
         self.post_grants_to(who, json!({ "to": to, "thread": current, "mode": "private" }), meta, items, None, Some(&keys))?;
         self.gone(leaves);
         Ok(())

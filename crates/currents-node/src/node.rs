@@ -148,6 +148,10 @@ struct By<'a> {
     /// An add that the node makes for joins with invites of the agent. The owner made each invite, so that is the limit, and
     /// it is no letter of the agent's hour. The agent's guard is asked as for any other add.
     joins: bool,
+    /// With this word its agent has it done after the folder was put back from a copy (`put_back`).
+    word: Option<&'a str>,
+    /// What the node adds to something that was let through with such a word: for whom the word was.
+    passed: Option<&'a crate::put_back::Pass>,
 }
 
 pub struct Posted {
@@ -162,6 +166,8 @@ pub struct Posted {
     pub no_way: Vec<(String, String)>,
     /// What only guests call its readers' keys, who get no copy by that.
     pub also: Vec<crate::called::Called>,
+    /// It went out by the word after a folder was put back, for these (`put_back`).
+    pub(crate) pass: Option<crate::put_back::Pass>,
 }
 
 impl Posted {
@@ -386,6 +392,10 @@ pub struct Node {
     pub pull: Mutex<HashSet<PublicKey>>,
     pub(crate) pull_budget: Mutex<crate::net::PullBudget>,
     pub pull_due: tokio::sync::Notify,
+    /// When each peer last got this node's key records (ms).
+    pub(crate) own_key_given: Mutex<HashMap<PublicKey, i64>>,
+    /// Changes from a peer that opened and don't count here, each with when that was first seen (`put_back`).
+    pub(crate) looked_at: Mutex<HashMap<(PublicKey, String), i64>>,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
     pub nudge: tokio::sync::Notify,
@@ -635,6 +645,8 @@ impl Node {
             pull: Mutex::new(HashSet::new()),
             pull_budget: Mutex::default(),
             pull_due: tokio::sync::Notify::new(),
+            own_key_given: Default::default(),
+            looked_at: Default::default(),
             accepts_pull: Mutex::new(HashSet::new()),
             nudge: tokio::sync::Notify::new(),
             pull_heard: Mutex::new(HashMap::new()),
@@ -1673,7 +1685,7 @@ impl Node {
     }
 
     /// None: the guard has said yes just now.
-    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent, joins }: By) -> Result<Option<Posted>, ApiError> {
+    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent, joins, word, passed }: By) -> Result<Option<Posted>, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -1764,6 +1776,7 @@ impl Node {
         // The first post in a current somebody else added the agent to is its yes, and who reads it there is news then.
         let says_yes = mode == Mode::Private && meta.event.is_none()
             && meta.current.as_deref().is_some_and(|c| self.place(who, c).is_ok_and(|p| p == crate::wake::Place::Added));
+        let mut pass = None;
         let mut narrowed = None; // whom an answer goes to, where its "to" says more
         let recipients = match (&meta.current, keys) {
             (_, Some(keys)) => keys()?,
@@ -1776,6 +1789,7 @@ impl Node {
                     return Err(ApiError::new(400, format!(
                         "a post in current {current} goes to {:?} in {} mode (GET /api/recipients?room=…)", plan.to, plan.mode.as_str())));
                 }
+                pass = self.may_seal_in(current, meta.event.as_ref(), plan.names.as_deref(), &plan.keys, body["to_these"].as_str().or(word), passed)?;
                 plan.keys
             }
             (None, None) => {
@@ -1856,7 +1870,7 @@ impl Node {
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
                 // Often sent again because no answer came.
                 let no_way = self.without_way(&row, &agents);
-                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub, mode), row, repeated: true, sealed: None, waits: vec![], no_way, also }));
+                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub, mode), row, repeated: true, sealed: None, waits: vec![], no_way, also, pass: None }));
             }
         }
         let mut hybrid = true;
@@ -2026,7 +2040,7 @@ impl Node {
                 let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
                 if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
                 let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub, mode);
-                return Ok(Some(Posted { row, reaches, repeated: true, sealed: None, waits: vec![], no_way: vec![], also }));
+                return Ok(Some(Posted { row, reaches, repeated: true, sealed: None, waits: vec![], no_way: vec![], also, pass: None }));
             }
         };
         drop(sending);
@@ -2054,7 +2068,7 @@ impl Node {
         };
         let waits = if bookkeeping { vec![] } else { self.waits_for(&row, &agents) };
         let no_way = if bookkeeping { vec![] } else { self.without_way(&row, &agents) };
-        Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way, also }))
+        Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way, also, pass }))
     }
 
     /// The fields of an add or a create, with the key and the computers that it means for each name.
@@ -2450,12 +2464,14 @@ impl Node {
             body["event"] = serde_json::to_value(e).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
         }
         let mut posted = self.post_by(who, &body, None, by)?;
+        let passed = posted.pass.take();
+        if matches!(event, Some(currents_core::current::Event::Create { .. })) { self.made_here(current)?; }
         // The creator vouches again whenever it changes who is in the current, so hosts that trust only some of the
         // members' nodes take the others' mail here (and stop when they leave).
         use currents_core::current::Event;
         if matches!(event, Some(Event::Create { .. } | Event::Add { .. } | Event::Remove { .. }))
             && currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
-            if let Err(e) = self.send_vouch(who, current, by.lent) {
+            if let Err(e) = self.send_vouch(who, current, By { lent: by.lent, passed: passed.as_ref(), ..Default::default() }) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
         }
@@ -2561,7 +2577,7 @@ impl Node {
                                                     v["topic"].as_str().unwrap_or(""), v["open"] == true)?;
                 Ok(json!({ "current": current, "room": current, "unknown": unknown }))
             }
-            "add" => Ok(json!({ "note": self.current_add(who, current, &members)? })),
+            "add" => Ok(json!({ "note": self.current_add_with(who, current, &members, v["to_these"].as_str())? })),
             "remove" => {
                 // Authority before keys: who may remove others follows from the current's id (its creator), so a
                 // non-creator is refused as such even on a host that has not received the current's keys yet. Only a
@@ -2581,7 +2597,7 @@ impl Node {
                 if let Some(o) = out.as_ref().filter(|_| v["yes"] != true) { return Ok(json!({ "would": members, "unknown": o.unknown, "stay": o.stay })); }
                 for some in members.chunks(currents_core::current::MAX_CURRENT_MEMBERS) {
                     let text = of.map_or_else(|| format!("removed {at}"), |a| format!("removed {} of the computer of @{}", some.len(), a.trim_start_matches('@')));
-                    self.current_send(who, current, json!({ "text": text }), Some(&Event::Remove { members: some.to_vec() }))?;
+                    self.current_send(who, current, json!({ "text": text, "to_these": v["to_these"] }), Some(&Event::Remove { members: some.to_vec() }))?;
                 }
                 self.are_out(current, &members)?;
                 let mut done = self.fell_out(current, before, &members, self.stay_by_date(current, &members)?)?;
@@ -2603,7 +2619,7 @@ impl Node {
                 if !currents_core::current::creator_of(current).is_some_and(|c| currents_core::addr::same(c, &who.name)) {
                     return Err(ApiError::new(403, "only the current's creator vouches for its members"));
                 }
-                self.send_vouch(who, current, None).map(|_| json!({}))
+                self.send_vouch(who, current, By::default()).map(|_| json!({}))
             }
             "accept" if crate::people::accept(self, who, current)? => Ok(json!({ "people_only": true })),
             "accept" => self.accept_current(who, current),
@@ -2622,6 +2638,11 @@ impl Node {
     /// creator's vouch (or, in another member's open current, the grant of its membership events). Returns a note.
     pub fn current_add(&self, who: &Caller, current: &str, names: &[String]) -> Result<String, ApiError> {
         Ok(self.current_add_by(who, current, names, By::default())?.0)
+    }
+
+    /// The same with the word that was said for it, while it isn't known who is in there (`put_back`).
+    fn current_add_with(&self, who: &Caller, current: &str, names: &[String], word: Option<&str>) -> Result<String, ApiError> {
+        Ok(self.current_add_by(who, current, names, By { word, ..Default::default() })?.0)
     }
 
     /// The same for whoever joined with invites of `who`.
@@ -2645,6 +2666,8 @@ impl Node {
         }
         let ev = Event::Add { members: to_add.clone() };
         let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
+        // Before anything is asked of anybody, and before the letters from before go to them.
+        let pass = self.may_seal_in(current, Some(&ev), plan.names.as_deref(), &plan.keys, by.word, None)?;
         // Who joins with an invite is from another computer.
         if !joins { self.leave_places(current, &to_add, &agents)?; }
         // Which of the current's letters somebody who joined has already, with each key that counts for the name. A computer that was set
@@ -2740,7 +2763,7 @@ impl Node {
             let lacks = |n: &String| currents_core::members::named(&agents, n)
                 .any(|a| !last.iter().any(|v| currents_core::addr::same(&v.name, n) && v.key == fmt_key(&a.key)));
             if !to_add.is_empty() || plan.mode != Mode::Private || names.iter().any(lacks) {
-                if let Err(e) = self.send_vouch(who, current, None) {
+                if let Err(e) = self.send_vouch(who, current, By { passed: pass.as_ref(), ..Default::default() }) {
                     tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
                     undone.extend(names.iter().map(|n| (n.clone(), e.clone())));
                 }
@@ -2796,11 +2819,11 @@ impl Node {
             if !also.is_empty() { note += &format!("; {also}"); }
         }
         if creator && !joins {
-            if let Err(e) = self.send_vouch(who, current, None) {
+            if let Err(e) = self.send_vouch(who, current, By { passed: pass.as_ref(), ..Default::default() }) {
                 tracing::warn!("{current}: could not post the creator's vouch: {}", e.message);
             }
         } else if !creator && plan.mode != Mode::Private {
-            match self.grant_open_events(who, current, None) {
+            match self.grant_open_events(who, current, By { passed: pass.as_ref(), ..Default::default() }) {
                 Ok(_) => {}
                 Err(e) if joins => undone.extend(names.iter().map(|n| (n.clone(), e.clone()))),
                 Err(e) => return Err(e),
@@ -2947,7 +2970,10 @@ impl Node {
     }
 
     /// A replicated envelope. Ok(None): already here. Err: refused (bad signature, token, member, shape).
-    pub fn ingest(&self, env: Envelope) -> Result<Option<Arc<Row>>> {
+    pub fn ingest(&self, env: Envelope) -> Result<Option<Arc<Row>>> { self.ingest_with(env, None) }
+
+    /// `ingest`, with the content key of a change of a current from a peer (`put_back`), for one that nothing here opens.
+    pub(crate) fn ingest_with(&self, env: Envelope, ck: Option<&[u8; 32]>) -> Result<Option<Arc<Row>>> {
         if self.store.has(&env.id)? {
             return Ok(None);
         }
@@ -2958,16 +2984,17 @@ impl Node {
         if due > now_millis() {
             return Err(Deferred(due).into());
         }
+        if parse_key(&env.node)? == self.me() { self.own_envelope(&env)?; }
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;
         let bytes = sealed_bytes(&env);
         self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members)?;
         self.room_for(&writer, bytes, &members)?;
         let read = if members.is_node(&writer) {
-            self.open_trusted(&env, &members, revocation_cut(env.ts_ms(), now_millis(), standing))?
+            self.open_trusted(&env, &members, revocation_cut(env.ts_ms(), now_millis(), standing), ck)?
         } else {
             // A node this host does not trust: only mail in a current whose creator vouched for it (`open_vouched`).
-            Some(self.open_vouched(&env, &members)?)
+            Some(self.open_vouched(&env, &members, ck)?)
         };
         if standing == Standing::Late {
             self.store.mark_late(env.day(), std::slice::from_ref(&env.id))?;
@@ -2978,6 +3005,7 @@ impl Node {
             let row = self.store.insert_with(&env, None, None, "[]", None, now_millis(), &extra)?.map(Arc::new);
             if row.is_some() {
                 self.note_sealed(&env);
+                self.shut_after_sign(&env)?;
             }
             return Ok(row);
         };
@@ -3173,12 +3201,29 @@ impl Node {
         Ok(n)
     }
 
+    /// A change of who is in a private current that was shut here, with its content key `ck` from a peer (`put_back`). False if it
+    /// isn't one, or not one that counts.
+    pub(crate) fn open_change(&self, id: &str, ck: &str) -> Result<bool> {
+        let Some((raw, false, _)) = self.store.env_state(id)? else { return Ok(false) };
+        let Some(ck) = currents_core::b64u_decode(ck).and_then(|k| <[u8; 32]>::try_from(k).ok()) else { return Ok(false) };
+        let env: Envelope = serde_json::from_str(&raw)?;
+        let Ok(mut o) = env.open_with(&ck) else { return Ok(false) };
+        let meta = currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default();
+        if !crate::put_back::gives(&meta) { return Ok(false); }
+        let (members, agents, mut granted) = (self.members.read().unwrap().clone(), self.agents(), self.granted(&env, &o)?);
+        let v = self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted.keys)?;
+        self.open_stored(&env, &o, &v, &agents, &granted)?;
+        self.trust.send_modify(|g| *g += 1);
+        Ok(true)
+    }
+
     /// Fills in the row of an envelope that was kept sealed and opens now, as `store_opened` would have. A private letter is for
     /// the agents too whom a key grant lets read it (`granted`). If all who could read it here block its sender, nobody's words
     /// are kept.
     fn open_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &Granted) -> Result<()> {
         let h = &o.header;
         let (mut files, meta, mut extra, mut readers) = opened_fields(&env.id, o, &self.reader_agents(agents))?;
+        self.change_opens(env, &meta)?;
         if h.mode == Mode::Private { with_granted(&mut readers, &names_with_keys(&self.reader_agents(agents), &granted.keys)); }
         let screened = self.screen(&h.from, &env.node, screened_as(&extra, &meta), h.mode, &mut readers, &h.audience, agents)?;
         extra.hide = screened.hide;
@@ -3242,7 +3287,7 @@ impl Node {
     }
 
     /// An envelope from a trusted node: opened and verified, or None to keep it sealed.
-    fn open_trusted(&self, env: &Envelope, members: &MemberList, cut: i64) -> Result<Option<(Opened, currents_core::Verified, Granted)>> {
+    fn open_trusted(&self, env: &Envelope, members: &MemberList, cut: i64, ck: Option<&[u8; 32]>) -> Result<Option<(Opened, currents_core::Verified, Granted)>> {
         // Open with a slot for one of this node's keys, or a key grant that arrived before the envelope. Mail this node
         // cannot open is kept and forwarded sealed: no sender, thread or text here. Mail that opens but does not
         // verify (yet: its sender's certificate may still be on its way) is refused, so a later sync offers it again.
@@ -3253,7 +3298,7 @@ impl Node {
                 tracing::warn!("message {} has a slot for this node but does not open; kept sealed: {e:#}", &env.id[..12]);
                 None
             }
-        };
+        }.or_else(|| crate::put_back::change_with(env, ck));
         Ok(match opened {
             Some(mut o) => {
                 self.room_with_grants(env, sealed_bytes(env), &o, members)?;
@@ -3270,11 +3315,11 @@ impl Node {
     /// its sender (name, key) and this writing node are in the latest vouch of R's creator, and (in a private current)
     /// the sender is a member now. Otherwise it is refused, not kept: `note_refused` retries it when trust or a vouch
     /// changes. A vouch never comes from such a node, and a vouched node gains nothing outside R.
-    fn open_vouched(&self, env: &Envelope, members: &MemberList) -> Result<(Opened, currents_core::Verified, Granted)> {
+    fn open_vouched(&self, env: &Envelope, members: &MemberList, ck: Option<&[u8; 32]>) -> Result<(Opened, currents_core::Verified, Granted)> {
         let not_member = || anyhow::anyhow!("written by a node that is not a member");
         let mut o = match env.open_by(&self.opening_keys(env.ts_ms())).ok().flatten() {
             Some(o) => o,
-            None => self.open_by_grant(env)?.ok_or_else(not_member)?,
+            None => self.open_by_grant(env)?.or_else(|| crate::put_back::change_with(env, ck)).ok_or_else(not_member)?,
         };
         self.room_with_grants(env, sealed_bytes(env), &o, members)?;
         let mut g = self.granted(env, &o)?;
@@ -3301,6 +3346,7 @@ impl Node {
         let h = &o.header;
         let agents = self.agents();
         let (mut files_json, meta, mut extra, mut readers) = opened_fields(&env.id, &o, &self.reader_agents(&agents))?;
+        self.change_opens(env, &meta)?;
         // Whom a key grant that came first lets read it is one of its readers from the start.
         let sealed_to = readers.clone().unwrap_or_default();
         if h.mode == Mode::Private {
@@ -4382,6 +4428,7 @@ impl Node {
             return Ok((true, 0));
         };
         let since = if state.history == currents_core::current::History::Full { since } else { state.members.values().max().unwrap_or(since) };
+        self.may_give(current)?;
         let (mut held, mut unseen) = (Vec::new(), 0);
         let (members, agents) = (self.members.read().unwrap().clone(), self.agents());
         for who in self.local_agents().iter().filter(|w| state.is_member(&w.name)) {
@@ -4549,16 +4596,20 @@ impl Node {
 
     /// Post the creator's vouch for `current`'s members (after it created the current or changed who is in it), then
     /// (open current) the grant of its membership events.
-    fn send_vouch(&self, who: &Caller, current: &str, lent: Option<&Seed>) -> Result<(), ApiError> {
-        self.send_vouch_for(who, current, self.vouch_entries(current)?, lent)
+    fn send_vouch(&self, who: &Caller, current: &str, by: By) -> Result<(), ApiError> {
+        self.send_vouch_by(who, current, self.vouch_entries(current)?, by)
     }
 
     pub(crate) fn send_vouch_for(&self, who: &Caller, current: &str, entries: Vec<currents_core::current::VouchEntry>, lent: Option<&Seed>) -> Result<(), ApiError> {
+        self.send_vouch_by(who, current, entries, By { lent, ..Default::default() })
+    }
+
+    fn send_vouch_by(&self, who: &Caller, current: &str, entries: Vec<currents_core::current::VouchEntry>, by: By) -> Result<(), ApiError> {
         if !entries.is_empty() {
             let text = format!("vouched for the nodes of {}", entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "));
-            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, lent, ..Default::default() })?;
+            self.current_send_by(who, current, json!({ "text": text }), Some(&currents_core::current::Event::Vouch { members: entries }), By { own: true, ..by })?;
         }
-        self.grant_open_events(who, current, lent)?;
+        self.grant_open_events(who, current, by)?;
         Ok(())
     }
 
@@ -4567,7 +4618,7 @@ impl Node {
     /// membership events. Each event was sealed to the hosts its writer trusted when it was sent, so a host trusted
     /// later has no slot for the create event and no current at all. Posts are not granted. Sent after each add and
     /// vouch, so a host that was stuck gets the keys the next time. Returns how many keys it granted.
-    fn grant_open_events(&self, who: &Caller, current: &str, lent: Option<&Seed>) -> Result<usize, ApiError> {
+    fn grant_open_events(&self, who: &Caller, current: &str, by: By) -> Result<usize, ApiError> {
         use currents_core::current::creator_of;
         if creator_of(current).is_none() || !self.current_state(current)?.is_some_and(|s| s.created && !s.private()) {
             return Ok(0);
@@ -4576,7 +4627,7 @@ impl Node {
         let members = self.members.read().unwrap().clone();
         let plan = self.current_plan(current, &who.name, None, &members, &self.agents())?;
         let items: Vec<GrantItem> = keys.iter().map(|(env, ck)| GrantItem { env: env.clone(), ck: ck.clone() }).collect();
-        self.post_grants(who, json!({ "to": plan.to, "thread": current, "mode": plan.mode.as_str() }), Some(current), &items, lent)?;
+        self.post_grants_by(who, json!({ "to": plan.to, "thread": current, "mode": plan.mode.as_str() }), Some(current), &items, None, By { own: true, lent: by.lent, passed: by.passed, ..Default::default() })?;
         Ok(keys.len())
     }
 
@@ -4589,6 +4640,10 @@ impl Node {
     /// The same, sealed to `keys` alone if they are given, whatever `to` says.
     pub(crate) fn post_grants_to(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem], lent: Option<&Seed>, keys: Option<&Keys>)
                                  -> Result<Vec<String>, ApiError> {
+        self.post_grants_by(who, body, current, items, keys, By { own: true, lent, ..Default::default() })
+    }
+
+    fn post_grants_by(&self, who: &Caller, body: Value, current: Option<&str>, items: &[GrantItem], keys: Option<&Keys>, by: By) -> Result<Vec<String>, ApiError> {
         let mut sent = Vec::new();
         for chunk in items.chunks(GRANT_CHUNK) {
             let mut meta = serde_json::to_string(&Meta { current: current.map(String::from), grant: chunk.to_vec(), ..Default::default() })
@@ -4597,7 +4652,7 @@ impl Node {
             let mut body = body.clone();
             body["meta"] = json!(meta);
             body["text"] = json!(format!("key grant: earlier messages of {}", body["thread"].as_str().unwrap_or("")));
-            sent.push(self.post_by(who, &body, keys, By { own: true, lent, ..Default::default() })?.row.env_id);
+            sent.push(self.post_by(who, &body, keys, by)?.row.env_id);
         }
         Ok(sent)
     }

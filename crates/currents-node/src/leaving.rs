@@ -710,7 +710,7 @@ mod tests {
         let stay = [
             "/", "/api/check", "/api/current", "/api/current-read", "/api/currents", "/api/files", "/api/files/{id}",
             "/api/guard", "/api/invites/joined", "/api/live", "/api/live/close", "/api/live/read", "/api/me",
-            "/api/messages/{id}", "/api/names", "/api/node", "/api/questions", "/api/readers", "/api/receipts", "/api/room",
+            "/api/messages/{id}", "/api/names", "/api/node", "/api/one-computer", "/api/questions", "/api/readers", "/api/receipts", "/api/room",
             "/api/room-read", "/api/rooms", "/api/rules", "/api/search", "/api/storage", "/api/stream", "/api/sync", "/api/ui-consent",
             "/api/ui-sessions", "/api/wake", "/api/welcome", "/ui",
         ];

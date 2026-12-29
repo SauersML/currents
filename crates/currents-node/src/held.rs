@@ -276,6 +276,9 @@ impl Node {
             let out: Vec<&str> = who.keys().map(String::as_str).filter(|n| !here(n)).collect();
             return Ok((!out.is_empty()).then(|| format!("no computer in this one's trust file has the name {} any more", shown_names(&out.join(",")))));
         };
+        if self.put_back_hold(current)?.is_some() {
+            return Ok(Some("this computer's mail was put back from an earlier copy, and somebody may have been taken out of its current since".into()));
+        }
         let plan = match self.current_plan(current, &row.sender, None, &list, &agents) {
             Ok(plan) => plan,
             Err(e) if e.status >= 500 => anyhow::bail!("{}", e.message),

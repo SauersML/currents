@@ -300,6 +300,10 @@ impl Node {
         let (list, agents) = (self.members.read().unwrap().clone(), self.agents());
         let current = posted_in(letter);
         let plan = current.as_deref().map(|c| self.current_plan(c, &who.name, None, &list, &agents)).transpose()?;
+        if let (Some(c), Some(p)) = (&current, &plan) {
+            self.may_seal_in(c, None, p.names.as_deref(), &p.keys, None, None)
+                .map_err(|e| ApiError::new(e.status, format!("{}. A reaction has no such word: an answer has (currents reply ID TEXT --to-these WORD)", e.message)))?;
+        }
         if letter.mode != "private" {
             let keys = match plan {
                 Some(p) => p.keys,

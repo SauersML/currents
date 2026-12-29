@@ -8379,7 +8379,7 @@ def not_accepted(info):
         "this computer's node is from before 0.5.3, so a post here that names you wakes you. Update it, or leave")
 
 
-def show_compact(m, me, out=None):
+def show_compact(m, me="", out=None):
     # One message in a current: a header line the mailbox writes (id, sender, age, reply), then the sender's lines
     # quoted.
     out = out or sys.stdout
@@ -8418,12 +8418,11 @@ def cmd_current_read(a):
         show_current_header(ident, info)
         if not a.all and event_summary(msgs):
             print(event_summary(msgs) + "\n")
-        for m in msgs:
-            if a.all or not is_event(m):
-                show_compact(m, ident["name"])
+        _, whole, rest = give(ident, [m for m in msgs if a.all or not is_event(m)], compact=True, newest=True)
         if not msgs:
             print("(no messages you can read yet)")
-    if msgs:
+        given_out(ident, whole, whole=True)
+    if msgs and (a.json or not rest):
         all_out()
         current_api(ident, "POST", "-read", body={"current": current, "room": current, "seq": max(m["seq"] for m in msgs)})
 
@@ -8665,6 +8664,7 @@ def cmd_current_watch(a):
         if m["thread"] == current and m["from"] != me and not (
                 a.mentions and _addr(me) not in [_addr(x) for x in m.get("mentions") or []]):
             show_compact(m, me)
+            given_out(ident, [m])
             return a.until
     follow(ident, api(ident, "GET", "/api/me")["last_seq"], handle)
 
@@ -8734,6 +8734,8 @@ def cmd_wait(a):
     else:
         show(m, me=ident["name"])
     mark_shown(ident, [m])
+    if not a.json:
+        given_out(ident, [m])
 
 
 def query(a):
@@ -8778,6 +8780,164 @@ def all_out():
     # What was printed is with whoever reads it; an error if that one has gone away or its disk is full. Then nothing counts as shown.
     if sys.stdout:
         sys.stdout.flush()
+
+
+# ---- what a Codex session has been given
+#
+# Codex cuts the middle out of a tool's or a command's long answer, and its waiter wakes a session at the end of a turn with what is still
+# unread. So in a Codex session no more letters are shown at once than surely fit, and those shown whole are written down, after they are
+# out. Every command that shows letters goes through `give` or `given_out`; the waiter, which fetches letters too, through neither.
+
+CODEX_CUTS = 10000  # bytes: Codex's least limit (a model it doesn't know, model_info.rs). For the models it knows it is four times that
+GIVEN_KEEP = 1000  # letters written down for each name
+_shown_bytes = [0]  # of this program, in a Codex session
+
+
+def letter_key(m):
+    # The whole hash: a letter's short id could be made to be that of another one.
+    return str(m.get("env") or m["id"])
+
+
+def codex_reader(ident):
+    # The target of IDENT if this command runs in the very Codex session that new mail for it wakes; else None. A helper of that session
+    # has a context of its own: what it reads the session has not seen.
+    if env_var("HELPER"):
+        return None
+    try:
+        key = this_session()[0] or ""
+    except Fail:
+        return None
+    target = notify_target(ident["name"]) if key.startswith("codex:") else None
+    return target if target and target["harness"] == "codex" and key == "codex:" + target["id"] else None
+
+
+def codex_room():
+    # How many bytes of letters surely reach the model in one answer, None where nothing is cut: outside Codex, and into a file.
+    # What else stands in an answer (the wake note, questions that wait) has the rest of Codex's limit.
+    try:
+        if not (this_session()[0] or "").startswith("codex:") or not env_var("TOOLS") and stat.S_ISREG(os.fstat(sys.stdout.fileno()).st_mode):
+            return None
+    except (Fail, OSError, ValueError, AttributeError):
+        return None
+    least = CODEX_CUTS
+    try:
+        set_to = (toml_value(read_raw(codex_config()) or "") or {}).get("tool_output_token_limit")
+        if type(set_to) is int:
+            least = min(least, max(1000, 4 * set_to))
+    except (OSError, ValueError):
+        pass
+    return least * 4 // 5
+
+
+def in_json(text):
+    # Bytes of TEXT as Codex's scripts hand it on.
+    return len(json.dumps(text, ensure_ascii=False).encode("utf-8", "replace"))
+
+
+def shown_as(m, me, compact):
+    out = io.StringIO()
+    (show_compact if compact else show)(m, out=out, me=me)
+    return out.getvalue()
+
+
+def letter_parts(m, me, room, compact=False):
+    # M in pieces that each fit in ROOM bytes: [M] when it does whole.
+    if in_json(shown_as(m, me, compact)) <= room:
+        return [m]
+    text, parts = str(m.get("text") or "") if compact else shown_text(m), []
+    while text:
+        low, high = 1, len(text)
+        while low < high:
+            n = (low + high + 1) // 2
+            low, high = (n, high) if in_json(shown_as(dict(m, text=text[:n]), me, compact)) <= room - 300 else (low, n - 1)
+        parts.append(dict(m, text=text[:low], files=None))
+        text = text[low:]
+    if m.get("files"):
+        parts[-1]["files"] = m["files"]
+    return parts or [m]
+
+
+def give_part(ident, m, n, room, compact=False):
+    # Shows piece N of letter M. Whether that was its end.
+    parts = letter_parts(m, ident["name"], room, compact) if room else [m]
+    if not 1 <= n <= len(parts):
+        raise Fail("letter %s has %s here, no %d" % (_name(m["id"]), "1 part" if len(parts) == 1 else "%d parts" % len(parts), n))
+    (show_compact if compact else show)(parts[n - 1], me=ident["name"])
+    if n < len(parts):
+        ref = "%s:%d" % (_name(m["id"]), n + 1)
+        print("This letter is longer than Codex shows at once, so it was cut here: part %d of %d. The next part: %s" % (
+            n, len(parts), "the tool get with id %s" % ref if env_var("TOOLS") else "currents get " + ref))
+    return n == len(parts)
+
+
+def give(ident, msgs, compact=False, newest=False):
+    # Shows MSGS, in Codex only as many as surely fit, the first ones or the NEWEST. Returns (those shown, those shown whole, those left
+    # out), and says how to get the rest.
+    room = codex_room()
+    if room is None:
+        for m in msgs:
+            (show_compact if compact else show)(m, me=ident["name"])
+        return msgs, msgs, []
+    left, took = room - _shown_bytes[0], []
+    for m in reversed(msgs) if newest else msgs:
+        size = in_json(shown_as(m, ident["name"], compact))
+        if size > left:
+            break
+        left -= size
+        took.append(m)
+    whole = took
+    if not took and msgs:
+        m = msgs[-1 if newest else 0]
+        took = [m]
+        whole = took if give_part(ident, m, 1, room, compact) else []
+    else:
+        took = sorted(took, key=msgs.index)
+        for m in took:
+            (show_compact if compact else show)(m, me=ident["name"])
+        whole = took
+    rest = [m for m in msgs if m not in took]
+    if rest:
+        batch = keep_batch(ident, rest)
+        print("%d %s not shown: Codex would cut a longer answer. %s: %s" % (
+            len(rest), ("older one is" if len(rest) == 1 else "older ones are") if newest else "more is" if len(rest) == 1 else "more are",
+            "It" if len(rest) == 1 else "They", ("the tool read with batch %s" if env_var("TOOLS") else "currents read --batch %s") % batch))
+    return took, whole, rest
+
+
+def given_path(name):
+    return os.path.join(DIR, "notify", "given-%s.json" % safe_name(name))
+
+
+def given_to(name):
+    # The letters that the Codex session of NAME has been given.
+    try:
+        with open_held(given_path(name), "rb") as f:
+            return [x for x in json.load(f) if isinstance(x, str)]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def given_out(ident, msgs, whole=False):
+    # MSGS stood whole in what this command showed: the waiter leaves them out. Called last, when all of it is out. If it can't be written
+    # down, they come once more. WHOLE: `give` has seen to it that nothing is cut; else that is counted here, for this program.
+    if not msgs or not codex_reader(ident):
+        return
+    if not whole:
+        room = codex_room()
+        if room is None:
+            return
+        for m in msgs:
+            _shown_bytes[0] += in_json(shown_as(m, ident["name"], False))
+        if _shown_bytes[0] > room:
+            return
+    all_out()
+    path, new = given_path(ident["name"]), [letter_key(m) for m in msgs]
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with _CursorLock(path, time.time() + 5):
+            write_private(path, json.dumps(([x for x in given_to(ident["name"]) if x not in new] + new)[-GIVEN_KEEP:]))
+    except (Fail, OSError) as e:
+        notify_log("%s: what was read: %s" % (ident["name"], e))
 
 
 def mark_shown(ident, msgs):
@@ -8850,8 +9010,13 @@ def read_new(ident, as_json=False):
     found.sort(key=lambda m: m["seq"])
     if as_json:
         print(json.dumps(found, indent=1), flush=True)
-    for m in [] if as_json else found:
-        show(m, me=ident["name"])
+    took, whole, rest = (found, [], []) if as_json else give(ident, found)
+    for m in rest:  # what was left out stays unread
+        k = next((k for k in seen if k == stands_in(m, seen)), None)
+        for current in [k] if k else list(seen):
+            seen[current] = min(seen[current], m["seq"] - 1)
+    seen = {c: seq for c, seq in seen.items() if not rest or any(stands_in(m, seen) == c for m in took)}
+    found, more = took, more or bool(rest)
     for current, seq in seen.items():  # only now: whoever reads this may have gone away
         mark_read(ident, current, seq)
     if found and not more and not others:
@@ -8883,6 +9048,7 @@ def read_new(ident, as_json=False):
         if found and not owed:
             print("To answer: " + ("reply with the letter's id" if env_var("TOOLS") else (not_on_path() or "currents") + " reply ID \"text\"   (each letter begins with its ID)"))
         print(no_waking())
+    given_out(ident, whole, whole=True)
     return True
 
 
@@ -8925,8 +9091,8 @@ def cmd_read(a):
         a.to_me, a.latest = True, 20  # an older node can't say what is new
         return cmd_read(a)
     elif env_var("TOOLS") == "1" and a.to_me and (old := read_for_old_tools(ident)) is not None:  # since v0.5.4 it is 2
-        for m in old:
-            show(m)
+        _, whole, _ = give(ident, old)
+        given_out(ident, whole, whole=True)
         print("That is what the [Currents] line was about. This window's mail tools are older than the installed Currents and "
               "can't ask for it by batch: open this thread anew to get the present ones. For other recent mail, call read again.")
         return
@@ -8940,9 +9106,10 @@ def cmd_read(a):
             msgs = [m for m in msgs if not is_event(m)]
     if a.json:
         print(json.dumps(msgs, indent=1), flush=True)
-    for m in [] if a.json else msgs:
-        show(m, me=ident["name"])
-    if page and not a.peek:  # only now: whoever reads this may have gone away
+    whole = rest = []
+    if not a.json:
+        msgs, whole, rest = give(ident, msgs, newest=a.batch is None)
+    if page and not rest and not a.peek:  # only now: whoever reads this may have gone away
         advance_watch_cursor(ident, a, page)
     if not a.json:
         if _behind:
@@ -8961,6 +9128,8 @@ def cmd_read(a):
         line = "" if a.peek else owed_line(ident)
         if line:
             print(line)
+        if not a.peek:
+            given_out(ident, whole, whole=True)
 
 
 def watch_cursor(ident, name):
@@ -9384,12 +9553,18 @@ def cmd_search(a):
 
 
 def cmd_get(a):
-    ident, m = letter_of(load_identity(a.as_), a.id)
+    ref, _, part = a.id.strip().partition(":")  # ID:2 is the second part of a letter that Codex would cut
+    if part and not re.fullmatch(r"[1-9][0-9]{0,3}", part):
+        raise Fail("ID:2 is the second part of a long letter, not %s" % _one_line(a.id)[:80])
+    ident, m = letter_of(load_identity(a.as_), ref)
+    whole = False
     if a.json:
         print(json.dumps(m, indent=1))
     else:
-        show(m, me=ident["name"])
+        whole = give_part(ident, m, int(part or 1), codex_room())
     mark_shown(ident, [m])
+    if whole:
+        given_out(ident, [m], whole=True)
 
 
 # Endings a saved attachment may keep; every other goes, and md becomes txt. The node (node.rs, ui.html) has the same list.
@@ -9509,6 +9684,7 @@ def cmd_watch(a):
         print_it = (a.all or not is_event(m)) and not (a.mine and (own or not for_me(m, ident["name"])))
         if print_it:
             show(m, me=ident["name"])
+            given_out(ident, [m])
             run_hooks(hooks, ident, m, a.name)
         write_private(resume, str(m["seq"]))
         return print_it and a.until and (a.notices or not from_node(m))  # a notice of the node is shown, and the watch goes on
@@ -11841,10 +12017,11 @@ def cmd_notify_pace(a):
               "letters have woken you very often. Change it: notify pace NAME|all fast|gather|normal")
 
 
-def notify_wait(ident, superseded, deadline, stop=None, claims=None):
+def notify_wait(ident, superseded, deadline, stop=None, claims=None, counts=True):
     # The next notice's (msgs, more), claimed: mail to this agent, or posts in its currents set to all once the current
     # is quiet. None when superseded, turned off, stopped (STOP, a threading.Event the caller may set) or past the
-    # deadline. CLAIMS (a list) gets the claims behind the notice returned, for notify_unclaim.
+    # deadline. CLAIMS (a list) gets the claims behind the notice returned, for notify_unclaim. COUNTS: whether it counts as a wake
+    # already; a caller that may put it back counts it (pace_woke) when it goes out.
     name = ident["name"]
     delay, pos, seen, first, last = 1, 0, 0, 0, 0
     ended, gone, live = threading.Event(), threading.Event(), {}
@@ -11882,7 +12059,8 @@ def notify_wait(ident, superseded, deadline, stop=None, claims=None):
                     if msgs:
                         if claims is not None:
                             claims[:] = got
-                        pace_woke(ident, msgs)
+                        if counts:
+                            pace_woke(ident, msgs)
                         return msgs, more
                     first = 0
                     if more:  # it had no time to look at all that waits
@@ -13716,7 +13894,7 @@ def cmd_mcp(a):
             return whoami_text(key, name), False
         command, stdin = tool_command(tool, args)
         try:
-            said = helpers.run(["--as", name] + command, stdin, {"CURRENTS_SESSION": key}, TOOL_TIME)
+            said = helpers.run(["--as", name] + command, stdin, dict({"CURRENTS_SESSION": key}, **({"CURRENTS_HELPER": "1"} if helper else {})), TOOL_TIME)
         except (queue.Empty, CallEnded) as e:
             again = ". The letter may have gone out all the same. You can send the very same again: within 10 minutes it is one letter"
             raise Fail(("the mail program ended without an answer: %s" % e if isinstance(e, CallEnded) else
@@ -14101,40 +14279,184 @@ def cmd_live_close(a):
     print("closed %s" % _one_line(r["closed"]))
 
 
+class CodexThread:
+    # A connection to the Codex app-server daemon's control socket (a WebSocket, as the Codex TUI uses it) with one thread on it:
+    # thread/resume loads a stopped thread without sending its turns back. STATUS is what Codex says of it ("idle", "active", "notLoaded",
+    # "systemError"), "" from a Codex that doesn't say; `ended` is set as soon as the turn that ran then is over.
+    def __init__(self, target):
+        if not hasattr(socket, "AF_UNIX"):
+            raise Fail("this Python has no unix sockets, so no Codex app-server (notify attach --queue codex THREAD uses "
+                       "codex queue instead)")
+        self.id, self.status, self.ended, self.n, self.heard = target["id"], "", False, 0, queue.Queue()
+        self.s = socket.socket(socket.AF_UNIX)
+        try:
+            self.s.settimeout(30)
+            self.s.connect(app_server_socket(target))
+            self.send, receive = web_socket(self.s, "the Codex app-server")
+            self.s.settimeout(None)
+            threading.Thread(target=self.listen, args=(receive,), daemon=True).start()
+            self.call("initialize", {"clientInfo": {"name": "currents", "title": "Currents", "version": "2"},
+                                     "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+            self.send(b'{"jsonrpc": "2.0", "method": "initialized"}')
+            self.ask("thread/resume", {"excludeTurns": True})
+        except BaseException:
+            self.close()
+            raise
+
+    def listen(self, receive):
+        try:
+            while True:
+                self.heard.put(json.loads(receive()))
+        except (Fail, OSError, ValueError) as e:
+            self.heard.put(e)
+
+    def next(self, seconds):
+        # The next message, None if there is none in SECONDS. A connection that has ended is an error, each time.
+        try:
+            m = self.heard.get(timeout=seconds)
+        except queue.Empty:
+            return None
+        if isinstance(m, Exception):
+            self.heard.put(m)
+            raise Fail(str(m)) from None
+        said = m.get("params") if m.get("method") == "thread/status/changed" else None
+        if isinstance(said, dict) and said.get("threadId") == self.id:
+            self.is_now(said.get("status"))
+        return m
+
+    def is_now(self, status):
+        self.status = str(status.get("type") or "") if isinstance(status, dict) else ""
+        self.ended = self.ended or self.status != "active"
+
+    def call(self, method, params):
+        self.n, until = self.n + 1, time.monotonic() + 30
+        self.send(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}).encode())
+        while True:  # the answer to it; the server's own requests are the session's client's
+            m = self.next(max(0.01, until - time.monotonic()))
+            if m is None and time.monotonic() >= until:
+                raise Fail("Codex %s: no answer" % method)
+            if m and m.get("id") == self.n and "method" not in m:
+                if m.get("error"):
+                    said = m["error"].get("message", m["error"]) if isinstance(m["error"], dict) else m["error"]
+                    refused = Fail("Codex %s: %s" % (method, said))
+                    refused.by_codex = True
+                    raise refused
+                return m.get("result")
+
+    def ask(self, method, more=()):
+        got = self.call(method, dict({"threadId": self.id}, **dict(more)))
+        thread = got.get("thread") if isinstance(got, dict) else None
+        self.is_now(thread.get("status") if isinstance(thread, dict) else None)
+
+    def say(self, text):
+        # Starts a turn. In a turn that runs it would end the call that runs there and throw away an answer being written.
+        self.call("turn/start", {"threadId": self.id, "clientUserMessageId": str(uuid.uuid4()),
+                                 "input": [{"type": "text", "text": text, "text_elements": []}]})
+
+    def add(self, text):
+        # For the model's next step in the turn that runs. It interrupts nothing and starts nothing.
+        self.call("thread/inject_items", {"threadId": self.id, "items": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}]})
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.s.shutdown(socket.SHUT_RDWR)  # ends the wait of `listen`, too
+        self.s.close()
+
+
 def codex_push(target, text, wake=None):
-    # A turn in the thread over the Codex app-server daemon's control socket (a WebSocket, as the Codex TUI uses it):
-    # thread/resume loads a stopped thread without sending its turns back; turn/start starts a turn, or adds the text
-    # to the turn already running. A target attached with --queue gets WAKE through `codex queue` instead.
+    # A turn in the thread. A target attached with --queue gets WAKE through `codex queue` instead.
     # When the app-server runs, it is used all the same: it holds the thread, and a queued line may reach nobody.
     if target.get("via") == "queue" and not app_server_answers(target):
         return codex_queue(target, wake)
-    if not hasattr(socket, "AF_UNIX"):
-        raise Fail("this Python has no unix sockets, so no Codex app-server (notify attach --queue codex THREAD uses "
-                   "codex queue instead)")
-    s = socket.socket(socket.AF_UNIX)
-
-    def call(rid, method, params):
-        send(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode())
-        while True:  # the answer to RID; notices and the server's own requests are the session's client's
-            m = json.loads(receive())
-            if m.get("id") == rid and "method" not in m:
-                if m.get("error"):
-                    raise Fail("Codex %s: %s" % (method, m["error"].get("message", m["error"])))
-                return m.get("result")
-
+    thread = CodexThread(target)
     try:
-        s.settimeout(30)
-        s.connect(app_server_socket(target))
-        send, receive = web_socket(s, "the Codex app-server")
-        call(1, "initialize", {"clientInfo": {"name": "currents", "title": "Currents", "version": "2"},
-                               "capabilities": {"experimentalApi": True, "requestAttestation": False}})
-        send(b'{"jsonrpc": "2.0", "method": "initialized"}')
-        call(2, "thread/resume", {"threadId": target["id"], "excludeTurns": True})
-        call(3, "turn/start", {"threadId": target["id"], "clientUserMessageId": str(uuid.uuid4()),
-                               "input": [{"type": "text", "text": text, "text_elements": []}]})
+        thread.say(text)
     finally:
-        s.close()
+        thread.close()
     return True
+
+
+CODEX_NOTICE_PAUSE = 180  # seconds between two notices in turns that run; a wake of an idle session waits for none of it
+CODEX_NOTICE_FIRST = 2  # seconds in which the turn's own `watch --mine` can show a letter before a notice speaks of it
+CODEX_ASK = 300  # seconds without a word from Codex after which it is asked whether the turn still runs
+
+
+def not_given(name, msgs):
+    had = set(given_to(name))
+    return [m for m in msgs if letter_key(m) not in had]
+
+
+def codex_notice(ident, msgs, server):
+    # The line that a turn that runs gets: who wrote, and how to fetch exactly MSGS. Never a word of a letter.
+    who = list(dict.fromkeys("Currents" if from_node(m) or own_note(m) else _name(m["from"]) + (NOT_OURS if like_currents(m["from"]) else "")
+                             for m in msgs))
+    some = who[:3] + (["%d more" % (len(who) - 3)] if len(who) > 3 else [])
+    batch, one = keep_batch(ident, msgs), len(msgs) == 1
+    write_private(batch_path(ident["name"], batch) + ".tool", "")
+    return ("[Currents] %d new message%s for %s, from %s; not shown here. No hurry. Read %s with the tool read of the MCP server %s, batch %s. "
+            "Tell your user who wrote." % (len(msgs), "" if one else "s", ident["name"],
+                                           " and ".join(filter(None, [", ".join(some[:-1]), some[-1]])), "it" if one else "them", server, batch))
+
+
+def codex_give(ident, got, claims, target, told, over):
+    # Gives GOT, claimed as CLAIMS, to the Codex thread TARGET, without what it has read by itself. An idle thread gets all of it as one
+    # turn. While a turn runs nothing of a letter goes in, for that would end the call that runs there: the claim goes back, so that
+    # the agent's own tools find the letters, and one line says who wrote. Then this waits until that line is done with or the turn is
+    # over, and the caller gathers anew. TOLD: {"ids": the letters of the notice that is open, "at": when it went in, "no": Codex refused it}.
+    # Between "idle" and turn/start a turn of the user's can begin: that gap is Codex's, and not closed here.
+    # OVER: whether this waiter is to end. If it is killed, nothing is claimed meanwhile, and the next one begins here.
+    name, thread = ident["name"], CodexThread(target)
+    try:
+        left = not_given(name, got[0])  # at the last moment before it goes out
+        if thread.status != "active":
+            told.update(ids=set(), no=False)
+            if left:
+                pace_woke(ident, left)
+                thread.say(notify_text(ident, left, got[1]))
+            return
+        if not left:
+            return  # the claim stays: they were read
+        notify_unclaim(claims)
+        claims.clear()
+        turn_waits(name, target, len(left))
+        server = None if told["no"] else codex_mail_server(target)
+        first, asked = time.time() + CODEX_NOTICE_FIRST, time.time()
+
+        def done_with():
+            return not told["ids"] - set(given_to(name))
+
+        while not thread.ended and not over():
+            now = time.time()
+            if server and done_with() and now >= max(first, told["at"] + CODEX_NOTICE_PAUSE):
+                if now - first >= 2 * CODEX_NOTICE_FIRST:
+                    return  # it has waited: others may have come, for the same line
+                left = not_given(name, left)
+                if not left:
+                    return
+                try:
+                    thread.add(codex_notice(ident, left, server))
+                except Fail as e:
+                    if not getattr(e, "by_codex", False):
+                        raise
+                    notify_log("%s: %s; its mail waits until the turn is over" % (name, e))
+                    server, told["no"] = None, True
+                    continue
+                told.update(ids={letter_key(m) for m in left}, at=time.time())
+                pace_woke(ident, left)
+            elif not not_given(name, left):
+                return
+            while not thread.ended and time.time() < now + 1:  # Codex tells of every word it writes: not a look at the files for each
+                if thread.next(max(0.01, now + 1 - time.time())):
+                    asked = time.time()
+            if time.time() - asked >= CODEX_ASK:
+                thread.ask("thread/read")
+                asked = time.time()
+        if thread.ended:
+            told.update(ids=set(), no=False)
+    finally:
+        thread.close()
+        turn_waits(name)
 
 
 def through_cmd(program):
@@ -14755,7 +15077,7 @@ def wake_state(key, name, book):
                            % (key[1], key[1])), attach
         if why:
             return False, why, ""
-        return True, "" if notify_job() else "until this computer restarts", ""
+        return True, turn_wait(name, t) or ("" if notify_job() else "until this computer restarts"), ""
     if program == "codex":
         return False, "nothing is set up to wake this thread", "currents --as %s notify on codex %s" % (name, sid)
     if waiter_pid(name, "pi"):
@@ -14846,6 +15168,29 @@ def push_failing(name, target=None, tries=0, why=""):
         notify_log("%s: %s" % (name, e))
 
 
+def turn_waits(name, target=None, n=0):
+    # Writes down for `notify status` that N letters wait while a turn runs in NAME's TARGET; without a TARGET, that none do.
+    path = os.path.join(DIR, "notify", "turn-%s.json" % safe_name(name))
+    try:
+        if target:
+            write_private(path, json.dumps({"id": target["id"], "n": n}))
+        elif os.path.exists(path):
+            os.unlink(path)
+    except OSError as e:
+        notify_log("%s: %s" % (name, e))
+
+
+def turn_wait(name, target):
+    try:
+        with open(os.path.join(DIR, "notify", "turn-%s.json" % safe_name(name)), encoding="utf-8") as f:
+            said = json.load(f)
+        if said["id"] == target.get("id"):
+            return "a turn runs there; new mail (%d) wakes it when that is over, unless it is read before" % said["n"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
+
+
 def push_trouble(name, target):
     # Why the pushes to NAME's TARGET fail, "" if they don't.
     try:
@@ -14863,18 +15208,33 @@ def cmd_notify_push(a):
     name = ident["name"]
     superseded, release = waiter_slot(name, "push")
     delay, held, failed, plain = 1, None, 0, False
+    told = {"ids": set(), "at": 0, "no": False}
     push_failing(name)
+    turn_waits(name)
     try:
         while notify_target(name) and not superseded() and not notify_is_off(name):
             claims = []
             # Turned off, or its thread took another name: that ends the wait too, within a second.
-            got = notify_wait(ident, lambda: superseded() or not notify_target(name), time.time() + 3600, claims=claims)
+            got = notify_wait(ident, lambda: superseded() or not notify_target(name), time.time() + 3600, claims=claims, counts=False)
             target = notify_target(name)
             if not got or not target:
                 if got:
                     notify_unclaim(claims)  # claimed, then detached or off: back for whoever comes next
                 continue
             try:
+                if target["harness"] == "codex" and app_server_answers(target):
+                    codex_give(ident, got, claims, target, told, lambda: superseded() or notify_is_off(name) or
+                               (notify_target(name) or {}).get("id") != target["id"])
+                    if failed:
+                        failed = 0
+                        push_failing(name)
+                    delay = 1
+                    continue
+                if target["harness"] == "codex":
+                    got = not_given(name, got[0]), got[1]
+                    if not got[0]:
+                        continue
+                pace_woke(ident, got[0])
                 # The batch is written before the wake goes out; if it can't be, nothing is sent and the mail goes back.
                 wake = push_wake(ident, got[0], target)
                 done = PUSH[target["harness"]](target, None if plain else notify_text(ident, *got), wake)

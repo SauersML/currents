@@ -1183,15 +1183,18 @@ def current_wake():
         assert len(opened) == opens and opened[0][0] == im.STREAM_QUIET > im.STREAM_BEAT, (lines, opened)
         assert len(asked) == opens * opened[0][1], "asked while it only listened: %s" % asked
 
+    # Stopped at its fifth try, before a pause of 16 s: it looks for that once a second, and doesn't sleep the pause out.
+    stop, tries = threading.Event(), []
+
     def down(ident, after, timeout):
+        tries.append(time.monotonic())
+        if len(tries) == 5:
+            stop.set()
         raise ConnectionRefusedError("node down")
     im.open_stream = down
     im.notify_log = lambda msg: None
-    stop = threading.Event()
-    threading.Timer(4, stop.set).start()
-    t0 = time.time()
     assert im.notify_wait(ident, lambda: False, time.time() + 120, stop=stop) is None
-    assert time.time() - t0 < 60, "a stopped waiter (backoff) ended after %.1f s" % (time.time() - t0)
+    assert len(tries) == 5 and time.monotonic() - tries[-1] < 12, "a stopped waiter (backoff) ended after %.1f s, %d tries" % (time.monotonic() - tries[-1], len(tries))
     print("ok: per-current wake settings (hint, own choice, off, currents set to all gathered after a quiet spell; put back; "
           "slot release; prompt stop)")
 def antigravity():

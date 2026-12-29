@@ -349,7 +349,9 @@ jobs:
           OldPath "after the restart"
           # Back to the old release and forth again.
           .\install.ps1 -Tag v0.4.4
+          $env:ISLANDMAIL_URL = "http://127.0.0.1:18702"  # that version doesn't take the port from the node's config
           OldPath "with v0.4.4"
+          Remove-Item Env:ISLANDMAIL_URL
           .\install.ps1 -From dist
           OldPath "with this one again"
           Get-Process currents-node, islandmail-node -ErrorAction SilentlyContinue | Stop-Process

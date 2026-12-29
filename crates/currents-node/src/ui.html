@@ -387,9 +387,21 @@ async function send(q) {
   try {
     const out = await exchange(q);
     if (out.h.s === 409 && !q.again) { q.again = true; ACTS.unshift(q); return; }
+    await press;
     if (q.res) q.res(out);
-  } catch (e) { if (q.rej) q.rej(e); }
+  } catch (e) { await press; if (q.rej) q.rej(e); }
 }
+// From press to release nothing that the node says is drawn: a browser drops the click when what was pressed is made anew or moves meanwhile.
+// The click comes with the release, after a finger a moment later. No press counts for ever, as its end may go to another window.
+let press = null, letGo = null, pressEnds = 0;
+const endPress = ms => { clearTimeout(pressEnds); pressEnds = setTimeout(() => { if (press) { press = null; letGo(); } }, ms); };
+const startPress = () => { if (!press) press = new Promise(go => { letGo = go; }); endPress(10000); };
+const pressKey = ev => (ev.key === ' ' || ev.key === 'Enter') && !ev.repeat && ev.target.closest && ev.target.closest('button');
+addEventListener('pointerdown', ev => { if (ev.button === 0) startPress(); }, true);
+addEventListener('keydown', ev => { if (pressKey(ev)) startPress(); }, true);
+addEventListener('pointerup', () => { if (press) endPress(400); }, true);
+for (const ev of ['click', 'keyup', 'pointercancel', 'contextmenu']) addEventListener(ev, () => { if (press) endPress(0); }, true);
+addEventListener('blur', () => { if (press) endPress(0); });  // the window's own, not that of what is in it
 function tick() {
   if (!C) return;
   ticks++;

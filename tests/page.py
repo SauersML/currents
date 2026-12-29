@@ -998,6 +998,53 @@ def rows_keep_still(d):
     check("and when the pointer rests, the newest is first again", d.until(order + "[0] === " + json.dumps(a), 15), d.js("[%s, Date.now() - still, S.currents.map(r => r.id + ' ' + (r.last || {}).ts + ' ' + waitingOn(r))]" % order))
 
 
+def pressed_while_it_changes(d):
+    """What the node answers between press and release takes no click away: neither in the list nor in the head of a thread."""
+    town, field = d.new("press"), d.new("other")
+    d.letter("heron", town, "the first one", d.file("press.txt", "a line\n"))
+    d.letter("heron", field, "beside it")
+    d.open()
+    d.until("!!%s && !!%s" % (d.row(town), d.row(field)))
+    # An answer of the node at HOLD.path that has HOLD.text waits until the test lets it in.
+    d.js("(() => { const real = exchange; window.HOLD = {}; exchange = async q => { const out = await real(q), h = HOLD; "
+         "if (h.path && q.path.startsWith(h.path) && td.decode(out.data).includes(h.text)) { h.path = ''; await new Promise(go => { h.go = go; }); } return out; }; return 1; })()")
+    mouse = lambda kind: lambda at: d.chrome.call("Input.dispatchMouseEvent", d.chrome.session, type=kind, x=at[0], y=at[1], button="left", clickCount=1)
+    touch = lambda kind: lambda at: d.chrome.call("Input.dispatchTouchEvent", d.chrome.session, type=kind, touchPoints=[{"x": at[0], "y": at[1]}] if kind == "touchStart" else [])
+    space = lambda kind: lambda at: d.chrome.call("Input.dispatchKeyEvent", d.chrome.session, type=kind, key=" ", code="Space", windowsVirtualKeyCode=32,
+                                                  **({"text": " "} if kind == "keyDown" else {}))
+    ways = {"the mouse": (mouse("mousePressed"), mouse("mouseReleased")), "a finger": (touch("touchStart"), touch("touchEnd")), "the space bar": (space("keyDown"), space("keyUp"))}
+    n = [0]
+
+    def press(what, node, by, path, done):
+        n[0] += 1
+        text = "it came in between, %d." % n[0]
+        d.js("HOLD = { path: %s, text: %s }; 1" % (json.dumps(path), json.dumps(text)))
+        d.letter("heron", town, text, d.file("press%d.txt" % n[0], text))  # one with a file changes the head of the thread, too
+        there = d.until("!!HOLD.go", 30)
+        at = d.js("(() => { const n = %s; n.scrollIntoView({ block: 'center' }); n.focus(); const b = n.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()" % node)
+        down, up = ways[by]
+        down(at)
+        d.js("HOLD.go(); 1")
+        time.sleep(0.15)
+        up(at)
+        check("%s, pressed with %s while an answer comes in: it counts" % (what, by), there and d.until(done, 5), (there, d.js("[S.cur, document.getElementById('main').innerText.slice(0, 80)]")))
+        check("  and what came in is shown then", d.until("document.getElementById('app').innerText.includes(%s)" % json.dumps(text), 20))
+    for phone in (False, True):
+        d.size(*(390, 700, True) if phone else ())
+        for by in ("a finger",) if phone else ("the mouse", "the space bar"):
+            d.js("(S.cur || fresh) && closeCurrent(); 1")
+            # On the row's name, which is made anew with each letter.
+            press("a thread in the list", d.row(town) + (".querySelector('.n')" if by != "the space bar" else ""), by, "/ui/api/currents", "S.loaded && V.head.innerText.includes(%s)" % json.dumps(town))
+            d.js("S.cur || openCurrent(%s); 1" % json.dumps(town))  # so that the rest is looked at all the same
+            d.until("S.loaded")
+            if phone:
+                press("Back", "document.querySelector('#main .back')", by, "/ui/api/messages?", "!S.cur")
+            else:
+                press("the files button above a thread", "document.querySelector('#main .filesbtn')", by, "/ui/api/messages?", "!!document.querySelector('.reader')")
+                d.key("Escape", 27)
+    d.size()
+
+
 def from_letter_to_letter(d):
     """With the keys alone: the letters are one stop, and the arrows go through them. Everybody in a current can be seen."""
     many = d.new("steps")
@@ -1075,7 +1122,7 @@ def where_from(d):
 
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
-              not_held_up, in_a_long_thread, rows_keep_still, from_letter_to_letter, finds_letters, where_from]
+              not_held_up, in_a_long_thread, rows_keep_still, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from]
 
 
 def no_mail_yet(chrome, cl, at):

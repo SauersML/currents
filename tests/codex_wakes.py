@@ -324,9 +324,17 @@ def wakes(dist, off):
 
 def in_a_turn(letter):
     """A letter while a command of the session runs: the command runs to its end, the agent fetches the letter, and it comes once.
-    In a window of its own without Codex's sandbox, which GitHub's Linux machines don't let it set up."""
-    one = Window(os.path.join(HOME, "work-one"), "-c", 'sandbox_mode="danger-full-access"')
+    In a window of its own without Codex's sandbox: with it the command ended at once on GitHub's Linux machines. It is set in the file,
+    since a window with `-c` has a server of its own, which nothing else can reach."""
+    path = os.path.join(CODEX, "config.toml")
+    with open(path) as f:
+        had = f.read()
+    with open(path, "w") as f:
+        f.write('sandbox_mode = "danger-full-access"\n' + had)
+    one = Window(os.path.join(HOME, "work-one"))
     heard = one.say("CALL whoami {}")
+    with open(path, "w") as f:
+        f.write(had)
     m = heard and re.findall(r"You are (\S+) in Currents", heard["text"])
     if not check("a window to run a command in", m, one.shown()[-900:]):
         return

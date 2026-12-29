@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """currents.py with no node: PASETO vectors, identity files, send notes, the node proof, show() framing, watch
 reconnects. Run: python3 tests/client.py"""
-import alone  # noqa: F401 - first: a home folder of its own
+import alone  # first: a home folder of its own
 from in_time import in_time
 import suite_end
 import argparse
@@ -42,7 +42,7 @@ def load():
     spec.loader.exec_module(im)
     im._isolated[sys.executable] = True  # so that nothing is asked where a test stands in for subprocess
     im.found_proxy, im.system_proxy = im.system_proxy, lambda: None  # what this computer's settings say is nobody's business here
-    return im
+    return alone.nobody_there(im)
 
 
 SEED = bytes.fromhex("b4cbfb43df4ce210727d953e4a713307fa19bb7d9f85041438d9e11b942a3774")
@@ -1102,7 +1102,7 @@ def current_wake():
     assert [m["id"] for m in got] == ["m202", "m203"], got
     to_me.append(msg(204, current="dm:alice+bob", to="alice"))
     assert [m["id"] for m in im.notify_claim(ident, path)[0]] == ["m204"], "the hook's claim"
-    im.notify_unclaim(claims)
+    assert [c[0] for c in im.notify_unclaim(claims)] == [path], "and the caller hears that its own letters didn't go back"
     assert im.notify_claim(ident, path)[0] == [], "the hook's claim stands: nothing comes twice"
     got, _ = im.current_chatter(ident, "dana/lab", 20)
     assert [m["id"] for m in got] == ["m202"], "the current's own cursor, untouched by the hook, goes back: %s" % got
@@ -6648,6 +6648,35 @@ def words_for_cmd():
     print("ok: what cmd.exe gets for agy and codex holds nothing that it would act on")
 
 
+def codex_too_old():
+    """A Codex that no letter wakes: notify status and check name the version that does, and no command that doesn't help."""
+    im = load()
+    sid = "01a25dcd-a1e5-75c1-a484-ed97acb445f4"
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        os.mkdir(os.path.join(d, "notify"))
+        target = {"harness": "codex", "id": sid, "home": os.path.join(d, "codex")}
+        im.attached_targets, im.waiter_pid, im.notify_job = lambda: {"t.alice": target}, lambda *a: 1, lambda: True
+        im.app_server_answers, im.codex_program, im.nothing_wakes = lambda t: False, lambda t: "/x/codex", lambda: False
+        im.own_name = lambda *a: "t.alice"
+        book = {"names": {}, "sessions": {}, "main": None}
+        said = [b""]
+        im.subprocess = types.SimpleNamespace(**dict(vars(subprocess), run=lambda *a, **k: types.SimpleNamespace(stdout=said[0], returncode=0)))
+        for version, old in ((b"codex-cli 0.155.1\n", True), (b"codex-cli 0.156.1", True), (b"codex-cli 0.157.0\n", False), (b"codex-cli 0.180.0\n", False), (b"?", False)):
+            said[0] = version
+            wakes, why, do = im.wake_state("codex:" + sid, "t.alice", book)
+            assert wakes is False and ("from 0.157.0 on" in why) == old and ("daemon start" in do) == (not old), (version, why, do)
+            kind, text, do = im.check_waking(book, "codex:" + sid)
+            assert kind == "wrong" and ("from 0.157.0 on" in text) == old and (do == "npm install -g @openai/codex@latest") == old, (version, text, do)
+        said[0] = b"codex-cli 0.147.0\n"
+        os.makedirs(os.path.join(target["home"], "packages", "standalone", "current"))
+        assert "daemon start" in im.wake_state("codex:" + sid, "t.alice", book)[2], "the standalone install can start the server"
+        im.app_server_answers = lambda t: True
+        im.push_failing("t.alice", target, 3, "Codex thread/resume: thread %s already has an active writer" % sid)
+        assert "codex -c" in im.wake_state("codex:" + sid, "t.alice", book)[1]
+    print("ok: a Codex that no letter wakes is said to be one, and from which version on they do")
+
+
 def push_that_fails():
     """A push that fails again and again: agy gets our line in place of the text, the pauses grow, `notify status` says why it
     fails, and all of that ends with the first push that works. Nothing is lost: each try has the same letters."""
@@ -6671,7 +6700,7 @@ def push_that_fails():
         got, back = [], []
         im.notify_target = lambda name: to
         im.attached_targets = lambda: {"t.alice": to}
-        im.notify_unclaim = lambda claims: back.append(1)
+        im.notify_unclaim = lambda claims: back.append(1) or []
         answers[:] = said
 
         def push(target, text, wake=None):
@@ -6701,6 +6730,28 @@ def push_that_fails():
         assert got[10][0] - got[9][0] <= 60 and got[10][3][0] is True and got[10][1], "open in a session: looked at again within a minute"
         run(target, *[no() for _ in range(5)])
         assert im.wake_state("antigravity:" + target["id"], "t.alice", {"names": {}, "sessions": {}})[0] is False
+        # The conversation is open, and its hook claims later letters before the waiter gives its own back: it still brings that one, once.
+        cursor, pushed, looks, real = os.path.join(d, "watch-hook.last"), [], [], load()
+        real.DIR, real.notify_log = d, im.notify_log
+        im.notify_unclaim, was = real.notify_unclaim, (im.notify_unclaim, im.notify_wait, im.waiter_slot)
+        real.write_private(cursor, "0")
+        def look(*a, claims, **k):
+            looks.append(1)
+            if real.read_cursor(cursor) >= mail["seq"]:
+                return None
+            real.write_private(cursor, "5")
+            claims.append((cursor, 0, 5))
+            return [mail], False
+        def push(target, text, wake=None):
+            pushed.append(text)
+            if len(pushed) == 1:
+                real.write_private(cursor, "7")
+            return len(pushed) > 1
+        im.notify_wait, im.PUSH["antigravity"] = look, push
+        im.waiter_slot = lambda name, kind: (lambda: len(looks) > 3, lambda: None)
+        im.cmd_notify_push(types.SimpleNamespace(as_="t.alice"))
+        assert len(pushed) == 2 and real.read_cursor(cursor) == 7, (len(pushed), real.read_cursor(cursor))
+        im.notify_unclaim, im.notify_wait, im.waiter_slot = was
         # agy's own words about a key that only a shell has: the job at login, which starts the waiters, has none.
         key = lambda: im.Fail('agy exited 1: modelProvider is set to "gemini" in settings.json, but the GEMINI_API_KEY environment variable is '
                               'not set. Set GEMINI_API_KEY to your Gemini API key, or remove "modelProvider" from settings.json to use the default backend.')
@@ -7186,6 +7237,7 @@ if __name__ == "__main__":
     hooks_start_soon()
     agy_presence_lock()
     words_for_cmd()
+    codex_too_old()
     push_that_fails()
     the_job_looks_twice()
     slow_start()

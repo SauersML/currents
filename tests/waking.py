@@ -36,7 +36,7 @@ class AppServer:
     def __init__(self, home):
         self.path, self.turns = os.path.join(home, "app-server-control", "app-server-control.sock"), []
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self.sock = None
+        self.sock, self.socks = None, {}
 
     def start(self):
         self.sock = socket.socket(socket.AF_UNIX)
@@ -58,6 +58,7 @@ class AppServer:
 
     def serve(self, c):
         f = c.makefile("rwb")
+        self.socks[f] = c
         try:
             key = ""
             while True:
@@ -84,15 +85,23 @@ class AppServer:
                 m = json.loads(data)
                 if "id" not in m:
                     continue
-                if m["method"] == "turn/start":
-                    self.turns.append((m["params"]["threadId"], m["params"]["input"][0]["text"]))
-                out = json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}).encode()
-                f.write(bytes([0x81, len(out)]) + out)
-                f.flush()
+                self.say(f, dict({"jsonrpc": "2.0", "id": m["id"]}, **self.answer(m, f)))
         except (OSError, ValueError):
             pass
         finally:
             c.close()
+
+
+    def answer(self, m, f):
+        if m["method"] == "turn/start":
+            self.turns.append((m["params"]["threadId"], m["params"]["input"][0]["text"]))
+        return {"result": {}}
+
+    @staticmethod
+    def say(f, what):
+        out = json.dumps(what).encode()
+        f.write(bytes([0x81]) + (bytes([len(out)]) if len(out) < 126 else b"\x7e" + len(out).to_bytes(2, "big")) + out)
+        f.flush()
 
 
 def main():

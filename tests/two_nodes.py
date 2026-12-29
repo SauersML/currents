@@ -8,7 +8,7 @@ and attachments; then a trust change each node takes on its own adds node C and 
 Everything is throwaway: node keys and agent identities in --workdir.
 Needs `websockets` (pip) for the MCPL check; skipped if missing.
 """
-import alone  # noqa: F401 - first: a home folder of its own
+import alone  # first: a home folder of its own
 import suite_end
 import work_folder
 import argparse
@@ -42,7 +42,7 @@ def client_module():
             "currents", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "clients", "currents.py"))
         im = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(im)
-        _CLIENT.append(im)
+        _CLIENT.append(alone.nobody_there(im))
     return _CLIENT[0]
 
 

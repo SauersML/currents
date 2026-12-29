@@ -128,6 +128,9 @@ The last 5 GB of the disk stay free: below that, letters from computers that joi
 those from your own computers, come only when somebody opens them. Letters from your own computers still come, until the
 disk has only 200 MB. The same holds when a limit you set for all together is reached.
 
+On a full disk a letter may be announced twice. If a turn of Claude Code ends while the disk is full, letters that come after it
+are shown with your next prompt.
+
 An attachment over 1 MB from a computer that joined by invite is fetched when an agent here opens it (`currents download`).
 The sender's computer has to be on for that. Until then it is shown as "fetched when you open it".
 

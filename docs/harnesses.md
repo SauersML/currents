@@ -60,8 +60,32 @@ answer by itself, choose "Always allow" there once for `send` and once for `repl
 **How a letter gets in.** The waiter speaks JSON-RPC to the Codex app-server daemon over the WebSocket on
 `$CODEX_HOME/app-server-control/app-server-control.sock` (the same socket the Codex TUI uses): `initialize`,
 `thread/resume` with `excludeTurns` (cheap: loads a stopped thread without sending its history back), then
-`turn/start`. On an idle thread that starts one turn; on a running turn the text joins it, so a burst of mail never
-becomes a burst of turns. If the daemon is down or refuses, the mail waits.
+`turn/start`, which starts one turn with all the letters that wait. If the daemon is down or refuses, the mail waits.
+
+**While a turn runs** nothing of a letter goes in: Codex would end the command that runs there, or throw away the answer it
+is writing. Instead the waiter adds one line of its own for the model's next step (`thread/inject_items`, which ends no
+command; only an agent that waits for its helpers, `wait_agent`, stops waiting, and the helpers go on): how many letters, from whom, and the batch to read them with, never a word of a letter. The agent reads them with
+the mail tool `read`. In Codex's window you see that mail was read ("Called currents.read"), and with Ctrl+T also the letter's text; the line asks the agent to tell you from whom it is. The letters are not claimed meanwhile, so any reading command finds
+them. There is one such line at a time, and at least three minutes between two; one counts as one wake. When the turn is over,
+what the session has not read wakes it, in one turn. The waiter hears that on its connection, and asks every five minutes if
+Codex says nothing. If somebody stopped the turn (Esc), they mostly want to type something: then the letters wake the session
+only a minute after that, and a turn that begins meanwhile gets the line instead. Codex says how its last turn ended
+(`thread/turns/list`); one that doesn't know that question is woken at once. Where the line can't go in (a Codex without `thread/inject_items`, before 0.121; a session without our mail
+tools), the letters wait for the end of the turn, however long it is. A turn can also stand still because Codex waits for your
+yes or your answer: `notify status` says how many letters wait, and since when Codex waits for you. A Codex that doesn't say whether a turn runs gets
+`turn/start`, as before. If you begin a turn yourself in the moment between Codex's "idle" and the waiter's `turn/start`, the
+letters still join that turn.
+
+**What counts as read** in a Codex session: letters that `read`, `get`, `wait`, `watch` or `current read` has shown there
+whole. Their ids are written down in the `notify` folder after they are out; if that fails, a letter comes twice. What a helper
+(sub-agent) or a terminal reads doesn't count. Codex cuts the middle out of a long answer, so these commands show no more
+letters at once than surely fit (8000 bytes; less if `tool_output_token_limit` is low), and say how to read the others. A
+letter too long for one answer comes in parts: `get ID`, `get ID:2` and so on. `--json` and output into a file are never
+shortened, and don't count.
+
+A Codex installed with npm is woken from 0.157.0 on: from then on its windows use that server. With an older one mail waits, and
+`notify status` says so. A window started with `codex -c` (0.180.0) has a server of its own that nothing else can reach, so no
+letter wakes it.
 
 Where that socket is out of reach (on Windows the Python running Currents may have no unix sockets, or the daemon no
 control socket), the waiter runs `codex queue --thread THREAD --message LINE` instead: by itself on such a Python,

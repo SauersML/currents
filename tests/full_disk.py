@@ -7,6 +7,7 @@ installs it. Windows, where it needs an administrator, and Linux, where it needs
 For a computer that is thrown away afterwards (CI): on Windows it writes to the user's PATH.
 """
 import hashlib
+import importlib.util
 import os
 import platform
 import re
@@ -70,6 +71,7 @@ def main():
         subprocess.run(["sudo", "-n", "mount", "-o", "loop", image, disk], check=True)
         subprocess.run(["sudo", "-n", "chown", "%d:%d" % (os.getuid(), os.getgid()), disk], check=True)
     try:
+        number_in_place(disk)
         play(dist, script, work, disk)
     finally:
         if WINDOWS:
@@ -78,6 +80,48 @@ def main():
             subprocess.run(["sudo", "-n", "umount", disk])
     print("%d failed" % failed)
     return 1 if failed else 0
+
+
+def number_in_place(disk):
+    """Up to where a waiter has announced mail is a number in a small file. When nothing new finds room on DISK, it can still go back."""
+    spec = importlib.util.spec_from_file_location("currents", os.path.join(REPO, "clients", "currents.py"))
+    client = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(client)
+    folder = os.path.join(disk, "number")
+    os.mkdir(folder)
+    cursor, n = os.path.join(folder, "watch.last"), 0
+    client.write_private(cursor, "1000")
+    big = open(os.path.join(folder, "fill"), "wb", buffering=0)
+    for size in (MB, 4096, 1):
+        try:
+            while True:
+                big.write(b"x" * size)
+        except OSError:
+            pass
+    try:   # small files can still find a place, on NTFS in the table of files itself
+        while n < 300000:
+            with open(os.path.join(folder, "small-%d" % n), "wb", buffering=0) as f:
+                f.write(b"x" * 600)
+            n += 1
+    except OSError:
+        pass
+    said = []
+    for seq in (998, 1001, 7):
+        try:
+            client.write_private(cursor + ".try", "1")
+            said.append("a new file found room")
+        except OSError as e:
+            said.append("no new file: %s" % e.strerror)
+        try:
+            client.write_cursor(cursor, seq)
+            said.append(client.read_cursor(cursor) == seq)
+        except OSError as e:
+            said.append(str(e))
+    big.close()
+    shutil.rmtree(folder)
+    check("on a disk that is really full (%d small files, too) a waiter's number goes back in its place" % n,
+          all(x is True for x in said[1::2]) and all(x.startswith("no new file") for x in said[::2]), said)
+    print("     %s" % said, flush=True)
 
 
 def play(dist, script, work, disk):

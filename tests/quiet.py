@@ -105,6 +105,8 @@ def main():
         woken()  # its place starts here
 
         # One current, and what never means there; the settings of before go from notify.json to the node, once.
+        # Its first letter, which wakes it and lists who reads its posts by then: a quick computer writes that only after the next lines.
+        wait_for(lambda: "Who can read your mail" in cl("moss", "read", "--thread", "readers", "--peek")[1], timeout=30, every=1)
         for c in ("nest", "roof"):
             check("bun makes %s with moss" % c, cl("bun", "current", "new", c, "@moss")[0] == 0)
         book = os.path.join(net.env("m")["CURRENTS_DIR"], "notify.json")

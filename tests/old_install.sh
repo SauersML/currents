@@ -14,7 +14,8 @@ fail() { echo "FAIL $*" >&2; exit 1; }
 export HOME="$W/upgraded"
 mkdir "$HOME"
 bin="$HOME/.local/bin" share="$HOME/.local/share"
-bash "$W/old-install.sh" --tag v0.4.4
+# It takes the newest cryptography, and from 49 on there is no ready-made package for Intel Macs: compiling it there takes minutes and downloads Rust.
+PIP_ONLY_BINARY=cryptography bash "$W/old-install.sh" --tag v0.4.4
 # Its first node, with letters: started by hand, as a real service would be the real user's, whatever HOME says.
 read -r api udp < <(python3 -c 'import random; print(*random.sample(range(20000, 32768), 2))')
 "$bin/islandmail" start moss --no-relay --listen "127.0.0.1:$udp" --api "127.0.0.1:$api" >/dev/null || fail "the old release does not start"
@@ -77,7 +78,7 @@ stop
 export HOME="$W/slow"
 mkdir "$HOME" "$W/slow-tools"
 share="$HOME/.local/share"
-bash "$W/old-install.sh" --tag v0.4.4 >/dev/null
+PIP_ONLY_BINARY=cryptography bash "$W/old-install.sh" --tag v0.4.4 >/dev/null
 tools() {  # mv, uv and python3 that do $1 before they touch the environment
     local tool real
     for tool in mv uv python3; do

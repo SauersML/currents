@@ -93,6 +93,8 @@ const PULL_AGAIN: Duration = Duration::from_secs(3);
 /// Most hints per `PULL_WINDOW` that a peer gets for receipts alone: half of those it follows at once, so that letters find room.
 /// Receipts beyond that wait for its next sync.
 const MAX_RECEIPT_HINTS: usize = MAX_PULL_HINTS / 2;
+/// Receipts are collected for so long before such a hint: that a letter arrived, that it was read and often the answer go with one.
+const RECEIPTS_GATHER: Duration = Duration::from_millis(1500);
 
 /// By peer: when hints were followed at once, and when the one that waits is due.
 #[derive(Debug, Default)]
@@ -3437,11 +3439,14 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         let busy = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<[u8; 32]>::new()));
         let mut again = std::collections::BTreeSet::<[u8; 32]>::new();
         let mut for_receipts = HashMap::<[u8; 32], Vec<std::time::Instant>>::new();
+        let mut gathered = None::<tokio::time::Instant>;
         loop {
             tokio::select! {
                 _ = sends.join_next(), if !sends.is_empty() => {}
                 // Receipts are no letters: no row says that they are there.
-                _ = c.node.receipts_new.notified() => {
+                _ = c.node.receipts_new.notified() => { gathered.get_or_insert_with(|| tokio::time::Instant::now() + RECEIPTS_GATHER); }
+                _ = tokio::time::sleep_until(gathered.unwrap_or_else(tokio::time::Instant::now)), if gathered.is_some() => {
+                    gathered = None;
                     let new = std::mem::take(&mut *c.node.receipts_for.lock().unwrap());
                     let now = std::time::Instant::now();
                     for_receipts.retain(|_, told| { told.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW); !told.is_empty() });
@@ -3474,6 +3479,8 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
                             !ids.is_empty() && n.store.any_served(&ids, &n.served_for(key)).unwrap_or(false)
                         }).collect::<Vec<_>>()
                     }).await else { continue };
+                    // Whoever comes for a letter gets the receipts with it.
+                    c.node.receipts_for.lock().unwrap().retain(|k| !eligible.contains(k));
                     again.extend(eligible);
                 }
             }
@@ -6209,17 +6216,24 @@ mod tests {
             read(to, &row.env_id, reader);
             heard(from, &row, "read").await;
         }
-        // Many letters read one by one.
+        // Many letters read one by one: those within a moment go with one hint, and of the others only some have one.
         let ids: Vec<String> = (0..MAX_PULL_HINTS).map(|n| na.post(&dana, &serde_json::json!({ "to": "cara", "mode": "private", "text": format!("y{n}") })).unwrap().row.env_id).collect();
         until("all are there", || ids.iter().all(|id| nc.store.has(id).unwrap())).await;
+        tokio::time::sleep(RECEIPTS_GATHER * 2).await;
         net_a.sync.asked.lock().unwrap().clear();
-        for id in &ids {
+        let hints = || net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
+        let (moment, others) = ids.split_at(4);
+        for id in moment {
             read(&nc, id, &cara);
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let hints = net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
-        assert!(hints <= MAX_RECEIPT_HINTS, "{hints} hints for receipts");
+        tokio::time::sleep(RECEIPTS_GATHER * 2).await;
+        assert!(hints() <= 1, "{} hints for what was read in one moment", hints());
+        for id in others {
+            read(&nc, id, &cara);
+            tokio::time::sleep(RECEIPTS_GATHER + Duration::from_millis(300)).await;
+        }
+        assert!(hints() <= MAX_RECEIPT_HINTS, "{} hints for receipts", hints());
         net_c.shutdown().await?;
         net_a.shutdown().await
     }

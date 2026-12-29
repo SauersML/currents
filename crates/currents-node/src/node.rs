@@ -3487,6 +3487,8 @@ impl Node {
         }
         match self.store.keep_receipts(&owed) {
             Ok(nodes) if nodes.is_empty() => {}
+            // Whoever lets letters wait doesn't want the line to show when somebody is at it.
+            Ok(_) if kind == "read" && self.opts.send_delay_s > 0 => {}
             Ok(nodes) => {
                 self.receipts_for.lock().unwrap().extend(nodes.iter().filter_map(|n| parse_key(n).ok()));
                 self.receipts_new.notify_one();
@@ -8581,6 +8583,30 @@ pub(crate) mod tests {
         mac.check_alarms();
         assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(receipt_rows(&ops), 0);
+    }
+
+    /// New receipts are said to be there once, and that something was read is not if letters wait here ("send_delay_s").
+    #[test]
+    fn with_a_send_delay_nobody_is_told_that_something_was_read() {
+        for (delay, told) in [(0, true), (30, false)] {
+            let (mac, mut pod, _ops, bob) = sealed_net();
+            pod.opts.send_delay_s = delay;
+            let mac_key = fmt_key(&mac.me());
+            pod.store.set_fetches_receipts(&mac_key).unwrap();
+            pod.receipt_node(&mac_key);
+            let dana = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
+            let dana = pod.verify(&token(&dana, "dana", &pod)).unwrap();
+            let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "x"})).unwrap();
+            pod.ingest(stored(&mac, &p)).unwrap().unwrap();
+            let told_now = || std::mem::take(&mut *pod.receipts_for.lock().unwrap()).contains(&mac.me());
+            assert!(told_now(), "that it arrived, delay {delay}");
+            let row = [pod.store.row_of(&p.row.env_id).unwrap().unwrap()];
+            pod.owe_receipts(&row, "read", Some(&dana));
+            assert_eq!(told_now(), told, "that it was read, delay {delay}");
+            assert_eq!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().len(), 2, "both are there for the next sync");
+            pod.owe_receipts(&row, "read", Some(&dana));
+            assert!(!told_now(), "read again");
+        }
     }
 
     /// A node that first ran while its clock was ahead sends receipts all the same once the clock is right: mail that

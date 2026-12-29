@@ -2122,18 +2122,14 @@ pub(crate) mod tests {
         let e = join_finish_for(&b, plan(), Outcome::Answered(json!({ "ok": true })), Duration::from_millis(1300)).unwrap_err();
         assert!(e.status == 503 && e.message.contains("has let this one in already") && e.message.contains("run the same command again")
                 && !e.message.contains("Nothing was changed"), "{}", e.message);
+        // It says until when: from then on this node takes the invite no more, as it could not note that it is let in.
+        let read = read_invite(&inv, now_millis()).unwrap();
+        assert!(e.message.contains(&format!("still works for this computer until {}", currents_core::ts_from_millis(read.exp))), "{}", e.message);
+        assert!(joined_already(&b, &signed(&b, "join", &inv, json!({ "invite": inv }))).unwrap().is_none() && !let_in(&b, &read).unwrap());
+        assert!(read_invite(&inv, read.exp).err().is_some_and(|e| e.contains("invite expired at")));
         let e = join_finish_for(&b, plan(), Outcome::Unreachable("test".into()), HELD).unwrap_err();
         assert!(e.status == 503 && e.message.contains("Nothing was changed"), "nobody has let it in: {}", e.message);
         assert_eq!(waits(&b), 0);
-        // It says until when that holds: afterwards this node takes the invite no more, as it could not note that it is let in.
-        let short = issue(&a, "wren", "", "", 3, "").unwrap();
-        let (exp, asked) = (read_invite(&short, now_millis()).unwrap().exp, || signed(&b, "join", &short, json!({ "invite": short })));
-        let next = join_prepare(&b, &asked()).unwrap();
-        let e = join_finish_for(&b, next, Outcome::Answered(json!({ "ok": true })), Duration::from_millis(100)).unwrap_err();
-        assert!(e.message.contains(&format!("still works for this computer until {}", currents_core::ts_from_millis(exp))), "{}", e.message);
-        std::thread::sleep(Duration::from_millis((exp - now_millis()).max(0) as u64 + 50));
-        assert!(joined_already(&b, &asked()).unwrap().is_none());
-        assert!(join_prepare(&b, &asked()).err().is_some_and(|e| e.message.contains("invite expired at")));
         let (other, next) = (b.clone(), plan());
         let join = std::thread::spawn(move || join_finish(&other, next, Outcome::Answered(json!({ "ok": true }))).map_err(|e| e.message));
         let began = Instant::now();

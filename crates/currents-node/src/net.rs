@@ -6714,18 +6714,24 @@ mod tests {
     /// new connections, that it has something must not cost it the one on which a large attachment is coming.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_line_that_loses_packets_does_not_end_a_connection_in_the_middle_of_an_attachment() -> Result<()> {
-        let bytes: Vec<u8> = (0..4000).flat_map(|_| currents_core::random_bytes::<32>()).collect();
+        let bytes: Vec<u8> = (0..12_000).flat_map(|_| currents_core::random_bytes::<32>()).collect();
         let play = async |seed: u64| -> Result<Option<String>> {
             let line = BadLine::new(200, 10, seed); // each way
             let Some(two) = Apart::new(&line, &bytes).await? else { return Ok(None) };
             let began = std::time::Instant::now();
             let saying = two.says_all_the_time();
-            while !two.node.store.holds_blob(&two.whole)? && began.elapsed() < Duration::from_secs(400) { tokio::time::sleep(Duration::from_millis(50)).await; }
+            // Only looks while the attachment is coming show anything: those before it was asked for don't count.
+            let (looked, mut before) = (|| two.net.sync.found.lock().unwrap().len(), None);
+            while !two.node.store.holds_blob(&two.whole)? && began.elapsed() < Duration::from_secs(400) {
+                if before.is_none() && !two.asked().is_empty() { before = Some(looked()); }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let looks = before.map_or(0, |n| looked() - n);
             drop(saying);
             let (there, asked, lost) = (two.node.store.holds_blob(&two.whole)?, two.asked().len(), line.lost.load(Relaxed));
-            println!("BAD LINE seed {seed}: there {there} after {:?}, asked for {asked} times, {lost} packets lost", began.elapsed());
+            println!("BAD LINE seed {seed}: there {there} after {:?}, asked for {asked} times, {lost} packets lost, {looks} looks", began.elapsed());
             two.end().await?;
-            Ok((!there || asked != 1 || lost == 0).then(|| format!("seed {seed}: there {there}, asked for {asked} times, {lost} lost")))
+            Ok((!there || asked != 1 || lost == 0 || looks < 2).then(|| format!("seed {seed}: there {there}, asked for {asked} times, {lost} lost, {looks} looks")))
         };
         let first = u64::from_le_bytes(currents_core::random_bytes::<8>()) >> 32;
         let mut wrong = Vec::new();

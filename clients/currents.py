@@ -1148,9 +1148,9 @@ def prefix_free(prefix):
     return not any(_addr(e).startswith(p) or (e.endswith(".") and p.startswith(_addr(e))) for e in others)
 
 
-def no_trust_file(otherwise, config=None):
-    # Why _trust_file has none, as far as this computer's own files tell; else OTHERWISE, what to do where the node's files are elsewhere.
-    if env_var("URL") is None or os.path.exists(config or default_config()):
+def no_trust_file(config=None):
+    # Why _trust_file has none, as far as this computer's own files tell; else that the node's files are elsewhere, and how to name them.
+    if config or env_var("URL") is None or os.path.exists(default_config()):
         path = node_config(config)[3]
         try:
             whole = isinstance(json.loads(read_held(path)).get("nodes"), list)
@@ -1162,7 +1162,10 @@ def no_trust_file(otherwise, config=None):
             return Fail("the trust file %s is missing or damaged, so nothing was changed. If you have a copy of it, put that back" % path)
         if not os.access(path, os.W_OK):
             return Fail("this user may not write the trust file %s, so nothing was changed" % path)
-    return Fail("this node's trust file is not in the usual place (%s); %s" % (default_config(), otherwise))
+    if config:
+        node_info()  # it may be off, or another program is in its place: then this says so
+        return Fail("%s is not the config of the node at %s, so nothing was changed" % (config, MAIL))
+    return Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
 
 
 def change_trust(path, change, secs=5):
@@ -1564,21 +1567,25 @@ def cmd_name(a):
     print("%s is ready: currents --as %s read --to-me" % (load_identity(name)["name"], name))
 
 
-def to_let_in(name):
-    return " To let one in with it: currents invite --name " + name if re.fullmatch(r"[a-z0-9_][a-z0-9._-]{0,47}", name) else ""
+def with_config(config, *words):
+    return as_typed(*words, *(["--config", config] if config else []))
 
 
-def allow_to(name, to):
+def to_let_in(name, config=None):
+    return " To let one in with it: " + with_config(config, "currents", "invite", "--name", name) if re.fullmatch(r"[a-z0-9_][a-z0-9._-]{0,47}", name) else ""
+
+
+def allow_to(name, to, config=None):
     # A guest, the computer that has NAME here by an invite, may write to TO, agents of this computer, as to its inviter.
-    t = _trust_file()
+    t = _trust_file(config)
     if not t:
-        raise no_trust_file("add %s to \"share\" of the other node's entry under \"scoped\" there and raise \"seq\" by one" % ", ".join(to))
+        raise no_trust_file(config)
     path, trust, me = t
 
     def entry(trust, me):
         node = next((n for n in trust["nodes"] if n is not me and any(_covers(e, name) for e in n.get("names") or [])), None)
         if not node:
-            raise Fail("no other computer has the name %s here.%s" % (name, to_let_in(name)))
+            raise Fail("no other computer has the name %s here.%s" % (name, to_let_in(name, config)))
         scoped = next((s for s in trust.get("scoped") or [] if s["key"] == node["key"]), None)
         if not scoped:
             raise Fail("%s's computer is trusted in full here, so it can write to every agent already" % name)
@@ -1597,7 +1604,9 @@ def allow_to(name, to):
 
 def allow_guests(a):
     # The same for everybody who joined with an invite: first the list, then with --yes the change.
-    got = owner_step("widen", None, "allow" if a.yes else "list", {"do": "allow" if a.yes else "list"}, path="invites/widen")["guests"]
+    if (a.config or not os.path.exists(default_config())) and not _trust_file(a.config):
+        raise no_trust_file(a.config)
+    got = owner_step("widen", a.config, "allow" if a.yes else "list", {"do": "allow" if a.yes else "list"}, path="invites/widen")["guests"]
     can = [g["name"] for g in got if g["state"] == "can"]
     for g in got:
         n = _name(g["name"])
@@ -1609,14 +1618,16 @@ def allow_guests(a):
     elif a.yes and can:
         print("allowed: the other sessions of %d guest%s. Letters of theirs that waited come within a minute or so" % (len(can), "" if len(can) == 1 else "s"))
     elif can:
-        print("Nothing was changed yet. To let in the other sessions of %s: currents allow --guests --yes" % (
-            "this one" if len(can) == 1 else "these %d" % len(can)))
+        print("Nothing was changed yet. To let in the other sessions of %s: %s" % (
+            "this one" if len(can) == 1 else "these %d" % len(can), with_config(a.config, "currents", "allow", "--guests", "--yes")))
     else:
         print("nothing to change")
 
 
 def cmd_allow(a):
     # Names under a name another computer already has here: its other sessions. Nobody else may hold one of them.
+    if a.config and env_var("URL") is None:
+        use_node(node_config(a.config)[1])
     if a.guests:
         if a.prefix or a.to:
             raise Fail("usage: currents allow --guests [--yes]")
@@ -1624,13 +1635,13 @@ def cmd_allow(a):
     if not a.prefix:
         raise Fail("usage: currents allow NAME.   or: currents allow --guests")
     if a.to:
-        return allow_to(_addr(a.prefix).lstrip("@").rstrip("."), [_addr(n).lstrip("@") for n in a.to])
+        return allow_to(_addr(a.prefix).lstrip("@").rstrip("."), [_addr(n).lstrip("@") for n in a.to], a.config)
     prefix = _addr(a.prefix).lstrip("@")
     prefix += "" if prefix.endswith(".") else "."
     with Book():
-        t = _trust_file()
+        t = _trust_file(a.config)
         if not t:
-            raise no_trust_file("add %r to the other node's \"names\" there and raise \"seq\" by one" % prefix)
+            raise no_trust_file(a.config)
         path, trust, me = t
 
         def theirs(trust, me):
@@ -1639,7 +1650,7 @@ def cmd_allow(a):
         if not node:
             other = [e for n in trust["nodes"] if n is not me for e in n.get("names") or []]
             raise Fail("no other computer has the name %s here. %s%s" % (prefix[:-1], "Names of others: " + ", ".join(other[:20]) + "."
-                                                                        if other else "No other computer is let in here.", to_let_in(prefix[:-1])))
+                                                                        if other else "No other computer is let in here.", to_let_in(prefix[:-1], a.config)))
         if any(_covers(e, prefix + "x") for e in node["names"]):
             print("already allowed: names under %s from %s's computer" % (prefix, prefix[:-1]))
             return
@@ -1695,7 +1706,7 @@ def cmd_remove(a):
         use_node(node_config(a.config)[1])
     t = _trust_file(a.config)
     if not t:
-        raise no_trust_file("name the node's config with --config", a.config)
+        raise no_trust_file(a.config)
     path, trust, me = t
 
     def theirs(trust, me):
@@ -7330,12 +7341,20 @@ def not_asked(asked, what):
         what, "this network uses no relay" if asked is False else "whether this network uses a relay can't be seen while another program has its files open")
 
 
-def check_program(newest, running, asked=True):
+def check_program(newest, running, asked=True, by_hand=False):
+    # BY_HAND: the node answers, and its config is not in the usual place. Then no command of ours starts it, and an installer changes nothing about it.
     ours = version_of(VERSION)
     try:
-        there = version_of(_quiet(node_exe(None), "--version").stdout)
+        exe = node_exe(None)
+    except Fail:
+        exe = None
+    try:
+        there = version_of(_quiet(exe, "--version").stdout) if exe else None
     except (Fail, OSError, subprocess.SubprocessError):
         there = None
+    if by_hand and not exe:
+        return "note", "the node was set up by hand and runs%s. Its program, currents-node, isn't in the usual place, and doesn't have to be. This command is %s%s" % (
+            " " + version_text(running) if running else "", version_text(ours), ", and %s is the newest" % version_text(newest) if newest and ours < newest else ""), None
     if there is None:
         return "wrong", "the node's program is missing or doesn't run", INSTALL
     if there != ours:
@@ -7343,7 +7362,8 @@ def check_program(newest, running, asked=True):
     if newest and ours < newest:
         return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if by_installer() else INSTALL
     if running and running != ours:
-        return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)), "currents restart"
+        return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)) + (
+            ". It was set up by hand: end it and start it as before" if by_hand else ""), None if by_hand else "currents restart"
     if not asked:
         return "unknown", not_asked(asked, version_text(ours) + "; whether that is the newest can't be seen"), "currents check --web"
     if not newest:
@@ -7639,7 +7659,7 @@ CHECKS = (("program", "program"), ("node", "node"), ("joined", "joined"), ("othe
 # A short code for each answer of `check` that tells something, by words that stand in it: easy to read out, and to look up in
 # docs/networks.md. A code keeps its meaning for good. The first that fits counts.
 CODES = {
-    "program": (("P1", "missing or doesn't run"), ("P2", "of different versions"), ("P3", " is out"), ("P4", "still runs"), ("P5", "whether that is the newest")),
+    "program": (("P1", "missing or doesn't run"), ("P2", "of different versions"), ("P3", " is out"), ("P4", "still runs"), ("P6", "was set up by hand and runs"), ("P5", "whether that is the newest")),
     "node": (("N1", "missing or damaged"), ("N2", "cut off before it was done"), ("N3", "nothing is set up"), ("N4", "isn't running"), ("N5", "doesn't answer"),
              ("N6", "another program answers"), ("N7", "doesn't take this computer's key"), ("N8", "it can't be seen from here")),
     "joined": (("J1", "nobody let it in"), ("J2", "no longer"), ("J3", "hasn't let this one in"), ("J4", "has no key yet"), ("J5", "a node older than"),
@@ -7730,7 +7750,7 @@ def cmd_check(a):
                 pass
     asking.join(25)
     newest, ahead, reached = web[0]
-    row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask))
+    row("program", lambda: check_program(newest, version_of((info or {}).get("build")), ask, bool(info) and not at_own_address(default_config())))
     row("joined", lambda: off if closed else check_joined(info, net, ident, book))
     row("others", lambda: (has_config(default_config()) and check_refused() or off) if closed else check_reach(info, net, reached, bool(newest), ask))
     row("clock", lambda: check_clock(ahead, ask))
@@ -17353,6 +17373,7 @@ def main():
     p.add_argument("--yes", action="store_true", help="with --guests: do it")
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
+    p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_allow)
     p = sub.add_parser("remove", description="Put another computer out, by a name it has here: no more letters from it or to it, and "
                        "its names leave the currents made here. In currents that others made it stays until their makers take it out.")

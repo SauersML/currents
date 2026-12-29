@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""A node that somebody set up by hand: its config is not in the client's own folder, and currents-node is not where the installer puts it.
+`allow` is told of the config with --config, as `invite` and `remove` are, and takes only that of the node it speaks to; `check` calls
+nothing missing there.
+
+  python3 tests/by_hand.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
+"""
+import json
+import os
+import re
+import shutil
+
+from two_nodes import Network, check, free_port, open_again, report, run_client, suite_args, wait_for
+
+
+def main():
+    a, work = suite_args("currents")
+    # The usual port may be a real node's on this machine: this copy of the client has another one in its place, and asks no web page.
+    client = os.path.join(work, "client", "currents.py")
+    shutil.copytree(os.path.dirname(os.path.abspath(a.currents)), os.path.dirname(client), ignore=shutil.ignore_patterns("__pycache__"))
+    with open(a.currents, encoding="utf-8") as f, open(client, "w", encoding="utf-8") as out:
+        out.write(re.sub(r"(?m)^RELEASES = .*$", 'RELEASES = "http://127.0.0.1:%d/latest"' % free_port(), f.read().replace("8787", str(free_port()))))
+    net = Network(a.bin, work, {"a": ["moss", "heron"], "b": ["fern"], "c": ["birch"]}, 3, currents=client)
+    net.trust("a", ["a", "b", "c"], scoped=["b"])
+    home = os.path.join(work, "home")
+    os.makedirs(home)
+    path = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if not any(shutil.which(n, path=d) for n in ("currents-node", "islandmail-node")))
+    config = {h: os.path.join(work, h + ".json") for h in net.nodes}
+
+    def cl(*args, url=True):
+        env = net.env("a", HOME=home, USERPROFILE=home, CLAUDE_CONFIG_DIR=os.path.join(home, "claude"), CODEX_HOME=os.path.join(home, "codex"), PATH=path)
+        if not url:
+            for k in ("CURRENTS_URL", "ISLANDMAIL_URL"):
+                env.pop(k, None)
+        return run_client(client, env, *args)
+
+    def trust(h):
+        with open_again(os.path.join(work, "trust-%s.json" % h)) as f:
+            return f.read()
+
+    def entry(h, key="nodes"):
+        return next(n for n in json.loads(trust("a"))[key] if n["key"] == net.pub[h])
+    try:
+        if not net.start():
+            return report(work)
+        net.agent("a", "moss")
+        rc, out = cl("whoami")
+        check("moss has a key at the node", rc == 0, out)
+
+        # Without --config each says which option names the file; with the config of another node nothing is changed there or here.
+        each = {"allow NAME.": ("birch.",), "allow --to": ("fern", "--to", "heron"), "allow --guests": ("--guests",)}
+        before = trust("a"), trust("c")
+        for what, args in each.items():
+            rc, out = cl("allow", *args)
+            check(what + ": the message names --config", rc == 1 and "not in the usual place" in out and "with --config" in out, out)
+            rc, out = cl("allow", *args, "--config", config["c"])
+            check(what + ": the config of another node is refused", rc == 1 and "is not the config of the node at" in out, out)
+        check("and nothing was changed", (trust("a"), trust("c")) == before)
+
+        rc, out = cl("allow", "birch.", "--config", config["a"])
+        check("allow NAME. --config", rc == 0 and out.startswith("allowed: ") and entry("c")["names"] == ["birch", "birch."], out)
+        rc, out = cl("allow", "birch.", "--config", config["a"], url=False)
+        check("the config alone says which node it is", rc == 0 and out.startswith("already allowed"), out)
+        rc, out = cl("allow", "fern", "--to", "heron", "--config", config["a"])
+        check("allow --to --config", rc == 0 and out.startswith("allowed: ") and entry("b", "scoped").get("share") == ["heron"], out)
+        rc, out = cl("allow", "--guests", "--config", config["a"])
+        check("allow --guests --config: the list, and the command for the change has the config, too", rc == 0 and "would also let in fern.anything" in out
+              and "--guests --yes --config" in out and entry("b")["names"] == ["fern"], out)
+        rc, out = cl("allow", "--guests", "--yes", "--config", config["a"])
+        check("and the change", rc == 0 and "fern: now also fern.anything" in out and entry("b")["names"] == ["fern", "fern."], out)
+        rc, out = cl("allow", "zoe.", "--config", config["a"])
+        check("an invite it names has the config, too", rc == 1 and "invite --name zoe --config" in out, out)
+
+        rows, said = {}, ""
+
+        def look():
+            nonlocal rows, said
+            said = cl("check", "--json")[1]
+            rows = {r["what"]: r for r in json.loads(said[said.index("{"):])["checks"]}
+            return rows["node"]["state"] == "good"
+        check("check: the node runs", wait_for(look, timeout=30, every=1)[0], said)
+        row = rows["program"]
+        check("check: nothing is missing, and nothing is to be done about its program", row["state"] == "note" and "set up by hand and runs" in row["says"]
+              and "isn't in the usual place" in row["says"] and row["do"] is None and row["code"] == "P6", str(row))
+        line = next((l for l in cl("check")[1].splitlines() if l.startswith("program ")), "")
+        check("check: nor in its lines", "to do" not in line and "install" not in line and "set up by hand" in line, line)
+
+        net.nodes["a"].stop()
+        rc, out = cl("allow", "birch.", "--config", config["a"])
+        check("with the node off, that is what allow says", rc == 1 and "is not the config" not in out and "cannot reach" in out, out)
+    finally:
+        net.stop()
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

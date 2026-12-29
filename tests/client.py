@@ -2909,7 +2909,7 @@ def allow_look_alike():
         im.change_trust = lambda path, change: change(trust, trust["nodes"][0])
         im.Book = contextlib.nullcontext
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            im.cmd_allow(im.argparse.Namespace(prefix=theirs + ".", to=None, guests=False))
+            im.cmd_allow(im.argparse.Namespace(prefix=theirs + ".", to=None, guests=False, config=None))
         said = out.getvalue().splitlines()
         assert trust["nodes"][1]["names"] == [theirs, theirs + "."], trust
         assert said[0].startswith("allowed: ") and said[1:] == ([line] if line else []), said

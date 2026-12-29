@@ -79,6 +79,7 @@ that you can read them out or look them up.
 | P3 | a newer version is out |
 | P4 | the node still runs the version from before the update |
 | P5 | whether there is a newer version can't be seen from here |
+| P6 | the node was set up by hand and runs; its program isn't in the usual place, and that is no fault |
 | N1 | the node's config is missing or damaged |
 | N2 | the setup was cut off |
 | N3 | nothing is set up here |

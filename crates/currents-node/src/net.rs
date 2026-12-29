@@ -2530,8 +2530,8 @@ impl Ctx {
             });
         }
         let (open, this) = (self.sync.open.clone(), conn.stable_id());
-        let others = move || open.lock().unwrap().iter()
-            .filter(|c| c.remote_id() == peer && c.stable_id() != this && c.close_reason().is_none()).cloned().collect();
+        let others = move || -> Vec<Connection> { open.lock().unwrap().iter()
+            .filter(|c| c.remote_id() == peer && c.stable_id() != this && c.close_reason().is_none()).cloned().collect() };
         let (lines, asking, back) = (self.sync.lines.clone(), self.asking.clone(), self.sync.back.clone());
         tokio::spawn(async move {
             let found = gone(&conn, before, others).await;

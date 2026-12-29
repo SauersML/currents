@@ -54,8 +54,11 @@ pub async fn after_failed_start(e: &anyhow::Error) {
 const PAUSE: Duration = Duration::from_secs(30);
 
 /// A start that found no room in FOLDER can't be mended by a next one before there is some, and perhaps nobody makes a next one. So the
-/// program waits for the room and then starts anew. Returns if it cannot.
+/// program waits for the room and then starts anew. Returns if it cannot. `WAITS` tells the client, as the log can be anywhere.
 pub async fn once_there_is_room(e: &anyhow::Error, folder: &std::path::Path) {
+    // A failed start gives back what it took, so this mostly fits; with no room at all the client finds that out itself.
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let _ = std::fs::write(folder.join(WAITS), format!("{} {since}\n", std::process::id()));
     tracing::error!("this node can't start: the disk is full, or this user or program has reached its limit. The mail in {} is left as it is. \
                      Make some room, and the node starts by itself, after some minutes at most. This tries at once, and helps if it is a limit on this program (ulimit -f): currents restart ({e:#})", folder.display());
     let tried = std::env::var(TRIED).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -66,6 +69,14 @@ pub async fn once_there_is_room(e: &anyhow::Error, folder: &std::path::Path) {
 }
 
 const LOOK: Duration = Duration::from_secs(10);
+
+/// In the data folder while the node waits for room: its process, and since when. Each wait writes another.
+const WAITS: &str = "waits-for-room";
+
+/// The store is open, so there was room.
+pub fn found_room(folder: &std::path::Path) {
+    let _ = std::fs::remove_file(folder.join(WAITS));
+}
 
 /// How many starts in a row found too little room, although there was some.
 const TRIED: &str = "CURRENTS_NO_ROOM";

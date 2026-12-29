@@ -4387,22 +4387,18 @@ def room_to_start(config, size=64 << 10):
     return True
 
 
-def log_size(config):
-    try:
-        return os.path.getsize(os.path.join(os.path.dirname(config), "node.log"))
-    except OSError:
-        return 0
+def waits_for_room(config):
+    # What the node of CONFIG left in its data folder when it began to wait for room, else None; each wait leaves another. A start that
+    # needs much can find too little and leave enough for a small file, and its log is elsewhere where systemd starts it.
+    with contextlib.suppress(OSError, ValueError, TypeError, AttributeError, Fail):
+        with open(os.path.join(os.path.dirname(config), node_config(config)[1]["data_dir"], "waits-for-room"), "rb") as f:
+            return f.read()
+    return None
 
 
-def found_no_room(config, since):
-    # Whether the node says in its log, from byte SINCE on, that it waits for room: a start that needs much can find too little and leave
-    # enough for a small file. Where its log is elsewhere, or could not be written, this says no.
-    try:
-        with open(os.path.join(os.path.dirname(config), "node.log"), "rb") as f:
-            f.seek(since)
-            return b"this node can't start: the disk is full" in f.read()
-    except OSError:
-        return False
+def found_no_room(config, before):
+    # Whether the node waits for room since BEFORE was read (waits_for_room), or there is less than one may need.
+    return waits_for_room(config) not in (None, before) or not room_to_start(config, 1 << 20)
 
 
 def left_without_room(config, pids):
@@ -4425,7 +4421,7 @@ def start_node(exe, config):
         if node_processes(config):
             raise Fail(NO_START + BY_ITSELF)
         raise NodeStopped(NO_START + ". Make some room first")
-    since = log_size(config)
+    before_it = waits_for_room(config)
     proc = spawn_node(exe, config)
     just_starting()
     until = time.monotonic() + 60
@@ -4433,7 +4429,7 @@ def start_node(exe, config):
     while time.monotonic() < until:
         if proc.poll() is None and time.monotonic() > look:
             look += 10
-            if found_no_room(config, since) or not room_to_start(config, 1 << 20):  # what the node waits for
+            if found_no_room(config, before_it):  # what the node waits for
                 raise Fail(NO_START + BY_ITSELF)
         if proc.poll() is not None:
             with open(os.path.join(folder, "node.log"), encoding="utf-8", errors="replace") as f:
@@ -5632,7 +5628,7 @@ def restart_node(a, config):
     stop(by_hand)
     if by and by_hand and gone(15, by_hand) and of_service not in pids:
         store_free(config, 15)
-    log, started, since = os.path.join(os.path.dirname(config), "node.log"), None, log_size(config)
+    log, started, before_it = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config)
     if not (by and by()):
         stop(pids)
         if not gone(15):  # one that hangs
@@ -5661,7 +5657,7 @@ def restart_node(a, config):
             raise Fail("the node stopped at start: %s. Run this again when that is solved (log: %s)" % (why, log))
         if time.monotonic() > look:
             look += 10
-            if found_no_room(config, since) or not room_to_start(config, 1 << 20):
+            if found_no_room(config, before_it):
                 raise Fail(NO_START + BY_ITSELF)
         if time.monotonic() > until:
             raise Fail("the node did not answer within a minute; see %s" % log)
@@ -6248,7 +6244,7 @@ def start_moved(m, exe, back=False):
     # Starts the node as it was started before, and waits until this very node answers. A large store may take minutes at its first
     # start with a new version: as long as its program runs, that is no failure.
     config, by_service, proc = moving_config(m), False, None
-    since = log_size(config)
+    before_it = waits_for_room(config)
     use_node(node_config(config)[1])
     for s in m["starts"]:
         path = start_file(m, s, back)[0] if s["from"] else None
@@ -6285,7 +6281,7 @@ def start_moved(m, exe, back=False):
                 raise Fail("the node stopped at start: %s" % " ".join(("\n" + f.read()).rpartition("\nError: ")[2][-2000:].split())[:400])
         if now - began > look:
             look += 10
-            if found_no_room(config, since) or not room_to_start(config, 1 << 20):  # it waits for that
+            if found_no_room(config, before_it):  # it waits for that
                 raise Fail(NO_START + BY_ITSELF)
         if now - began > 60 and not told:
             told = True

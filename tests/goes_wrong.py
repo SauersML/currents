@@ -356,18 +356,25 @@ def start_without_room(net):
         check("node a starts again", node.start())
         return  # elsewhere nobody can give the room back to a program that runs
     taken_away(net, limited)
-    said = []
-    node.proc = subprocess.Popen([node.bin, "run", config], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limited)
+    said, note = [], os.path.join(node.cfg["data_dir"], "waits-for-room")
+    # Room for a small file, and not for a start.
+    node.proc = subprocess.Popen([node.bin, "run", config], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=lambda: limited(16 << 10))
     threading.Thread(target=lambda: said.extend(iter(node.proc.stdout.readline, b"")), daemon=True).start()
     words = lambda: b"".join(said).decode(errors="replace")
     wait_for(lambda: "starts by itself" in words() or node.proc.poll() is not None, timeout=30, every=0.2)
     check("a node that finds no room says what is wrong and what helps", "the disk is full" in words() and "Make some room" in words() and "tries at once" in words() and "currents restart" in words(), words()[-1500:])
+    left = ""
+    if os.path.exists(note):
+        with open(note) as f:
+            left = f.read()
+    check("it leaves word in its folder that it waits, for the client", left.split()[:1] == [str(node.proc.pid)], left)
     time.sleep(12)  # it has looked for room once by then
     check("it waits, says it once, and answers nobody", node.proc.poll() is None and words().count("can't start") == 1 and not node._up(), words()[-1500:])
     if node.proc.poll() is None:
         hard = resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE)[1]
         resource.prlimit(node.proc.pid, resource.RLIMIT_FSIZE, (hard, hard))
     check("with room it starts by itself", wait_for(node._up, timeout=40, every=0.5)[0], words()[-1500:])
+    check("and its word that it waits is gone", not os.path.exists(note))
     if not node._up():
         node.stop()
         node.start()

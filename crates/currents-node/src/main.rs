@@ -206,6 +206,7 @@ async fn run(path: &Path) -> Result<()> {
     );
     // The port is free, so no node runs with this config. The one before may still be closing its files.
     let mut store = store::Store::open(&cfg.data_dir.join("mail.sqlite"))?;
+    restart::found_room(&cfg.data_dir);
     store.set_cache_mb(cfg.cache_mb)?;
     if let Some(rules) = &cfg.withhold {
         store.set_withhold(rules)?;

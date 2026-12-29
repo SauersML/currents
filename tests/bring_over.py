@@ -289,7 +289,7 @@ class Home:
         head = ["-c", BROKEN, self.a.currents, *map(str, broken)] if broken else ["-c", FILLS, self.a.currents, fills] if fills else [self.a.currents]
         env = {k: v for k, v in dict(self.env, **env).items() if v is not None}
         p = subprocess.run([sys.executable, *head, *args], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=400, cwd=self.work, stdin=subprocess.DEVNULL)
+                           timeout=timeout, cwd=self.work, stdin=subprocess.DEVNULL)
         return p.returncode, (p.stdout + p.stderr).strip()
 
     def set_aside(self):
@@ -792,6 +792,48 @@ def no_room_at_all(h):
         h.whole(what + ": all of it is there")
 
 
+def waiting_node(h):
+    # A program that does what a node does that found too little room: it leaves its word in the data folder, and waits.
+    folder = os.path.join(h.work, "waits")
+    os.makedirs(folder, exist_ok=True)
+    waits = os.path.join(folder, "currents-node")
+    with open(waits, "w") as f:
+        f.write("#!%s\nimport json, os, sys, time\nif sys.argv[1:2] != ['run']: os.execv(%r, [%r] + sys.argv[1:])\n"
+                "with open(sys.argv[2]) as f: data = json.load(f)['data_dir']\n"
+                "with open(os.path.join(os.path.dirname(sys.argv[2]), data, 'waits-for-room'), 'w') as f: f.write('%%d %%d\\n' %% (os.getpid(), time.time_ns()))\n"
+                "time.sleep(900)\n" % (sys.executable, h.a.bin, h.a.bin))
+    os.chmod(waits, 0o755)
+    return waits
+
+
+def service_without_room(h):
+    """As launchd or systemd starts it, the node's log is elsewhere: the client knows all the same that it waits for room."""
+    waits = waiting_node(h)
+
+    def put(program):
+        for n in h.nodes:
+            if os.path.isfile(n) and not os.path.islink(n):
+                shutil.copy2(program, n + ".put")
+                os.replace(n + ".put", n)
+    for what in ("the move", "a restart"):
+        h.fresh()
+        if what == "a restart":
+            rc, out = h.cl("restart")
+            check("a %s service is brought over first" % h.by, rc == 0, out[-800:])
+        put(waits)
+        began = time.monotonic()
+        try:
+            rc, out = h.cl("restart", timeout=100)
+        except subprocess.TimeoutExpired:
+            rc, out = None, "nothing for 100 s"
+        check("a %s service whose node waits for room, at %s: said within a minute" % (h.by, what), rc == 1 and "disk is full" in out
+              and "at once: currents restart" in out and time.monotonic() - began < 60, (rc, out[-1200:], time.monotonic() - began))
+        put(h.a.bin)
+        rc, out = h.cl("restart")
+        check("a %s service whose node waits for room, at %s: the next restart does it" % (h.by, what), rc == 0, out[-800:])
+        h.whole("a %s service whose node waits for room, at %s: all of it is there" % (h.by, what))
+
+
 def too_little_room(h):
     """There is some room, but less than a start needs."""
     # Enough for the few small files of the move, and not for what a node may need: the one that answers isn't stopped for that.
@@ -801,13 +843,7 @@ def too_little_room(h):
     check("little room before the move: the node that runs is left", rc == 1 and "disk is full" in out and "can be read" in out and h.running() == was, (rc, out[-800:], was, h.running()))
     h.whole("little room before the move: all of it is there", folder=h.old)
     # A start that needs much room, as with a new index, gives it back when it fails: then a small file fits, and only the node's word tells.
-    folder = os.path.join(h.work, "waits")
-    os.makedirs(folder, exist_ok=True)
-    waits = os.path.join(folder, "currents-node")
-    with open(waits, "w") as f:
-        f.write("#!%s\nimport os, sys, time\nif sys.argv[1:2] != ['run']: os.execv(%r, [%r] + sys.argv[1:])\n"
-                "print(\"ERROR this node can't start: the disk is full, or this user or program has reached its limit.\", flush=True)\ntime.sleep(900)\n" % (sys.executable, h.a.bin, h.a.bin))
-    os.chmod(waits, 0o755)
+    waits = waiting_node(h)
     for what in ("the move", "a restart"):
         began = time.monotonic()
         try:
@@ -1357,6 +1393,8 @@ def main():
         only_login(h)
         goes_wrong(h)
         if not WINDOWS:
+            if login:
+                service_without_room(h)
             h.stop_all()
             no_room_at_all(homes[1])
             too_little_room(homes[1])

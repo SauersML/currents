@@ -1,0 +1,59 @@
+# The browser view in Firefox and WebKit (tests/browsers.py). Every night, and by hand on a commit before its tag. See docs/testing.md.
+# In a workflow of its own, because Playwright and its two browsers come from outside: nothing of that runs in the run that builds a release.
+name: browsers
+
+on:
+  schedule:
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browsers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browsers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Not the published node, which is older than the commit that this is to show. Without a cache.
+      - name: Build the node of this commit
+        run: |
+          cargo build --locked -p currents-node
+          {
+            echo "Commit $GITHUB_SHA, with a node built here from it: $(target/debug/currents-node --version)"
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Playwright, Firefox and WebKit
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q --require-hashes --only-binary :all: -r tests/browsers-requirements.txt
+          "$RUNNER_TEMP/venv/bin/python" -m playwright install --with-deps firefox webkit
+          du -sh ~/.cache/ms-playwright
+      - name: A click, a tap and a key while a letter comes in
+        run: |
+          rc=0
+          "$RUNNER_TEMP/venv/bin/python" -u tests/browsers.py --bin target/debug/currents-node --currents clients/currents.py \
+            --workdir "$RUNNER_TEMP/browsers" > "$RUNNER_TEMP/said" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/said"
+          {
+            echo '```'
+            grep -E '^(FAIL|[0-9]+ checks, )' "$RUNNER_TEMP/said" || echo "it did not come to its end"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browsers-logs
+          path: ${{ runner.temp }}/browsers/**/*.log
+          if-no-files-found: ignore
+          retention-days: 14

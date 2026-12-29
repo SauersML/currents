@@ -6071,11 +6071,21 @@ mod tests {
         let within = Duration::from_secs(60);
         let done = sync_now(&nc, Duration::from_secs(60), true).await;
         assert_eq!((&done["peers"], &done["fetched"], &done["gave"]), (&1.into(), &1.into(), &1.into()), "{done}");
+        // The inviting node must still have the old one: a sync that began meanwhile may have brought it another, and then nothing is left
+        // that the letter has to get past.
+        let left = async |ended: &mut Vec<Connection>| {
+            for _ in 0..20 {
+                let [there, old] = tokio::time::timeout(within, kept(ended)).await.expect("one connection is kept");
+                lost(&old).await;
+                let still = net_a.sync.lines.get(&net_c.endpoint.id()).is_some_and(|l| l.stable_id() == there.stable_id());
+                ended.extend([there, old]);
+                if still { return; }
+            }
+            panic!("the inviting node never kept its old connection");
+        };
         let mut ended = Vec::new();
         for n in 0..3 {
-            let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
-            lost(&old).await;
-            ended.extend([there, old]);
+            left(&mut ended).await;
             let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
             let began = std::time::Instant::now();
             let done = sync_now(&nc, Duration::from_secs(60), true).await;
@@ -6083,9 +6093,7 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(8), "{n}: {:?}, {done}", began.elapsed());
         }
         // The same while the inviting node is in the middle of a sync on the old connection.
-        let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
-        lost(&old).await;
-        ended.extend([there, old]);
+        left(&mut ended).await;
         na.resync.notify_one();
         tokio::time::sleep(Duration::from_millis(500)).await;
         let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": "in between" })).unwrap().row.env_id.clone();

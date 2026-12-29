@@ -51,6 +51,10 @@ jobs:
       matrix: ${{ steps.f.outputs.matrix }}
       codex: ${{ steps.f.outputs.codex }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'schedule'
+        with:
+          persist-credentials: false
       - id: f
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,9 +78,7 @@ jobs:
           esac
           if [ "$GITHUB_EVENT_NAME" = schedule ]; then
             # Has this commit been green on all five already? If GitHub doesn't say, it is built.
-            green=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build.yml/runs?head_sha=$GITHUB_SHA&status=success" \
-              --jq '[.workflow_runs[] | select(.event != "pull_request" and .head_branch != "main" or .event == "schedule" or .event == "workflow_dispatch")] | length') || green=0
-            if [ "$green" != 0 ]; then code=false; fi
+            if python3 .github/built_already.py "$GITHUB_SHA" $(jq -r '.[].asset' <<< "$all"); then code=false; fi
           fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             # Any failure to list the files leaves code=true: the build runs.
@@ -128,6 +130,7 @@ jobs:
       - run: python3 .github/embed_check.py --check
       - run: python3 .github/install_parts.py  # each step of the installation is played in some part
       - run: python3 tests/draft_release.py
+      - run: python3 tests/built_already.py
       - run: python3 tests/pi_releases.py
       - run: |
           python3 -m venv "$RUNNER_TEMP/venv"

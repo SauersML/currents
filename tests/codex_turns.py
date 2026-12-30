@@ -20,7 +20,9 @@ from two_nodes import check, client_env, client_module, free_port, report, run_c
 from waking import AppServer
 
 T, HELPER = "01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25ded-2222-7db2-a084-a364f372bbbb"
-PAUSE = 8
+# The waiter's times here. LONG is for a check that something doesn't wait for one of them, or comes before it is over: a slow computer
+# needs more than PAUSE for a few commands, and then the client does rightly what the check is to exclude.
+PAUSE, STOPPED, LONG = 8, 12, 90
 
 # As long as the file in CURRENTS_TEST_FULL is there, the disk is full for the client's notes. If it says "all", a file that is there
 # can't be written over either.
@@ -39,16 +41,16 @@ def without_room(real, says):
 os.fsync, os.write = without_room(os.fsync, ""), without_room(os.write, "all")
 """
 
-# The waiter with short times: SCRIPT NAME.
+# The waiter with short times: SCRIPT NAME TIMES.
 WAITER = FULL + """import importlib.util, sys, types
 spec = importlib.util.spec_from_file_location("currents", sys.argv[1])
 im = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(im)
-for k, v in (("CODEX_NOTICE_PAUSE", %d), ("CODEX_NOTICE_FIRST", 1.5), ("CODEX_ASK", 4), ("CODEX_STOPPED", 12)):
+for k, v in __import__("json").loads(sys.argv[3]).items():
     assert hasattr(im, k), k
     setattr(im, k, v)
 im.cmd_notify_push(types.SimpleNamespace(as_=sys.argv[2]))
-""" % PAUSE
+"""
 
 
 class Codex(AppServer):
@@ -57,13 +59,14 @@ class Codex(AppServer):
     def __init__(self, home):
         super().__init__(home)
         self.state, self.lines, self.open, self.refuse, self.asked, self.at_line = {"type": "idle"}, [], [], set(), [], lambda: None
-        self.at_resume, self.turn, self.how = lambda: None, 0, ("completed", 0)
+        self.at_resume, self.turn, self.how, self.taken = lambda: None, 0, ("completed", 0), []
 
     def answer(self, m, f):
         method, params = m["method"], m.get("params") or {}
         self.asked.append(method)
         if method in self.refuse:
             return {"error": {"code": -32600, "message": "Invalid request: unknown variant `%s`" % method}}
+        self.taken.append((method, time.time()))
         if method == "thread/resume":
             self.at_resume()
         if method in ("thread/resume", "thread/read"):
@@ -76,6 +79,10 @@ class Codex(AppServer):
             self.at_line()
             self.lines.append(params["items"][0]["content"][0]["text"])
         return super().answer(m, f)
+
+    def times(self, method, since):
+        # When METHOD was taken here, from SINCE on: a notice, or a wake. Not when this test got round to looking.
+        return [t for m, t in list(self.taken) if m == method and t >= since]
 
     def esc(self, tell=True):
         self.now("idle", tell=tell, how="interrupted")
@@ -150,10 +157,17 @@ def main():
         if rc:
             check("a letter from %s goes out" % who, False, out)
 
-    def waiter():
-        p = subprocess.Popen([sys.executable, "-c", WAITER, a.currents, me], env=env, stderr=open(os.path.join(work, "waiter.log"), "a"))
+    def waiter(**more):
+        times = dict({"CODEX_NOTICE_PAUSE": PAUSE, "CODEX_NOTICE_FIRST": 1.5, "CODEX_ASK": 4, "CODEX_STOPPED": STOPPED}, **more)
+        p = subprocess.Popen([sys.executable, "-c", WAITER, a.currents, me, json.dumps(times)], env=env, stderr=open(os.path.join(work, "waiter.log"), "a"))
         running.append(p)
         return p
+
+    def another(old, **times):
+        # Another waiter in place of OLD, with other times. It knows of no notice before it.
+        old.kill()
+        old.wait()
+        return waiter(**times)
 
     def notify_cursor():
         name = [n for n in os.listdir(folder) if n.startswith("watch-") and "-%s-notify" % me in n and n.endswith(".last")]
@@ -236,20 +250,20 @@ def main():
               & set(im.given_to(me)))
         server.at_line = lambda: None
 
-        # Within the pause: no second notice, but the idle session is woken at once.
+        # Within the pause: no second notice, but the idle session is woken at once. Both by when they came to Codex, from the first notice on.
         begin()
-        time.sleep(PAUSE)
+        w, t = another(w, CODEX_NOTICE_PAUSE=LONG), time.time()
         letter("fern", "first ibis")
         got(server.lines, 1)
         tool("read", "--batch", batch(server.lines[0]))
         letter("moss", "second ibis")
-        time.sleep(3)
-        quick = len(server.lines)
-        t = time.time()
+        time.sleep(5)
         server.now("idle")
         got(server.turns, 1)
-        check("the pause holds back only the notice, not the wake", quick == 1 and server.turns and time.time() - t < PAUSE - 3
-              and "second ibis" in server.turns[0][1] and "first ibis" not in server.turns[0][1], (quick, time.time() - t, server.turns))
+        lines, woken = server.times("thread/inject_items", t), server.times("turn/start", t)
+        check("the pause holds back only the notice, not the wake", len(lines) == 1 and woken and woken[0] - lines[0] < LONG
+              and "second ibis" in server.turns[0][1] and "first ibis" not in server.turns[0][1], ([x - t for x in lines], [x - t for x in woken], server.turns))
+        w = another(w)
         begin()
         time.sleep(PAUSE)
         letter("fern", "third ibis")
@@ -260,15 +274,16 @@ def main():
               and "1 new message for alice.work, from alice.moss;" in server.lines[1], server.lines)
         check("a batch that was read can be read again", "third ibis" in tool("read", "--batch", batch(server.lines[0]))[1])
 
-        # Given out by another command of the session.
+        # Given out by another command of the session, before a notice speaks of it.
         begin()
-        time.sleep(PAUSE)
+        w = another(w, CODEX_NOTICE_FIRST=LONG)
         watch = subprocess.Popen([sys.executable, a.currents, "--as", me, "watch", "--mine", "--until"], env=dict(env, CODEX_THREAD_ID=T),
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         running.append(watch)
         time.sleep(3)
         letter("fern", "a plover")
         out = watch.communicate(timeout=60)[0]
+        w = another(w)  # one that could give a notice within these seconds
         time.sleep(5)
         server.now("idle")
         time.sleep(5)
@@ -346,39 +361,43 @@ def main():
         letter("fern", "a startled teal")
         got(server.lines, 1)
         server.esc()
-        t = time.time()
-        time.sleep(7)
-        early, said = list(server.turns), cl("notify", "status")[1]
+        t, said = server.how[1], []
+        wait_for(lambda: said.append(cl("notify", "status")[1]) or "somebody stopped the agent" in said[-1] or server.turns)
         got(server.turns, 1)
-        after = time.time() - t
         time.sleep(6)
-        check("the line, then Esc: no wake at once, but one with the letter when nobody has begun a turn", not early and 10 < after < 25 and len(server.turns) == 1
-              and "a startled teal" in server.turns[0][1], (early, after, server.turns))
-        check("and notify status counts it meanwhile", "1 letter waits until a minute has passed since somebody stopped the agent" in said, said)
+        after = [x - t for x in server.times("turn/start", t)]
+        check("the line, then Esc: no wake at once, but one with the letter when nobody has begun a turn", len(after) == 1 and STOPPED <= after[0] < 2 * STOPPED + 20
+              and len(server.turns) == 1 and "a startled teal" in server.turns[0][1], (after, server.turns))
+        check("and notify status counts it meanwhile", "1 letter waits until a minute has passed since somebody stopped the agent" in said[-1], said)
         begin()
-        time.sleep(PAUSE)
+        w = another(w, CODEX_NOTICE_PAUSE=LONG, CODEX_STOPPED=LONG)
         letter("fern", "a patient teal")
         got(server.lines, 1)
+        t = time.time()
         server.esc()
-        time.sleep(5)
+        wait_for(lambda: server.times("thread/turns/list", t), timeout=60)  # the waiter has seen it: else this turn is the same one to it
         server.now("active", activeFlags=[])
-        check("a turn that somebody begins after Esc gets the line", got(server.lines, 2, 6) and not server.turns, (server.lines, server.turns))
+        check("a turn that somebody begins after Esc gets the line", got(server.lines, 2) and not server.turns, (server.lines, server.turns))
         tool("read", "--batch", batch(server.lines[-1]))
         server.now("idle")
         time.sleep(6)
         check("and no wake follows", not server.turns, server.turns)
+        w = another(w)
         begin()
         server.esc()
+        t = server.how[1]
         time.sleep(3)
         letter("fern", "a late teal")
-        time.sleep(5)
-        early = list(server.turns)
-        check("a letter that comes just after Esc waits, too", not early and got(server.turns, 1) and "a late teal" in server.turns[0][1], (early, server.turns))
+        got(server.turns, 1)
+        after = [x - t for x in server.times("turn/start", t)]
+        check("a letter that comes just after Esc waits, too", after and after[0] >= STOPPED and "a late teal" in server.turns[0][1], (after, server.turns))
         begin()
+        w = another(w, CODEX_STOPPED=LONG)
         server.refuse.add("thread/turns/list")
         server.now("idle", how="interrupted")
         letter("fern", "a teal of old")
-        check("a Codex that doesn't say how a turn ended: a wake at once", got(server.turns, 1, 9), server.turns)
+        check("a Codex that doesn't say how a turn ended: a wake at once", got(server.turns, 1), server.turns)
+        w = another(w)
 
         # The tool reads while the waiter is about to wake the session.
         begin()
@@ -530,15 +549,15 @@ def main():
             os.unlink(full)
         begin()
         server.esc()
+        t = server.how[1]
         time.sleep(3)
         fills_up()
         letter("fern", "a third bittern")
-        time.sleep(5)
-        early = list(server.turns)
         got(server.turns, 1)
         time.sleep(6)
-        check("the same after Esc: held back, then one wake", os.path.exists(full) and not early and len(server.turns) == 1
-              and "a third bittern" in server.turns[0][1], (early, server.turns))
+        after = [x - t for x in server.times("turn/start", t)]
+        check("the same after Esc: held back, then one wake", os.path.exists(full) and after and after[0] >= STOPPED and len(server.turns) == 1
+              and "a third bittern" in server.turns[0][1], (after, server.turns))
         os.unlink(full)
         begin()
         server.now("idle")

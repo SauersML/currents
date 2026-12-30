@@ -363,7 +363,7 @@ def what_is_so(net, im):
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
-            im.allow_guests(argparse.Namespace(yes=True))
+            im.allow_guests(argparse.Namespace(yes=True, config=os.path.join(net.work, "a.json")))
     finally:
         im.owner_step = was
     rc, said = net.client("a", "name", "x" * 60)

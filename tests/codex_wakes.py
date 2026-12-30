@@ -270,11 +270,6 @@ def wakes(dist, off):
     if not check("an ordinary window has the mail tools", heard and "You are alice in Currents" in heard["text"],
                  heard and heard["text"][-900:]):
         return
-    for _ in range(12):   # on a slow machine the waiter may still begin when the first call answers
-        if "hasn't answered" not in heard["text"]:
-            break
-        time.sleep(5)
-        heard = one.say("CALL whoami {}") or heard
     check("and is told that new mail wakes it", "New mail starts a turn in this thread" in heard["text"], heard["text"][-900:])
     if not WINDOWS:
         check("Codex's background server runs, started by the window",

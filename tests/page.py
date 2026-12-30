@@ -377,7 +377,10 @@ def as_written(d):
     check("names with underscores stay what they are, in the list, too", got == ["look into __init__.py and a__b__c, this one", "snake_case, C# and 2 > 1, so it is x"], got)
     for what, text in (("brackets", "'['.repeat(1e5)"), ("links without an end", "'[a](https://x'.repeat(7000)"), ("dots", "'https://' + '.'.repeat(99000) + 'x'"),
                        ("dots after a name", "'@a' + '.'.repeat(99000) + 'x'"), ("blanks below a table's head", "'| a |\\n' + ' '.repeat(99000) + 'x'"),
-                       ("stars", "'*a '.repeat(33000)"), ("bars", "'| a |\\n|' + '---|'.repeat(24000) + 'x'"), ("ticks", "'`a\\n'.repeat(33000)")):
+                       ("stars", "'*a '.repeat(33000)"), ("bars", "'| a |\\n|' + '---|'.repeat(24000) + 'x'"), ("ticks", "'`a\\n'.repeat(33000)"),
+                       ("blanks in a list, and a line separator", "'- ' + ' '.repeat(99000) + 'x\\u2028x'"),
+                       ("blanks in a heading, and a line separator", "'# ' + ' '.repeat(99000) + 'x\\u2028x'"),
+                       ("blanks behind a box to tick, and a line separator", "'- [ ] ' + ' '.repeat(99000) + 'x\\u2028x'")):
         # The best of three: a computer may stop for a second, but a text that is slow is slow each time.
         got = min(d.js("(() => { const t = performance.now(); as(%s); plain(%s); return performance.now() - t; })()" % (text, text)) for _ in range(3))
         check("a letter of nothing but %s does not hold the page up" % what, got < 1000, "%d ms" % got)

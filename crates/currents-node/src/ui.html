@@ -705,13 +705,13 @@ function fromMarkdown(box, text) {
       }
       const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
     }
-    if ((m = ln.match(/^(#{1,6})\s+(.*)$/))) { flush(); const h = block(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
-    if ((m = ln.match(/^>\s?(.*)$/))) { flush(); const q = block('blockquote'); inline(q, m[1]); box.append(q); continue; }
-    if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/))) {
+    if ((m = ln.match(/^(#{1,6})\s+(.*)$/s))) { flush(); const h = block(m[1].length < 3 ? 'h3' : 'h4'); inline(h, m[2]); box.append(h); continue; }
+    if ((m = ln.match(/^>\s?(.*)$/s))) { flush(); const q = block('blockquote'); inline(q, m[1]); box.append(q); continue; }
+    if ((m = ln.match(/^\s*([-*+]|\d{1,3}[.)])\s+(.*)$/s))) {
       const kind = /\d/.test(m[1]) ? 'ol' : 'ul';
       if (para.length) flush();
       if (!list || list.tagName.toLowerCase() !== kind || list.childElementCount >= STEPS) { list = block(kind); box.append(list); }
-      const task = m[2].match(/^\[([ xX])\]\s+(.*)$/), li = el('li');
+      const task = m[2].match(/^\[([ xX])\]\s+(.*)$/s), li = el('li');
       if (kind === 'ol') li.value = parseInt(m[1], 10);  // its own number, also after a gap or some code
       const deep = ln.replace(/\t/g, '    ').search(/\S/);
       while (steps.length && deep < steps[steps.length - 1]) steps.pop();

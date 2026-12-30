@@ -2405,7 +2405,7 @@ def second_tries():
                 assert kept() and first not in (one, two)
                 assert put(words=dict(body, text="no"))[0] != first
                 again, said = put({"message": {"id": "k3vq7d2a"}, "repeated": True})
-                assert again == first and said == "note: this had arrived already, as letter k3vq7d2a\n" and not kept(), (again, first, said)
+                assert again == first and said == "note: this letter had gone out already, as k3vq7d2a; it was not sent a second time\n" and not kept(), (again, first, said)
                 assert put()[0] != first
             # What comes after a try that may have got through changes nothing about that one, until there is an answer with the letter.
             first = put(im.Unreached("no answer"))[0]
@@ -2427,11 +2427,31 @@ def second_tries():
             last, said = put(im.Fail("409 " + im.OTHER_LETTER))
             assert len(sent) == before + 2 and sent[-2] != last and not said and not kept(), (sent[before:], said)
             assert put(files=[{"name": "a", "id": "b"}])[0] is None
-            # No folder can be made there.
+            # Another program has the note open, so it can't be deleted: the next letter has another number all the same.
+            real = os.unlink
+
+            def held(path, *a, **k):
+                if os.path.dirname(path) == os.path.join(d, "unanswered") and re.fullmatch("[0-9a-f]{64}", os.path.basename(path)):
+                    raise PermissionError(13, "in use")
+                return real(path, *a, **k)
+            os.unlink = held
+            try:
+                first = put()[0]
+                assert first and put()[0] not in (None, first)
+                # An old number that can't be deleted counts no more either.
+                first = put(im.Unreached("no answer"))[0]
+                for n in kept():
+                    os.utime(os.path.join(d, "unanswered", n), (time.time() - 601,) * 2)
+                assert put()[0] not in (None, first)
+            finally:
+                os.unlink = real
+            # Where the number can't be written down the letter goes without one, and the node goes by the words.
             im.DIR = os.path.join(d, "file")
             with open(im.DIR, "w") as f:
                 f.write("x")
-            assert put()[0] and put(im.Unreached("no answer"))[0]
+            assert put()[0] is None
+            number, said = put(im.Unreached("no answer"))
+            assert number is None and "within 10 minutes it is one letter" in said and put()[0] is None
         finally:
             im.DIR = was
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "currents-node", "src", "node.rs"), encoding="utf-8") as f:

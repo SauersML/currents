@@ -2360,7 +2360,7 @@ def downloads():
             here = im.os.name
             im.os.name = "nt"
             try:
-                for n in ("con", "Con.txt", "CON .txt", "COM1", "com\u00b9.txt", "lpt3.md", "CONIN$", "conout$.txt", "a:b", "a.", "a ", "a?"):
+                for n in ("a\ud800", "con", "Con.txt", "CON .txt", "COM1", "com\u00b9.txt", "lpt3.md", "CONIN$", "conout$.txt", "a:b", "a.", "a ", "a?"):
                     own["name"] = n
                     assert im.own_file_name(None, "f") is None, n
                 for n in ("CLAUDE.md", ".envrc", "console.txt", "com.txt", "common.md"):
@@ -3539,6 +3539,13 @@ def started_this_moment():
     assert im.runs_node("/c.json")
     lines[:] = ["another program"]
     assert not im.runs_node("/c.json")
+    lines[:] = ["python tests/client.py", "python tests/client.py", "/x/currents-node run /c.json"]
+    real, t = im.time, iter(range(0, 1000, 10))
+    im.time = argparse.Namespace(monotonic=lambda: next(t), sleep=lambda secs: None)
+    try:
+        assert im.runs_node("/c.json"), "a computer that stands still for ten seconds between two looks"
+    finally:
+        im.time = real
     print("ok: a node that was started this moment is known as one")
 
 

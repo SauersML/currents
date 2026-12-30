@@ -4287,9 +4287,9 @@ def runs_node(config):
         return False
     if os.name == "nt":
         return pid in node_processes(config)
-    until, other = time.monotonic() + 0.5, False
+    until, other, looks = time.monotonic() + 0.5, False, 0
     while True:
-        said = command_lines([pid]).get(pid, "")
+        said, looks = command_lines([pid]).get(pid, ""), looks + 1
         if is_node_of(said, config):
             return True
         if not proc_start(pid):
@@ -4297,7 +4297,7 @@ def runs_node(config):
         if not said.strip() and not other:
             return True  # it runs, and what it is can't be seen
         other = True
-        if time.monotonic() >= until:
+        if looks >= 3 and time.monotonic() >= until:  # a computer that stood still for a moment has looked only once by then
             return False
         time.sleep(0.05)  # started this moment, it can still show the command line of what started it
 
@@ -10105,6 +10105,7 @@ def own_file_name(ident, ref):
                             or re.match("(?i)(con|prn|aux|nul|conin\\$|conout\\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *(\\.|\\Z)", name)):
         return None
     try:
+        name.encode()  # Windows takes half a character as a name, but nothing can print it
         return name if len(os.fsencode(name)) <= 255 else None  # as long as a name can be on most disks
     except UnicodeEncodeError:
         return None

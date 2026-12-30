@@ -165,10 +165,15 @@ def prune(path):
 
 def _processes():
     """(pid, parent, command) of all; None where there is no ps."""
-    try:
-        out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
+    out = b""
+    for secs in (5, 10, 20):   # one that hangs is asked again: without an answer nothing that this run started is ended
+        try:
+            out = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,command="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=secs).stdout
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        except (OSError, subprocess.SubprocessError):
+            return None
     found = []
     for line in out.decode(errors="replace").splitlines():
         m = re.match(r"\s*(\d+)\s+(\d+)\s+(.*)", line)

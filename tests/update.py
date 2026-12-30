@@ -115,7 +115,7 @@ def main():
 
         GitHub.newest = "0.4.9"
         rc, out = cl("update")
-        check("nothing newer: it says so, also that the node runs another version", rc == 0 and "0.4.9 is installed, the newest" in out
+        check("nothing newer: it says so, also that the node runs another version", rc == 1 and "0.4.9 is installed, the newest" in out
               and "the node still runs %s" % new in out and here() == was, out)
         GitHub.newest = new
         rc, out = cl("update", "--check")

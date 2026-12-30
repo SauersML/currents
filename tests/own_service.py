@@ -124,7 +124,7 @@ def main():
                   and row[0].endswith(": currents restart") and "a program of your own" in as_json, said)
             no_path("  without any path", said, as_json)
             rc, out = cl("update")
-            check("  update ends with the same help", "but the node still runs %s: %s" % (im.VERSION, help_) in out, out)
+            check("  update ends with the same help, and with 1", rc == 1 and "but the node still runs %s: %s" % (im.VERSION, help_) in out, out)
             if what == "a script":
                 continue
             line = help_[:-len(" && currents restart")]

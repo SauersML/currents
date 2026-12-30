@@ -7720,8 +7720,11 @@ def cmd_update(a):
         print("%s is installed, the newest" % version_text(ours))
         if running and running != ours:
             help_ = take_newest(config)
-            print("and the node runs %s, from a file of your own" % version_text(running) if running > ours and help_ != "currents restart" else
-                  "but the node still runs %s: %s" % (version_text(running), help_))
+            if running > ours and help_ != "currents restart":
+                print("and the node runs %s, from a file of your own" % version_text(running))
+            else:
+                print("but the node still runs %s: %s" % (version_text(running), help_))
+                sys.exit(1)
         return
     if newest[3] < 10 ** 6:  # GitHub never names a trial as the latest release
         raise Fail("the newest release is said to be %s, a trial. Those are installed only with --tag. Nothing was changed" % version_text(newest))

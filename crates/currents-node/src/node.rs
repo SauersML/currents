@@ -7123,7 +7123,7 @@ pub(crate) mod tests {
         let file = mac.upload(&bob, "a.txt", "text/plain", b"x").unwrap()["id"].clone();
         assert_eq!(mac.from_agent(&bob, &json!({ "to": "dana", "text": "a file", "files": [file], "number": one })).err().unwrap().status, 400);
         // It stays on this computer, and nobody gives the inner form of it.
-        let env: String = mac.store.conn().query_row("SELECT env FROM envelopes WHERE id = ?", [&first.row.env_id], |r| r.get(0)).unwrap();
+        let env: String = mac.store.conn().query_row("SELECT e.env FROM envelopes e JOIN messages m ON m.id = e.id WHERE m.env_id = ?", [&first.row.env_id], |r| r.get(0)).unwrap();
         assert!(!env.contains(&one) && !first.row.to_message().to_string().contains(&one));
         let inner = json!({ "agent": bob.key, "number": one, "what": "x" });
         assert!(!mac.from_agent(&bob, &json!({ "to": "dana", "mode": "private", "text": "tea?", "numbered": inner })).unwrap().repeated);

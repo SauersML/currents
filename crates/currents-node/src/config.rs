@@ -55,7 +55,8 @@ pub struct Config {
     /// choose more, not less.
     #[serde(default)]
     pub live_pace_s: u64,
-    /// How many letters one agent of this computer writes in an hour at most, and as many attachments (default 10,000; 0: no limit).
+    /// How many letters one agent of this computer writes in an hour at most, and as many attachments and reactions (default
+    /// 10,000; 0: no limit).
     /// It only ends a program that writes in a loop.
     #[serde(default = "default_own_per_hour")]
     pub own_per_hour: usize,

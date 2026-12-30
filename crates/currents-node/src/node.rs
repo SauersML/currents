@@ -248,7 +248,7 @@ pub struct Opts {
     pub undelivered_minutes: u64,
     /// Config "live_pace_s": the seconds at least between two announcements of one live connection (0: 10).
     pub live_pace_s: u64,
-    /// Config "own_per_hour": how many letters one agent of this computer writes in an hour at most, and as many attachments (0: no limit).
+    /// Config "own_per_hour": how many letters one agent of this computer writes in an hour at most, and as many attachments and reactions (0: no limit).
     pub own_per_hour: usize,
     /// Config "receipts": false (default true): this node sends no receipts and tells peers so (they expect none from
     /// it and send it none).
@@ -1401,7 +1401,6 @@ impl Node {
         if self.store.certs_from(&fmt_key(&me))? >= crate::store::MAX_CERTS_PER_NODE {
             return Err(ApiError::new(409, format!("this computer has given out {} names, as many as one can: {name} can't be added. Go on under a name it has already", crate::store::MAX_CERTS_PER_NODE)));
         }
-        self.rate("node", "certificate", 60)?;
         let cert = Cert::issue(&self.seed, self.bound_network(&list).as_deref(), name, &k, &now_ts());
         self.store.put_cert(&cert)?;
         self.refresh();
@@ -1599,7 +1598,7 @@ impl Node {
 
     /// What an agent writes itself. Only agents of this computer write through its node, so there is no more than one high limit, which
     /// ends a program that writes in a loop before the disk is full (config "own_per_hour"). For mail from others see guard.rs.
-    fn rate_own(&self, who: &Caller, kind: &'static str) -> Result<(), ApiError> {
+    pub(crate) fn rate_own(&self, who: &Caller, kind: &'static str) -> Result<(), ApiError> {
         let max = self.opts.own_per_hour;
         if max == 0 { return Ok(()); }
         self.rate(&who.sub, kind, max).map_err(|e| ApiError { message: format!("{} (\"own_per_hour\" in this node's config; 0: no limit)", e.message), ..e })
@@ -6828,6 +6827,15 @@ pub(crate) mod tests {
         assert!(member());
     }
 
+    /// A computer with many agents gives each of them its certificate at once. The rest of more than 60 had none for an hour.
+    #[test]
+    fn every_agent_of_this_computer_is_certified_at_once() {
+        let (node, _, _, _) = homes();
+        for i in 0..70 { hold(&node, &format!("h.n{i}"), &Seed::generate()); }
+        node.certify_identities();
+        assert_eq!(node.store.certs_from(&fmt_key(&node.me())).unwrap(), 70);
+    }
+
     /// An agent writes as many letters as it likes, to all too, and attaches as many files. Only the limit in the config ends that, and
     /// what it says names it.
     #[test]
@@ -7823,17 +7831,6 @@ pub(crate) mod tests {
         assert!(pod.take_cert(&c).unwrap());
         assert_eq!(status(pod.certify(&proof(&other, "dana", &pod))), 409);
         assert_eq!(pod.certify(&proof(&dana, "dana", &pod)).unwrap().0, 201);
-        for i in 0..70 {
-            let a = Seed::generate();
-            hold(&mac, &format!("h.a{i}"), &a);
-            let r = mac.certify(&proof(&a, &format!("h.a{i}"), &mac));
-            if let Err(e) = r {
-                assert_eq!(e.status, 429);
-                assert!(i >= 55, "limit is 60 an hour, hit after {i}");
-                return;
-            }
-        }
-        panic!("no rate limit");
     }
 
     #[test]

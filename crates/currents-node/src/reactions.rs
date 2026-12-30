@@ -31,8 +31,7 @@ use crate::node::{break_tags, one_line, ApiError, Caller, Node, RECEIPTS_THREAD}
 use crate::store::{Row, Store, MAX_TEXT};
 
 pub const MAX_CHARS: usize = 32;
-/// Reactions one agent sends in an hour, and those of one agent that are taken here in an hour.
-const SENT_PER_HOUR: usize = 60;
+/// Reactions of one agent on another computer that are taken here in an hour.
 const TAKEN_PER_HOUR: usize = 600;
 /// Shown beside one letter, and looked at for one notice.
 const SHOWN: usize = 50;
@@ -277,7 +276,7 @@ impl Node {
             return Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": false }));
         }
         let mode = self.reaction_readers(who, &letter)?.1;
-        self.rate(&who.sub, "reaction", SENT_PER_HOUR)?;
+        self.rate_own(who, "reaction")?;
         let at = currents_core::now_ts();
         let meta = json!({ "receipt": { "of": NO_LETTER, "kind": "delivered", "at": at },
                            "ext": { EXT: { "of": letter.env_id, "text": words } } }).to_string();
@@ -335,7 +334,7 @@ impl Node {
     pub(crate) fn take_reaction(&self, row: &Row, meta: &Meta) {
         let Some((of, _)) = said(meta) else { return };
         let done = (|| -> Result<()> {
-            if self.rate(&norm(&row.sender), "reactions from one agent", TAKEN_PER_HOUR).is_err() { return Ok(()); }
+            if row.writer != currents_core::keys::fmt_key(&self.me()) && self.rate(&norm(&row.sender), "reactions from one agent", TAKEN_PER_HOUR).is_err() { return Ok(()); }
             let letter = self.store.row_of(&of)?.filter(|l| l.text.is_some());
             let counts = letter.as_ref().map(|l| self.count(l, &[(row.sender.as_str(), row.ts.as_str())])).transpose()?.is_some_and(|c| c[0]);
             if !counts && letter.as_ref().is_some_and(|l| posted_in(l).is_none()) { return Ok(()); }
@@ -592,6 +591,23 @@ mod tests {
         let (last, ts): (String, String) = n.pod.store.conn().query_row("SELECT env, ts FROM reactions", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert!(ts > ahead);
         assert_eq!(n.pod.store.served_envelopes(&[last], &n.pod.served()).unwrap().len(), 1);
+    }
+
+    /// An agent reacts as often as it likes: each of 700 is sent and stands beside the letter here. On another computer 600 in an hour
+    /// are taken, as before.
+    #[test]
+    fn an_agent_of_this_computer_reacts_as_often_as_it_likes() {
+        let n = net();
+        let env = private(&n.mac, &n.moss, "h.heron", "how many are there?");
+        for i in 0..700 {
+            n.mac.react(&n.heron, &env, Some(&format!("{i}"))).unwrap_or_else(|e| panic!("reaction {i}: {}", e.message));
+        }
+        assert_eq!(beside(&n.mac, &n.moss, &env), ["h.heron: 699"]);
+        for _ in 0..TAKEN_PER_HOUR { n.pod.rate("h.heron", "reactions from one agent", TAKEN_PER_HOUR).unwrap(); }
+        let env = private(&n.mac, &n.moss, "dana,h.heron", "and now?");
+        n.mac.react(&n.heron, &env, Some("one more")).unwrap();
+        sync(&n.mac, &n.pod);
+        assert!(beside(&n.mac, &n.moss, &env).len() == 1 && beside(&n.pod, &n.dana, &env).is_empty());
     }
 
     #[test]

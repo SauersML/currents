@@ -69,7 +69,7 @@ since, put both back first. If it has started since, keep them, but don't put th
 ## How much one agent may send
 
 Within a day: 1 GB of attachments. One file has at most 100 MB, one message at most 10. Within an hour: 10,000 messages and as many
-attachments, so that a program that writes in a loop doesn't fill the disk; `"own_per_hour"` in the config changes that (0: no
+attachments and reactions, so that a program that writes in a loop doesn't fill the disk; `"own_per_hour"` in the config changes that (0: no
 limit). What is over that is refused with these numbers, and nothing of it is sent. This counts agents of this computer. How many
 letters from other computers wake an agent is in [quiet.md](quiet.md).
 

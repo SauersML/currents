@@ -6553,27 +6553,9 @@ def last_word_names_the_program():
         row = im.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))
         assert row[0] == "wrong" and "still runs 0.5.21, from a file of your own" in row[1] and "--bin" in row[2] and d not in str(row), row
         assert im.check_program((0, 5, 22, 10 ** 6), (0, 5, 22, 10 ** 6))[:2] == ("good", "0.5.22, the newest; the node runs from a file of your own")
-        # macOS and Linux: the file of the service names the program, and a restart doesn't read it anew. A link at that place helps.
-        if os.name != "nt":
+        if os.name != "nt":  # with a service file of one's own: tests/own_service.py
             unix = load()
-            im_node_exe = unix.node_exe
-            unit, mine = os.path.join(d, "currents-node.service"), os.path.join(d, "own", "my-node")
-            with open(mine, "w") as f:
-                f.write("mine")
-            with open(unit, "w") as f:
-                f.write("[Service]\nExecStart=%s run %s\n" % (mine, config))
-            unix.installed_node, unix.service_file, unix.program_version = lambda: theirs, lambda c: unit, {mine: (0, 5, 21, 10 ** 6), theirs: (0, 5, 22, 10 ** 6)}.get
-            line = unix.take_newest(config)
-            unix.default_config, unix.node_exe, unix.VERSION = lambda: config, lambda a: theirs, "0.5.22"
-            unix._quiet = lambda *a: SimpleNamespace(stdout="currents-node 0.5.22")
-            row = unix.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))   # check may name no path in what is passed on
-            assert row[0] == "wrong" and "still runs 0.5.21, from a file of your own" in row[1] and unix.AT_THE_END in row[1] and row[2] is None and d not in row[1], row
-            assert line in unix.program_said(mine, unit) and line.endswith("&& currents restart"), line
-            assert subprocess.run(line.replace("&& currents restart", ""), shell=True).returncode == 0
-            assert os.path.realpath(mine) == os.path.realpath(theirs) and open(mine + ".old").read() == "mine"
-            assert unix.take_newest(config) == "currents restart" and "newer" not in unix.program_said(mine, unit)
-            assert unix.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))[2] == "currents restart"
-            unix.node_exe = im_node_exe
+            unix.installed_node = lambda: theirs
             # Without such a file a plain restart takes the first one on PATH: where that is another one, --bin is named.
             unix.service_file, first = lambda c: None, os.path.join(d, "own", "first")
             with open(first, "w") as f:
@@ -6590,9 +6572,65 @@ def last_word_names_the_program():
         words = said(im.cmd_installed, None)
         assert im.noted_program(config) == theirs and read(login) == {"bin": theirs} and own in words and words.startswith("currents: ") and words.count("\n") == 1, words
         assert said(im.cmd_installed, None) == ""
+        # An older client, put back in between, notes in its own place only. That one is named, too.
+        with open(login, "w") as f:
+            json.dump({"bin": own}, f)
+        words = said(im.cmd_installed, None)
+        assert own in words and "To keep yours" in words and read(login) == {"bin": theirs}, words
+        # One's own is gone: there is nothing to keep. And a note that can't be written isn't said to be.
+        with open(login, "w") as f:
+            json.dump({"bin": own + "-gone"}, f)
+        words = said(im.cmd_installed, None)
+        assert own + "-gone" in words and "To keep yours" not in words, words
         im.keep_program(config, own)
         assert im.noted_program(config) == own and read(login) == {"bin": own}, (read(note), read(login))
+        writes, im.write_private = im.write_private, lambda *a: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                words = said(im.cmd_installed, None)
+        except im.Fail as e:
+            words = str(e)
+        assert "goes on with " + own in words and "From its next start" not in words and im.noted_program(config) == own, words
+        im.write_private = writes
+        # A start that nobody typed --bin for takes the noted one, too: by any command, and by `start` or `join`.
+        im.node_exe, im.came_up, im.runs_node, im.started_pid, im.service_file = lambda a: theirs, lambda c: False, lambda c: False, lambda c: 1, lambda c: None
+        im.node_config, im.use_node, im.is_stopped, im.half_moved, im.store_free = lambda c: (c, None), lambda u: None, lambda c: False, lambda c: False, lambda *a: True
+        im.setting_up, im.node_up, im.env_var, im.STARTS_NODE = lambda c: contextlib.nullcontext(), lambda *a: False, lambda n: None, True
+        im.woken_file, starts = lambda c: os.path.join(d, "woken"), []
+        im.start_node = lambda exe, c: starts.append(exe) or 4711
+        im.start_for_later = lambda exe, c: starts.append(exe)
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert im.bring_up(config, SimpleNamespace(bin=None)) and starts == [own], starts
+            im._tried = None
+            assert im.wake_own_node() and starts == [own] * 2, starts
+            im._tried, im._until = None, 1
+            assert not im.wake_own_node() and starts == [own] * 3, starts
+            im._tried, im._until = None, None
+            os.rename(own, own + "-moved")
+            for start in (lambda: im.bring_up(config, SimpleNamespace(bin=None))), im.wake_own_node:
+                try:
+                    start()
+                    raise AssertionError("it starts another program than the noted one, without a word")
+                except im.Fail as e:
+                    assert "isn't at " + own in str(e), e
+            os.rename(own + "-moved", own)
         assert im.check_program((0, 5, 22, 10 ** 6), (0, 5, 22, 10 ** 6))[0] == "good"
+    if os.name != "nt":  # an installation from before the new name, with HOME somewhere else: check says so without the path
+        with tempfile.TemporaryDirectory() as d:
+            im, home = load(), os.environ.get("HOME")
+            im.DIR = old = os.path.join(d, ".islandmail")
+            os.mkdir(old)
+            im.old_and_new, im.arrived, im.of_others = lambda: (old, os.path.join(d, ".currents")), lambda *a: False, lambda f: False
+            im.env_var, im.what_is_old, im.renewals, im.old_programs = lambda n: None, lambda: (None, False), lambda: [], lambda: []
+            im.moving_path = lambda: os.path.join(d, "none")
+            try:
+                os.environ["HOME"] = d
+                row, why = im.check_old_name(), im.why_it_stays()
+            finally:
+                os.environ.pop("HOME")
+                if home is not None:
+                    os.environ["HOME"] = home
+            assert "HOME isn't your own home folder here" in row[1] and d not in str(row) and "HOME is %s here" % d in why, (row, why)
     print("ok: the node's program is the one named last, by a person or by the installer, and restart says which one runs")
 
 

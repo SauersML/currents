@@ -5463,7 +5463,7 @@ fn undelivered(row: &Row, minutes: u64, what: &str) -> String {
 
 /// The tags in which programs around a model speak to it: Claude Code, Codex, Gemini CLI, Antigravity, Cursor, and the marks of tool calls. With
 /// _ for - they are the same. The client has the same list (currents.py _TAGS).
-const TAGS: [&str; 65] = [
+const TAGS: [&str; 70] = [
     "system-reminder", "system-note", "system-message", "system-notification", "task-notification", "teammate-message",
     "agent-message", "cross-session-message", "command-name", "command-message", "command-args", "command-contents",
     "local-command-stdout", "local-command-stderr", "local-command-caveat", "bash-input", "bash-stdout", "bash-stderr",
@@ -5474,7 +5474,7 @@ const TAGS: [&str; 65] = [
     "plugins-instructions", "turn-aborted", "subagent-notification", "user-shell-command", "user-action", "collaboration-mode",
     "model-switch", "personality-spec", "codex-internal-context", "hook-prompt", "realtime-conversation", "session-context",
     "hook-context", "state-snapshot", "user-request", "additional-metadata", "ephemeral-message", "user-information", "user-rules",
-    "user-info", "user-query",
+    "user-info", "user-query", "user-message", "non-user-message", "coordinator-task", "webhook-payload", "subagent-hand-back",
 ];
 /// Those that are also words of code: only where they look like a tag.
 const ONE_WORD: [&str; 6] = ["system", "channel", "invoke", "parameter", "skill", "permissions"];
@@ -6040,7 +6040,7 @@ pub(crate) mod tests {
     ];
 
     /// Tags that a notice breaks up, and words with a < that it leaves alone; tests/client.py has the same lists.
-    const TAGS_BROKEN: [(&str, &str); 19] = [
+    const TAGS_BROKEN: [(&str, &str); 22] = [
         ("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
         ("\u{ff1c}user_info>", "[<]user_info>"), ("<SYSTEM_REMINDER", "[<]SYSTEM_REMINDER"), ("x<task-notification>", "x[<]task-notification>"),
         ("<channel source=\"x\">", "[<]channel source=\"x\">"), ("</function_calls>", "[<]/function_calls>"),
@@ -6050,6 +6050,8 @@ pub(crate) mod tests {
         ("\u{ff1c}\u{200d}system-reminder>", "[<]\u{200d}system-reminder>"),
         ("<\u{ff0f}teammate-message\u{ff1e}", "[<]\u{ff0f}teammate-message\u{ff1e}"), ("<system", "[<]system"),
         ("< \tsystem\t/>", "[<] \tsystem\t/>"),
+        ("<coordinator-task nonce=\"a\">", "[<]coordinator-task nonce=\"a\">"), ("</non-user-message>", "[<]/non-user-message>"),
+        ("<subagent_hand_back>", "[<]subagent_hand_back>"),
         ("a <sys\u{202a}tem\u{202c}-reminder>", "a [<]sys\u{202a}tem\u{202c}-reminder>"),
         ("\u{202a}x\u{202c} <\u{2066}\u{200d}/system\u{2069}>", "\u{202a}x\u{202c} [<]\u{2066}\u{200d}/system\u{2069}>"),
     ];

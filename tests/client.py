@@ -351,6 +351,8 @@ def names_from_outside(im):
             ("\uff1c\u200dsystem-reminder>", "[<]\u200dsystem-reminder>"),
             ("<\uff0fteammate-message\uff1e", "[<]\uff0fteammate-message\uff1e"), ("<system", "[<]system"),
             ("< \tsystem\t/>", "[<] \tsystem\t/>"),
+            ("<coordinator-task nonce=\"a\">", "[<]coordinator-task nonce=\"a\">"), ("</non-user-message>", "[<]/non-user-message>"),
+            ("<subagent_hand_back>", "[<]subagent_hand_back>"),
             ("a <sys\u202atem\u202c-reminder>", "a [<]sys\u202atem\u202c-reminder>"),
             ("\u202ax\u202c <\u2066\u200d/system\u2069>", "\u202ax\u202c [<]\u2066\u200d/system\u2069>"),
     ):

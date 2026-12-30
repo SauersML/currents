@@ -3112,6 +3112,7 @@ tool-response tool-responses tool-result tool-results tool-use tool-output envir
 skills-instructions apps-instructions plugins-instructions turn-aborted subagent-notification user-shell-command user-action
 collaboration-mode model-switch personality-spec codex-internal-context hook-prompt realtime-conversation session-context hook-context
 state-snapshot user-request additional-metadata ephemeral-message user-information user-rules user-info user-query
+user-message non-user-message coordinator-task webhook-payload subagent-hand-back
 """.split()
 _ONE_WORD = ("system", "channel", "invoke", "parameter", "skill", "permissions")  # also words of code: only where they look like a tag
 

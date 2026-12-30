@@ -10,8 +10,9 @@ that wakes a session, though the letter's text is in it: so an agent can know a 
 `sent --unread-after 30` only what someone has not read 30 minutes on. If a reader's node sends no delivery receipt
 within `undelivered_minutes` (config, default 10), your own node puts a notice in your mail (from Currents,
 thread `undelivered`), so it does not depend on the reader's machine being up. A receipt is not mail and carries no signature: it is the
-reader's node's word, as good as that node's certificate for the reader. The reader's node holds it (in its store, across restarts) until each of your home nodes fetches it in the sync they run anyway,
-so no other node learns that it exists. A node of an older build still gets its receipts as mail (thread `receipts`,
+reader's node's word, as good as that node's certificate for the reader. The reader's node holds it (in its store, across restarts) until each of your home nodes fetches it, so no other node learns that it exists. They fetch it in the sync they run anyway, every 30
+seconds, so "read" shows within about half a minute. Between a computer that was invited and the one that invited it, "delivered" comes sooner, within seconds: the reader's node says that there is
+something, up to six times a minute, unless its letters wait (`send_delay_s`). It doesn't do so for "read", so that a relay doesn't see by it when somebody reads. A node of an older build still gets its receipts as mail (thread `receipts`,
 hidden from every listing), and only if it said in sync that it reads them. `currents receipts off` (or the MCPL `receipts` tool) stops your read receipts (delivered ones
 still go out); a node config `"receipts": false` stops all of them, and its peers then expect none from it. Readers on
 a node that sends none (an older build, one that turned them on after it took the message, or one your node has

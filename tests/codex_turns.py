@@ -430,8 +430,11 @@ def main():
         got(server.lines, 1)
         tool("read", "--batch", batch(server.lines[0]))
         birds = ["dunlin", "godwit", "whimbrel", "turnstone", "sanderling"]
+        # The waiter stands still meanwhile: on a slow computer its next notice would come before the last of them, and speak only of the first ones.
+        w.send_signal(signal.SIGSTOP)
         for b in birds:
             letter("fern", "begin %s\n%s\nend %s" % (b, ("%s \"and\" more\n" % b) * 150, b))
+        w.send_signal(signal.SIGCONT)
         got(server.lines, 2)
         rc, out = tool("read", "--batch", batch(server.lines[1]))
         seen = cut(out, 10000)

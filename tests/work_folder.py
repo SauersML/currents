@@ -8,6 +8,7 @@ A folder is one of ours only by the file MARK in it, which `make` writes and whi
 folder is ever touched. The nodes of a run are ended before its folder goes.
 """
 import atexit
+import gc
 import json
 import os
 import re
@@ -214,9 +215,29 @@ def _in(path, command):
     return any(re.search(re.escape(p) + r"(?![\w.-])", command) for p in _names_of(path))
 
 
+def _started():
+    """The programs that this process itself started and that still run. For when ps gives no answer: what those started is not known then."""
+    return [p for p in gc.get_objects() if type(p) is subprocess.Popen and p.poll() is None]
+
+
+def _end_started():
+    own = _started()
+    for how in ("terminate", "kill"):
+        for p in own:
+            try:
+                getattr(p, how)()
+            except OSError:
+                pass
+        until = time.time() + 5
+        while any(p.poll() is None for p in own) and time.time() < until:
+            time.sleep(0.1)
+
+
 def _left_over():
     """What this run started and what still runs with one of its folders: nodes, programs in the folder. Not somebody's editor there."""
-    all_ = _processes() or []
+    all_ = _processes()
+    if all_ is None:
+        return None
     ours, grew = {os.getpid()}, True
     while grew:
         more = {pid for pid, parent, _ in all_ if parent in ours} - ours
@@ -251,11 +272,18 @@ def end_processes():
     if WINDOWS:
         return
     left = _left_over()
+    if left is None:
+        print("ps gives no answer: only the programs that this run itself started are ended", file=sys.stderr, flush=True)
+        _end_started()
+        return
     _send(left, signal.SIGTERM)
     until = time.time() + 10
     while left and time.time() < until:
         time.sleep(0.1)
-        left &= _left_over()
+        now = _left_over()
+        if now is None:   # it answered before: those are still ours
+            break
+        left &= now
     _send(left, signal.SIGKILL)
 
 
@@ -360,11 +388,19 @@ def _in_use(paths):
                     pass
     else:
         try:
-            seen += subprocess.run(["lsof", "-w", "-n", "-P", "-Fn", "-u", str(os.getuid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            seen += subprocess.run(["lsof", "-w", "-n", "-P", "-Fcn", "-u", str(os.getuid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    timeout=60).stdout.decode(errors="replace").splitlines()
         except (OSError, subprocess.SubprocessError):
             return set(paths)
-    return {p for p in paths if any(_in(p, x) for x in seen)}
+    used, program = set(), ""
+    for x in seen:
+        if re.fullmatch(r"c[^/]*", x):   # lsof names the program, then its files
+            program = x[1:]
+        for p in paths:
+            if p not in used and _in(p, x):
+                used.add(p)
+                print("still in use, so it stays: %s (%s %s)" % (p, program, x[:200]), file=sys.stderr, flush=True)
+    return used
 
 
 def sweep(folder=None, now=None):

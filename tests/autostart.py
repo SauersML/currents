@@ -154,7 +154,7 @@ def windows(a, work):
         check("a path without .exe: the file that runs is noted", rc == 0 and same(mine[2]), state(out))
         rc, out = cl("restart")
         check("  and a plain restart goes on", rc == 0 and up(), out)
-        with contextlib.suppress(FileNotFoundError):   # a note as before 0.5.21, which is read where this one isn't; that client writes no other
+        with contextlib.suppress(FileNotFoundError):   # a note as an older client leaves it, which is read where this one isn't; that client writes no other
             os.unlink(os.path.join(folder, "node", "program.json"))
         with open(os.path.join(folder, "node", "autostart.json"), "w") as f:
             json.dump({"env": {"HTTPS_PROXY": ODD}, "bin": mine[2][:-4]}, f)
@@ -168,7 +168,7 @@ def windows(a, work):
         rc, out = cl("restart")
         check("  and a plain restart goes on", rc == 0 and up(), out)
         # Whatever spelling the note has: the same with .EXE.
-        with contextlib.suppress(FileNotFoundError):   # a note as before 0.5.21, which is read where this one isn't; that client writes no other
+        with contextlib.suppress(FileNotFoundError):   # a note as an older client leaves it, which is read where this one isn't; that client writes no other
             os.unlink(os.path.join(folder, "node", "program.json"))
         with open(os.path.join(folder, "node", "autostart.json"), "w") as f:
             json.dump({"env": {"HTTPS_PROXY": ODD}, "bin": mine[2][:-4] + ".EXE"}, f)

@@ -6412,7 +6412,7 @@ def moved_program():
                 return str(e)
 
         def noted(value=None):
-            if value is not None:  # as a version before 0.5.21 left it, without the note of its own
+            if value is not None:  # as an older version left it, without the note of its own
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(d, "program.json"))
                 with open(note, "w") as f:

@@ -1259,7 +1259,7 @@ try {
     }
 
     $own = $false
-    # A node that went by a file of the person's own: what is installed now is the last word, and it says so. Not in a version before 0.5.21 (-Tag).
+    # A node that went by a file of the person's own: what is installed now is the last word, and it says so. An older version (-Tag) has no such command.
     if (Select-String -Quiet -SimpleMatch 'add_parser("installed")' (Join-Path $Share "currents.py")) {
         if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "installed")) -ne 0) {
             Write-Host "currents: the installed program could not be noted as your node's ($("$LastLine" -replace '^currents: ', ''))"

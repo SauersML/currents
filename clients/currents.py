@@ -5709,7 +5709,7 @@ def program_file(config):
 
 def noted_program(config):
     # Windows: the node's program by the last word of a person, or None. `start`, `restart`, `join` and `autostart` with --bin note theirs,
-    # the installer the one it puts there. Apart from the start at login, which can be off. Before 0.5.21 only autostart.json had it.
+    # the installer the one it puts there. Apart from the start at login, which can be off. An older client has it only in autostart.json.
     if os.name != "nt":
         return None
     try:
@@ -5755,7 +5755,7 @@ def keep_program(config, exe):
     try:
         if noted_program(config) != exe or not os.path.exists(program_file(config)):
             write_private(program_file(config), json.dumps({"bin": exe}))
-        if kept.get("bin", exe) != exe:  # a client before 0.5.21 looks there
+        if kept.get("bin", exe) != exe:  # an older client looks there
             write_private(file, json.dumps(dict(kept, bin=exe)))
     except OSError as e:
         sys.stderr.write("currents: where the node's program is now could not be written into %s: %s\n" % (os.path.dirname(config), e.strerror or e))

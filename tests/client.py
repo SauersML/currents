@@ -429,13 +429,6 @@ def show():
     assert [im._cut(s, 4) for s in ("", "moss", "mosses", "mo ss")] == ["", "moss", "mos\u2026", "mo\u2026"]
     for words, line in (("one\r\n\ttwo", "one  two"), ("a \u202ebc", "a \u202ebc\u202c"), ("\u2067a\nb", "\u2067a\u2069 b"), ("\u202eabcdefghij\u202c", "\u202eabcdef\u2026\u202c")):
         assert im._preview(words, 8) == line, (ascii(words), ascii(im._preview(words, 8)))
-    # Letters that are made to hold a reader up: a hook has a few seconds in all.
-    for what, many, line in (("spaces after a <", "<" + " " * 7999, im._notice_line), ("joiners after a <", "\u05d0<" + "\u200d" * 7999, im._notice_line),
-                             ("gaps in a tag", "<system" + " " * 7990, im._notice_line),
-                             ("ends without a beginning", "\u202a" * 50000 + "\u2069" * 50000, im._text_line), ("one in the other", "\u2066" * 50000 + "\u2069" * 50000, im._text_line)):
-        began = time.process_time()
-        line(many)
-        assert time.process_time() - began < 1.5, "%s: %.1f s" % (what, time.process_time() - began)
     assert im._reaction({"from": "pickle", "text": "a \u202ebc"}) == 'pickle "a \u202ebc\u202c"', "closed before our own words"
     print("ok: a reply shows its parent's id and a quote")
     names_from_outside(load())
@@ -3733,13 +3726,16 @@ def refused_in_a_restart():
 
 
 def long_runs_in_a_notice():
-    """Whatever stands in a letter, the notice about it is ready at once: no pattern goes over a long run of blanks again and again."""
+    """Whatever stands in a letter, it is shown at once: no pattern goes over a long run of blanks again and again, and nothing looks again and
+    again for what is still open."""
     im = load()
-    for text in ("<" + " " * 100000, "</" + " " * 100000, "<" + " \t" * 50000 + "/", "< " * 50000, "<" * 100000, "</ " * 30000):
-        began = time.monotonic()
-        im._notice_line(text)
-        assert time.monotonic() - began < 5, (text[:4], time.monotonic() - began)
-    print("ok: a notice is ready at once, also for a long run of blanks")
+    for text in ("<" + " " * 100000, "</" + " " * 100000, "<" + " \t" * 50000 + "/", "< " * 50000, "<" * 100000, "</ " * 30000, "\u05d0<" + "\u200d" * 100000,
+                 "<system" + " " * 100000, "\u202a" * 50000 + "\u2069" * 50000, "\u2066" * 50000 + "\u2069" * 50000, "\u2066\u202a" * 50000):
+        for line in (im._notice_line, im._text_line):
+            began = time.monotonic()
+            line(text)
+            assert time.monotonic() - began < 5, (line.__name__, ascii(text[:8]), time.monotonic() - began)
+    print("ok: a letter is shown at once, also with a long run of blanks or of characters that turn the text")
 
 
 def started_this_moment():

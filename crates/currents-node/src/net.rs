@@ -5928,6 +5928,31 @@ mod tests {
         Ok(())
     }
 
+    /// Who holds these addresses: this process, another one, or nobody that Linux shows us.
+    fn who_has(had: &[SocketAddr]) -> String {
+        let mut told = vec![];
+        for a in had {
+            let Err(e) = std::net::UdpSocket::bind(a) else { continue };
+            told.push(format!("{a}: {e}"));
+            for table in ["/proc/net/udp", "/proc/net/udp6"] {
+                for row in std::fs::read_to_string(table).unwrap_or_default().lines().skip(1) {
+                    let row: Vec<_> = row.split_whitespace().collect();
+                    if row.len() < 10 || !row[1].ends_with(&format!(":{:04X}", a.port())) { continue }
+                    let socket = format!("socket:[{}]", row[9]);
+                    let mut by = vec![];
+                    for pid in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                        let fds = std::fs::read_dir(pid.path().join("fd")).into_iter().flatten().flatten();
+                        if fds.into_iter().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == socket.as_str())) {
+                            by.push(pid.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                    told.push(format!("{table} {} {socket} of user {}, open in {by:?}, this is {}", row[1], row[7], std::process::id()));
+                }
+            }
+        }
+        told.join("; ")
+    }
+
     /// Two nodes of one computer that had the same port one after the other, and start at the same time: one has it again, the other any,
     /// and neither is without IPv6 for it.
     #[tokio::test(flavor = "multi_thread")]
@@ -5944,8 +5969,9 @@ mod tests {
         let had = at(&first);
         first.shutdown().await?;
         nodes[0].0.dialer.lock().unwrap().take();
-        for _ in 0..10 {
-            until("the ports are free", || had.iter().all(|a| std::net::UdpSocket::bind(a).is_ok())).await;
+        for round in 0..10 {
+            let free = tokio::time::timeout(Duration::from_secs(60), until("the ports are free", || had.iter().all(|a| std::net::UdpSocket::bind(a).is_ok()))).await;
+            assert!(free.is_ok(), "round {round}: not free after a minute: {}", who_has(&had));
             for (node, _) in &nodes {
                 let of = |v4: bool| had.iter().find(|a| a.is_ipv4() == v4).map_or(0, |a| a.port());
                 node.store.conn().execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, ?)", [LAST_PORTS, &format!("{} {}", of(true), of(false))])?;

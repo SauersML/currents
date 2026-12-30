@@ -187,6 +187,17 @@ def main():
               and cl("invite", "list", url=False, **there)[0] == 0, out)
         rc, out = cl("stop", **dict(more, CURRENTS_URL=off, ISLANDMAIL_URL=off))
         check("stop with the address where nothing runs: the usual node stops", rc == 0 and "the node is stopped" in out, out)
+        # Somebody runs the program by the name that its file has in a release: it is the node all the same.
+        named = os.path.join(work, "currents-node-x86_64-" + ("windows.exe" if os.name == "nt" else "linux"))
+        there.update(CURRENTS_URL="http://" + at, ISLANDMAIL_URL="http://" + at)
+        shutil.copy(a.bin, named)
+        rc, out = cl("restart", "--bin", named, **there)
+        check("a node with the name of its file in a release starts", rc == 0 and "the node runs again" in out, out)
+        old = number()
+        rc, out = cl("restart", "--bin", named, **there)
+        check("  restart finds it", rc == 0 and "the node runs again" in out and number() != old, out)
+        rc, out = cl("stop", **there)
+        check("  and so does stop", rc == 0 and "the node is stopped" in out, out)
         net.nodes["a"].stop()
         for what, args in {"allow --config": ("allow", "birch.", "--config", config["a"]), "allow": ("allow", "birch."),
                            "allow --to": ("allow", "fern", "--to", "heron"), "allow --guests": ("allow", "--guests"), "remove": ("remove", "birch")}.items():

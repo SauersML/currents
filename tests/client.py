@@ -6349,6 +6349,31 @@ def number_goes_to_another_node():
     print("ok: a node that got the number of another one that has ended isn't taken for it")
 
 
+def windows_nodes_name():
+    """On Windows, too, the node is known when its program still has the name of its file in a release, and no other program is taken for it."""
+    from types import SimpleNamespace
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        config, listed, lines = os.path.join(d, "config.json"), [""], [""]
+        with open(os.path.join(d, "node.pid"), "w") as f:
+            f.write("7804\n")
+        im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, name="nt"))
+        im.proc_start = lambda pid: "?"
+        im.subprocess = SimpleNamespace(SubprocessError=subprocess.SubprocessError, run=lambda argv, **k: SimpleNamespace(
+            stdout=(listed if "tasklist" in argv[0] else lines)[0].encode()))
+        for name, is_one in (("currents-node.exe", True), ("islandmail-node.exe", True), ("currents-node-x86_64-windows.exe", True),
+                             ("my-node-x86_64-windows.exe", False), ("currents.exe", False), ("notepad.exe", False)):
+            listed[0], lines[0] = '"%s","7804","Console","1","20,000 K"\r\n' % name, ""
+            assert im.node_processes(config) == [7804] * is_one, "by its number: " + name
+            for line in ('"C:\\a home\\%s" run "%s"', "%s run %s"):
+                listed[0], lines[0] = "INFO: none", "4711 " + line % (name, config) + "\r\n"
+                assert im.node_processes(config) == [4711] * is_one, "by its command line: " + lines[0]
+        for more in (" check-derived ", " run other-"):
+            lines[0] = "4711 currents-node-x86_64-windows.exe" + more + config
+            assert im.node_processes(config) == [], lines[0]
+    print("ok: on Windows the node is known under the name of its file in a release")
+
+
 def helper_that_reads_nothing():
     """A helper of the mail tools that hangs before it has read a long letter: the call is given up in time, and the helper ends."""
     im, started = load(), []
@@ -7698,6 +7723,7 @@ if __name__ == "__main__":
     wake_short_pages()
     remove_with_config_port()
     number_goes_to_another_node()
+    windows_nodes_name()
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
     little_is_loaded()

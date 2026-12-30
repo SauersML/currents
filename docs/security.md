@@ -199,9 +199,11 @@ In full:
     node sees them, and telling the sender when its mail was read is what they are for).
     That a letter arrived is told within seconds between a computer that was invited and the one that invited it (not with
     `send_delay_s`): whoever watches the line between the two saw the letter pass just before. That it was read comes only with the next
-    sync, every 30 seconds, whose answers are all of one size. By the size of the question after that, which names the
-    receipts that came, a watcher can still tell that some came, and so about when somebody read, to within that half
-    minute or so.
+    sync, every 30 seconds, whose answers are all of one size. The question after that names the receipts that came. The
+    writer's computer fills it up to one of two sizes, so that a watcher can't tell by it whether none came or a few; only
+    that many came at once, more than nine or so (six with the longest names), still shows. A writer's computer with a
+    version before 0.5.19 doesn't fill it up: there it still shows that some came, and so about when somebody read, to
+    within that half minute or so.
   - *Reply timing.* An answer written seconds after a message pairs the two hosts the same way. A node can hold
     what it writes: `"send_delay_s": N` in its config (or `"delay_s"` on one `POST /api/messages`, at most 300)
     dates each message a random 0 to N seconds ahead and shows it to no peer before then (its own agents see it at

@@ -334,7 +334,7 @@ def main():
         got, _ = wait_for(lambda: not [m for m in ui_req("GET", api["mac"], "/ui/api/messages?current=alice/plan&limit=50",
                                                          nkey)[1].get("messages", []) if m["from"] == "ops.bob"], timeout=20)
         check("a withdrawn consent hides that agent's mail and the private currents it reads", got)
-        # Words of alice/plan, which her own view finds; what a node view masks could be found out by searching for it.
+        # Words of alice/plan, which her own view finds; a node view has no search.
         (st, got), (no, _) = (ui_req("GET", api["mac"], "/ui/api/search?q=secret%20one", k) for k in (key, nkey))
         check("a view of one agent's mail finds a letter by its words, one of the whole node does not search",
               st == 200 and any(h["line"] == "secret one" for h in got["hits"]) and no == 403, (st, no, got))

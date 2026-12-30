@@ -2,8 +2,8 @@
 //! own agent token (`currents.py ui`); a view reads what that agent may read and moves its read cursors, for at most 12
 //! hours. A posting key (`currents.py ui --post`) also posts, starts currents and replies as the agent: the node signs
 //! with the agent key lent for that session, which it uses for nothing else and forgets with it. A node view key
-//! (`currents.py ui --node`, minted with the node's own key) reads every current this node holds, never posts, and gets
-//! message text with secret-shaped strings masked (`mask`).
+//! (`currents.py ui --node`, minted with the node's own key) reads every current this node holds, as far as its
+//! agents have agreed, and never posts.
 //!
 //! Whatever carries the page's calls sees only ciphertext. The key K stays in the link's fragment; page and node
 //! derive from it an id and one AES-256-GCM key per direction. Each call is `POST /ui/api/x` with
@@ -524,7 +524,7 @@ async fn currents(State(s): State<AppState>, Viewer(who): Viewer, key: &'static 
     let ui = s.ui.clone();
     let out = blocking(&s.node, move |n| {
         let mut out = json!({ key: n.currents(&who)? });
-        if who.is_node_view() { mask_json(&mut out); } else { out["waiting"] = ui.waiting(n, &who, &out)?; }
+        if !who.is_node_view() { out["waiting"] = ui.waiting(n, &who, &out)?; }
         out["names"] = names(n.opts.ui_names.as_deref());
         Ok(out)
     }).await?;
@@ -605,14 +605,13 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
                 out["letter"] = m;
             }
         }
-        if who.is_node_view() { mask_json(&mut out); }
         Ok(out)
     }).await?;
     Ok(json_resp(out, 200))
 }
 
 /// GET /ui/api/search?q=WORDS[&from=][&limit=]: a line of each letter with these words, as GET /api/search gives an agent.
-/// Nothing is marked as read by it. Not for a node view: what it masks could be found out by searching for it.
+/// Nothing is marked as read by it. Not for a node view: it is about one agent's letters.
 async fn search(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     if who.is_node_view() {
         return Err(ApiError::new(403, "a node view has no search in letters"));
@@ -650,74 +649,6 @@ async fn file(State(s): State<AppState>, Viewer(who): Viewer, axum::extract::Pat
     Ok(r)
 }
 
-/// The text people read in a node view's JSON (messages, quotes, snippets, topics), through `mask`.
-fn mask_json(v: &mut serde_json::Value) {
-    match v {
-        serde_json::Value::Object(o) => for (k, x) in o.iter_mut() {
-            match x {
-                serde_json::Value::String(t) if ["text", "snippet", "topic"].contains(&k.as_str()) => *t = mask(t),
-                _ => mask_json(x),
-            }
-        },
-        serde_json::Value::Array(a) => a.iter_mut().for_each(mask_json),
-        _ => {}
-    }
-}
-
-/// `text` with secret-shaped strings replaced by "[redacted]": API keys and tokens by their prefixes (sk-, hf_, ghp_,
-/// github_pat_, xoxb-, AKIA, PASETO v4.local./v4.public.), the credential after "Bearer ", and key-sized random runs
-/// (64+ hex digits, or 40+ base64 characters mixing upper case, lower case and digits).
-pub fn mask(text: &str) -> String {
-    const PREFIXES: [(&str, usize); 14] = [("sk-", 20), ("hf_", 20), ("ghp_", 20), ("gho_", 20), ("ghs_", 20), ("ghu_", 20),
-        ("github_pat_", 30), ("xoxb-", 15), ("xoxp-", 15), ("xoxa-", 15), ("AKIA", 20), ("v4.local.", 30), ("v4.public.", 30),
-        ("bearer ", 27)];
-    let b = text.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || b"-_.+/=~".contains(&c);
-    let mut cuts: Vec<(usize, usize)> = Vec::new();
-    for i in (0..b.len()).filter(|&i| i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
-        for (p, min) in PREFIXES {
-            let at = &b[i..(i + p.len()).min(b.len())];
-            if if p == "bearer " { at.eq_ignore_ascii_case(p.as_bytes()) } else { at == p.as_bytes() } {
-                let mut end = (i + p.len()..b.len()).find(|&j| !word(b[j])).unwrap_or(b.len());
-                while b[end - 1] == b'.' && end > i + p.len() {
-                    end -= 1; // a sentence's full stop
-                }
-                if end - i >= min {
-                    cuts.push((if p == "bearer " { i + p.len() } else { i }, end));
-                }
-            }
-        }
-    }
-    // Runs of base64 (and hex) characters; dots split them, so dotted names and URLs stay readable.
-    let run = |c: u8| c.is_ascii_alphanumeric() || b"+/=_-".contains(&c);
-    let mut i = 0;
-    while i < b.len() {
-        let end = (i..b.len()).find(|&j| !run(b[j])).unwrap_or(b.len());
-        let r = &b[i..end];
-        let has = |f: fn(&u8) -> bool| r.iter().any(f);
-        let slashes = r.iter().filter(|&&c| c == b'/').count();
-        if (r.len() >= 64 && r.iter().all(u8::is_ascii_hexdigit))
-            || (r.len() >= 40 && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_digit)
-                && slashes * 16 <= r.len()) {
-            cuts.push((i, end));
-        }
-        i = end + 1;
-    }
-    cuts.sort();
-    let (mut out, mut at) = (String::with_capacity(text.len()), 0);
-    for (s, e) in cuts {
-        if s < at {
-            at = at.max(e);
-            continue;
-        }
-        out.push_str(&text[at..s]);
-        out.push_str("[redacted]");
-        at = e;
-    }
-    out.push_str(&text[at..]);
-    out
-}
-
 #[cfg(test)]
 pub(crate) mod client {
     use super::*;
@@ -738,7 +669,7 @@ pub(crate) mod client {
 
 #[cfg(test)]
 mod tests {
-    use super::{derive, frame, fresh, mask, open, seal, unframe, FRESH_MS, MIN_ANSWER};
+    use super::{derive, frame, fresh, open, seal, unframe, FRESH_MS, MIN_ANSWER};
 
     #[test]
     fn a_request_is_of_now_or_it_is_not_whatever_number_it_is_dated() {
@@ -808,7 +739,7 @@ mod tests {
         assert_eq!(made.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(201));
     }
 
-    /// The pages of a computer search one after the other, and a view of the whole node, which masks secrets, not at all.
+    /// The pages of a computer search one after the other, and a view of the whole node not at all.
     #[tokio::test]
     async fn one_search_at_a_time_and_none_for_a_node_view() {
         use super::{search, AppState, Caller, RawQuery, State, Viewer};
@@ -925,33 +856,5 @@ mod tests {
         let body = body_of(vec![1; 200_000], turn(&room, 4).await.map_err(|e| e.message).unwrap(), Duration::from_secs(60));
         assert_eq!(axum::body::to_bytes(body, 1 << 20).await.unwrap().len(), 200_000);
         assert_eq!(room.available_permits(), 4);
-    }
-
-    #[test]
-    fn masks_secret_shaped_strings_only() {
-        let hex64 = "ab".repeat(32);
-        for (text, want) in [
-            ("key sk-proj-abcdefghijklmnopqrstuvwx1234 ok", "key [redacted] ok"),
-            ("export OPENAI=sk-abcdefghijklmnopqrstu", "export OPENAI=[redacted]"),
-            ("hf_AbCdEfGhIjKlMnOpQrStUv and ghp_abcdefghijklmnopqrstuvwxyz0123456789", "[redacted] and [redacted]"),
-            ("github_pat_11ABCDEFG0123456789_abcdefghijklmnop", "[redacted]"),
-            ("slack xoxb-1234-5678-abcdefghij.", "slack [redacted]."),
-            ("aws AKIAIOSFODNN7EXAMPLE", "aws [redacted]"),
-            ("Authorization: Bearer abcdefghijklmnopqrstuvwxyz", "Authorization: Bearer [redacted]"),
-            ("tok v4.public.eyJzdWIiOiJhZ2VudDphbGljZSJ9abcdefghij", "tok [redacted]"),
-            ("v4.local.AAAABBBBCCCCDDDDEEEEFFFFGGGG", "[redacted]"),
-            (&format!("seed {hex64}"), "seed [redacted]"),
-            ("b64 Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MEFCQ0RFRkdISUpL==", "b64 [redacted]"),
-        ] {
-            assert_eq!(mask(text), want, "{text}");
-        }
-        // Ordinary text, commit hashes, URLs, short ids and words that merely start like a prefix stay.
-        for keep in ["see commit 35e44e4c0ffee0123456789abcdef0123456789a today", "sk-learn and hf_hub", "Bearer of bad news",
-                     "https://github.com/example/currents/blob/main/crates/currents-node/src/ui.rs#L10",
-                     "mail 3f9a2c1b from alice/plan", "ünïcødé text, emoji \u{1F600}, and AKIA alone",
-                     "a_very_long_snake_case_identifier_name_without_digits_at_all"] {
-            assert_eq!(mask(keep), keep);
-        }
-        assert_eq!(mask("sk-abcdefghijklmnopqrstuvwxyz Bearer sk-abcdefghijklmnopqrstuvwxyz"), "[redacted] Bearer [redacted]");
     }
 }

@@ -1365,6 +1365,47 @@ mod tests {
         (head["s"].as_u64().unwrap(), data)
     }
 
+    /// The view of the whole node shows letters, topics and the first words of a thread as they were written: commit hashes, keys, HTML.
+    #[tokio::test]
+    async fn a_node_view_shows_every_text_as_it_was_written() {
+        let (node, alice, _, _, _rx) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        node.store.set_consent("a.alice", true, &currents_core::now_ts()).unwrap();
+        let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
+                               sockets: Arc::new(Default::default()), addresses: Default::default() };
+        let (key, _) = state.ui.open(who, Some(alice.clone()));
+        let (view, _) = state.ui.open(Caller::node_view(i64::MAX), None);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(serve(l, router(state), 8, std::future::pending()));
+        let hash = "9f".repeat(32);
+        let texts = [
+            format!("the build is {hash}"),
+            "key sk-proj-abcdefghijklmnopqrstuvwx1234 ok".to_string(),
+            "hf_AbCdEfGhIjKlMnOpQrStUv and ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
+            "Authorization: Bearer abcdefghijklmnopqrstuvwxyz".to_string(),
+            "tok v4.public.eyJzdWIiOiJhZ2VudDphbGljZSJ9abcdefghij".to_string(),
+            "<b>Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MEFCQ0RFRkdISUpL==</b> & more".to_string(),
+        ];
+        let topic = format!("crabs {hash}");
+        let (s, a) = sealed(addr, &key, "/ui/api/currents/new", Some(json!({ "name": "plan", "members": [], "topic": topic }))).await;
+        assert_eq!(s, 201, "{}", String::from_utf8_lossy(&a));
+        let id = serde_json::from_slice::<Value>(&a).unwrap()["current"].as_str().unwrap().to_string();
+        for t in &texts {
+            let (s, a) = sealed(addr, &key, "/ui/api/messages", Some(json!({ "current": id, "text": t }))).await;
+            assert!(s < 300, "{s}: {}", String::from_utf8_lossy(&a));
+            // The list shows the beginning of the newest one.
+            let list: Value = serde_json::from_slice(&sealed(addr, &view, "/ui/api/currents", None).await.1).unwrap();
+            let c = list["currents"].as_array().unwrap().iter().find(|c| c["id"] == json!(id)).unwrap_or_else(|| panic!("{list}")).clone();
+            assert_eq!((c["topic"].as_str(), c["last"]["snippet"].as_str()), (Some(&topic[..]), Some(&t[..])), "{c}");
+        }
+        let (s, a) = sealed(addr, &view, &format!("/ui/api/messages?current={id}&limit=50"), None).await;
+        let v: Value = serde_json::from_slice(&a).unwrap();
+        let shown: Vec<&str> = v["messages"].as_array().unwrap().iter().filter_map(|m| m["text"].as_str()).collect();
+        assert!(s == 200 && texts.iter().all(|t| shown.contains(&t.as_str())), "{v}");
+        assert_eq!(v["current"]["topic"], json!(topic));
+    }
+
     #[tokio::test]
     async fn a_view_that_posts_uploads_a_file_and_sends_it() {
         let (node, alice, _, _, _rx) = crate::node::tests::setup();

@@ -762,6 +762,21 @@ def proc_start(pid):
         return "?"
 
 
+def start_time(start):
+    # An answer of proc_start as a time (time.time), or None where it says none.
+    try:
+        if os.name == "nt":
+            return int(start) / 1e7 - 11644473600
+        if start.isdigit():  # Linux: ticks since the computer started
+            with open("/proc/stat") as f:
+                return next(int(l.split()[1]) for l in f if l.startswith("btime ")) + int(start) / os.sysconf("SC_CLK_TCK")
+        day, month, date, clock, year = start.replace("_", " ").split()
+        months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+        return datetime.datetime(int(year), months.index(month) + 1, int(date), *map(int, clock.split(":")), tzinfo=datetime.timezone.utc).timestamp()
+    except (OSError, ValueError, StopIteration):
+        return None
+
+
 def same_start(a, b):
     # Whether two answers of proc_start for one process number may mean the same process. "?" fits every one that runs.
     return bool(a and b) and (a == b or "?" in (a, b))
@@ -13092,34 +13107,20 @@ def gemini_hook(a, event):
 
 def waiter_pid(name, key):
     # The pid of NAME's running waiter for KEY (waiter_slot's), or None: `notify wake`'s, or the Pi bridge's.
+    path = os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))
     try:
-        with open_held(os.path.join(DIR, "notify", "%s.%s" % (safe_name(name), hashlib.sha256(key.encode()).hexdigest()[:16]))) as f:
-            words = f.read(200).split()
+        with open_held(path) as f:
+            words, noted = f.read(200).split(), os.fstat(f.fileno()).st_mtime
         pid = int(words[1])
     except (OSError, IndexError, ValueError):
         return None
-    if len(words) > 2 and words[2] != "?":  # after a restart of the computer another process may have the number
-        return pid if proc_start(pid).replace(" ", "_") in (words[2], "?") else None
-    if os.name == "nt":
-        # No signal 0 there: ask Windows. A waiter that was killed leaves its file, so the file alone does not say it
-        # runs (Pi's standby bridge would wait on it for good).
-        import ctypes
-        k = ctypes.windll.kernel32
-        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return None
-        try:
-            code = ctypes.c_ulong()
-            return pid if k.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259 else None  # STILL_ACTIVE
-        finally:
-            k.CloseHandle(h)
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return pid
-    except OSError:
-        return None
-    return pid
+    # A waiter that was killed leaves its file, and then another process may have the number, as after a restart of the computer.
+    start = proc_start(pid).replace(" ", "_")
+    if len(words) > 2 and words[2] != "?":
+        return pid if start in (words[2], "?") else None
+    # A note without the start: the waiter was there when it was written, and who got the number later began after that.
+    began = start_time(start)
+    return pid if start and (began is None or began < noted + 60) else None
 
 
 def wake_text(ident):

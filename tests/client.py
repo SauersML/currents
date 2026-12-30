@@ -2679,6 +2679,31 @@ def pace_held_file():
     print("ok: what notify pace was told outlasts a moment in which the file can't be read")
 
 
+def waiter_without_a_start():
+    """A waiter's note of an older release has no start time, or "?": its number counts only for a process that was there when it was written."""
+    with tempfile.TemporaryDirectory() as d:
+        im = load()
+        im.DIR = os.path.realpath(d)
+        me = os.getpid()
+        began = im.start_time(im.proc_start(me))
+        assert began and -5 < time.time() - began < 86400, (began, im.proc_start(me))
+        assert [im.start_time(s) for s in ("", "?", "x")] == [None] * 3
+        im.waiter_slot("moss", "push")
+        path = os.path.join(im.DIR, "notify", next(f for f in os.listdir(os.path.join(im.DIR, "notify")) if re.fullmatch(r"moss\.[0-9a-f]{16}", f)))
+        for words in ("abc %d\n" % me, "abc %d ?\n" % me):
+            with open(path, "w") as f:
+                f.write(words)
+            assert im.waiter_pid("moss", "push") == me, "a waiter that runs is not seen: %r" % words
+            os.utime(path, (began - 3600,) * 2)
+            assert im.waiter_pid("moss", "push") is None, "another process has the number since, and it is taken for the waiter: %r" % words
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait()
+        with open(path, "w") as f:
+            f.write("abc %d\n" % ended.pid)
+        assert im.waiter_pid("moss", "push") is None, "a waiter that has ended is taken for one that runs"
+    print("ok: a waiter's note without a start time doesn't make a waiter of another process")
+
+
 def waiter_held():
     """A waiter whose file can't be read for a moment is still the waiter: no second one is started, and it doesn't end by itself."""
     with tempfile.TemporaryDirectory() as d:
@@ -7524,6 +7549,7 @@ if __name__ == "__main__":
     config_changed_meanwhile()
     settings_held()
     waiter_held()
+    waiter_without_a_start()
     pace_held_file()
     networks()
     guard()

@@ -7,6 +7,7 @@ Each finds the letters it may read, by their words, and nothing says that there 
 between moss and reed is what it hears about a word nobody wrote. Whoever finds a letter hasn't read it.
 """
 import json
+import os
 
 from current import mcpl_tool
 from two_nodes import Network, check, client_module, report, req, suite_args, wait_for
@@ -15,7 +16,7 @@ from two_nodes import Network, check, client_module, report, req, suite_args, wa
 def main():
     a, work = suite_args("currents")
     home = {"moss": "a", "reed": "a", "fern": "b"}
-    net = Network(a.bin, work, {"a": ["moss", "reed"], "b": ["fern"]}, 2, a.currents)
+    net = Network(a.bin, work, {"a": ["moss", "reed"], "b": ["fern"]}, 2, a.currents, cfg={"b": {"withhold": {"zinnia": "lantern"}}})
     im = client_module()
 
     def cl(agent, *args):
@@ -38,6 +39,11 @@ def main():
 
     try:
         net.start()
+        said = {}
+        for h in "ab":
+            with open(os.path.join(work, h + ".log"), encoding="utf-8", errors="replace") as f:
+                said[h] = "withhold is set in the config: letters that match its patterns are not shown to zinnia" in f.read()
+        check("a node whose config has a content rule says so when it starts, and no other", said == {"a": False, "b": True}, said)
         for agent in home:
             check("%s gets its key" % agent, cl(agent, "whoami")[0] == 0)
         for agent in home:

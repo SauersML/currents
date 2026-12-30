@@ -781,16 +781,12 @@ pub struct Store {
     pub(crate) counts: &'static crate::counted::Counts,
 }
 
-/// The content rule a node applies until its config says otherwise (config "withhold"; `{}` turns it off).
-pub const DEFAULT_WITHHOLD: [(&str, &str); 1] =
-    [("hypha", r"(?i)(\b(?:r|ss|sc)?aav(?:\d|\b)|adeno[- ]?associated|\bcapsids?\b|virus(?:es)?\b|\bviral\b|\bvirions?\b)")];
-
 /// What a viewer under a content rule is shown instead of a matching message.
 /// What a viewer under a content rule is shown for a thread name that matches it.
 pub const WITHHELD_THREAD: &str = "withheld";
 
 pub fn withheld_stub(viewer: &str, sender: &str, env_id: &str) -> String {
-    format!("[withheld from {} by S's content rule: {} {}]", norm(viewer), sender, currents_core::short_id(env_id))
+    format!("[withheld from {} by a content rule of this computer: {} {}]", norm(viewer), sender, currents_core::short_id(env_id))
 }
 
 /// What a late row says (`Row::late`).
@@ -1368,7 +1364,6 @@ impl Store {
         crate::words::watch(store.db.get_mut().unwrap(), &store.marks_changed)?;
         *store.newest.get_mut() = newest(store.db.get_mut().unwrap())?;
         store.set_cache_mb(CACHE_MB)?;
-        store.set_withhold(&DEFAULT_WITHHOLD.iter().map(|(v, p)| (v.to_string(), p.to_string())).collect())?;
         store.look_for_forgotten_tokens(path, empty)?;
         Ok(store)
     }
@@ -4754,6 +4749,14 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_store_withholds_nothing_from_anybody() {
+        let dir = std::env::temp_dir().join(format!("currents-withhold-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(Store::open(&dir.join("store")).unwrap().withhold.read().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Who read slowly brings the state from before a change, and must not throw away what was found out after it.
     #[test]

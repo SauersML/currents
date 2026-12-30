@@ -90,8 +90,7 @@ pub struct Config {
     #[serde(default)]
     pub network_bound: Option<bool>,
     /// Per-viewer content rules, {agent name: pattern}: mail whose text, thread or attachment names match is shown to
-    /// that agent (pushes, channel messages, reads) only as a stub naming its sender and id. Unset: the build's
-    /// default (`store::DEFAULT_WITHHOLD`); {}: none.
+    /// that agent (pushes, channel messages, reads) only as a stub naming its sender and id. Unset or {}: none.
     #[serde(default)]
     pub withhold: Option<std::collections::BTreeMap<String, String>>,
     /// MiB of decrypted store pages kept in memory (SQLite cache_size). More keeps a large store's rows decrypted

@@ -210,6 +210,9 @@ async fn run(path: &Path) -> Result<()> {
     store.set_cache_mb(cfg.cache_mb)?;
     if let Some(rules) = &cfg.withhold {
         store.set_withhold(rules)?;
+        if !rules.is_empty() {
+            tracing::info!("withhold is set in the config: letters that match its patterns are not shown to {}", rules.keys().cloned().collect::<Vec<_>>().join(", "));
+        }
     }
     let (out_tx, out_rx) = tokio::sync::mpsc::channel(32);
     let opts = node::Opts {

@@ -5512,7 +5512,7 @@ pub fn format_message(r: &Row, max_text: usize, base: &str, host: &str, came: &s
 }
 
 /// A current's topic shown to a viewer whose content rule it falls under.
-pub const WITHHELD_TOPIC: &str = "[topic withheld by S's content rule]";
+pub const WITHHELD_TOPIC: &str = "[topic withheld by a content rule of this computer]";
 
 /// One message as a push carries it to `viewer`: "ID THREAD HH:MMZ:" (the date only when not today, "to ..." only when
 /// it is addressed to more than the viewer), then the quoted text as in `format_message`. The host's wrapper around

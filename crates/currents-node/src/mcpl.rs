@@ -2856,26 +2856,31 @@ mod tests {
         assert!(node.fmt_all(std::slice::from_ref(&row), PUSH_TEXT, &who).starts_with(crate::node::UNTRUSTED), "tool reads keep the notice");
     }
 
-    /// S, 12-14: mail matching a viewer's content rule (config "withhold"; by default one for hypha) reaches that
+    fn withhold_lanterns(node: &Node) {
+        node.store.set_withhold(&[("comet".to_string(), "(?i)lantern".to_string())].into()).unwrap();
+    }
+
+    /// Mail matching a viewer's content rule (config "withhold") reaches that
     /// viewer only as a stub, in pushes, channel messages and every read; other mail and other viewers are unchanged.
     #[test]
     fn a_viewer_under_a_content_rule_gets_only_a_stub() {
         let (node, alice, ..) = crate::node::tests::setup();
+        withhold_lanterns(&node);
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
         let node = Arc::new(node);
-        let hit = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "new AAV capsid data" })).unwrap();
+        let hit = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "new lantern plans" })).unwrap();
         let miss = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "lunch at noon" })).unwrap();
-        // The same key read as hypha (the default rule's viewer) and as alice (no rule).
-        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
-        let stub = crate::store::withheld_stub("hypha", "a.alice", &hit.row.env_id);
+        // The same key read as comet (the rule's viewer) and as alice (no rule).
+        let comet = Caller { name: "comet".into(), sub: "agent:comet".into(), ..who.clone() };
+        let stub = crate::store::withheld_stub("comet", "a.alice", &hit.row.env_id);
         let q = Query { after: Some(hit.row.id - 1), ..Default::default() };
-        let (rows, _) = node.store.query(&q, &hypha, PUSH_TEXT as i64).unwrap();
+        let (rows, _) = node.store.query(&q, &comet, PUSH_TEXT as i64).unwrap();
         assert_eq!(rows[0].text.as_deref(), Some(stub.as_str()));
         assert_eq!(rows[1].text.as_deref(), Some("lunch at noon"), "other mail is unchanged");
         let (as_alice, _) = node.store.query(&q, &who, PUSH_TEXT as i64).unwrap();
-        assert_eq!(as_alice[0].text.as_deref(), Some("new AAV capsid data"), "other viewers are unaffected");
+        assert_eq!(as_alice[0].text.as_deref(), Some("new lantern plans"), "other viewers are unaffected");
         // Push, channel message and the tool reads.
-        let mut c = conn(node.clone(), hypha.clone());
+        let mut c = conn(node.clone(), comet.clone());
         c.host.mcpl = true;
         let incoming = c.incoming_message(&rows[0], true)["content"][0]["text"].as_str().unwrap().to_string();
         c.push(&rows[0]);
@@ -2887,7 +2892,7 @@ mod tests {
             called(&c, t, &args).map_err(|e| e.message).unwrap()
         });
         for (what, text) in [("channel message", &incoming), ("push", &pushed)].into_iter().chain(["inbox", "thread", "threads", "get"].iter().map(|t| *t).zip(reads.iter())) {
-            assert!(!text.to_lowercase().contains("capsid") && !text.contains("AAV"), "{what}: {text}");
+            assert!(!text.to_lowercase().contains("lantern"), "{what}: {text}");
         }
         for (what, text) in [("channel message", &incoming), ("push", &pushed), ("inbox", &reads[0]), ("thread", &reads[1]), ("get", &reads[3])] {
             assert!(text.contains(&stub), "{what}: {text}");
@@ -2901,17 +2906,18 @@ mod tests {
     #[test]
     fn a_search_says_nothing_of_what_is_withheld() {
         let (node, alice, ..) = crate::node::tests::setup();
+        withhold_lanterns(&node);
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
-        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        let comet = Caller { name: "comet".into(), sub: "agent:comet".into(), ..who.clone() };
         let say = |text: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": text })).unwrap().row.id;
-        say("capsid yields?");
+        say("lantern yields?");
         let first = say("tea at noon?");
-        for _ in 0..3 { say("capsid yields?"); }
+        for _ in 0..3 { say("lantern yields?"); }
         let second = say("tea at six?");
-        say("capsid yields?");
-        let (current, _) = node.new_current(&who, "capsid", &[], "", true).unwrap();
+        say("lantern yields?");
+        let (current, _) = node.new_current(&who, "lantern", &[], "", true).unwrap();
         let last = node.current_send(&who, &current, json!({ "text": "see you" }), None).unwrap().row.id;
-        let look = |q: Query| { let (rows, more, upto) = node.store.query_upto(&q, &hypha, 1000).unwrap(); (rows.iter().map(|r| r.id).collect::<Vec<_>>(), more, upto) };
+        let look = |q: Query| { let (rows, more, upto) = node.store.query_upto(&q, &comet, 1000).unwrap(); (rows.iter().map(|r| r.id).collect::<Vec<_>>(), more, upto) };
         let mut wrong = vec![];
         let ends = (0..=last + 1).map(Some).chain([None]);
         for (after, before) in ends.clone().flat_map(|a| ends.clone().map(move |b| (a, b))) {
@@ -2946,54 +2952,46 @@ mod tests {
             assert_eq!(got, [first, second]);
         }
         let (lab, _) = node.new_current(&who, "lab", &[], "", true).unwrap();
-        node.current_send(&who, &lab, json!({ "text": "ask @b.bob about the capsids" }), None).unwrap();
+        node.current_send(&who, &lab, json!({ "text": "ask @b.bob about the lanterns" }), None).unwrap();
         let named = |v: &Caller| node.currents(v).unwrap().iter().find(|c| c["id"] == json!(lab)).unwrap()["last"]["mentions"].clone();
-        assert_eq!((named(&who), named(&hypha)), (json!(["b.bob"]), json!([])));
+        assert_eq!((named(&who), named(&comet)), (json!(["b.bob"]), json!([])));
     }
 
-    /// Review of #156: the rule's own reach. Its default pattern covers serotypes, plurals and compound
-    /// names; a matching thread name, a current's topic or attachment never reaches the viewer either, nor does a
+    /// The rule's own reach: a matching thread name, a current's topic or attachment never reaches the viewer either, nor does a
     /// search hit on withheld text; and the header of a post in a current does not repeat its current.
     #[test]
     fn a_content_rule_covers_names_threads_topics_files_and_search() {
-        let re = regex_automata::meta::Regex::new(crate::store::DEFAULT_WITHHOLD[0].1).unwrap();
-        for hit in ["AAV2 titers", "rAAV prep", "AAV9", "ssAAV", "the capsids", "viruses", "lentivirus", "adenovirus",
-                    "a retrovirus", "virions", "viral vector", "adeno-associated"] {
-            assert!(re.is_match(hit), "{hit}");
-        }
-        for miss in ["unavailable", "a saave", "virtual", "travis", "viralness"] {
-            assert!(!re.is_match(miss), "{miss}");
-        }
         let (node, alice, ..) = crate::node::tests::setup();
+        withhold_lanterns(&node);
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
-        let hypha = Caller { name: "hypha".into(), sub: "agent:hypha".into(), ..who.clone() };
+        let comet = Caller { name: "comet".into(), sub: "agent:comet".into(), ..who.clone() };
         // A matching thread name: the row reads as withheld, the thread is named "withheld", the thread list leaves it
         // out.
-        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "capsid-plan", "text": "see you at 3" })).unwrap();
-        let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &hypha, PUSH_TEXT as i64).unwrap();
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "lantern-plan", "text": "see you at 3" })).unwrap();
+        let (rows, _) = node.store.query(&Query { after: Some(p.row.id - 1), ..Default::default() }, &comet, PUSH_TEXT as i64).unwrap();
         assert_eq!(rows[0].thread, crate::store::WITHHELD_THREAD);
-        assert!(rows[0].text.as_deref().unwrap().starts_with("[withheld from hypha"));
-        assert!(node.fmt_one(&rows[0], PUSH_TEXT, &hypha).find("capsid").is_none());
-        assert!(!node.store.thread_rows(&hypha, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"));
-        assert!(node.store.thread_rows(&who, 40).unwrap().iter().any(|t| t["thread"] == "capsid-plan"), "others see it");
+        assert!(rows[0].text.as_deref().unwrap().starts_with("[withheld from comet"));
+        assert!(node.fmt_one(&rows[0], PUSH_TEXT, &comet).find("lantern").is_none());
+        assert!(!node.store.thread_rows(&comet, 40).unwrap().iter().any(|t| t["thread"] == "lantern-plan"));
+        assert!(node.store.thread_rows(&who, 40).unwrap().iter().any(|t| t["thread"] == "lantern-plan"), "others see it");
         // Search: withheld text is no hit.
-        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "rAAV yields" })).unwrap();
+        node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "Lanterns: yields" })).unwrap();
         let search = |v: &Caller| node.store.query(&Query { q: Some("yields".into()), ..Default::default() }, v, 1000).unwrap().0.len();
-        assert_eq!((search(&hypha), search(&who)), (0, 1));
+        assert_eq!((search(&comet), search(&who)), (0, 1));
         // Attachments of withheld mail are not served to the viewer.
         let f = node.upload(&who, "notes.txt", "text/plain", b"plain bytes").unwrap()["id"].as_str().unwrap().to_string();
-        let sent_with = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "virions attached", "files": [f] })).unwrap();
+        let sent_with = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "lanterns attached", "files": [f] })).unwrap();
         // A message sends its attachments under new blob ids: the message's own file.
         let mf = sent_with.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
         assert_eq!(node.store.find_files(&mf, &who).unwrap().len(), 1);
-        assert!(node.store.find_files(&mf, &hypha).unwrap().is_empty(), "the withheld message's attachment is not served to hypha");
+        assert!(node.store.find_files(&mf, &comet).unwrap().is_empty(), "the withheld message's attachment is not served to comet");
         // A current's topic under the rule.
-        let (current, _) = node.new_current(&who, "lab", &[], "capsid work", false).unwrap();
-        assert_eq!(node.current_info(&hypha, &current, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);
-        assert_eq!(node.current_info(&who, &current, &[]).unwrap()["topic"], "capsid work");
+        let (current, _) = node.new_current(&who, "lab", &[], "lantern work", false).unwrap();
+        assert_eq!(node.current_info(&comet, &current, &[]).unwrap()["topic"], crate::node::WITHHELD_TOPIC);
+        assert_eq!(node.current_info(&who, &current, &[]).unwrap()["topic"], "lantern work");
         // The header of a post in a current names its thread once.
         let post = node.current_send(&who, &current, json!({ "text": "hello lab" }), None).unwrap();
-        let text = node.fmt_one(&post.row, PUSH_TEXT, &hypha);
+        let text = node.fmt_one(&post.row, PUSH_TEXT, &comet);
         assert!(!text.contains(" to room:"), "{text}");
     }
 

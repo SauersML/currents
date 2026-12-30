@@ -8,6 +8,9 @@ there are no unix sockets, so it goes the same way there.
 - A waiter that was killed: it is said that none runs, the next call starts one, and no letter is lost or comes twice.
 - The job that looks after the waiters starts one where none runs.
 - A new window of Codex, before its agent has used a tool: it starts a waiter where none runs or begins, and only there.
+- `notify off`: nothing starts one.
+
+That a real Codex takes a window's waiter down with it, and that the next window is woken, codex_wakes.py plays.
 
   python3 tests/queue_waiters.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
@@ -60,8 +63,8 @@ def main():
     with open(fake, "w", encoding="utf-8") as f:
         f.write(CODEX % asked)
     if os.name == "nt":
-        with open(os.path.join(bin_, "codex.cmd"), "w") as f:
-            f.write('@ECHO off\n"%s" "%s" %%*\n' % (sys.executable, fake))
+        with open(os.path.join(bin_, "codex.cmd"), "w", newline="") as f:   # as npm's: agy_program.py has the same
+            f.write('@ECHO off\r\nSETLOCAL\r\nIF EXIST "%s" (\r\n  "%s" "%%~dp0fake_codex.py" %%*\r\n) ELSE (\r\n  EXIT /b 9\r\n)\r\n' % (sys.executable, sys.executable))
     else:
         with open(os.path.join(bin_, "codex"), "w") as f:
             f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, fake))
@@ -102,6 +105,11 @@ def main():
 
     def waiter():
         return im.waiter_pid("alice.work", "push")
+
+    def noted():
+        """The process that was started as the waiter, as the client wrote it down: in a venv on Windows that is the waiter's parent."""
+        with im.open_held(os.path.join(folder, "notify.json")) as f:
+            return json.load(f)["attached"]["alice.work"].get("begun") or {}
 
     def window():
         """Codex opens a window: it starts the mail tools and says hello, and no tool is used yet."""
@@ -151,15 +159,15 @@ def main():
         n = len(lines(begun)) - before
         check("%s: %s" % (what, "one was started" if new else "none was started"), n == new, n)
 
-    def kill():
-        pid = waiter()
+    def kill(pid=None):
+        pid = pid or waiter()
         if pid is None:   # a check before this one was red for that
             return len(lines(begun))
         os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))   # on Windows this ends it at once, too
         check("the waiter is killed", wait_for(lambda: not running() and not waiter())[0], (pid, running()))
         return len(lines(begun))
 
-    letters = ["a patient plover", "a second plover", "a lonely crake", "a merry crake", "a stubborn knot", "a clever knot", "a last godwit"]
+    letters = ["a patient plover", "a second plover", "a lonely crake", "a merry crake", "a stubborn knot", "a clever knot", "a last godwit", "a shy dunlin"]
     try:
         rc, out = cl("start", "alice", "--no-relay", "--bin", a.bin, "--api", "127.0.0.1:%d" % api, "--listen", "127.0.0.1:%d" % udp)
         check("a node starts", rc == 0, out)
@@ -173,6 +181,8 @@ def main():
             "was started a moment ago and hasn't answered" in x and "isn't running" not in x for x in said), said)
         text = status()
         check("status says so, too", "was started a moment ago" in text and "isn't running" not in text, text)
+        b = noted()
+        check("its start is written down", b and im.proc_start(b["pid"]) == b["start"] and (os.name == "nt" or lines(begun) == [str(b["pid"])]), (b, lines(begun)))
         text = letter(letters[0])
         check("who writes meanwhile isn't told that nothing wakes it", "doesn't wake" not in text, text)
         call(w, "whoami")
@@ -203,7 +213,7 @@ def main():
         n = len(lines(begun))
         window()
         one_waiter("a new window beside a waiter that runs", n, 0)
-        n = kill()
+        n = kill(noted().get("pid"))
         letter(letters[4])
         window()
         one_waiter("a new window where none runs", n, 1)
@@ -219,6 +229,20 @@ def main():
         one_waiter("the window after that", n, 1)
         once("the letter from between the windows", letters[5])
 
+        # One that ends while it begins: the next window starts another at once, and doesn't wait till the first would count as hung.
+        kill()
+        with open(hold, "w"):
+            pass
+        window()
+        wait_for(running)
+        n = kill((running() or [None])[0])
+        letter(letters[7])
+        window()
+        check("one that ended while it began: the next window starts another", wait_for(lambda: len(lines(begun)) == n + 1, timeout=30)[0], len(lines(begun)) - n)
+        os.unlink(hold)
+        one_waiter("after one that ended while it began", n, 1)
+        once("the letter from that time", letters[7])
+
         # The job that looks after the waiters, which Windows starts at login: it needs two looks, 10 s apart.
         n = kill()
         letter(letters[6])
@@ -230,6 +254,12 @@ def main():
             keep.kill()
             keep.wait()
         all_once()
+
+        rc, out = cl("--as", "alice.work", "notify", "off")
+        check("waking is turned off", rc == 0 and wait_for(lambda: not running(), timeout=30)[0], (out, running()))
+        n = len(lines(begun))
+        window()
+        check("then a new window starts none", len(lines(begun)) == n and not waiter() and "turned off" in status(), (lines(begun)[n:], status()))
     finally:
         if os.path.exists(hold):
             os.unlink(hold)
@@ -238,7 +268,7 @@ def main():
                 w.end()
             except Exception as e:  # noqa: BLE001 - the rest is to end, too
                 print("a window didn't end: %s" % e, flush=True)
-        cl("--as", "alice.work", "notify", "off")
+        cl("--as", "alice.work", "notify", "off")   # if a check fell before that
         cl("stop")
     check("turned off, no waiter stays", wait_for(lambda: not running(), timeout=30)[0], running())
     report(work)

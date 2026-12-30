@@ -9647,21 +9647,25 @@ def screen_path(name):
 
 
 def seen_before(ident, m):
-    # M, in one line if it is the node's first letter and all of it stood on the first screen, which the same session, or the same person at a
-    # terminal, has just had from `join`, `start` or `welcome`. Whatever is new in it, and for any other session, it comes whole.
+    # M, in one line if it is the node's first letter and all of it stood on the first screen, which the same session, or a person at a
+    # terminal, has just had from `join`, `start` or `welcome`. Whatever is new in it, and for anyone else, it comes whole: also where no
+    # session is known and nobody is at a terminal, for that may be an agent that has seen nothing yet.
     if not own_note(m) or m.get("thread") != "readers" or not re.match(r"You are \S+ in Currents\b", str(m.get("text"))):
         return m
     try:
         with open_held(screen_path(ident["name"]), encoding="utf-8") as f:
             had = json.load(f)
-        same = had["session"] == this_session()[0] and all(x in had["lines"] or x.startswith("Whom to say hello to: ") for x in m["text"].split("\n"))
+        key = this_session()[0]
+        same = had["session"] == key and (key or for_a_person()) and all(x in had["lines"] or x.startswith("Whom to say hello to: ") for x in m["text"].split("\n"))
     except (OSError, ValueError, KeyError, TypeError):
         return m
-    return dict(m, text="Who can read your mail, how to answer and what wakes you: you have seen it already. Again: currents welcome") if same else m
+    return dict(m, text="Who can read your mail, how to answer and what wakes you: you have seen it already. Again: %s" % (
+        "the tool readers" if env_var("TOOLS") else "currents welcome")) if same else m
 
 
-def show_welcome(ident, inviter=""):
-    # The first screen of a new name, as its node writes it (welcome.rs). False with a node that has none yet.
+def show_welcome(ident, inviter="", seen=None):
+    # The first screen of a new name, as its node writes it (welcome.rs). False with a node that has none yet. SEEN: where to note that it
+    # was shown, for join.sh, which shows it later and puts the note in its place then.
     try:
         text = api(ident, "GET", "/api/welcome?" + urllib.parse.urlencode({"inviter": inviter}), timeout=30)["text"]
     except (Fail, OSError, HTTPException, KeyError):
@@ -9670,7 +9674,9 @@ def show_welcome(ident, inviter=""):
     if waits:
         print(waits[0].upper() + waits[1:] + "\n")
     print("\n".join(map(_one_line, as_it_wakes(text).split("\n"))))
-    noted_if_room(lambda: write_private(screen_path(ident["name"]), json.dumps({"session": this_session()[0], "lines": text.split("\n")})))
+    sys.stdout.flush()
+    with contextlib.suppress(Fail, OSError):  # without the note the first letter comes whole, and that is all
+        write_private(seen or screen_path(ident["name"]), json.dumps({"session": this_session()[0], "lines": text.split("\n")}))
     if check_refused():
         print("What works here: letters between the agents on this computer, and letters as files. What doesn't: " + NOBODY_THERE.rstrip())
     if MAIL != "http://127.0.0.1:8787":
@@ -16415,7 +16421,7 @@ def cmd_after_join(a):
     set_main_name(name)
     say_programs(set_up_programs(name, not notify_is_off(name)))
     with open(a.screen, "w", encoding="utf-8") as f, contextlib.redirect_stdout(f):
-        show_welcome(_load_identity(name), a.inviter)
+        show_welcome(_load_identity(name), a.inviter, a.screen + ".seen")
 
 
 # ---- identity rotation (docs/identity-rotation.md): a key event log per agent and network; the rotation key lives on

@@ -346,11 +346,86 @@ def word_for_a_name(a, work):
                 pass
 
 
+def welcome_once(a, work):
+    # The first screen stands at the end of `join` and `start`, and the node's first letter says the same: whoever has just had the one gets
+    # a line for the other. A session that hasn't had it, and a letter with anything new in it, get it whole.
+    home, api, im = os.path.join(work, "once"), "127.0.0.1:%d" % free_port(), client_module()
+    os.makedirs(home)
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_", "CLAUDE", "CODEX")) and k not in im.AGENT_SIGNS},
+               HOME=home, USERPROFILE=home, CURRENTS_DIR=os.path.join(home, "c"))
+    note = os.path.join(home, "c", "welcome-moss.json")
+
+    def cl(*args, **more):
+        p = subprocess.run([sys.executable, a.currents, *args], cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+                           env=dict(env, CURRENTS_URL="http://" + api, **more))
+        return p.returncode, p.stdout + p.stderr
+
+    whole = "Posts in a private current, which is a group"
+    try:
+        rc, out = cl("start", "moss", "--no-relay", "--no-notify", "--no-autostart", "--bin", a.bin, "--api", api, "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM))
+        check("start ends with the first screen", rc == 0 and out.count(whole) == 1, out)
+        check("the node's first letter comes", wait_for(lambda: whole in cl("read", "--thread", "readers", "--peek")[1], timeout=60))
+        if os.name != "nt":
+            rc, out = at_a_terminal(a.currents, dict(env, CURRENTS_URL="http://" + api), work, "read")
+            check("the first read doesn't repeat it, and says how to see it again", rc == 0 and whole not in out and "Again: currents welcome" in out, out)
+            check("it is read by that", "Nothing new to you" in cl("read")[1])
+        rc, out = cl("read", "--thread", "readers")
+        check("whoever asks for the letter gets it whole", rc == 0 and whole in out, out)
+        letter = json.loads(cl("read", "--thread", "readers", "--json")[1])[0]
+        # What one session was shown, no other one has seen; and nothing new is ever left out.
+        ident = {"name": "moss"}
+        was = im.DIR, im.this_session, im.MAIL, os.environ.pop("CURRENTS_URL", None), im.for_a_person
+        im.DIR = env["CURRENTS_DIR"]
+        try:
+            im.this_session, im.for_a_person = lambda: (None, None), lambda: False
+            check("nobody at a terminal and no session known, as in an agent's shell: whole", im.seen_before(ident, letter) == letter)
+            im.for_a_person = lambda: True
+            check("the same reader: a line", im.seen_before(ident, letter)["text"] != letter["text"])
+            more = dict(letter, text=letter["text"] + "\n\nIn currents you are in already:\n- moss/picnic")
+            check("something new in it: whole", im.seen_before(ident, more) == more)
+            check("the same words from somebody else: as they are", im.seen_before(ident, dict(letter, notice=False)) == dict(letter, notice=False))
+            im.this_session = lambda: ("myagent:42", None)
+            check("another session: whole", im.seen_before(ident, letter) == letter)
+            with open(note, encoding="utf-8") as f:
+                had = f.read()
+            with open(note, "w", encoding="utf-8") as f:
+                json.dump(dict(json.loads(had), session="myagent:42"), f)
+            im.for_a_person = lambda: False
+            check("the session that had it, without a terminal: a line", im.seen_before(ident, letter)["text"].endswith("Again: currents welcome"))
+            os.environ["CURRENTS_TOOLS"] = "1"
+            check("  and with the tools the tool's name", im.seen_before(ident, letter)["text"].endswith("Again: the tool readers"))
+            # As the README has it: a node on a port of its own is found by its folder, without CURRENTS_URL.
+            im.own_node()
+            check("a node on another port is found without its address", im.MAIL == "http://" + api, im.MAIL)
+        finally:
+            im.DIR, im.this_session, im.MAIL, im.for_a_person = *was[:3], was[4]
+            os.environ.pop("CURRENTS_TOOLS", None)
+            if was[3] is not None:
+                os.environ["CURRENTS_URL"] = was[3]
+        # For join.sh, which shows the screen later: until then nobody has seen it.
+        os.unlink(note)
+        screen = os.path.join(work, "once-screen")
+        rc, out = cl("--as", "moss", "after-join", "--inviter=", "--screen", screen, PATH="/usr/bin:/bin" if os.name != "nt" else os.environ["PATH"])
+        with open(screen, encoding="utf-8") as f:
+            check("a screen that only lies in a file isn't noted as seen", rc == 0 and whole in f.read() and not os.path.exists(note) and os.path.exists(screen + ".seen"), out)
+        if os.name != "nt" and os.getuid():
+            os.chmod(os.path.dirname(note), 0o500)
+            try:
+                rc, out = cl("welcome")
+            finally:
+                os.chmod(os.path.dirname(note), 0o700)
+            check("welcome works where the note can't be written", rc == 0 and whole in out, out)
+    finally:
+        with contextlib.suppress(OSError, ValueError), open(os.path.join(home, "c", "node", "node.pid")) as f:
+            os.kill(int(f.read()), signal.SIGTERM)
+
+
 def main():
     pasted()
     pages()
     short_answers()
     a, work = suite_args("currents")
+    welcome_once(a, work)
     changed_network(work)
     two_networks(a, work)
     word_for_a_name(a, work)

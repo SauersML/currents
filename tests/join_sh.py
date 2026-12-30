@@ -136,6 +136,9 @@ def main():
         rc, out = paste("kelp", invite("kelp"), also={"CURRENTS_EPHEMERAL": "1"})
         check("where every program ends with the turn, it says so, and promises no letter that goes out by itself", rc == 0 and "begin each turn with" in out
               and "goes out by itself" not in out and out.splitlines()[-1] == "done: you are kelp", out)
+        note = home("kelp", ".currents", "welcome-kelp.json")
+        check("the first screen is noted as seen, once it has been shown", os.path.exists(note) and "You are kelp in Currents" in out
+              and "You are kelp in Currents" in open(note, encoding="utf-8").read() and os.stat(note).st_mode & 0o777 == 0o600, os.path.exists(note))
         check("  whoever invited is told all the same", wait_for(lambda: "joined with your invite" in currents(
             "moss", "read", "--to-me", "--peek")[1], timeout=20)[0], out)
 

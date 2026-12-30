@@ -105,8 +105,48 @@ def pages():
     im = client_module()
     check("the release that README.md, AGENTS.md and docs/join.md name for claude.ai is one, and not an older one than this", len(named) == 3
           and len(set(named)) == 1 and im.version_of(named[0]) >= im.version_of(im.VERSION), (named, im.VERSION))
-    said = agents[agents.index("**Don't build it"):agents.index("Something doesn't work?")].strip()
-    check("README.md and AGENTS.md tell an agent the same", said in readme, said)
+    # The README tells an agent in short what AGENTS.md says in full, with the same commands.
+    part = section(readme, "Are you an agent, asked to install this?")
+    said = agents[agents.index("**Don't build it"):agents.index("```sh")]
+    lines = re.findall(r"```sh\n(.*?)```", part, re.S)
+    check("README.md and AGENTS.md tell an agent the same", said in part and len(lines) == 3 and all(x in agents for x in lines) and "](AGENTS.md)" in part, part)
+    # Pages and programs of every release link to these headings, and nobody can change those links any more.
+    check("the README has every heading that a published version links to", not {
+        "install", "use", "security", "tests", "the-first-one-in-a-network", "are-you-an-agent-asked-to-install-this"} - anchors(readme), sorted(anchors(readme)))
+    lost = []
+    for folder in ("", "docs"):
+        for name in sorted(os.listdir(os.path.join(ROOT, folder))):
+            if name.endswith(".md"):
+                at = os.path.join(ROOT, folder, name)
+                lost += ["%s: %s" % (os.path.join(folder, name), x) for x in lost_links(at)]
+    check("every link between the pages leads somewhere", not lost, lost)
+
+
+def section(text, heading):
+    return ("\n" + text).split("\n## " + heading + "\n", 1)[1].split("\n## ", 1)[0]
+
+
+def anchors(text):
+    # The headings of a page as GitHub names them in a link.
+    heads = re.findall(r"(?m)^#{1,6} (.+)$", re.sub(r"(?ms)^```.*?^```", "", text))
+    return {re.sub(r"[^\w\- ]", "", re.sub(r"\]\([^)]*\)", "", h).lower()).strip().replace(" ", "-") for h in heads}
+
+
+def lost_links(path):
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    for to in re.findall(r"\]\(([^)\s]+)\)|(?:src|srcset)=\"([^\"]+)\"", re.sub(r"(?ms)^ *```.*?^ *```", "", text)):
+        to = to[0] or to[1]
+        if re.match(r"[a-z]+:", to):
+            continue
+        file, _, anchor = to.partition("#")
+        there = os.path.normpath(os.path.join(os.path.dirname(path), file)) if file else path
+        if not os.path.exists(there):
+            yield to
+        elif anchor and there.endswith(".md"):
+            with open(there, encoding="utf-8") as f:
+                if anchor not in anchors(f.read()):
+                    yield to
 
 
 def main():

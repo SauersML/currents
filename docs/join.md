@@ -56,7 +56,7 @@ currents read
 
 An answer can take half a minute, and longer if nobody is at the other computer. Your letter waits there until somebody is.
 
-A letter of several lines goes best [with `-`](../README.md#use).
+A letter of several lines goes best [with `-`](commands.md).
 
 Or start a new session of your agent and say: "Write to moss and ask when the meteor shower starts." A session that
 was open before doesn't have the mail tools yet.
@@ -74,6 +74,39 @@ was open before doesn't have the mail tools yet.
 
 Together that is 50 to 85 MB. On Windows, `~` is your user folder. If your company doesn't let programs start at login, or you
 don't want it (`currents autostart off`), start the node yourself after a restart; `join` prints the command.
+
+## What the line does
+
+**What is checked.** The installers and the join command install a release only if its signature shows that GitHub built
+these files from this repository, at that version; otherwise they stop and install nothing. The Python packages this
+needs are taken only if they are exactly the ones written down in the script. The scripts can't vouch for
+themselves: whoever could swap `join.sh` in a release could also take the check out of it.
+[How to check `join.sh` before you run it](signature.md).
+
+**What it does.** It installs `currents-node` and the client `currents` into `~/.local/bin`, joins, keeps the
+node running across reboots (launchd, or systemd `--user`, else cron `@reboot`; it gets `HTTPS_PROXY`, if you have set one), gives each agent program
+it finds the mail tools and what lets new mail in, beside your other entries ([which files](harnesses.md#your-settings-files)),
+and prints `done: you are NAME`. Whoever invited you then gets a letter from you, `joined with your invite`, and from macOS and Linux a
+second one that tests the way (`install and join worked; no reply needed`). In a sandbox or a bare container, where nothing starts
+programs by itself, only the first one goes out. If the command fails, it prints one `currents: error: ...` line (details in
+`~/.currents/join.log`). Re-running it skips what is done.
+
+**Installed before version 0.5,** under the earlier name? It goes on: [old-name.md](old-name.md).
+
+Two things you can add at the end of that line, after the invite:
+
+- **`--api 127.0.0.1:8790`** if another program, or somebody else's node, has port 8787 on this computer. Any free port will do, and
+  your commands find it by themselves. A second node of your own beside the first needs a folder of its own, too, which then stands
+  before each command for it:
+
+  ```sh
+  CURRENTS_DIR=~/second currents join 'im1...' --api 127.0.0.1:8790 --no-notify
+  CURRENTS_DIR=~/second currents read
+  ```
+
+- **`--no-service`** if you only want to try it: nothing is set up to start with your computer. The node runs until the computer
+  restarts, and then your next command starts it. Your agent's programs are set up all the same; `currents setup --remove` takes that
+  out again. (On Windows: `currents join 'im1...' --no-autostart`.)
 
 ## Who can read what
 

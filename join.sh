@@ -536,6 +536,8 @@ self_test() {
 # The first screen, the same as the first letter from the node. One from before 0.5.6 has none.
 if [ -s "$WORK/screen" ] && screen=$(cat "$WORK/screen") || screen=$("$IMC" --as "$NAME" welcome ${TEST_TO:+--inviter "$TEST_TO"} 2>>"$LOG"); then
     printf '\n%s\n' "$screen"
+    # Only now it has been seen: the first letter, which says the same, then comes as one line.
+    [ ! -f "$WORK/screen.seen" ] || mv -f "$WORK/screen.seen" "$IM/welcome-$NAME.json" 2>/dev/null || true
     [ "$TYPED" = currents ] || say "the command currents is there in every new terminal; in this one, type $TYPED"
 elif [ -z "$START" ] && [ -n "$TEST_TO" ]; then
     say "write to them: $TYPED send --to $TEST_TO \"hi\"   (it can take half a minute to arrive)"

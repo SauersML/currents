@@ -3623,6 +3623,16 @@ def refused_in_a_restart():
     print("ok: a node that another command restarts is waited for, one that is off isn't")
 
 
+def long_runs_in_a_notice():
+    """Whatever stands in a letter, the notice about it is ready at once: no pattern goes over a long run of blanks again and again."""
+    im = load()
+    for text in ("<" + " " * 100000, "</" + " " * 100000, "<" + " \t" * 50000 + "/", "< " * 50000, "<" * 100000, "</ " * 30000):
+        began = time.monotonic()
+        im._notice_line(text)
+        assert time.monotonic() - began < 5, (text[:4], time.monotonic() - began)
+    print("ok: a notice is ready at once, also for a long run of blanks")
+
+
 def started_this_moment():
     """A program that was started this moment can still show the command line of the one that started it: it is looked at again."""
     im = load()
@@ -5045,7 +5055,7 @@ def restarting():
                 return
             if state["refuse"]:
                 return self.reply({"error": "no"}, state["refuse"])
-            self.reply({"ok": True})
+            self.reply({"cert": "a cert"} if self.path == "/api/agents" else {"ok": True})
 
         def reply(self, obj, status=200):
             body = json.dumps(obj).encode()
@@ -5183,8 +5193,24 @@ def restarting():
         state.update(cut=2)
         try:
             assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == before + 3, posts
+            # So is a new name's key, signed anew each time: else the program that gets the name is not set up.
+            state.update(cut=2)
+            assert im.certify(ident) == "a cert" and len({json.loads(p)["ts"] for p in posts[before + 3:]}) == 3 == len(posts) - before - 3, posts
         finally:
             im._handover = False
+        # Without a hand-over, too, as it does no harm twice; what the node refuses is asked once.
+        im._node_info.clear()
+        del posts[before:]
+        state.update(cut=1)
+        assert im.certify(ident) == "a cert" and len(posts) == before + 2, posts
+        state.update(refuse=409)
+        try:
+            im.certify(ident)
+            raise AssertionError("no failure")
+        except im.Fail as e:
+            assert str(e).startswith("409 ") and len(posts) == before + 3, (e, posts)
+        finally:
+            state.update(refuse=0)
         del posts[before:]
         # A proxy in the environment is for other addresses: nothing for the node goes there.
         proxied = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "all_proxy", "no_proxy", "NO_PROXY")}
@@ -7585,6 +7611,7 @@ if __name__ == "__main__":
     reset_before_the_answer()
     refused_in_a_restart()
     started_this_moment()
+    long_runs_in_a_notice()
     stopped_until_it_comes_back()
     why_the_old_folder_stays()
     changes_after_a_new_key()

@@ -12325,6 +12325,17 @@ class _SettingUp(_CursorLock):
         super().__exit__(*exc)
 
 
+def before_first_letter(ident, seq):
+    # SEQ, or the place before the node's first letter to a new name (how to answer, what wakes it), if that is all it ever got and nobody
+    # has read it: when a setup breaks off after the name was certified, the next one comes later than that letter.
+    if "readers" not in new_in(ident):
+        return seq
+    page = api(ident, "GET", "/api/messages?to_me=1&after=0&limit=2", timeout=10)
+    letters = page["messages"]
+    first = len(letters) == 1 and not page.get("more") and from_node(letters[0]) and letters[0].get("thread") == "readers"
+    return min(seq, letters[0]["seq"] - 1) if first else seq
+
+
 def start_cursor(ident, name):
     # (path, seq) of the watch cursor NAME, starting it at the node's newest message if there is none yet.
     path = watch_cursor(ident, name)
@@ -12332,6 +12343,8 @@ def start_cursor(ident, name):
         return path, read_cursor(path)
     except FileNotFoundError:
         seq = api(ident, "GET", "/api/me", timeout=10)["last_seq"]
+        if name == "notify":
+            seq = before_first_letter(ident, seq)
         try:
             write_private(path, str(seq), create=True)
         except FileExistsError:

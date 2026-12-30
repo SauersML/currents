@@ -350,6 +350,30 @@ def main():
         check("bob's off keeps alice's hooks and the skill", rc == 0 and os.path.exists(skill)
               and any("--as alice" in c for c in hook_commands(settings(user_settings), "Stop")), out + err)
 
+        # A setup that broke off after the name was certified (s.pi has its key and its first letter, and no program): the next one
+        # still brings that letter. What the name has read, or what came to one that got more than that, is not told again.
+        def set_up_later(who, *before):
+            cl(who, "whoami")
+            wait_for(lambda: "You are %s in Currents" % who in cl(who, "read", "--to-me", "--peek")[1], timeout=30)
+            for args in before:
+                cl(*args)
+            rc, out, err = cl(who, "notify", "install", "claude-code")
+            p = [c for c in hook_commands(settings(user_settings), "UserPromptSubmit") if "--as %s " % who in c + " "]
+            said = run_hook(p[0], "UserPromptSubmit", session="later-" + who) if p else (1, "", out + err)
+            cl(who, "notify", "off")
+            # What is still new for its notices: the letters after the place where they begin.
+            begins = [f for f in os.listdir(client_dir) if f.endswith("-%s-notify.last" % who)]
+            with open(os.path.join(client_dir, begins[0])) as f:
+                new = int(f.read())
+            new = [m["text"] for m in json.loads(cl(who, "read", "--to-me", "--peek", "--json", "--after", str(new))[1] or "[]")]
+            return said[1] + said[2], new
+        said, _ = set_up_later("s.pi")
+        check("a name that is set up later than it was certified still gets its first letter", "You are s.pi in Currents" in said, said[-600:])
+        said, new = set_up_later("s.has-read", ("s.has-read", "read", "--to-me"))
+        check("not one that it has read", "You are s.has-read" not in said and new == [], (said, new))
+        said, new = set_up_later("s.long-here", ("bob", "send", "--to", "s.long-here", "an old letter"))
+        check("nor anything where other letters are there already", "an old letter" not in said and new == [], (said, new))
+
         # Opt out: hooks go, other hooks stay, and a hook still configured somewhere stays silent.
         rc, out, err = cl("alice", "notify", "off")
         s = settings(user_settings)

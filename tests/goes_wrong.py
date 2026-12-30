@@ -430,6 +430,18 @@ def restart_without_a_program(net):
         did = open(calls).read() if os.path.exists(calls) else ""
         check("the same where the system runs it", rc == 1 and "doesn't run here" in out and runs_on()
               and not any(w in did for w in ("kickstart", "bootstrap", "restart")), out + did)
+        # Started through another program: the node's is among its words.
+        line = "%s run %s" % (broken, config)
+        for by, words in (("env", ["/usr/bin/env", broken, "run", config]), ("nice", ["/usr/bin/nice", "-n", "5", broken, "run", config]), ("a shell", ["/bin/sh", "-c", line])):
+            with open(service, "w") as f:
+                f.write("<array>%s</array>" % "".join("<string>%s</string>" % x for x in words) if mac
+                        else "[Service]\nExecStart=%s\n" % " ".join('"%s"' % x for x in words))
+            if os.path.exists(calls):
+                os.unlink(calls)
+            rc, out = net.client("a", "restart", "--config", config, **env)
+            did = open(calls).read() if os.path.exists(calls) else ""
+            check("the same where the system starts it through %s" % by, rc == 1 and "doesn't run here" in out and runs_on()
+                  and not any(w in did for w in ("kickstart", "bootstrap", "restart")), out + did)
         os.unlink(service)
 
 

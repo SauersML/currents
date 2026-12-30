@@ -6561,6 +6561,16 @@ def service_files_are_read():
             with open(plist, "wb") as f:
                 plistlib.dump({"ProgramArguments": [x for x in ("/x/" + name, more, conf) if x]}, f)
             assert im.service_program(plist) == ("/x/" + name if its else None), (name, im.service_program(plist))
+        for argv, its in ((["/usr/bin/caffeinate", "-i", node, "run", conf], node), (["/bin/sh", "-c", "exec '%s' run \"$0\"" % node, conf], node), (["/bin/sh", "-lc", "/x/currents-node run /y; true"], "/x/currents-node"),
+                          (["/bin/sh", "-c", "it's /x/currents-node run /y"], None), (["/bin/sh", "/x/my-node.sh", conf], None), (["./currents-node", "run", conf], None)):
+            with open(plist, "wb") as f:
+                plistlib.dump({"ProgramArguments": argv, "WorkingDirectory": "/x"}, f)
+            assert im.service_program(plist) == its and (its or im.starts_nothing(plist) is None), (argv, im.service_program(plist))
+        # caffeinate leaves a process that has the node's whole command line after its own words.
+        real, im.command_lines = os.path.join(d, "currents-node"), lambda pids=None: {1: "/usr/bin/caffeinate -i %s run %s" % (real, conf), 2: "%s run %s" % (real, conf)}
+        with open(real, "w"):
+            pass
+        assert im.running_program(conf) == real, im.running_program(conf)
     print("ok: a service's file is read as launchd and systemd read it")
 
 

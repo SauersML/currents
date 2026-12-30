@@ -170,6 +170,8 @@ def main():
                 served = int(f.read()) in alone
             check("the system refuses (%s): %s" % (how, "it is asked again, and has the node" if how == "once" else "the node runs, and it is said that nothing starts it again"),
                   rc == 0 and len(alone) == 1 and "the node runs again" in out and ("but not by its service" in out) == (how != "once") and served == (how == "once") and "its program: " + own in out, (out, alone, served))
+        rc, out = cl("restart", "--bin", release)
+        check("  and one that somebody names then is taken", rc == 0 and "but not by its service" in out and "its program: " + release in out, out)
         os.unlink(os.path.join(home, "refuses"))
         # A program that somebody built, newer than what is installed.
         install("0.4.9")

@@ -5864,9 +5864,13 @@ def is_node_name(path):
 
 
 def service_program(file):
-    # The node's program that the system starts by FILE; None where that is something of the person's own, by its name or by its words.
+    # The node's program that the system starts by FILE, also through another one (env, caffeinate, sh -c); None where that is something of the person's own.
     words = service_words(file)
-    return words[0] if words[1:2] == ["run"] and os.path.isabs(words[0]) and is_node_name(words[0]) else None
+    for before, said in list(zip(words, words[1:])):
+        if re.fullmatch(r"-\w*c", before) and " " in said:
+            with contextlib.suppress(ValueError):  # a quote that isn't closed
+                words += shlex.split(said)
+    return next((x for x, then in zip(words, words[1:]) if then == "run" and os.path.isabs(x) and is_node_name(x)), None)
 
 
 def is_script(path):
@@ -5905,10 +5909,8 @@ def starts_nothing(file):
 
 def running_program(config):
     # The file that the node of CONFIG was started from, by its command line; None when that can't be seen, or has no whole path.
-    for line in command_lines().values():
-        if line.startswith("/") and is_node_of(line, config):
-            return re.match(r"(.*?-node[\w.-]*) run ", line, re.S)[1]
-    return None
+    said = [re.match(r"(.*?-node[\w.-]*) run ", line, re.S)[1] for line in command_lines().values() if line.startswith("/") and is_node_of(line, config)]
+    return next((x for x in said if os.path.isfile(x)), None)  # caffeinate or a shell beside it has the same words after its own
 
 
 def take_by_service(exe):
@@ -6375,7 +6377,7 @@ def restart_node(a, config):
     log, started, before_it, told = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config), 0
     served = bool(by and by())
     if not served:
-        exe = exe or by and its or program()  # before anything is stopped: what the service starts, if that is a program, as it was tried
+        exe = exe or by and not a.bin and its or program()  # before anything is stopped: what the service starts, if that is a program, as it was tried
         stop(pids)
         if not gone(15):  # one that hangs
             for p in pids:

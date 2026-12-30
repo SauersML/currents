@@ -330,14 +330,18 @@ def main():
                                                                                          nkey)[1].get("currents", [])}, timeout=20)
         check("ui --node (the node key) opens a view of every current the node holds, once its agents consent", rc == 0 and got,
               out[-160:])
+        look = lambda k, q: ui_req("GET", api["mac"], "/ui/api/search?q=" + q, k)
+        nothing = look(nkey, "zebra")
+        got, _ = wait_for(lambda: any(h["line"] == "secret one" for h in look(nkey, "secret%20one")[1].get("hits", [])), timeout=20)
+        check("a node view finds a letter by its words, once all who read it consent", got, look(nkey, "secret%20one"))
         cl("ops.bob", "ui-consent", "off")
         got, _ = wait_for(lambda: not [m for m in ui_req("GET", api["mac"], "/ui/api/messages?current=alice/plan&limit=50",
                                                          nkey)[1].get("messages", []) if m["from"] == "ops.bob"], timeout=20)
         check("a withdrawn consent hides that agent's mail and the private currents it reads", got)
-        # Words of alice/plan, which her own view finds; a node view has no search.
-        (st, got), (no, _) = (ui_req("GET", api["mac"], "/ui/api/search?q=secret%20one", k) for k in (key, nkey))
-        check("a view of one agent's mail finds a letter by its words, one of the whole node does not search",
-              st == 200 and any(h["line"] == "secret one" for h in got["hits"]) and no == 403, (st, no, got))
+        # Words of alice/plan, which her own view still finds.
+        (st, got), hidden = look(key, "secret%20one"), look(nkey, "secret%20one")
+        check("a view of one agent's mail finds a letter by its words; one of the whole node hears nothing of it any more, as of a word that is nowhere",
+              st == 200 and any(h["line"] == "secret one" for h in got["hits"]) and hidden == nothing and nothing[0] == 200 and not nothing[1]["hits"], (st, hidden, nothing, got))
         st, _ = ui_req("POST", api["mac"], "/ui/api/messages", nkey, {"current": "release", "text": "from the node view"})
         check("a node view never posts", st == 403, str(st))
         # A local agent of a member's node that is not in the current learns nothing about it from /ui, as from GET /api/current.

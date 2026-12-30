@@ -5317,6 +5317,58 @@ mod tests {
         Ok(())
     }
 
+    /// A view of the whole node finds the letters that it shows and no other: whoever has not agreed, as the writer or as a reader of a
+    /// private one, is found by no word, and neither a number nor "more" says that there is something.
+    #[test]
+    fn a_node_view_finds_only_what_it_shows() -> Result<()> {
+        let s = derived_store()?;
+        let view = Caller::node_view(i64::MAX);
+        let mut n = 0;
+        let mut put = |thread: &str, mode: &str, kind: &str, from: &str, readers: Option<&str>, text: Option<&str>| {
+            n += 1;
+            put_row(&s, &format!("e{n}"), "2026-12-01T10:00:00.000Z", thread, mode, kind, from, text, readers, &["kA"], None, "n")
+        };
+        for _ in 0..3 {
+            for from in ["moss", "fern"] {
+                put("tea", "members", "mail", from, None, Some(&format!("tea of {from}")))?;
+                put("plan", "private", "post", from, Some(",moss,"), Some("tea in private"))?;
+                put("plan", "private", "post", from, Some(",moss,fern,"), Some("tea for two"))?;
+                put("tea", "members", "receipt", from, None, Some("tea receipt"))?;
+                put("tea", "members", "mail", from, None, None)?;
+            }
+        }
+        // The newest are fern's, so a page of moss's letters has to go past them.
+        for _ in 0..30 { put("tea", "members", "mail", "fern", None, Some("tea kettle"))?; }
+        let find = |words: &str, by: Option<&str>, limit: i64| -> Result<(Vec<i64>, bool)> {
+            let q = Query { words: words.split(' ').map(small).collect(), by: by.map(String::from), latest: Some(limit), ..Default::default() };
+            let (rows, more) = s.search(&q, &view)?;
+            Ok((rows.iter().map(|r| r.id).collect(), more))
+        };
+        let shown = || -> Result<Vec<i64>> {
+            let mut ids = vec![];
+            for t in ["tea", "plan"] { ids.extend(s.thread_causal(t, &view, &Query { limit: Some(500), ..Default::default() }, MAX_TEXT)?.0.iter().map(|r| r.id)); }
+            ids.sort();
+            Ok(ids)
+        };
+        let nothing: (Vec<i64>, bool) = (vec![], false);
+        assert_eq!((find("tea", None, 100)?, shown()?), (nothing.clone(), vec![]), "nobody has agreed");
+        s.set_consent("moss", true, "2026-12-01T10:00:00.000Z")?;
+        let (all, more) = find("tea", None, 100)?;
+        assert_eq!((all.len(), more, &all), (6, false, &shown()?), "moss's own, and the private ones that moss alone reads");
+        assert_eq!(find("tea", None, 6)?, (all.clone(), false), "a full page, and no older one is hinted at");
+        assert_eq!(find("tea", None, 5)?, (all[1..].to_vec(), true), "what is older and shows is said");
+        for (words, by) in [("kettle", None), ("fern", None), ("two", None), ("receipt", None), ("tea", Some("fern"))] {
+            for limit in [1, 100] { assert_eq!(find(words, by, limit)?, nothing, "{words} {by:?}"); }
+        }
+        assert_eq!(find("zebra", None, 100)?, nothing, "just as a word that is nowhere");
+        s.set_consent("fern", true, "2026-12-01T10:00:00.000Z")?;
+        assert_eq!(find("tea", None, 100)?, (shown()?, false));
+        assert_eq!((find("kettle", None, 100)?.0.len(), find("two", None, 100)?.0.len()), (30, 6));
+        s.set_consent("fern", false, "2026-12-01T10:00:01.000Z")?;
+        assert_eq!((find("tea", None, 100)?, find("kettle", None, 1)?), ((all, false), nothing), "taken back");
+        Ok(())
+    }
+
     /// No page more in S, as on a full disk; tokens are used, from the FIRST-th on, until that shows. The next one.
     fn fill(s: &Store, iat: i64, first: usize) -> Result<usize> {
         let pages: i64 = s.conn().query_row("PRAGMA page_count", [], |r| r.get(0))?;

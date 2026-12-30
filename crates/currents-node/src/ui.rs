@@ -611,11 +611,8 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
 }
 
 /// GET /ui/api/search?q=WORDS[&from=][&limit=]: a line of each letter with these words, as GET /api/search gives an agent.
-/// Nothing is marked as read by it. Not for a node view: it is about one agent's letters.
+/// Nothing is marked as read by it. A node view finds what it shows, by the same rule (`visible_sql`), and hears nothing of the rest.
 async fn search(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
-    if who.is_node_view() {
-        return Err(ApiError::new(403, "a node view has no search in letters"));
-    }
     let p = params(&raw);
     let ask = json!({ "q": p.get("q"), "from": p.get("from"), "limit": p.get("limit").and_then(|v| v.parse::<i64>().ok()) });
     let turn = tokio::time::timeout(PAUSE, s.ui.searches.clone().acquire_owned()).await.ok().and_then(Result::ok)
@@ -739,9 +736,9 @@ mod tests {
         assert_eq!(made.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(201));
     }
 
-    /// The pages of a computer search one after the other, and a view of the whole node not at all.
+    /// The pages of a computer search one after the other, a view of the whole node among them.
     #[tokio::test]
-    async fn one_search_at_a_time_and_none_for_a_node_view() {
+    async fn one_search_at_a_time_also_for_a_node_view() {
         use super::{search, AppState, Caller, RawQuery, State, Viewer};
         let (node, alice, _, _, _rx) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
@@ -751,10 +748,10 @@ mod tests {
         let other = s.ui.searches.clone().try_acquire_owned().expect("the turn was given back");
         let beside = tokio::time::timeout(std::time::Duration::from_millis(300), ask(&who)).await;
         assert!(beside.is_err(), "beside another one");
-        drop(other);
-        assert_eq!(ask(&who).await.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(200));
         let node_view = Caller::node_view(i64::MAX);
-        assert_eq!(ask(&node_view).await.map(|_| ()).unwrap_err().status, 403);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), ask(&node_view)).await.is_err(), "it takes its turn, too");
+        drop(other);
+        for who in [&who, &node_view] { assert_eq!(ask(who).await.map(|r| r.status().as_u16()).map_err(|e| e.message), Ok(200)); }
     }
 
     /// A large request is known by its first 16 bytes, however they are cut into pieces on the way.

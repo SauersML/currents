@@ -393,6 +393,25 @@ def right_to_left(d):
     check("Hebrew begins at the right, its lists, too", got[0][1] == 0 and got[0][0] > 100 and got[1][1] == 0 and got[2] == "rtl", got)
     got = d.js("(() => { const b = lay('hello, garden'); return gap(b.querySelector('p')); })()")
     check("English still at the left", got[0] == 0, got)
+    # inOrder: the characters of an element as they stand, from left to right, line after line.
+    d.js("window.inOrder = e => { const w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), all = []; for (let n; (n = w.nextNode());) for (let i = 0; i < n.data.length; i++) { "
+         "const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 1); const b = r.getBoundingClientRect(); if (b.width) all.push([Math.round(b.top), b.left, n.data[i]]); } "
+         "return all.sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(c => c[2]).join(''); }; "
+         "window.broad = s => { const b = lay(s); b.style.width = '1100px'; return b; }; 1")
+    away, there = "https://garden.example/%s/https://beans.example", "https://garden.example/beans"
+    for what, letter, shown in (
+            ("plain", "%s " + away, away), ("in bold", "%s **" + away + "**", away), ("in a list", "- %s " + away, away),
+            ("in a table", "| a |\n|---|\n| %s " + away + " |", away), ("beside a link's own text", "%s [beans](" + away + ")", "beans (" + away + ")")):
+        for one in (garden[0], "\u0627"):
+            got = d.js("(() => { const a = broad(%s).querySelector('a'); a.onpointerdown(); return [inOrder(a), decodeURI(a.href)]; })()" % json.dumps(letter % (one, one)))
+            check("an address with a letter from right to left begins with where it goes, %s" % what, got == [shown % one, away % one], ascii(got))
+    thanks, hello = "\u0634\u0643\u0631\u0627", "\u0645\u0631\u062d\u0628\u0627"
+    for letter, shown in (("%s %s %s." % (peace, there, garden), ".%s %s %s" % (garden[::-1], there, peace[::-1])),
+                          ("%s %s %s" % (hello, there, thanks), "%s %s %s" % (thanks[::-1], there, hello[::-1])),
+                          ("see %s %s %s today" % (peace, there, garden), "see %s %s %s today" % (peace[::-1], there, garden[::-1])),
+                          ("see %s and 5 beans" % there, "see %s and 5 beans" % there)):
+        got = d.js("inOrder(broad(%s))" % json.dumps(letter))
+        check("the words around a link stay where they are", got == shown, ascii([got, shown]))
     check("the field turns with what is typed", d.js("getComputedStyle((V && V.c.ta) || document.body).direction") == "ltr"
           and d.js("V.c.ta.value = %s; getComputedStyle(V.c.ta).direction" % json.dumps(peace)) == "rtl")
     d.js("V.c.ta.value = ''; 1")

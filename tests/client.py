@@ -5132,8 +5132,9 @@ def restarting():
     b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
     pub = "ed25519:" + b64u(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     ident = {"name": "moss", "sub": "agent:moss", "seed": "11" * 32}
-    posts, stolen, state = [], [], {"impostor": False, "cut": 0, "hang_up": False, "proofs": 0, "refuse": 0}
+    posts, stolen, state = [], [], {"impostor": False, "cut": 0, "hang_up": False, "proofs": 0}
     lines = []  # the connections made to it
+    certified, said_of = {}, []  # name -> key, as the node keeps them; what it answered to each request for a certificate
 
     class H(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # as the node: its proof and the request go over one connection
@@ -5156,13 +5157,17 @@ def restarting():
 
         def do_POST(self):
             posts.append(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/api/agents":  # done before the answer, which may be lost
+                p = json.loads(posts[-1])
+                said_of.append(201 if p["name"] not in certified else 200 if certified[p["name"]] == p["key"] else 409)
+                certified.setdefault(p["name"], p["key"])
             if state["cut"]:  # so many times
                 state["cut"] -= 1
                 self.close_connection = True
                 return
-            if state["refuse"]:
-                return self.reply({"error": "no"}, state["refuse"])
-            self.reply({"cert": "a cert"} if self.path == "/api/agents" else {"ok": True})
+            if self.path == "/api/agents":
+                return self.reply({"cert": "a cert"} if said_of[-1] < 300 else {"error": "another key"}, said_of[-1])
+            self.reply({"ok": True})
 
         def reply(self, obj, status=200):
             body = json.dumps(obj).encode()
@@ -5300,24 +5305,24 @@ def restarting():
         state.update(cut=2)
         try:
             assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == before + 3, posts
-            # So is a new name's key, signed anew each time: else the program that gets the name is not set up.
+            # So is a new name's key: the node certified it, the answer was lost, and the next one is signed anew.
             state.update(cut=2)
-            assert im.certify(ident) == "a cert" and len({json.loads(p)["ts"] for p in posts[before + 3:]}) == 3 == len(posts) - before - 3, posts
+            assert im.certify(ident) == "a cert" and said_of == [201, 200, 200], said_of
+            assert len({json.loads(p)["ts"] for p in posts[before + 3:]}) == 3, posts
+            # Or nothing listens there for a moment.
+            down()
+            up(after=1.0)
+            assert im.certify(ident) == "a cert" and said_of[3:] == [200], said_of
         finally:
             im._handover = False
         # Without a hand-over, too, as it does no harm twice; what the node refuses is asked once.
-        im._node_info.clear()
-        del posts[before:]
         state.update(cut=1)
-        assert im.certify(ident) == "a cert" and len(posts) == before + 2, posts
-        state.update(refuse=409)
+        assert im.certify(ident) == "a cert" and said_of[4:] == [200, 200], said_of
         try:
-            im.certify(ident)
+            im.certify(dict(ident, seed="22" * 32))
             raise AssertionError("no failure")
         except im.Fail as e:
-            assert str(e).startswith("409 ") and len(posts) == before + 3, (e, posts)
-        finally:
-            state.update(refuse=0)
+            assert str(e).startswith("409 ") and said_of[6:] == [409], (e, said_of)
         del posts[before:]
         # A proxy in the environment is for other addresses: nothing for the node goes there.
         proxied = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "all_proxy", "no_proxy", "NO_PROXY")}

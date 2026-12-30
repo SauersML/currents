@@ -196,6 +196,11 @@ def main():
         old = number()
         rc, out = cl("restart", "--bin", named, **there)
         check("  restart finds it", rc == 0 and "the node runs again" in out and number() != old, out)
+        old = number()
+        with open(os.path.join(reed, "node", "node.pid"), "w") as f:
+            f.write("0\n")  # started by hand, without a note of its number: then it is found by its command line
+        rc, out = cl("restart", "--bin", named, **there)
+        check("  also without the note of its number", rc == 0 and "the node runs again" in out and number() not in (0, old), out)
         rc, out = cl("stop", **there)
         check("  and so does stop", rc == 0 and "the node is stopped" in out, out)
         net.nodes["a"].stop()

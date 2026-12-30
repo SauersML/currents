@@ -181,6 +181,13 @@ check("two builds that differ are seen", one != two and len(set(apple.sums(1, 2,
 check("  and part 2 with a node of its own is not taken", "sha256" in refused(take, other), refused(take, other))
 got = take(round_(two=b"other bytes", again=True), 3)
 check("  but with the node of part 1 it is: the suites of that run, the Rust tests of the first", got["passed/aarch64-macos.part2"] == b"of part 1's node" and got["passed/aarch64-macos.rust1"] == b"all a\na", got)
+late = round_()   # try 1 stored its node before its suites failed; GitHub keeps that beside the one of the last try
+late.put(1, "currents-node-aarch64-apple-darwin", {"currents-node": b"of try 1", "currents-node.sha256": "x"}, created_at="2026-12-29T09:00:00Z")
+try:
+    got = take(late)["node/currents-node"]
+except apple.Wrong as e:
+    got = e
+check("a file of an earlier try beside it: the one of the last try is taken", got == NODE, got)
 for what, change in (("a file too many", {"suites_passed_aarch64_macos_1": {"files": {"aarch64-macos.part1": "a", "x86_64-linux.part1": "b"}}}),
                      ("a file of another system", {"suites_passed_aarch64_macos_1": {"files": {"x86_64-linux.part1": "b"}}}),
                      ("a file that leads elsewhere", {"apple_note_1": {"files": {"../apple1.json": note("1")}}}),

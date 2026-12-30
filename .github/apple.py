@@ -128,11 +128,12 @@ def files_of(run, name, names, ask=api):
     if run["status"] != "completed" or run["conclusion"] != "success":
         raise Wrong("run %d is not green" % run["id"])
     there = [x for x in json.loads(ask("actions/runs/%d/artifacts?per_page=100&name=%s" % (run["id"], name)))["artifacts"] if x["name"] == name]
+    there = [x for x in there if when(x["created_at"]) >= when(run["run_started_at"])]   # GitHub keeps those of earlier tries under the same name
     if len(there) != 1:
-        raise Wrong("run %d has %d artifacts called %s" % (run["id"], len(there), name))
+        raise Wrong("run %d has %d artifacts called %s from its last try" % (run["id"], len(there), name))
     it = there[0]
-    if it["expired"] or it["size_in_bytes"] > LARGEST or when(it["created_at"]) < when(run["run_started_at"]):
-        raise Wrong("%s of run %d is not of its last try, or too large" % (name, run["id"]))
+    if it["expired"] or it["size_in_bytes"] > LARGEST:
+        raise Wrong("%s of run %d is no longer there, or too large" % (name, run["id"]))
     packed = ask("actions/artifacts/%d/zip" % it["id"])
     if it["digest"] != "sha256:" + hashlib.sha256(packed).hexdigest():
         raise Wrong("%s of run %d is not what was stored" % (name, run["id"]))

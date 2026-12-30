@@ -1101,8 +1101,9 @@ function buildView() {
   const go = el('div', 'goto'), way = el('button', 'btn'), said = el('span'); way.type = 'button'; way.hidden = true; said.setAttribute('role', 'status'); go.append(said, way);
   const since = el('div', 'asof'); since.setAttribute('role', 'status'); since.hidden = true;
   V = { head: el('header'), scroll, more, later, msgs, way, said, since, c: null, pinned: true };
-  V.seen = new IntersectionObserver(es => {
-    for (const e of es) if (e.isIntersecting) { V.seen.unobserve(e.target); S.unseen.delete(e.target.dataset.env); }
+  const seen = V.seen = new IntersectionObserver(es => {
+    if (!V || V.seen !== seen) return seen.disconnect();  // it tells a little later: the thread can be closed by then
+    for (const e of es) if (e.isIntersecting) { seen.unobserve(e.target); S.unseen.delete(e.target.dataset.env); }
     point();
   }, { root: scroll });
   // Not while its height changes: then it is not the reader who left the end. V.tall: the height last measured, none yet right after the view was opened.

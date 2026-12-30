@@ -1056,6 +1056,7 @@ struct SyncProto {
     /// What each look of `Ctx::doubt` found.
     #[cfg(test)]
     found: Arc<std::sync::Mutex<Vec<Gone>>>,
+    said_on: SaidOn,
     /// Who asked what, by the first word of the question.
     #[cfg(test)]
     asked: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
@@ -1092,6 +1093,43 @@ impl Lines {
     }
 }
 
+/// The connection on which a guest's node said last that it has something, by peer. The guest's node opened it, so it is there now, also
+/// where this node knows no address any more that leads to it, as after its program was ended without a word and runs again. If it is the
+/// one that it keeps (`Lines`), it answers on it. Each is tried once, for `SAID_ON_WAIT` in all.
+#[derive(Debug, Clone, Default)]
+struct SaidOn(Arc<std::sync::Mutex<HashMap<EndpointId, Connection>>>, Arc<tokio::sync::Notify>);
+
+impl SaidOn {
+    fn put(&self, conn: &Connection) {
+        self.0.lock().unwrap().insert(conn.remote_id(), conn.clone());
+        self.1.notify_waiters();
+    }
+
+    /// Returns once there is one.
+    async fn take(&self, peer: &EndpointId) -> Connection {
+        loop {
+            let more = self.1.notified();
+            tokio::pin!(more);
+            more.as_mut().enable();
+            if let Some(conn) = self.0.lock().unwrap().remove(peer).filter(|c| c.close_reason().is_none()) { return conn; }
+            more.await;
+        }
+    }
+
+    /// Whether CONN's peer is still a guest here, and may be asked on it: it may have been taken off the trust file since it spoke, and then the
+    /// connection is closed, or be trusted in full by now, and then it is dialled like any other.
+    fn still_guest(node: &Node, conn: &Connection) -> bool {
+        let (members, peer) = (node.members.read().unwrap(), conn.remote_id());
+        if !members.is_node(peer.as_bytes()) { conn.close(403u32.into(), b"not a member node"); }
+        members.is_node(peer.as_bytes()) && members.is_scoped(peer.as_bytes())
+    }
+
+    fn end(&self, conn: &Connection) {
+        let mut on = self.0.lock().unwrap();
+        if on.get(&conn.remote_id()).is_some_and(|c| c.stable_id() == conn.stable_id()) { on.remove(&conn.remote_id()); }
+    }
+}
+
 /// Closes a connection this node opened for one sync, also when that breaks off, unless it was kept (`Lines`).
 struct Opened(Connection, Lines);
 
@@ -1110,7 +1148,7 @@ impl SyncProto {
     fn new(node: Arc<Node>) -> Self {
         SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)), each: Default::default(),
                     open: Default::default(), patience: IDLE_TIMEOUT, lines: Lines::default(), doubted: Default::default(),
-                    back: Default::default(),
+                    back: Default::default(), said_on: SaidOn::default(),
                     #[cfg(test)] found: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
     }
 
@@ -1132,6 +1170,7 @@ impl ProtocolHandler for SyncProto {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let _place = self.place(&conn);
         let done = self.serve(&conn).await;
+        self.said_on.end(&conn);
         if self.lines.is(&conn) { self.lines.end(&conn); }
         done
     }
@@ -1174,8 +1213,9 @@ impl SyncProto {
             }
             // A peer that has something says so on the connection that is kept. On another one: it may have lost that, for instance because
             // its program was ended, and then nobody answers there.
-            if matches!(serde_json::from_slice::<(String, Req)>(&req), Ok((_, Req::Pull))) && self.lines.get(&conn.remote_id()).is_some_and(|l| l.stable_id() != conn.stable_id()) {
-                self.doubted.lock().unwrap().insert(conn.remote_id());
+            if matches!(serde_json::from_slice::<(String, Req)>(&req), Ok((_, Req::Pull))) {
+                if self.lines.get(&conn.remote_id()).is_some_and(|l| l.stable_id() != conn.stable_id()) { self.doubted.lock().unwrap().insert(conn.remote_id()); }
+                if node.members.read().unwrap().is_scoped(&peer) { self.said_on.put(conn); }
             }
             // Only from a guest's node: that one keeps the connection.
             if !self.lines.is(conn) && node.members.read().unwrap().is_scoped(&peer)
@@ -1800,7 +1840,7 @@ impl Keeper {
         relay_mode(&relay_entries(&node.members.read().unwrap(), &cfg.relay))?;
         *node.net_way.lock().unwrap() = crate::ways::Ways::new(cfg.proxy.as_deref());
         let chores = chores(cfg, &node)?;
-        let net = if block_in_place(|| node.is_alone())? { None } else { Some(open(cfg, node.clone(), outbound.clone()).await.map_err(|e| e.context(why_shut(cfg)))?) };
+        let net = if block_in_place(|| node.is_alone())? { None } else { Some(open(cfg, node.clone(), outbound.clone(), false).await.map_err(|e| e.context(why_shut(cfg)))?) };
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let pulse = Arc::new(AtomicU64::new(0));
         let (_guarded, ended) = std::sync::mpsc::channel();
@@ -1862,6 +1902,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
               watch: Watch, pulse: Arc<AtomicU64>, restart: Restart, mut stopped: tokio::sync::oneshot::Receiver<()>) {
     let mut wait = watch.alone;
     let mut pause = Duration::from_secs(1);
+    let mut fresh = false;
     loop {
         let Some(open_net) = net.take() else {
             if alone(&node).await {
@@ -1874,7 +1915,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
                 if alone(&node).await { continue; }
                 tracing::info!("another node may come: opening the network");
             }
-            match open(&cfg, node.clone(), outbound.clone()).await {
+            match open(&cfg, node.clone(), outbound.clone(), fresh).await {
                 Ok(n) => {
                     (net, pause) = (Some(n), Duration::from_secs(1));
                     node.net_fault.lock().unwrap().take();
@@ -1916,6 +1957,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
             Closed::Alone => tracing::info!("the last other node has left the trust file; closing the network"),
             Closed::Stopped => {}
         }
+        fresh = matches!(why, Closed::Failed(_));
         let (closed, ended) = open_net.close().await;
         if let Err(e) = closed { tracing::warn!("closing the network: {e:#}"); }
         match why {
@@ -2244,6 +2286,9 @@ const WHOLE_EVERY: Duration = Duration::from_secs(600);
 const LINE_WAIT: Duration = Duration::from_secs(10);
 /// The same where the peer has just spoken on another connection. One that is only slow gets another connection, and loses nothing.
 const DOUBTED_WAIT: Duration = Duration::from_secs(2);
+/// How long one sync waits in all for answers on a guest's own connections (`SaidOn`), so that one that opens more and more of them doesn't
+/// hold it up: the dialling stands still meanwhile. One that the guest has closed again costs next to nothing of it.
+const SAID_ON_WAIT: Duration = Duration::from_secs(4);
 
 /// Attachments a peer did not have, or had damaged: when it was asked last, and how long it is not asked again: 30 s,
 /// then each time twice as long, up to a day. One nobody holds any more would otherwise be asked for at every sync for
@@ -2722,13 +2767,34 @@ impl Ctx {
             None => {
                 self.dialling.lock().unwrap().insert(peer, std::time::Instant::now());
                 let dialling = Dialling(self.dialling.clone(), peer);
-                let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN))
-                    .await.context("connect timed out")??;
-                drop(dialling);
-                opened = Opened(conn, lines.clone());
-                asks.on(&opened.0);
-                let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
-                (opened.0.clone(), call(&opened.0, &network, &ask).await?, had)
+                let connect = tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(EndpointAddr::new(peer), SYNC_ALPN));
+                tokio::pin!(connect);
+                let mut left = SAID_ON_WAIT;
+                loop {
+                    tokio::select! {
+                        biased;
+                        // A guest that has just spoken is asked there first. If it doesn't answer on it, the dialling begins or goes on.
+                        conn = self.sync.said_on.take(&peer), if !left.is_zero() => {
+                            if !SaidOn::still_guest(node, &conn) { continue; }
+                            asks.on(&conn);
+                            let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
+                            let began = std::time::Instant::now();
+                            if let Ok(Ok(trust)) = tokio::time::timeout(left.min(DOUBTED_WAIT), call(&conn, &network, &ask)).await {
+                                drop(dialling);
+                                break (conn, trust, had);
+                            }
+                            left = left.saturating_sub(began.elapsed());
+                        }
+                        conn = &mut connect => {
+                            let conn = conn.context("connect timed out")??;
+                            drop(dialling);
+                            opened = Opened(conn, lines.clone());
+                            asks.on(&opened.0);
+                            let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
+                            break (opened.0.clone(), call(&opened.0, &network, &ask).await?, had);
+                        }
+                    }
+                }
             }
         };
         // Of a guest's node and its inviting node, the guest's keeps the connection.
@@ -3475,11 +3541,53 @@ fn why_shut(cfg: &Config) -> String {
     }
 }
 
-async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound) -> Result<Net> {
-    let mut builder = node.net_way.lock().unwrap().build(endpoint_builder(cfg.pq_only(), cfg.system_certificates));
-    if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
-    builder = builder.bind_addr(SocketAddrV4::new(cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED), cfg.iroh_port))?;
-    open_with(builder, cfg, node, outbound).await
+/// Where the UDP ports are kept that the system gave this node last, IPv4 then IPv6.
+const LAST_PORTS: &str = "udp_ports";
+
+/// The ports for a node whose config names none: those of last time, each if nobody has it now, else 0 for any. Another node that was
+/// connected with this one goes on sending to its last address for up to 20 s after this program ended without a word, also what is meant
+/// to begin a new connection; so there it finds this one again at once.
+fn ports_again(node: &Node, ip: Ipv4Addr) -> [u16; 2] {
+    let last: Option<String> = node.store.read().query_row("SELECT v FROM settings WHERE k = ?", [LAST_PORTS], |r| r.get(0)).ok();
+    let mut last = last.iter().flat_map(|v| v.split(' ')).map(|p| p.parse::<u16>().unwrap_or(0));
+    let mut free = |ip: std::net::IpAddr| last.next().filter(|p| *p != 0 && std::net::UdpSocket::bind((ip, *p)).is_ok()).unwrap_or(0);
+    [free(ip.into()), free(std::net::Ipv6Addr::UNSPECIFIED.into())]
+}
+
+fn keep_ports(node: &Node, endpoint: &Endpoint) {
+    let bound = endpoint.bound_sockets();
+    let of = |v4: bool| bound.iter().find(|a| a.is_ipv4() == v4).map_or(0, |a| a.port());
+    if let Err(e) = node.store.conn().execute("INSERT INTO settings (k, v) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET v = ?2 WHERE v != ?2",
+                                              [LAST_PORTS, &format!("{} {}", of(true), of(false))]) {
+        tracing::warn!("keeping the UDP ports for the next start: {e:#}");
+    }
+}
+
+/// `fresh`: at any free port, as the one of last time may be what doesn't work. Only within one run: a program that starts anew tries the
+/// ports of last time first, also after a fault, for whoever still sends there.
+async fn open(cfg: &Config, node: Arc<Node>, outbound: Outbound, fresh: bool) -> Result<Net> {
+    let ip = cfg.iroh_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let build = |v4: u16, v6: u16| -> Result<iroh::endpoint::Builder> {
+        let mut builder = node.net_way.lock().unwrap().build(endpoint_builder(cfg.pq_only(), cfg.system_certificates));
+        if cfg.iroh_ip.is_some() { builder = builder.clear_ip_transports(); }
+        builder = builder.bind_addr(SocketAddrV4::new(ip, v4))?;
+        if v6 != 0 && cfg.iroh_ip.is_none() {
+            builder = builder.bind_addr(std::net::SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, v6, 0, 0))?;
+        }
+        Ok(builder)
+    };
+    // A port that somebody chose is the only one.
+    if cfg.iroh_port != 0 { return open_with(build(cfg.iroh_port, 0)?, cfg, node.clone(), outbound).await; }
+    let [v4, v6] = if fresh { [0, 0] } else { block_in_place(|| ports_again(&node, ip)) };
+    let net = match open_with(build(v4, v6)?, cfg, node.clone(), outbound.clone()).await {
+        Err(e) if v4 != 0 || v6 != 0 => {  // another program was quicker
+            tracing::debug!("opening the network at the UDP ports of last time: {e:#}");
+            open_with(build(0, 0)?, cfg, node.clone(), outbound).await?
+        }
+        net => net?,
+    };
+    block_in_place(|| keep_ports(&node, &net.endpoint));
+    Ok(net)
 }
 
 #[cfg(test)]
@@ -5910,6 +6018,107 @@ mod tests {
         Ok(())
     }
 
+    /// A node whose config names no port has the same one after a restart. Where another program has it by then, it takes any at once, and
+    /// that one the next time. A port that somebody chose stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_comes_back_at_the_port_it_had() -> Result<()> {
+        for ip in [Some(Ipv4Addr::LOCALHOST), None] {
+            let seed = Seed::generate();
+            let (node, _, mut cfg, _) = stopped(&[on_loopback(&[&seed], "fern")], std::slice::from_ref(&seed), &[])?.pop().unwrap();
+            (cfg.iroh_ip, cfg.iroh_port) = (ip, 0);
+            let opened = async |cfg: &Config, fresh: bool| -> Result<Vec<SocketAddr>> {
+                let net = open(cfg, node.clone(), Arc::new(tokio::sync::Mutex::new(mpsc::channel(1).1)), fresh).await?;
+                let mut at = net.endpoint.bound_sockets();
+                at.sort();
+                net.shutdown().await?;
+                node.dialer.lock().unwrap().take();
+                until("its ports are free again", || at.iter().all(|a| std::net::UdpSocket::bind(a).is_ok())).await;
+                Ok(at)
+            };
+            let up = async |cfg: &Config| opened(cfg, false).await;
+            let first = up(&cfg).await?;
+            assert!(!first.is_empty() && first.iter().all(|a| a.port() != 0), "{first:?}");
+            assert_eq!(up(&cfg).await?, first);
+            let v4 = first.iter().find(|a| a.is_ipv4()).unwrap().port();
+            let taken = std::net::UdpSocket::bind((ip.unwrap_or(Ipv4Addr::UNSPECIFIED), v4))?;
+            let began = std::time::Instant::now();
+            let other = up(&cfg).await?;
+            assert!(other.iter().all(|a| a.port() != v4) && began.elapsed() < Duration::from_secs(5), "{other:?} {:?}", began.elapsed());
+            drop(taken);
+            assert_eq!(up(&cfg).await?, other, "the last one counts");
+            // Chosen: that one, and the other isn't forgotten for it.
+            cfg.iroh_port = v4;
+            assert!(up(&cfg).await?.iter().any(|a| a.port() == v4));
+            cfg.iroh_port = 0;
+            assert_eq!(up(&cfg).await?, other);
+            // After a fault in the same run: any, and that one from then on.
+            let anew = opened(&cfg, true).await?;
+            assert_ne!(anew, other);
+            assert_eq!(up(&cfg).await?, anew);
+        }
+        Ok(())
+    }
+
+    /// Who holds these addresses: this process, another one, or nobody that Linux shows us.
+    fn who_has(had: &[SocketAddr]) -> String {
+        let mut told = vec![];
+        for a in had {
+            let Err(e) = std::net::UdpSocket::bind(a) else { continue };
+            told.push(format!("{a}: {e}"));
+            for table in ["/proc/net/udp", "/proc/net/udp6"] {
+                for row in std::fs::read_to_string(table).unwrap_or_default().lines().skip(1) {
+                    let row: Vec<_> = row.split_whitespace().collect();
+                    if row.len() < 10 || !row[1].ends_with(&format!(":{:04X}", a.port())) { continue }
+                    let socket = format!("socket:[{}]", row[9]);
+                    let mut by = vec![];
+                    for pid in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                        let fds = std::fs::read_dir(pid.path().join("fd")).into_iter().flatten().flatten();
+                        if fds.into_iter().any(|fd| std::fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == socket.as_str())) {
+                            by.push(pid.file_name().to_string_lossy().into_owned());
+                        }
+                    }
+                    told.push(format!("{table} {} {socket} of user {}, open in {by:?}, this is {}", row[1], row[7], std::process::id()));
+                }
+            }
+        }
+        told.join("; ")
+    }
+
+    /// Two nodes of one computer that had the same port one after the other, and start at the same time: one has it again, the other any,
+    /// and neither is without IPv6 for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_nodes_that_had_the_same_port_start_at_once() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "fern");
+        let nodes: Vec<_> = stopped(&[list.clone(), list], &seeds, &[])?.into_iter().map(|(node, _, mut cfg, _)| {
+            (cfg.iroh_ip, cfg.iroh_port) = (None, 0);
+            (node, cfg)
+        }).collect();
+        let up = async |n: usize| open(&nodes[n].1, nodes[n].0.clone(), Arc::new(tokio::sync::Mutex::new(mpsc::channel(1).1)), false).await;
+        let at = |net: &Net| net.endpoint.bound_sockets();
+        let first = up(0).await?;
+        let had = at(&first);
+        first.shutdown().await?;
+        nodes[0].0.dialer.lock().unwrap().take();
+        for round in 0..10 {
+            let free = tokio::time::timeout(Duration::from_secs(60), until("the ports are free", || had.iter().all(|a| std::net::UdpSocket::bind(a).is_ok()))).await;
+            assert!(free.is_ok(), "round {round}: not free after a minute: {}", who_has(&had));
+            for (node, _) in &nodes {
+                let of = |v4: bool| had.iter().find(|a| a.is_ipv4() == v4).map_or(0, |a| a.port());
+                node.store.conn().execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, ?)", [LAST_PORTS, &format!("{} {}", of(true), of(false))])?;
+            }
+            let (a, b) = tokio::join!(up(0), up(1));
+            let (a, b) = (a?, b?);
+            assert_eq!((at(&a).len(), at(&b).len()), (had.len(), had.len()), "{:?} {:?}", at(&a), at(&b));
+            assert!(at(&a).iter().all(|s| !at(&b).contains(s)));
+            for (net, (node, _)) in [a, b].into_iter().zip(&nodes) {
+                net.shutdown().await?;
+                node.dialer.lock().unwrap().take();
+            }
+        }
+        Ok(())
+    }
+
     /// A background task that ended, and a sync loop that waits for ever: nothing else would tell.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_task_that_ended_or_stands_still_is_noticed() -> Result<()> {
@@ -6352,6 +6561,90 @@ mod tests {
         tokio::time::timeout(within, kept(&ended)).await.expect("there is another one");
         net_c.shutdown().await?;
         net_a.shutdown().await
+    }
+
+    /// Counts who dials it, and closes each connection.
+    #[derive(Debug, Clone, Default)]
+    struct Dialled(Arc<AtomicU64>);
+
+    impl ProtocolHandler for Dialled {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            self.0.fetch_add(1, Relaxed);
+            conn.close(0u32.into(), b"done");
+            Ok(())
+        }
+    }
+
+    /// A guest that opens one connection after another, says on each that it has something, and answers no question there: the inviting
+    /// node dials it all the same, after `SAID_ON_WAIT`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_that_answers_on_none_of_its_connections_is_dialled() -> Result<()> {
+        let (a, c) = (Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&c, &a], "dana");
+        list.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into()] }];
+        let of = |s: &Seed| -> Result<SocketAddrV4> { Ok(list.nodes.iter().find(|n| n.key == fmt_key(&s.public())).unwrap().addrs[0].parse()?) };
+        let (at_a, at_c) = (of(&a)?, of(&c)?);
+        let dialled = Dialled::default();
+        let peer = endpoint_builder(false, false).bind_addr(at_c)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer.clone()).accept(SYNC_ALPN, dialled.clone()).spawn();
+        let (_, net) = running(stopped(std::slice::from_ref(&list), std::slice::from_ref(&a), &[])?).await?.pop().unwrap();
+        let asked = Arc::new(AtomicU64::new(0));
+        let speaks = tokio::spawn({
+            let (asked, network) = (asked.clone(), list.network.clone());
+            let to = EndpointAddr::new(EndpointId::from_bytes(&a.public()).unwrap()).with_ip_addr(at_a.into());
+            async move {
+                let mut open = Vec::new();
+                loop {
+                    let conn = peer.connect(to.clone(), SYNC_ALPN).await.unwrap();
+                    let _ = call(&conn, &network, &Req::Pull).await;
+                    let asked = asked.clone();
+                    open.push(tokio::spawn(async move {
+                        let mut held = Vec::new();
+                        while let Ok(question) = conn.accept_bi().await { asked.fetch_add(1, Relaxed); held.push(question); }
+                    }));
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+        });
+        until("it is asked on its own connection", || asked.load(Relaxed) > 0).await;
+        let before = dialled.0.load(Relaxed);
+        let soon = tokio::time::timeout(Duration::from_secs(30), until("it is dialled", || dialled.0.load(Relaxed) > before)).await;
+        assert!(soon.is_ok(), "not dialled in 30 s, asked on {} of its connections", asked.load(Relaxed));
+        speaks.abort();
+        net.shutdown().await?;
+        router.shutdown().await?;
+        Ok(())
+    }
+
+    /// A guest whose word is still waiting: taken off the trust file, its connection is closed; trusted in full by now, it stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guests_own_connection_is_closed_only_if_it_is_no_node_any_more() -> Result<()> {
+        for off in [false, true] {
+            let (a, c) = (Seed::generate(), Seed::generate());
+            let mut list = on_loopback(&[&c, &a], "dana");
+            list.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into()] }];
+            let at_a = list.nodes.iter().find(|n| n.key == fmt_key(&a.public())).unwrap().addrs[0].parse::<SocketAddr>()?;
+            let (node, net) = running(stopped(std::slice::from_ref(&list), std::slice::from_ref(&a), &[])?).await?.pop().unwrap();
+            let guest = endpoint_builder(false, false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
+                .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+            let to = EndpointAddr::new(EndpointId::from_bytes(&a.public())?).with_ip_addr(at_a);
+            let theirs = guest.connect(to, SYNC_ALPN).await?;
+            until("the node has the connection", || !net.sync.open.lock().unwrap().is_empty()).await;
+            let conn = net.sync.open.lock().unwrap().last().unwrap().clone();
+            assert!(SaidOn::still_guest(&node, &conn) && conn.close_reason().is_none());
+            {
+                let mut members = node.members.write().unwrap();
+                members.scoped.clear();
+                if off { members.nodes.retain(|n| n.key != fmt_key(&c.public())); }
+            }
+            assert!(!SaidOn::still_guest(&node, &conn));
+            assert_eq!(conn.close_reason().is_some(), off, "off the trust file: {off}");
+            drop(theirs);
+            guest.close().await;
+            net.shutdown().await?;
+        }
+        Ok(())
     }
 
     /// More letters in a minute than hints that are followed at once: each is there soon all the same, not with the next periodic sync.

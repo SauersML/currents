@@ -1143,6 +1143,14 @@ def finds_letters(d):
     check("and a press on it shows it in its thread", got, d.js("mainEl.innerText")[:200])
     d.js("findEl.value = 'no such words at all'; find(); 1")
     check("where nothing is found, it says so", d.until("listEl.innerText.includes('No letter has these words.')", 12), d.js("listEl.innerText")[:200])
+    # Hits as the node gives them: one that stands beside a thread of the list, whose name it has, and two in threads that the list leaves out.
+    d.js("window.real = call; call = async (...a) => a[0].startsWith('/ui/api/search?') ? { j: { more: false, hits: ['mail:' + S.cur, 'oldest', 'older'].map((t, i) => "
+         "({ id: 'x' + i, seq: i + 1, ts: new Date().toISOString(), from: 'heron', thread: i ? t : S.cur, line: 'tin ' + i, ...(i ? {} : { shown_in: t }) })) } } : real(...a); "
+         "findEl.value = 'tin'; find(); 1")
+    got = d.until("listEl.innerText.includes('3 letters with these words are in threads that are not in this list.')", 12)
+    check("a letter found in a thread that the list leaves out is told of, and none is put in a thread that only has its name",
+          got and d.js("!document.querySelector('#list .hit') && !listEl.innerText.includes('No letter has')"), d.js("listEl.innerText")[:300])
+    d.js("call = real; 1")
     d.js("findEl.value = ''; find(); 1")
     check("an empty field shows the threads alone", d.js("!document.querySelector('#list .hit') && !listEl.innerText.toLowerCase().includes('in letters')"))
 

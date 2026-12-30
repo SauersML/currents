@@ -611,7 +611,7 @@ async fn messages(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw):
 }
 
 /// GET /ui/api/search?q=WORDS[&from=][&limit=]: a line of each letter with these words, as GET /api/search gives an agent.
-/// Nothing is marked as read by it. A node view finds what it shows, by the same rule (`visible_sql`), and hears nothing of the rest.
+/// Nothing is marked as read by it. A node view finds what it shows, by the same rule (`visible_sql`), and the answer says nothing of the rest.
 async fn search(State(s): State<AppState>, Viewer(who): Viewer, RawQuery(raw): RawQuery) -> Result<Response, ApiError> {
     let p = params(&raw);
     let ask = json!({ "q": p.get("q"), "from": p.get("from"), "limit": p.get("limit").and_then(|v| v.parse::<i64>().ok()) });

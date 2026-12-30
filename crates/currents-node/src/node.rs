@@ -7899,6 +7899,16 @@ pub(crate) mod tests {
             assert!(!texts(&eve, id.strip_prefix("mail:").unwrap()).contains(&said));
         }
 
+        // A search says where each letter stands: beside the DM or current whose name it has, not in it.
+        let place = |q: &str| {
+            let found = node.search(&eve, &json!({ "q": q })).unwrap().json(&node, &eve);
+            found["hits"].as_array().unwrap().iter().find(|h| h["line"] == q).map(|h| h["shown_in"].clone())
+        };
+        assert_eq!(place("straight there"), Some(json!("mail:h.eve/launch")));
+        assert_eq!(place("to you two"), Some(json!("mail:dm:dana+h.eve")));
+        node.send(&finn, &json!({ "to": "h.eve", "thread": "harbour", "text": "a plain letter" })).unwrap();
+        assert_eq!(place("a plain letter"), Some(Value::Null));
+
         // The newest letter of each, for whoever sees it; a post in the DM or the current is none.
         let last = |who: &Caller, id: &str| node.store.last_letter(id, who).unwrap().map(|r| r.text.unwrap());
         assert_eq!(last(&eve, "mail:h.eve/launch").as_deref(), Some("page: mail:h.eve/launch from dana"));

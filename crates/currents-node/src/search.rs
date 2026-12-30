@@ -1,5 +1,5 @@
 //! `currents search`, its tool, and the MCPL tool `search`: letters by the words in them. The rules are here and in
-//! `Store::search` alone. A name finds what it may read and hears nothing of the rest, not even that there is some.
+//! `Store::search` alone. A name finds what it may read, and the answer says nothing of the rest, not even that there is some.
 //! Finding a letter doesn't mark it as read and wakes nobody.
 
 use currents_core::addr::norm;
@@ -57,6 +57,9 @@ impl Found {
                 if !m[k].is_null() { hit[k] = m[k].take(); }
             }
             if r.notice() { hit["notice"] = json!(true); }
+            // A letter that only has the name of a DM or a current stands beside it, in a thread of its own.
+            let place = r.shown_in();
+            if place != r.thread { hit["shown_in"] = json!(place); }
             hit
         }).collect();
         json!({ "hits": hits, "more": self.more })

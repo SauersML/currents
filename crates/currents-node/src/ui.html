@@ -856,6 +856,7 @@ function stay(some) {
   return some.slice().sort((a, b) => at(a) - at(b));
 }
 // Below the threads whose names match: the letters that have these words.
+const placeOf = h => (h.shown_in ? [h.shown_in] : [h.current, h.thread]).find(t => t && S.currents.some(r => r.id === t));
 const hitsEl = el('div'); listEl.append(hitsEl); let asked = 0;
 function lookIn() {
   const q = findEl.value.trim(), who = whoEl.value, mine = ++asked;
@@ -866,16 +867,19 @@ function lookIn() {
     if (mine !== asked) return;
     const say = (...what) => { if (mine === asked) hitsEl.replaceChildren(el('div', 'sec', 'In letters'), ...what); };
     try {
-      const { j } = await call('/ui/api/search?' + qs(Object.assign({ q, limit: 30 }, who ? { from: who } : {}))), rows = [];
+      const { j } = await call('/ui/api/search?' + qs(Object.assign({ q, limit: 30 }, who ? { from: who } : {}))), rows = []; let unlisted = 0;
       for (const h of (j.hits || []).reverse()) {  // the newest first
-        const id = [h.current, h.thread].find(t => t && S.currents.some(r => r.id === t)); if (!id) continue;
+        const id = placeOf(h); if (!id) { unlisted++; continue; }
         const b = el('button', 'conv hit'), top = el('div', 'top'), s = el('div', 's'); b.type = 'button';
         top.append(el('span', 'n', currentName(S.currents.find(r => r.id === id))), el('span', 'w', shortWhen(h.ts)));
         s.append(el('b', null, dn(h.from)), (came(h) ? ' (' + came(h) + ')' : '') + ': ', brief(oneLine(h.line))); b.append(avatar(h.from), top, s);
         b.onclick = async () => { if (id !== S.cur || !S.loaded) await openCurrent(id, true); if (S.cur === id && S.loaded) jumpTo(h.id, h.seq); };
         rows.push(b);
       }
-      say(...rows, ...(!rows.length ? [el('div', 'empty', 'No letter has these words.')] : j.more ? [el('div', 'empty', 'There are older ones, too: more words find fewer.')] : []));
+      const also = !rows.length && !unlisted ? ['No letter has these words.'] : [];
+      if (unlisted) also.push((unlisted === 1 ? 'One letter' : unlisted + ' letters') + ' with these words ' + (unlisted === 1 ? 'is' : 'are') + ' in threads that are not in this list.');
+      if (j.more) also.push('There are older ones, too: more words find fewer.');
+      say(...rows, ...also.map(t => el('div', 'empty', t)));
     } catch (e) { say(el('div', 'empty', 'Could not look in the letters: ' + e.message)); }
   }, 400);
 }

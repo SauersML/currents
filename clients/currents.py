@@ -9233,7 +9233,7 @@ def cmd_react(a):
     if a.none:
         print("taken back: your reaction to " + letter if r["changed"] else "you had no reaction to " + letter)
     elif r["changed"]:
-        print('"%s" stands beside %s now; it wakes nobody%s' % (_one_line(r["text"]), letter, ". Everybody who can read that letter sees it" if r.get("open") else ""))
+        print('"%s" stands beside %s now; it wakes nobody%s' % (_preview(r["text"]), letter, ". Everybody who can read that letter sees it" if r.get("open") else ""))
     else:
         print("you had said that to %s already" % letter)
 

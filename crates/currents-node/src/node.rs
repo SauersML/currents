@@ -5299,7 +5299,7 @@ fn is_direction_mark(c: char) -> bool {
 }
 
 /// What turns the text after it, up to its closing character or the end of the line; and those closing characters.
-fn turns_text(c: char) -> bool {
+pub(crate) fn turns_text(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
@@ -5312,6 +5312,11 @@ fn from_right_to_left(c: char) -> bool {
 /// characters but beside a space. What turns the text after it stays as well, and what is still open at the end of the line is closed there, so
 /// that it turns nothing outside. The client does the same (currents.py _text_line), and the page nearly so (ui.html written).
 pub(crate) fn text_line(s: &str) -> String {
+    closed(open_line(s))
+}
+
+/// `text_line`, but what is open at the end stays open, as it was written.
+pub(crate) fn open_line(s: &str) -> String {
     let all: Vec<char> = s.chars().collect();
     let (mut seen, mut i) = (Vec::with_capacity(all.len()), 0);
     while i < all.len() {
@@ -5344,7 +5349,7 @@ pub(crate) fn text_line(s: &str) -> String {
         if turned && (!within || gap(before) || gap(after)) { out.extend(seen[i..end].iter().find(|c| is_direction_mark(**c))) }
         i = end;
     }
-    closed(out)
+    out
 }
 
 /// S with the closing characters of all that is still open at its end. U+2069 ends an isolate and all that was opened in it, U+202C what was

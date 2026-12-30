@@ -373,7 +373,7 @@ fn not_sent(row: &Row, meta: &Meta, of: Option<&str>, current: Option<&str>, why
     let (what, again) = match (of, meta.reply_to.as_deref(), current) {
         (Some(of), ..) => {
             let words = crate::reactions::words_of(meta, row.text.as_deref().unwrap_or("")).unwrap_or("");
-            title += &if words.is_empty() { "> taking your reaction back\n".to_string() } else { format!("> reaction: {}\n", crate::node::one_line(words)) };
+            title += &if words.is_empty() { "> taking your reaction back\n".to_string() } else { format!("> reaction: {}\n", crate::node::text_line(words)) };
             (format!("your reaction to {} in {place}", short_id(of)), format!("currents react {} {}", short_id(of), if words.is_empty() { "--none" } else { "WORDS" }))
         }
         (_, Some(e), _) => (format!("your answer {id} in {place}"), format!("currents reply {} TEXT", short_id(e))),

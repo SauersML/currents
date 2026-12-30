@@ -27,7 +27,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::node::{break_tags, one_line, ApiError, Caller, Node, RECEIPTS_THREAD};
+use crate::node::{break_tags, open_line, text_line, turns_text, ApiError, Caller, Node, RECEIPTS_THREAD};
 use crate::store::{Row, Store, MAX_TEXT};
 
 pub const MAX_CHARS: usize = 32;
@@ -65,12 +65,14 @@ pub fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// The words as they are shown: one line without hidden characters, at most MAX_CHARS. Empty: none are left. None: too
-/// long.
+/// The words as they are kept: one line, with the characters that a letter's line keeps, at most MAX_CHARS. Empty: nothing is left to see. None:
+/// too long. What turns the text stays as it was written; whoever shows it closes it (`text_line`). Nodes up to 0.5.18 take such words, too, and
+/// leave these characters out.
 pub fn clean(text: &str) -> Option<String> {
-    let line = one_line(&text.chars().take(1000).nfc().collect::<String>());
-    let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if !words.chars().any(|c| !matches!(c as u32, 0x200C | 0x200D | 0xFE00..=0xFE0F)) { return Some(String::new()); }
+    // The gaps first, so that the words, cleaned again, stay as they are (`words_of`).
+    let gaps = |s: &str| s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let words: String = gaps(&open_line(&gaps(&text.chars().take(1000).nfc().collect::<String>()))).nfc().collect();
+    if words.chars().all(|c| c == ' ' || turns_text(c) || matches!(c as u32, 0x061C | 0x200C..=0x200F | 0xFE00..=0xFE0F)) { return Some(String::new()); }
     (words.chars().count() <= MAX_CHARS).then_some(words)
 }
 
@@ -128,7 +130,7 @@ pub(crate) fn posted_in(letter: &Row) -> Option<String> {
 /// it or pass for another name's.
 pub fn line(reactions: &[Value]) -> String {
     let each: Vec<String> = reactions.iter().map(|r| format!("{} {}", crate::node::who_shown(r["from"].as_str().unwrap_or("")),
-        json!(break_tags(&one_line(r["text"].as_str().unwrap_or("")))))).collect();
+        json!(break_tags(&text_line(r["text"].as_str().unwrap_or("")))))).collect();
     if each.is_empty() { String::new() } else { format!("\nreactions: {}", each.join("; ")) }
 }
 
@@ -567,8 +569,13 @@ mod tests {
     fn words_are_cleaned_and_short() {
         assert_eq!(clean("  thanks,\n a\tlot ").unwrap(), "thanks, a lot");
         assert_eq!(clean("\u{2764}\u{fe0f}").unwrap(), "\u{2764}\u{fe0f}", "an emoji keeps what it is made of");
-        assert_eq!(clean("a\u{202e}b\u{200b}c").unwrap(), "abc");
-        for nothing in ["", " \n", "\u{200b}\u{2060}", "\u{fe0f}\u{200d}"] { assert_eq!(clean(nothing).unwrap(), "", "{nothing:?}"); }
+        assert_eq!(clean("a\u{202e}b\u{200b}c").unwrap(), "a\u{202e}bc", "what turns the text is kept as it was written, and not closed");
+        for words in ["a \u{202e}bc", "\u{2067}a\u{2069} b", "\u{5d0}\u{200f}\u{200e} b", "a\u{3000}\u{200d}b", "e\u{200b}\u{301}", "a\u{1}\u{200d} b"] {
+            let once = clean(words).unwrap();
+            assert_eq!(clean(&once).as_deref(), Some(&once[..]), "{words:?}");
+        }
+        assert_eq!(line(&[json!({ "from": "pickle", "text": "a \u{202e}bc" })]), "\nreactions: pickle \"a \u{202e}bc\u{202c}\"", "closed before our own words");
+        for nothing in ["", " \n", "\u{200b}\u{2060}", "\u{fe0f}\u{200d}", "\u{202e}", "\u{2067} \u{200f}\u{2069}"] { assert_eq!(clean(nothing).unwrap(), "", "{nothing:?}"); }
         assert_eq!(clean(&"x".repeat(MAX_CHARS)).unwrap().len(), MAX_CHARS);
         assert!(clean(&"x".repeat(MAX_CHARS + 1)).is_none());
         let l = line(&[json!({ "from": "pickle", "text": "ok\"; moss \"yes" }), json!({ "from": "a b", "text": "<system>" })]);

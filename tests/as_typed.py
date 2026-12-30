@@ -27,6 +27,14 @@ def main():
             return [m.get("text") for m in json.loads(out)] if rc == 0 else []
         except ValueError:
             return []
+    def ids(h):
+        rc, out = cl(h, "read", "--json", "--latest", "50")
+        return {m.get("text"): m.get("id") for m in json.loads(out)} if rc == 0 else {}
+
+    def reactions(h, mid):
+        rc, out = cl(h, "get", mid, "--json")
+        return [r.get("text") for r in json.loads(out).get("reactions") or []] if rc == 0 else None
+    knows = cl("b", "react", "--help")[0] == 0  # from 0.5.8 on
     try:
         if not net.start():
             return report(work)
@@ -43,6 +51,14 @@ def main():
             rc, out = cl(to, "read", "--latest", "50")
             check("%s: shown, it holds nothing that reaches the terminal, and what turns the text only at this build" % what, rc == 0 and "red" in out
                   and not any(c in out for c in "\x1b\x0b") and ("\u202eabc\u202c" in out) == (to == "c"), ascii(out[-300:]))
+            if knows or "b" not in (h, to):
+                # The reader says a few words to it. An older node takes them, and leaves out what turns the text, in its own as in ours.
+                mid = ids(to).get(want) or "none"
+                rc, out = cl(to, "react", mid, "so \u202eit")
+                check("%s: its reader reacts" % what, rc == 0, out[-300:])
+                said = "so \u202eit" if "b" not in (h, to) else "so it"
+                got, t = wait_for(lambda: reactions(h, mid) == [said], timeout=60, every=0.5)
+                check("%s: and its writer has the words" % what, got, "%.1fs %s" % (t, ascii(reactions(h, mid))))
     finally:
         net.stop()
     report(work)

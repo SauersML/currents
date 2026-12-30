@@ -1202,7 +1202,7 @@ function msgNode(m, newDay, first) {
   if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = written(m.text); row.append(x); }
   if ((m.reactions || []).length) {
     const r = el('div', 'reacts');
-    for (const x of m.reactions) r.append(el('span', null, dn(x.from) + ': ' + oneLine(x.text)));
+    for (const x of m.reactions) { const s = el('span', null, dn(x.from) + ': '); s.append(brief(oneLine(x.text))); r.append(s); }
     row.append(r);
   }
   if ((m.files || []).length) { const fs = el('div', 'files'); m.files.forEach((f, i) => fs.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1)))); row.append(fs); }

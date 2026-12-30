@@ -434,6 +434,7 @@ def show():
         began = time.process_time()
         line(many)
         assert time.process_time() - began < 1.5, "%s: %.1f s" % (what, time.process_time() - began)
+    assert im._reaction({"from": "pickle", "text": "a \u202ebc"}) == 'pickle "a \u202ebc\u202c"', "closed before our own words"
     print("ok: a reply shows its parent's id and a quote")
     names_from_outside(load())
     invite_words()

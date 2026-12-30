@@ -113,7 +113,12 @@ def main():
         becomes("moss", "the beans are in", ["pickle: \u2764\ufe0f"])
         must("pickle", "react", letter["id"], "thanks")
         becomes("moss", "the beans are in", ["pickle: thanks"])
-        for words in (["x" * 33], [], ["thanks", "--none"], ["\u200b"]):
+        out = must("pickle", "react", letter["id"], "so \u202eit")
+        check("what turns the text is closed before the client's own words", '"so \u202eit\u202c" stands beside' in out, ascii(out))
+        becomes("moss", "the beans are in", ["pickle: so \u202eit"])
+        must("pickle", "react", letter["id"], "thanks")
+        becomes("moss", "the beans are in", ["pickle: thanks"])
+        for words in (["x" * 33], [], ["thanks", "--none"], ["\u200b"], ["\u202e"]):
             rc, out = cl("pickle", "react", letter["id"], *words)
             check("refused: %r" % words, rc != 0 and "Traceback" not in out, out[-200:])
         rc, out = cl("moss", "react", letter["id"], "thanks")

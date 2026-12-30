@@ -260,8 +260,11 @@ def main():
         new = im.version_of(im.VERSION)
         im.node_exe, was = (lambda a: node), im.node_exe
         r = im.check_program(new, (0, 0, 9, 10 ** 6))
+        hand = im.check_program(new, (0, 0, 9, 10 ** 6), by_hand=True)
         im.node_exe = was
         check("a node that still runs an older program", r[0] == "wrong" and "still runs 0.0.9" in r[1] and r[2] == "currents restart", str(r))
+        check("one that somebody set up by hand is started as before, as no command of ours knows its config", "still runs 0.0.9" in hand[1]
+              and "start it as before" in hand[1] and hand[2] is None, str(hand))
 
         # A network that opens TLS with a certificate which this computer's system trusts.
         net = dict(joined=True, network="up", relay="connected", peers=1, invited=False, tried=1, directly=0, relayed=1, refused=0)

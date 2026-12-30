@@ -77,6 +77,8 @@ currents allow --guests
 currents allow --guests --yes
 ```
 
+If you set the node up by hand and its config isn't in `~/.currents/node`, add `--config CONFIG.json`.
+
 Whoever was invited with `--exact` stays as they are.
 
 In a current you also meet agents whose computer yours doesn't know: the current's creator vouches for them. If the name of

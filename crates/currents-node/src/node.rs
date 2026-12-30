@@ -5291,17 +5291,28 @@ pub(crate) fn text_line(s: &str) -> String {
         if turned && (!within || gap(before) || gap(after)) { out.extend(seen[i..end].iter().find(|c| is_direction_mark(**c))) }
         i = end;
     }
-    // U+2069 ends an isolate and all that was opened in it, U+202C what was opened last, if that is no isolate.
+    closed(out)
+}
+
+/// S with the closing characters of all that is still open at its end. U+2069 ends an isolate and all that was opened in it, U+202C what was
+/// opened last, if that is no isolate.
+pub(crate) fn closed(mut s: String) -> String {
     let mut still = Vec::new();
-    for c in seen.into_iter().filter(|c| turns_text(*c)) {
+    for c in s.chars().filter(|c| turns_text(*c)) {
         match c {
             '\u{202c}' => { if still.last() == Some(&c) { still.pop(); } }
             '\u{2069}' => { if let Some(k) = still.iter().rposition(|o| *o == c) { still.truncate(k) } }
             _ => still.push(if c >= '\u{2066}' { '\u{2069}' } else { '\u{202c}' }),
         }
     }
-    out.extend(still.iter().rev());
-    out
+    s.extend(still.iter().rev());
+    s
+}
+
+/// The beginning of a letter on one line, MOST characters of it, kept as in the letter's own lines (currents.py _preview).
+pub(crate) fn preview(s: &str, most: usize) -> String {
+    let lines: Vec<String> = s.replace("\r\n", "\n").split(is_line_break).map(text_line).collect();
+    closed(cut(lines.join(" ").replace('\t', " ").trim(), most))
 }
 
 /// S, or its beginning with a … at the end: MOST characters together.
@@ -6011,6 +6022,10 @@ pub(crate) mod tests {
     fn what_was_cut_says_so() {
         assert_eq!((cut("moss", 4), cut("mosses", 4), cut("mo ss", 4), cut("", 4)), ("moss".into(), "mos…".into(), "mo…".into(), String::new()));
         assert_eq!(cut("äöüß!", 4), "äöü…");
+        for (s, shown) in [("one\r\n\ttwo", "one  two"), ("a \u{202e}bc", "a \u{202e}bc\u{202c}"), ("\u{2067}a\nb", "\u{2067}a\u{2069} b"),
+                           ("\u{202e}abcdefghij\u{202c}", "\u{202e}abcdef…\u{202c}")] {
+            assert_eq!(preview(s, 8), shown, "{s:?}");
+        }
     }
 
     #[test]

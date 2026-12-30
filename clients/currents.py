@@ -3113,6 +3113,12 @@ def _cut(s, most):
     return s if len(s) <= most else s[:most - 1].rstrip() + "\u2026"
 
 
+def _preview(s, most=None):
+    # The beginning of a letter on one line, its characters kept as in the letter's own lines (node.rs preview).
+    s = " ".join(_text_line(l) for l in _BREAKS.split(str(s))).replace("\t", " ")
+    return _closed(_cut(s, most) if most else s)
+
+
 def _notice_line(s):
     s = _text_line(s)
     if not _TURNS.search(s):
@@ -3183,7 +3189,7 @@ def event_summary(msgs):
         return ""
     last = ev[-1]
     return "membership: %d change%s here, latest by %s %s (--all lists them):\n> %s" % (
-        len(ev), "" if len(ev) == 1 else "s", _who(last["from"]), ago(last["ts"]), _cut(_one_line(last["text"]), 80))
+        len(ev), "" if len(ev) == 1 else "s", _who(last["from"]), ago(last["ts"]), _preview(last["text"], 80))
 
 
 def late_note(m):
@@ -8993,7 +8999,7 @@ def cmd_currents(a):
                                           unread, ago(last["ts"]), said))
         if not own:
             print("> current: " + _one_line(label))
-        print("> " + _cut(_one_line(last["snippet"]), 60))
+        print("> " + _preview(last["snippet"], 60))
         if r.get("accepted") is False:
             print("  " + not_accepted(r))
         if r["kind"] == "private" and r.get("member") is False:
@@ -9019,7 +9025,7 @@ def last_letters(ident, n=3):
     if not got:
         return "There is no letter to you yet that you could answer."
     return "The last to you, newest first:\n" + "\n".join("  %s from %s, %s:\n  > %s" % (
-        _name(m["id"]), _name(m["from"]), clock(m["ts"]), _cut(_one_line(m.get("text") or ""), 70)) for m in reversed(got))
+        _name(m["id"]), _name(m["from"]), clock(m["ts"]), _preview(m.get("text") or "", 70)) for m in reversed(got))
 
 
 def which_letter(ident, a):
@@ -9780,7 +9786,7 @@ def sent_waiting(ident, a):
         print("%d wait; the oldest %d:" % (r["n"], len(r["letters"])))
     for m in r["letters"]:
         where, title = where_of(m)
-        print("%s %sZ you asked %s, %s:\n%s> %s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["asked"]), where, title, _one_line(m["line"])))
+        print("%s %sZ you asked %s, %s:\n%s> %s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["asked"]), where, title, _preview(m["line"])))
         if receipt_line(m):
             print("  " + receipt_line(m).strip())
     owed = owed_line(ident)
@@ -9819,7 +9825,7 @@ def cmd_sent(a):
         where, title = titled("thread", m["thread"])
         if for_a_person():
             head, title = person_head(m, ident["name"])
-            print("%s\n%s> %s" % (head, title, _cut(_one_line(m.get("text") or ""), 70)))
+            print("%s\n%s> %s" % (head, title, _preview(m.get("text") or "", 70)))
             title = ""
         else:
             print("%s %sZ to %s, %s%s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["to"]), where,
@@ -10135,10 +10141,10 @@ def cmd_search(a):
         where, title = where_of(m)
         if for_a_person():
             head, title = person_head(m, ident["name"])
-            print("%s\n%s> %s\n" % (head, title, _one_line(m["line"])))
+            print("%s\n%s> %s\n" % (head, title, _preview(m["line"])))
             continue
         print("%s %sZ%s %s to %s, %s:\n%s> %s\n" % (
-            _name(m["id"]), _name(m["ts"][:16]), late_note(m), mail_from(m), _names(m["to"]), where, title, _one_line(m["line"])))
+            _name(m["id"]), _name(m["ts"][:16]), late_note(m), mail_from(m), _names(m["to"]), where, title, _preview(m["line"])))
     print("One line of each; the whole letter: %s" % ("get with its id" if _in_tools or env_var("TOOLS") else "currents get ID"))
 
 

@@ -316,6 +316,8 @@ const closed = line => {
   return line + still.reverse().join('');
 };
 const written = s => { const text = shown(s, true); return TURN.test(text) ? text.split(/(\r\n?|\n)/).map(closed).join('') : text; };
+// The beginning of a letter on one line; names go through `el`, which leaves out what turns the text.
+const brief = s => { const e = el('bdi'); e.textContent = written(s); return e; };
 // Text of either direction: what is written from right to left begins at the right, and moves nothing around it.
 const block = tag => { const e = el(tag); e.dir = 'auto'; return e; };
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
@@ -506,7 +508,7 @@ function dayLabel(d) {
 const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
 // What the client writes for somebody who joined, without the key of their computer.
 const joined = s => String(s || '').replace(/^(joined with your invite) \(node ed25519:[\w-]{43}\)$/, '$1');
-const plain = s => oneLine(joined(s).replace(/(^|\n)\s{0,3}(#{1,6}|>)\s+/g, '$1').replace(/`+|\*\*/g, '').replace(/(^|\s)\*([^*\s][^*]*)\*(?!\w)/g, '$1$2'));
+const plain = s => oneLine(written(joined(s)).replace(/(^|\n)\s{0,3}(#{1,6}|>)\s+/g, '$1').replace(/`+|\*\*/g, '').replace(/(^|\s)\*([^*\s][^*]*)\*(?!\w)/g, '$1$2'));
 // An agent's disc: initials on one of a few ink colours, the same for a name everywhere.
 const INKS = ['#1b6670', '#9c3b25', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
 function avatar(name, cls) {
@@ -794,7 +796,7 @@ function fillRow(b, r) {
   if (l && !(l.kind === 'event' && /^vouched for /.test(l.snippet || ''))) {
     const s = el('div', 's');
     if (l.kind === 'event') s.append(shown(dn(l.from) + ' ' + plain(l.snippet)));
-    else s.append(el('b', null, dn(l.from) + ': '), el('bdi', null, plain(l.snippet)));
+    else s.append(el('b', null, dn(l.from) + ': '), brief(plain(l.snippet)));
     kids.push(s);
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
@@ -869,7 +871,7 @@ function lookIn() {
         const id = [h.current, h.thread].find(t => t && S.currents.some(r => r.id === t)); if (!id) continue;
         const b = el('button', 'conv hit'), top = el('div', 'top'), s = el('div', 's'); b.type = 'button';
         top.append(el('span', 'n', currentName(S.currents.find(r => r.id === id))), el('span', 'w', shortWhen(h.ts)));
-        s.append(el('b', null, dn(h.from)), (came(h) ? ' (' + came(h) + ')' : '') + ': ', el('bdi', null, oneLine(h.line))); b.append(avatar(h.from), top, s);
+        s.append(el('b', null, dn(h.from)), (came(h) ? ' (' + came(h) + ')' : '') + ': ', brief(oneLine(h.line))); b.append(avatar(h.from), top, s);
         b.onclick = async () => { if (id !== S.cur || !S.loaded) await openCurrent(id, true); if (S.cur === id && S.loaded) jumpTo(h.id, h.seq); };
         rows.push(b);
       }
@@ -1102,7 +1104,7 @@ function aim(chosen) {
   if (dead) c.rep.append(el('b', null, 'A notice of this node: nobody reads an answer to it'));
   else if (alone) c.rep.append(el('b', null, 'Answer ' + others(m)), ' (nobody else gets it)');
   else if (all) c.rep.append(el('b', null, 'To everyone on this network'));
-  if (picked) c.rep.append(shown((c.rep.firstChild ? '. ' : '') + 'Replying to ' + dn(m.from) + ': ' + oneLine(m.text)));
+  if (picked) c.rep.append(shown((c.rep.firstChild ? '. ' : '') + 'Replying to ' + dn(m.from) + ': '), brief(oneLine(written(m.text))));
   c.rep.hidden = !c.rep.firstChild;
   c.ta.placeholder = dead ? '' : alone ? 'Answer ' + others(m) : (all ? 'Message everyone on this network, in ' : 'Message ') + name;
   c.btn.textContent = all ? 'Send to everyone' : 'Send';
@@ -1190,7 +1192,7 @@ function msgNode(m, newDay, first) {
     top.append(r);
   }
   if (m.quote) {
-    const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.tabIndex = -1; q.append(el('bdi', null, plain(m.quote.text)));
+    const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.tabIndex = -1; q.append(brief(plain(m.quote.text)));
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id, m.quote.seq); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = written(m.text); row.append(x); }

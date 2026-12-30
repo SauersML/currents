@@ -6,7 +6,7 @@ use currents_core::addr::norm;
 use currents_core::{now_millis, parse_ts, short_id, ts_from_millis};
 use serde_json::{json, Value};
 
-use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Came, Node};
+use crate::node::{closed, is_line_break, shown_name, shown_names, text_line, where_of, ApiError, Caller, Came, Node};
 use crate::store::{small, Query, Row};
 
 /// Of the line a word is in, at most this much is shown.
@@ -102,7 +102,7 @@ pub fn since(text: &str) -> Result<String, ApiError> {
 fn line_with(text: &str, words: &[String]) -> String {
     let mut best: (usize, Vec<char>, usize) = (0, vec![], 0);
     for line in text.split(is_line_break) {
-        let line: Vec<char> = one_line(line).trim().chars().collect();
+        let line: Vec<char> = text_line(line).replace('\t', " ").trim().chars().collect();
         // One letter may be two in small ones, so each knows where it comes from.
         let low: Vec<(usize, char)> = line.iter().enumerate().flat_map(|(i, c)| c.to_lowercase().map(move |c| (i, c))).collect();
         let at = |w: &String| {
@@ -120,7 +120,7 @@ fn line_with(text: &str, words: &[String]) -> String {
     let room = LINE - 2;
     let from = at.saturating_sub(LINE / 4).min(line.len() - room);
     let (before, after) = (if from > 0 { "…" } else { "" }, if from + room < line.len() { "…" } else { "" });
-    format!("{before}{}{after}", line[from..from + room].iter().collect::<String>().trim())
+    closed(format!("{before}{}{after}", line[from..from + room].iter().collect::<String>().trim()))
 }
 
 #[cfg(test)]
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(seen(&line_with(&format!("{row}fern {row}"), &words("fern"))), (true, true, true));
         assert_eq!(seen(&line_with(&"x".repeat(LINE), &words("x"))), (false, false, true), "a whole line has none");
         assert_eq!(line_with("one\ntwo\u{2028}three four", &words("four three")), "three four");
-        assert_eq!(line_with("\n\n  only this\u{202e} line", &words("zebra")), "only this line");
+        assert_eq!(line_with("\n\n  only this\u{202e} line", &words("zebra")), "only this\u{202e} line\u{202c}");
         assert_eq!(line_with("", &words("x")), "");
     }
 }

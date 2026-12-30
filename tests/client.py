@@ -425,6 +425,8 @@ def show():
         got = im.reply_lines(dict(r, quote={"from": "a.bob", "text": text})).splitlines()
         assert len(got) <= 4 and got[-1] == "  | " + last, got
     assert [im._cut(s, 4) for s in ("", "moss", "mosses", "mo ss")] == ["", "moss", "mos\u2026", "mo\u2026"]
+    for words, line in (("one\r\n\ttwo", "one  two"), ("a \u202ebc", "a \u202ebc\u202c"), ("\u2067a\nb", "\u2067a\u2069 b"), ("\u202eabcdefghij\u202c", "\u202eabcdef\u2026\u202c")):
+        assert im._preview(words, 8) == line, (ascii(words), ascii(im._preview(words, 8)))
     print("ok: a reply shows its parent's id and a quote")
     names_from_outside(load())
     invite_words()

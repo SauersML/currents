@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::api::messages_json;
 use crate::held::NOT_KEPT;
-use crate::node::{is_line_break, one_line, shown_name, shown_names, where_of, ApiError, Caller, Node, UNTRUSTED};
+use crate::node::{is_line_break, shown_name, shown_names, where_of, ApiError, Caller, Node, UNTRUSTED};
 use crate::store::{viewer_params, visible_sql, Query, Row, Store, MAX_TEXT, PAGE};
 
 /// Older questions no longer wait, unless somebody asks for them (`--since`).
@@ -205,7 +205,7 @@ impl Node {
 
 /// The line that asks, on one line, its first 160 characters.
 fn shown_line(r: &Row) -> String {
-    crate::node::cut(one_line(asking(r.text.as_deref().unwrap_or("")).unwrap_or("")).trim(), 160)
+    crate::node::preview(asking(r.text.as_deref().unwrap_or("")).unwrap_or(""), 160)
 }
 
 #[cfg(test)]

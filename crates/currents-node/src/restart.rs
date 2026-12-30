@@ -155,12 +155,10 @@ mod tests {
             db
         };
         if let Some(path) = std::env::var_os(STORE) {
-            // Not the process's number: Windows soon gives it to another one, and all of these programs write in one store.
-            let program = currents_core::b64u(&currents_core::random_bytes::<9>());
             for n in 0..3 {
-                let (mut db, program) = (open(path.as_ref()), program.clone());
+                let mut db = open(path.as_ref());
                 std::thread::spawn(move || for i in 0.. {
-                    let id = format!("{program}-{n}-{i}");
+                    let id = format!("{}-{n}-{i}", std::process::id());
                     let wrote = db.transaction().and_then(|tx| {
                         tx.execute("INSERT INTO a VALUES (?, printf('%0900d', 1))", [&id])?;
                         tx.execute("INSERT INTO b VALUES (?)", [&id])?;

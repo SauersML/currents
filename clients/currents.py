@@ -3005,12 +3005,14 @@ def _one_line(s):
 
 # In a line of a letter some of these belong to what is seen, and stay: a tab; the letters that make a black flag England's, Scotland's or
 # Wales's; one variant mark after a Chinese character; one direction mark at a time, in a line with letters written from right to left, and
-# never between two ASCII characters but beside a space. The node does the same (node.rs text_line), and the page nearly so (ui.html shown).
+# never between two ASCII characters but beside a space. What turns the text after it stays as well, and what is still open at the end of the line
+# is closed there, so that it turns nothing outside. The node does the same (node.rs text_line), and the page nearly so (ui.html written).
 _FLAGS = "|".join("\U0001f3f4%s\U000e007f" % "".join(chr(0xe0000 + ord(c)) for c in f) for f in ("gbeng", "gbsct", "gbwls"))
-_PART_OF = re.compile("(%s|(?<=[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\U000e0100-\U000e01ef])|%s|[\u202a-\u202e\u2066-\u2069]"
+_PART_OF = re.compile("(%s|(?<=[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\U000e0100-\U000e01ef])|%s"
                       % (_FLAGS, _UNSEEN.pattern))
 _MARK = "[\u061c\u200e\u200f]"
 _MARKS = re.compile("[\u061c\u200c-\u200f\ufe00-\ufe0f]*%s[\u061c\u200c-\u200f\ufe00-\ufe0f]*" % _MARK)
+_TURNS = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _RIGHT_TO_LEFT = re.compile("[\u0590-\u060f\u061d-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\U00010800-\U00010fff\U0001e800-\U0001efff]")
 
 
@@ -3023,7 +3025,23 @@ def _text_line(s):
         ascii_only = all(c and (c == "\t" or " " <= c <= "~") for c in (before, after))
         mark = re.search(_MARK, m[0])[0] if turned and not (ascii_only and not {before, after} & {" ", "\t"}) else ""
         return mark if ascii_only else re.sub(_MARK, "", m[0]) + mark
-    return re.sub("(?<=[\t -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[\t -~])", "", _MARKS.sub(one, s))
+    return _closed(re.sub("(?<=[\t -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[\t -~])", "", _MARKS.sub(one, s)))
+
+
+def _closed(s):
+    # The line S with the closing character of all that is still open at its end: U+2069 ends an isolate and all that was opened in it, U+202C
+    # what was opened last, if that is no isolate.
+    still = []
+    for c in _TURNS.findall(s):
+        if c == "\u202c":
+            if still[-1:] == [c]:
+                still.pop()
+        elif c == "\u2069":
+            if c in still:
+                del still[len(still) - 1 - still[::-1].index(c):]
+        else:
+            still.append("\u2069" if c >= "\u2066" else "\u202c")
+    return s + "".join(still[::-1])
 
 
 # Names from outside. A line of the mailbox's own holds only a plain one: letters, digits and . _ @ / : + # * - without
@@ -3086,6 +3104,7 @@ def _harness():
 
 
 _HARNESS = _harness()
+_HIDDEN = re.compile("[\u061c\u200c-\u200f\u202a-\u202e\u2066-\u2069\ufe00-\ufe0f]")
 TAGS_SHOWN = ' "[<]" in it stands for "<".'
 
 
@@ -3095,7 +3114,12 @@ def _cut(s, most):
 
 
 def _notice_line(s):
-    return _HARNESS.sub("[<]", _text_line(s))
+    s = _text_line(s)
+    if not _TURNS.search(s):
+        return _HARNESS.sub("[<]", s)
+    at = [i for i, c in enumerate(s) if not _HIDDEN.match(c)]  # a tag with such a character in it is one all the same
+    tags = {at[m.start()] for m in _HARNESS.finditer("".join(s[i] for i in at))}
+    return "".join("[<]" if i in tags else c for i, c in enumerate(s))
 
 
 # How incoming mail is framed for an agent: every message header says "untrusted mail from NAME [SUB] via HOST" (read,
@@ -3168,7 +3192,7 @@ def late_note(m):
 
 
 def file_line(f):
-    return "%s (%d bytes, id %s%s)" % (f["name"], f["size"], f["id"], 
+    return "%s (%d bytes, id %s%s)" % (_one_line(f["name"]), f["size"], f["id"], 
                                      ", fetched when you open it: download" if f.get("on_demand") else ", not here yet" if f.get("missing") else "")
 
 
@@ -12296,7 +12320,7 @@ def notify_text(ident, msgs, more, preview=True, said=None):
         block = ["- %s from %s, %s%s%s." % (
             _name(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "", files)]
         text = shown_text(m)
-        if _HARNESS.search(_text_line(title)) or preview and any(_HARNESS.search(_text_line(l)) for l in _BREAKS.split(text[:NOTIFY_TEXT])):
+        if any(_notice_line(l) != _text_line(l) for l in (title, *(_BREAKS.split(text[:NOTIFY_TEXT]) if preview else ()))):
             block[0] += TAGS_SHOWN
         if title:
             block.append(_notice_line(title.rstrip("\n")))

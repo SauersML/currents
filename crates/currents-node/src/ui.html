@@ -297,13 +297,25 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 const PAGE = 200;
 const $ = id => document.getElementById(id);
 // Without the characters that turn the direction of the text after them or that nobody sees. The letters of three flags stay, and one direction
-// mark at a time in a text with letters from right to left (node.rs text_line).
+// mark at a time in a text with letters from right to left. In a letter (`written`) what turns the text stays, too, and is closed at the end of
+// the line, so that it turns nothing outside (node.rs text_line).
 const TURNED = /[\u0590-\u060f\u061d-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]|[\ud802\ud803\ud83a\ud83b][\udc00-\udfff]/;
-const shown = s => {
+const shown = (s, letter) => {
   const text = String(s), turned = TURNED.test(text);
   return text.replace(/(\ud83c\udff4\udb40\udc67\udb40\udc62(?:\udb40\udc65\udb40\udc6e\udb40\udc67|\udb40\udc73\udb40\udc63\udb40\udc74|\udb40\udc77\udb40\udc6c\udb40\udc73)\udb40\udc7f)|([\u061c\u200e\u200f])[\u061c\u200e\u200f]*|[\u200b\u202a-\u202e\u2060-\u2069\ufeff]|\udb40[\udc00-\udc7f]/g,
-    (_, flag, mark) => flag || (turned && mark) || '');
+    (all, flag, mark) => flag || (turned && mark) || (letter && TURN.test(all) ? all : ''));
 };
+const TURN = /[\u202a-\u202e\u2066-\u2069]/;
+const closed = line => {
+  const still = [];
+  for (const c of line) {
+    if (c === '\u202c') { if (still[still.length - 1] === c) still.pop(); }
+    else if (c === '\u2069') { const k = still.lastIndexOf(c); if (k >= 0) still.length = k; }
+    else if (TURN.test(c)) still.push(c >= '\u2066' ? '\u2069' : '\u202c');
+  }
+  return line + still.reverse().join('');
+};
+const written = s => { const text = shown(s, true); return TURN.test(text) ? text.split(/(\r\n?|\n)/).map(closed).join('') : text; };
 // Text of either direction: what is written from right to left begins at the right, and moves nothing around it.
 const block = tag => { const e = el(tag); e.dir = 'auto'; return e; };
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };
@@ -640,7 +652,7 @@ function marked(box, text, most) {
     if (turning(m[0], most)) continue;  // so long that it is laid out in parts, as plain text
     let at = m.index, node;
     if (m[3] != null && /^\w+$/.test(m[3])) continue;  // a name: __init__
-    if (m[1] != null) node = el('code', null, m[1]);
+    if (m[1] != null) { node = el('code'); node.textContent = m[1]; }
     else if (m[2] != null || m[3] != null) { node = el('strong'); marked(node, m[2] != null ? m[2] : m[3], most); }
     else if (m[5] != null) { at += m[4].length; node = el('em'); marked(node, m[5], most); }
     else if (m[6] != null) node = link(m[6], m[7]);
@@ -662,7 +674,7 @@ function marked(box, text, most) {
 }
 const renderText = (box, text) => laidOut(box, () => fromMarkdown(box, text));
 function fromMarkdown(box, text) {
-  const lines = shown(text).replace(/\r\n?/g, '\n').split('\n');
+  const lines = written(text).replace(/\r\n?/g, '\n').split('\n');
   let para = [], list = null, steps = [];
   const row = s => { s = s.trim(); return s.length > 1 && s[0] === '|' && s.endsWith('|'); };
   const flush = () => { if (para.length) { const p = block('p'); inline(p, para.join('\n')); box.append(p); para = []; } list = null; };
@@ -672,7 +684,7 @@ function fromMarkdown(box, text) {
       flush();
       const code = [];
       while (++k < lines.length && !/^\s*```/.test(lines[k])) code.push(lines[k]);
-      const pre = el('pre'); pre.append(inParts(el('code', null, code.join('\n')))); box.append(pre); continue;
+      const pre = el('pre'); const c = el('code'); c.textContent = code.join('\n'); pre.append(inParts(c)); box.append(pre); continue;
     }
     let m;
     if (!ln.trim()) { flush(); continue; }
@@ -1181,7 +1193,7 @@ function msgNode(m, newDay, first) {
     const q = el('button', 'quote', dn(m.quote.from || '') + ': '); q.type = 'button'; q.tabIndex = -1; q.append(el('bdi', null, plain(m.quote.text)));
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id, m.quote.seq); row.append(q);
   }
-  if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = shown(m.text); row.append(x); }
+  if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = written(m.text); row.append(x); }
   if ((m.reactions || []).length) {
     const r = el('div', 'reacts');
     for (const x of m.reactions) r.append(el('span', null, dn(x.from) + ': ' + oneLine(x.text)));
@@ -1347,7 +1359,7 @@ function htmlView(text) {
   const put = (to, s) => { if (to.lastChild && to.lastChild.nodeType === 3) to.lastChild.appendData(s); else to.append(s); };
   const walk = (from, to, pre) => {
     for (const n of from.childNodes) {
-      if (n.nodeType === 3) { put(to, pre ? shown(n.data) : shown(n.data).replace(/\s+/g, ' ')); continue; }
+      if (n.nodeType === 3) { put(to, pre ? written(n.data) : written(n.data).replace(/\s+/g, ' ')); continue; }
       const tag = n.nodeType === 1 ? n.localName : '';
       if (!tag || HTML_NOT.has(tag)) continue;
       if (tag === 'img') { const alt = oneLine(n.getAttribute('alt')); if (alt) put(to, shown('[' + alt + ']')); continue; }
@@ -1384,7 +1396,7 @@ function htmlView(text) {
 function sourceView(text) {
   const [some, rest] = readable(text), pre = el('pre', 'src'), lines = some.replace(/\r\n?/g, '\n').split('\n');
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-  for (const ln of lines.slice(0, 20000)) pre.append(inParts(el('span', null, ln)));
+  for (const ln of lines.slice(0, 20000)) { const s = el('span'); s.textContent = written(ln); pre.append(inParts(s)); }
   if (lines.length <= 20000 && !rest) return pre;
   const all = el('div'); all.append(lines.length > 20000 ? onlyFirst(20000, allLines(text) - 20000, 'line') : rest, pre); return all;
 }

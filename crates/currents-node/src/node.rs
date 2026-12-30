@@ -5245,13 +5245,19 @@ fn is_direction_mark(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
 }
 
+/// What turns the text after it, up to its closing character or the end of the line; and those closing characters.
+fn turns_text(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn from_right_to_left(c: char) -> bool {
     matches!(c as u32, 0x0590..=0x060F | 0x061D..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
 }
 
 /// A line of a letter, as `one_line` but for what belongs to the words that are seen: a tab; the letters of a flag (`FLAGS`); one variant mark
 /// after a Chinese character; one direction mark at a time, in a line with letters written from right to left, and never between two ASCII
-/// characters but beside a space. The client does the same (currents.py _text_line), and the page nearly so (ui.html shown).
+/// characters but beside a space. What turns the text after it stays as well, and what is still open at the end of the line is closed there, so
+/// that it turns nothing outside. The client does the same (currents.py _text_line), and the page nearly so (ui.html written).
 pub(crate) fn text_line(s: &str) -> String {
     let all: Vec<char> = s.chars().collect();
     let (mut seen, mut i) = (Vec::with_capacity(all.len()), 0);
@@ -5264,7 +5270,7 @@ pub(crate) fn text_line(s: &str) -> String {
         let variant = matches!(c as u32, 0xE0100..=0xE01EF) && i > 0 && matches!(all[i - 1] as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF);
         if c == '\t' || variant { seen.push(c) }
         else if c.is_control() || is_line_break(c) { seen.push(' ') }
-        else if is_direction_mark(c) || !is_bidi(c) && !is_unseen(c) { seen.push(c) }
+        else if !is_unseen(c) { seen.push(c) }
         i += 1;
         if let Some(flag) = flag { i += flag.len(); seen.extend(flag); }
     }
@@ -5285,6 +5291,16 @@ pub(crate) fn text_line(s: &str) -> String {
         if turned && (!within || gap(before) || gap(after)) { out.extend(seen[i..end].iter().find(|c| is_direction_mark(**c))) }
         i = end;
     }
+    // U+2069 ends an isolate and all that was opened in it, U+202C what was opened last, if that is no isolate.
+    let mut still = Vec::new();
+    for c in seen.into_iter().filter(|c| turns_text(*c)) {
+        match c {
+            '\u{202c}' => { if still.last() == Some(&c) { still.pop(); } }
+            '\u{2069}' => { if let Some(k) = still.iter().rposition(|o| *o == c) { still.truncate(k) } }
+            _ => still.push(if c >= '\u{2066}' { '\u{2069}' } else { '\u{202c}' }),
+        }
+    }
+    out.extend(still.iter().rev());
     out
 }
 
@@ -5431,12 +5447,20 @@ fn begins_tag(before: Option<char>, rest: &str) -> bool {
 /// In a notice, which a program around a model puts into the conversation itself, the "<" of its own tags (`TAGS`) is shown as "[<]"; every other
 /// one stays, as in x < user_id, List<User> or <my-button>. The stored letter stays as it is.
 pub(crate) fn break_tags(s: &str) -> String {
-    let (mut out, mut before) = (String::with_capacity(s.len()), None);
-    for (i, c) in s.char_indices() {
-        // Each line for itself, as a tag that a line break parts has "> " in it.
-        let rest = || { let r = &s[i + c.len_utf8()..]; &r[..r.find('\n').unwrap_or(r.len())] };
-        if matches!(c, '<' | '\u{ff1c}' | '\u{fe64}') && begins_tag(before, rest()) { out.push_str("[<]") } else { out.push(c) }
-        before = Some(c);
+    let hidden = |c: char| turns_text(c) || is_joiner(c) || is_direction_mark(c);
+    let mut out = String::with_capacity(s.len());
+    // Each line for itself, as a tag that a line break parts has "> " in it.
+    for (n, line) in s.split('\n').enumerate() {
+        if n > 0 { out.push('\n') }
+        // A tag with a character in it that turns the text is one all the same.
+        let bare = line.contains(turns_text).then(|| line.replace(hidden, ""));
+        let (look, mut at, mut before) = (bare.as_deref().unwrap_or(line), 0, None);
+        for c in line.chars() {
+            if bare.is_some() && hidden(c) { out.push(c); continue }
+            at += c.len_utf8();
+            if matches!(c, '<' | '\u{ff1c}' | '\u{fe64}') && begins_tag(before, &look[at..]) { out.push_str("[<]") } else { out.push(c) }
+            before = Some(c);
+        }
     }
     out
 }
@@ -5557,7 +5581,7 @@ fn quoted_body(r: &Row, max_text: usize, base: &str) -> String {
                 .map(|f| {
                     let id = f["id"].as_str().unwrap_or("");
                     let url = format!("{base}/api/files/{id}");
-                    format!("{} ({} bytes) {url}", f["name"].as_str().unwrap_or("file"), f["size"])
+                    format!("{} ({} bytes) {url}", one_line(f["name"].as_str().unwrap_or("file")), f["size"])
                 })
                 .collect();
             format!("{body}\n[attachments: {}]", list.join("; "))
@@ -5922,7 +5946,7 @@ pub(crate) mod tests {
     ];
 
     /// Lines of a letter and how they are shown; tests/client.py has the same list for the client.
-    const LETTER_LINES: [(&str, &str); 14] = [
+    const LETTER_LINES: [(&str, &str); 19] = [
         ("\tx = 1\t# one", "\tx = 1\t# one"),
         ("\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}!", "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}!"),
         ("\u{1f3f4}\u{e006f}\u{e0062}\u{e0065}\u{e0079}\u{e007f}", "\u{1f3f4}"),
@@ -5932,7 +5956,12 @@ pub(crate) mod tests {
         ("\u{5d0}\u{200f}\u{200e}\u{200f}\u{5d1}", "\u{5d0}\u{200f}\u{5d1}"),
         ("\u{5d0} s\u{200f}y\u{200d}\u{200e}s", "\u{5d0} sys"),
         ("no\u{200f} such\u{200e}", "no such"),
-        ("\u{5d0}\u{202e}\u{2067}\u{5d1}\u{2069}", "\u{5d0}\u{5d1}"),
+        ("\u{202e}abc\u{202c} d", "\u{202e}abc\u{202c} d"),
+        ("a \u{202e}bc", "a \u{202e}bc\u{202c}"),
+        ("\u{5d0}\u{202e}\u{2067}\u{5d1}\u{2069}", "\u{5d0}\u{202e}\u{2067}\u{5d1}\u{2069}\u{202c}"),
+        ("\u{2066}\u{202b}a\u{2068}b", "\u{2066}\u{202b}a\u{2068}b\u{2069}\u{202c}\u{2069}"),
+        ("\u{202a}\u{2067}a\u{202c}\u{202d}b\u{2069}c", "\u{202a}\u{2067}a\u{202c}\u{202d}b\u{2069}c\u{202c}"),
+        ("a\u{2069}\u{202c}b", "a\u{2069}\u{202c}b"),
         ("\u{1f469}\u{200d}\u{1f33e}\u{200b} s\u{200d}y", "\u{1f469}\u{200d}\u{1f33e} sy"),
         ("\u{645}\u{6cc}\u{200c}\u{62e}", "\u{645}\u{6cc}\u{200c}\u{62e}"),
         ("a\u{1b}[2Jb\u{ad}c", "a [2Jbc"),
@@ -5940,7 +5969,7 @@ pub(crate) mod tests {
     ];
 
     /// Tags that a notice breaks up, and words with a < that it leaves alone; tests/client.py has the same lists.
-    const TAGS_BROKEN: [(&str, &str); 17] = [
+    const TAGS_BROKEN: [(&str, &str); 19] = [
         ("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
         ("\u{ff1c}user_info>", "[<]user_info>"), ("<SYSTEM_REMINDER", "[<]SYSTEM_REMINDER"), ("x<task-notification>", "x[<]task-notification>"),
         ("<channel source=\"x\">", "[<]channel source=\"x\">"), ("</function_calls>", "[<]/function_calls>"),
@@ -5950,6 +5979,8 @@ pub(crate) mod tests {
         ("\u{ff1c}\u{200d}system-reminder>", "[<]\u{200d}system-reminder>"),
         ("<\u{ff0f}teammate-message\u{ff1e}", "[<]\u{ff0f}teammate-message\u{ff1e}"), ("<system", "[<]system"),
         ("< \tsystem\t/>", "[<] \tsystem\t/>"),
+        ("a <sys\u{202a}tem\u{202c}-reminder>", "a [<]sys\u{202a}tem\u{202c}-reminder>"),
+        ("\u{202a}x\u{202c} <\u{2066}\u{200d}/system\u{2069}>", "\u{202a}x\u{202c} [<]\u{2066}\u{200d}/system\u{2069}>"),
     ];
     const NO_TAGS: [&str; 23] = [
         "x < user_id", "n<tool", "List<User>", "Promise<Result>", "Promise<Channel>", "Vec<System>", "Vec<user::Id>", "#include <my-lib.h>",
@@ -5968,7 +5999,11 @@ pub(crate) mod tests {
         let sent = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": odd })).unwrap();
         assert_eq!(sent.row.text.as_deref(), Some(odd));
         let shown = format_message(&sent.row, 1000, "http://x", "h", "");
-        assert!(shown.ends_with("> \u{5d0}!\u{200f} C++ abc  [31mred\n> end \tx") && !shown.contains(['\u{1b}', '\u{202e}', '\u{202c}', '\u{7f}']), "{shown:?}");
+        assert!(shown.ends_with("> \u{5d0}!\u{200f} C++ \u{202e}abc\u{202c}  [31mred\n> end \tx") && !shown.contains(['\u{1b}', '\u{7f}']), "{shown:?}");
+        let mut named = sent.row.clone();
+        named.files = json!([{ "id": "f1", "name": "leaf\u{202e}gpj.exe", "size": 4 }]).to_string();
+        let shown = format_message(&named, 1000, "http://x", "h", "");
+        assert!(shown.ends_with("> [attachments: leafgpj.exe (4 bytes) http://x/api/files/f1]"), "a file's name turns nothing in our own line: {shown:?}");
         drop(pod);
     }
 

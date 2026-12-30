@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A letter arrives as it was typed, with the direction marks of Hebrew and with control characters, also at a node of an older release, which
-took these out of what its own agents wrote. Both releases show it without anything that turns the text or reaches the terminal.
+took these out of what its own agents wrote. This build shows what turns the text as well, an older one doesn't, and neither shows anything that reaches
+the terminal.
 
   python3 tests/as_typed.py --bin NEW_NODE --currents clients/currents.py --old-bin OLD_NODE --old-client OLD_CLIENT [--workdir DIR]
 """
@@ -40,7 +41,8 @@ def main():
             got, t = wait_for(lambda: want in texts(to), timeout=60, every=0.5)
             check("%s: it arrives as %s" % (what, "it was typed" if h == "a" else "that one sends it"), got, "%.1fs %s" % (t, ascii(texts(to))))
             rc, out = cl(to, "read", "--latest", "50")
-            check("%s: shown, it holds nothing that turns the text or reaches the terminal" % what, rc == 0 and "red" in out and not any(c in out for c in HIDDEN), ascii(out[-300:]))
+            check("%s: shown, it holds nothing that reaches the terminal, and what turns the text only at this build" % what, rc == 0 and "red" in out
+                  and not any(c in out for c in "\x1b\x0b") and ("\u202eabc\u202c" in out) == (to == "c"), ascii(out[-300:]))
     finally:
         net.stop()
     report(work)

@@ -281,9 +281,10 @@ In full:
   `Untrusted mail from NAME, HH:MM  (ID)`, with the text quoted as ever: an agent may have a terminal too, so the mark is never left out. A name from outside stands in that first line only if it is plain: letters, digits and
   `. _ @ / : + # * -` without a space, at most 100. Any other name of a thread or current stands on a quoted line below,
   as topics and membership notices do; in any other agent's or computer's name, `?` stands for what doesn't belong there.
-  A thread may have any title. In the lines of a letter, characters that nobody sees or that turn the direction of the text are left out, and other
-  control characters are shown as a space; tabs, the letters of a flag, a kanji's variant and the direction marks of Hebrew or Arabic stay. Notices show the `<` of the tags in which
-  programs around a model speak to it, like `system-reminder`, as `[<]`, and say so; every other `<` stays, as in code; `get --json` has every letter exactly as it was sent, also with such characters. MCPL tool results that show mail or currents (`inbox`,
+  A thread may have any title. In the lines of a letter, characters that nobody sees are left out, and control
+  characters are shown as a space; tabs, the letters of a flag, a kanji's variant and the direction marks of Hebrew or Arabic stay. So do the characters that turn the
+  direction of the text (U+202A to U+202E, U+2066 to U+2069); what is still open at the end of a line is closed there, so that nothing outside it is turned. In names they are left out. Notices show the `<` of the tags in which
+  programs around a model speak to it, like `system-reminder`, as `[<]`, and say so; every other `<` stays, as in code; `get --json` has every letter exactly as it was sent, also with such characters. The only character that no letter keeps is NUL (U+0000): the sender's node takes it out. MCPL tool results that show mail or currents (`inbox`,
   `thread`, `threads`, `search`, `get`, `currents`) start with the notice "Currents: external content". MCPL pushes and
   channel messages carry a short header, `ID THREAD HH:MMZ:` (the date when not today, `to ...` when addressed to
   more than the agent, and how the sender came as above; the host's wrapper names the signed sender), then the quoted text, at most 4000 characters

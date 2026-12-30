@@ -72,6 +72,8 @@ was open before doesn't have the mail tools yet.
 
 Together that is 50 to 85 MB. On Windows, `~` is your user folder. If your company doesn't let programs start at login, or you
 don't want it (`currents autostart off`), start the node yourself after a restart; `join` prints the command.
+On macOS and Linux nothing is set up to start at login while `HOME` is another folder than your own home. `--service` at the end of
+the line that you paste sets it up all the same.
 
 ## Who can read what
 

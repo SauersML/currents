@@ -24,6 +24,28 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIVES = 90  # seconds an invite of the last part is good for: a slow computer has to have joined by then
 
 
+# In place of launchctl, systemctl and crontab: writes down what it was asked, and knows the one service that was set up before.
+STAND_IN = """import os, sys
+name, args, state = os.path.basename(sys.argv[0]), sys.argv[1:], os.environ["STAND_IN"]
+with open(os.path.join(state, "asked"), "a") as f: f.write(" ".join([name] + args) + "\\n")
+def text(n):
+    try:
+        with open(os.path.join(state, n)) as f: return f.read()
+    except OSError: return ""
+if name == "crontab":
+    if args != ["-l"]: open(os.path.join(state, "cron"), "w").write(open(args[0]).read())
+    elif not text("cron"): sys.exit("no crontab for you")
+    else: print(text("cron"), end="")
+elif os.path.exists(os.path.join(state, "no-bus")): sys.exit(1)
+elif "print" in args or "is-active" in args: print(text("service")); sys.exit(0 if text("service") else 113)
+elif "show" in args: print("ExecStart=" + text("service"))
+elif "bootstrap" in args: open(os.path.join(state, "service"), "w").write(open(args[-1]).read())
+elif "enable" in args:
+    if not os.path.isabs(args[-1]): sys.exit("Unit %s does not exist" % args[-1])
+    open(os.path.join(state, "service"), "w").write(open(args[-1]).read().replace("\\n", " "))
+"""
+
+
 def main():
     a, work = suite_args("currents")
     if os.name == "nt":
@@ -200,6 +222,54 @@ def main():
         check("then the expired line says that, too", rc == 1 and "has removed this computer" in out and "joined earlier" not in out, out)
         rc, out = paste("bob", invite("bob"))
         check("a new invite lets bob in again", rc == 0 and out.splitlines()[-1] == "done: you are bob", out)
+
+        # HOME is not the home that the system has for this user: a service would be one of the real home.
+        tools, state = os.path.join(work, "tools"), os.path.join(work, "state")
+        os.mkdir(tools)
+        for n in ("launchctl", "systemctl", "crontab", "uname"):
+            with open(os.path.join(tools, n), "w") as f:
+                f.write("#!/bin/sh\necho \"$SYSTEM\"\n" if n == "uname" else "#!%s\n%s" % (sys.executable, STAND_IN))
+            os.chmod(os.path.join(tools, n), 0o755)
+
+        unit = home("bob", ".config", "systemd", "user", "currents-node.service")
+
+        def served(system, *more, unit_file="", **files):
+            shutil.rmtree(state, ignore_errors=True)
+            os.mkdir(state)
+            for n, text in files.items():
+                with open(os.path.join(state, n.replace("_", "-")), "w") as f:
+                    f.write(text)
+            for p in (home("bob", "Library", "LaunchAgents", "org.currents.trial.plist"), unit):
+                if os.path.exists(p):
+                    os.unlink(p)
+            if unit_file:
+                os.makedirs(os.path.dirname(unit), exist_ok=True)
+                with open(unit, "w") as f:
+                    f.write(unit_file)
+            also = {"PATH": tools + ":" + env("bob")["PATH"], "STAND_IN": state, "SYSTEM": system, "CURRENTS_SERVICE_LABEL": "org.currents.trial"}
+            rc, out = run("bob", "bash", os.path.join(ROOT, "join.sh"), "--no-test", *more, also=also)
+            try:
+                with open(os.path.join(state, "asked")) as f:
+                    did = [x for x in f.read().splitlines() if re.search(r"bootstrap|bootout|enable|disable|restart|crontab (?!-l)", x)]
+            except OSError:
+                did = []
+            return rc == 0 and out.splitlines()[-1] == "done: you are bob", out, did
+
+        config = home("bob", ".currents", "node", "config.json")
+        for system, files, what, sets_up in (("Darwin", {}, "launchd", "bootstrap"), ("Linux", {}, "systemd", "enable --now"), ("Linux", {"no_bus": "1"}, "cron", "crontab /")):
+            ok, out, did = served(system, **files)
+            check("another HOME, %s: no service, and it says so" % what, ok and not did and "won't start at login" in out and "--service at its end" in out
+                  and home("bob") in out, (did, out))
+            ok, out, did = served(system, "--service", **files)
+            check("  with --service there is one", ok and any(sets_up in x for x in did) and "won't start at login" not in out, (did, out))
+            mine = {"cron": "@reboot /x/currents-node run %s >>/x/node.log 2>&1\n" % config} if what == "cron" else {"service": "/x/currents-node run %s" % config}
+            ok, out, did = served(system, unit_file="[Service]\nExecStart=/x/currents-node run %s\n" % config if what == "systemd" else "", **files, **mine)
+            check("  one that is there already stays as it is", ok and not did and "already" in out and "won't start at login" not in out, (did, out))
+            if what != "cron":
+                ok, out, did = served(system, "--service", service="/x/currents-node run /home/x/.currents/node/config.json")
+                check("  one of another node by that name is left alone", ok and not did and "another node here has the service" in out, (did, out))
+        ok, out, did = served("Linux", cron="@reboot /x/currents-node run %s >>/x/node.log 2>&1\n" % config)
+        check("a line in cron stays the only one where systemd is there, too", ok and not did and "cron @reboot already set" in out, (did, out))
     finally:
         for who in ports:
             stop(who)

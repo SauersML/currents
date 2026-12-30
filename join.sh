@@ -12,6 +12,7 @@
 #   --no-test        skip the test mail
 #   --api HOST:PORT  the node's loopback API on a fresh host          --no-service   no autostart (tests)
 #   --listen IP:PORT on a fresh host: an address of this computer (UDP) where the others can reach it directly
+#   --service        have the node started at login also where HOME is not your own home folder; without it there is none there
 #   --keep-proxy-password   the node's service gets HTTPS_PROXY also when it holds a password (in a file only you can read)
 #   --ref TAG        install that release, v0.5.3 or newer (default: the one this join.sh came with)
 #   --from DIR       install the release files in DIR, with the install.sh there (a draft, CI builds)
@@ -65,6 +66,7 @@ while [ $# -gt 0 ]; do
         --api) API="${2:?--api needs HOST:PORT}"; shift 2 ;;
         --listen) LISTEN="${2:?--listen needs IP:PORT}"; shift 2 ;;
         --no-service) SERVICE=0; shift ;;
+        --service) SERVICE=2; shift ;;
         --keep-proxy-password) KEEP=$1; shift ;;
         --ref|--tag) REF="${2:?$1 needs a tag, such as v0.5.2}"; shift 2 ;;
         --from) FROM="${2:?--from needs a directory}"; shift 2 ;;
@@ -421,7 +423,37 @@ no_password() {  # a proxy's password is written nowhere without a word: true if
     case "$PROXY" in password*) ;; *) return 1 ;; esac
     say "autostart: $1, because ${PROXY#password } holds a password, and it would have to be written into a file. If that is fine (only you can read the file), run the same line again with --keep-proxy-password at its end"
 }
-if [ "$SERVICE" = 1 ]; then
+systemd_here() { systemctl --user show-environment >/dev/null 2>&1; }
+cron_line() { LC_ALL=C crontab -l 2>/dev/null | grep '^@reboot ' | grep -F " run $(printf %q "$CONFIG") " || true; }
+named() {  # what the system knows by the name that this node's service has; nothing if there is none
+    case "$(uname -s)" in
+        Darwin) launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null; cat "$HOME/Library/LaunchAgents/$LABEL.plist" 2>/dev/null ;;
+        Linux) ! systemd_here || systemctl --user show -p ExecStart "$UNIT" 2>/dev/null | grep '^ExecStart=.' ;;
+    esac || true
+}
+# launchd, systemd and cron serve the home that the system has for this user. With another HOME (a trial, a second setup) the node would be
+# started for the real one: only when asked for, and what is there already stays.
+OTHER_HOME=$(pyq 'import os, pwd
+try: home = pwd.getpwuid(os.getuid()).pw_dir
+except KeyError: home = ""   # a system that does not know this user: as ever
+if home and os.path.realpath(home) != os.path.realpath(os.environ["HOME"]): print(home)' 2>>"$LOG") || OTHER_HOME=""
+if [ "$SERVICE" != 0 ] && [ -n "$OTHER_HOME" ]; then
+    there=$(named)
+    case "$there" in
+        *"$CONFIG"*) ;;   # its own: goes on below, as ever
+        *)
+            if [ "$(uname -s)" = Linux ] && [ -n "$(cron_line)" ]; then
+                ! systemd_here || { SERVICE=0; say "autostart: cron @reboot already set"; }
+            elif [ "$SERVICE" = 1 ]; then
+                SERVICE=0
+                say "autostart: not set up, because HOME is $HOME and your own home folder is $OTHER_HOME. So the node won't start at login; $(by_itself). To have it start at login all the same, run the same line again with --service at its end"
+            elif [ -n "$there" ]; then
+                SERVICE=0
+                say "autostart: not set up, because another node here has the service of that name already; $(by_itself)"
+            fi ;;
+    esac
+fi
+if [ "$SERVICE" != 0 ]; then
     start=$(printf '%q run %q' "$NODE_BIN" "$CONFIG")   # for a shell
     case "$(uname -s)" in
         Darwin)
@@ -477,7 +509,8 @@ with open(new, "wb") as f:
                 else
                     mv -f "$unit.new" "$unit"
                     stop_bg_node
-                    run systemctl --user daemon-reload && run systemctl --user enable --now "$UNIT" \
+                    unit_at=$UNIT; [ -z "$OTHER_HOME" ] || [ -n "$(named)" ] || unit_at=$unit   # systemd doesn't look in this HOME
+                    run systemctl --user daemon-reload && run systemctl --user enable --now "$unit_at" \
                         || die "systemctl --user enable $UNIT failed"
                     say "autostart: systemd --user unit $UNIT (headless host: loginctl enable-linger keeps it up after logout)"
                     proxy_said

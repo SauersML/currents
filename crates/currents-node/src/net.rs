@@ -2805,6 +2805,8 @@ impl Ctx {
                         conn = self.sync.said_on.take(&peer), if !left.is_zero() => {
                             if !SaidOn::still_guest(node, &conn) { continue; }
                             asks.on(&conn);
+                            // This question has a time of its own, so that no hint of the guest's gives it up as a dial that takes long.
+                            self.dialling.lock().unwrap().remove(&peer);
                             let (ask, had) = block_in_place(|| ask_trust(node, &mut kept.keys));
                             let began = std::time::Instant::now();
                             if let Ok(Ok(trust)) = tokio::time::timeout(left.min(DOUBTED_WAIT), call(&conn, &network, &ask)).await {
@@ -2812,6 +2814,7 @@ impl Ctx {
                                 break (conn, trust, had);
                             }
                             left = left.saturating_sub(began.elapsed());
+                            self.dialling.lock().unwrap().insert(peer, std::time::Instant::now());
                         }
                         conn = &mut connect => {
                             let conn = conn.context("connect timed out")??;
@@ -6642,6 +6645,56 @@ mod tests {
         speaks.abort();
         net.shutdown().await?;
         router.shutdown().await?;
+        Ok(())
+    }
+
+    /// A guest that can be asked only on its own connection, takes a second and a half for an answer, and says meanwhile again and again that
+    /// it has something: that question is not given up for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_guest_that_goes_on_speaking_is_heard_out() -> Result<()> {
+        let (a, c) = (Seed::generate(), Seed::generate());
+        let mut list = on_loopback(&[&c, &a], "dana");
+        list.scoped = vec![currents_core::ScopedNode { key: fmt_key(&c.public()), share: vec!["dana".into()] }];
+        let at_a = list.nodes.iter().find(|n| n.key == fmt_key(&a.public())).unwrap().addrs[0].parse::<SocketAddr>()?;
+        let (_, net) = running(stopped(std::slice::from_ref(&list), std::slice::from_ref(&a), &[])?).await?.pop().unwrap();
+        // Not at the address that the trust file has.
+        let guest = endpoint_builder(false, false).bind_addr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let conn = guest.connect(EndpointAddr::new(EndpointId::from_bytes(&a.public())?).with_ip_addr(at_a), SYNC_ALPN).await?;
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let began = std::time::Instant::now();
+        let answers = tokio::spawn({
+            let (conn, asked) = (conn.clone(), asked.clone());
+            async move {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let asked = asked.clone();
+                    tokio::spawn(async move {
+                        let Ok(req) = recv.read_to_end(MAX_REQ).await else { return };
+                        let (_, req): (String, Req) = serde_json::from_slice(&req).unwrap();
+                        let first = matches!(req, Req::Certs | Req::CertsSince { .. });
+                        asked.lock().unwrap().push(format!("{:.1}s {req:?}", began.elapsed().as_secs_f32()).chars().take(18).collect());
+                        if first { tokio::time::sleep(Duration::from_millis(1500)).await; }
+                        let _ = send.write_all(b"{}").await;
+                        let _ = send.finish();
+                    });
+                }
+            }
+        });
+        let speaks = tokio::spawn({
+            let (conn, network) = (conn.clone(), list.network.clone());
+            async move { loop { let _ = call(&conn, &network, &Req::Pull).await; tokio::time::sleep(Duration::from_millis(500)).await; } }
+        });
+        // What `doubt` asks (`Get`) is no sign that the first question was heard out.
+        let on = || asked.lock().unwrap().iter().any(|w| !w.contains(" Certs") && !w.contains(" Get"));
+        while !on() && began.elapsed() < Duration::from_secs(40) { tokio::time::sleep(Duration::from_millis(20)).await; }
+        let (took, asked) = (began.elapsed(), asked.lock().unwrap().clone());
+        println!("SLOW GUEST: heard out after {took:?}, asked {asked:?}");
+        let first = asked.iter().filter(|w| w.contains(" Certs")).count();
+        speaks.abort();
+        answers.abort();
+        guest.close().await;
+        net.shutdown().await?;
+        assert_eq!(first, 1, "{took:?}, asked {asked:?}");
         Ok(())
     }
 

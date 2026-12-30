@@ -1,0 +1,25 @@
+name: apple
+run-name: apple ${{ inputs.part }} of build ${{ inputs.build }}
+
+# The Apple Silicon part of a build, in a run of its own. GitHub starts a workflow by hand only if its file is on main: this is its
+# place, and what it does comes with the build that starts it.
+on:
+  workflow_dispatch:
+    inputs:
+      commit: {description: The commit of the build, type: string}
+      build: {description: The number of the build's run, type: string}
+      part: {description: What is played, type: choice, options: ["1", "2", codex]}
+      release: {description: "The program is published: built without a cache", type: boolean, default: false}
+      node_run: {description: "Part 2 with the node of part 1: the run that built it", type: string, default: ""}
+      node_sha256: {description: Its SHA-256, type: string, default: ""}
+
+permissions:
+  contents: read
+cache-mode: none
+
+jobs:
+  part:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo "nothing here yet"; exit 1

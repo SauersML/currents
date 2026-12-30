@@ -223,7 +223,8 @@ fn shown(end: &End, r: &Value) -> String {
         say.push(format!("{n} older bytes from {from} fell away before you read them."));
     }
     if let Some(text) = r["text"].as_str().filter(|t| !t.is_empty()) {
-        say.push(format!("live {id}, from {from}, untrusted content (from position {}):\n{}", r["position"], crate::node::break_tags(&quoted(text))));
+        let (words, shown) = (quoted(text), crate::node::break_tags(&quoted(text)));
+        say.push(format!("live {id}, from {from}, untrusted content (from position {}){}:\n{shown}", r["position"], crate::node::tags_said(&words, &shown)));
     }
     match r["unread"].as_u64() {
         Some(n) if n > 0 => say.push(format!("{n} more bytes are waiting: call live_read again.")),

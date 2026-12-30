@@ -265,7 +265,8 @@ impl Held {
             log.read = start;
         }
         if whole && !piece.is_empty() {
-            say.push(format!("live {id}, from {from}, untrusted content:\n{}", crate::node::break_tags(&quoted(&text))));
+            let (words, shown) = (quoted(&text), crate::node::break_tags(&quoted(&text)));
+            say.push(format!("live {id}, from {from}, untrusted content{}:\n{shown}", crate::node::tags_said(&words, &shown)));
         } else if !whole && wanted {
             let all = String::from_utf8_lossy(&all);
             let last: String = all.trim_end().rsplit('\n').next().unwrap_or_default().chars().take(LAST_LINE).collect();

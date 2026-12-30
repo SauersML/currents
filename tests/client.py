@@ -328,6 +328,29 @@ def names_from_outside(im):
             ("\U0001f469\u200d\U0001f33e \u2764\ufe0f", "\U0001f469\u200d\U0001f33e \u2764\ufe0f"),
     ):
         assert im._notice_line(words) == line, (ascii(words), ascii(im._notice_line(words)))
+    # Of what has a <, a notice breaks up the tags in which programs speak to a model, and says so. The node's own test has the same lists.
+    for words, line in (
+            ("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
+            ("\uff1cuser_info>", "[<]user_info>"), ("<SYSTEM_REMINDER", "[<]SYSTEM_REMINDER"),
+            ("x<task-notification>", "x[<]task-notification>"), ("<channel source=\"x\">", "[<]channel source=\"x\">"),
+            ("</function_calls>", "[<]/function_calls>"), ("<antml:invoke name=\"a\">", "[<]antml:invoke name=\"a\">"),
+            ("<invoke name = \"a\">", "[<]invoke name = \"a\">"), ("<permissions instructions>", "[<]permissions instructions>"),
+            ("hello<system>", "hello[<]system>"), ("\u05d0 <\u200f system-reminder>", "\u05d0 [<]\u200f system-reminder>"),
+            ("\uff1c\u200dsystem-reminder>", "[<]\u200dsystem-reminder>"),
+            ("<\uff0fteammate-message\uff1e", "[<]\uff0fteammate-message\uff1e"), ("<system", "[<]system"),
+            ("< \tsystem\t/>", "[<] \tsystem\t/>"),
+    ):
+        assert im._notice_line(words) == line, (ascii(words), ascii(im._notice_line(words)))
+        told = im.notify_text(ident, [dict(m, thread="garden", text="x\n" + words)], False)
+        assert "> " + line in told and im.TAGS_SHOWN in told, told
+    for words in (
+            "x < user_id", "n<tool", "List<User>", "Promise<Result>", "Promise<Channel>", "Vec<System>", "Vec<user::Id>",
+            "#include <my-lib.h>", "<my-button>", "<output>", "<mailto:a@b.org>", "a << b_c", "x <y-z", "a <| b |> c", "<user>", "< Human >",
+            "<system-reminders>", "<xsl:template>", "if x < channel:", "if (x < system && y > 2)", "<channels>", "<https://x.example>",
+            "if a < system == b",
+    ):
+        told = im.notify_text(ident, [dict(m, thread="garden", text="x\n" + words)], False)
+        assert im._notice_line(words) == words and "> " + words in told and im.TAGS_SHOWN not in told, told
     print("ok: names from outside stand in quoted lines")
 
 

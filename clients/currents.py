@@ -3059,12 +3059,34 @@ def where_of(m):
     return titled("current", named_current(m)) if named_current(m) else titled("thread", m.get("thread", ""))
 
 
-# Tags that programs around a model use for their own words. In a notice, which such a program puts into the
-# conversation itself, their "<" is shown as "[<]". The stored letter stays as it is (get --json).
-_HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
-                      r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))".replace(
-                          r"[\s", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000").replace(
-                          r"\s*", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*"), re.I | re.A)
+# The tags in which programs around a model speak to it: Claude Code, Codex, Gemini CLI, Antigravity, Cursor, and the marks of tool calls. In a
+# notice, which such a program puts into the conversation itself, their "<" is shown as "[<]", and the notice says so. The stored letter stays as
+# it is, and so does every other <: in x < user_id, List<User> or <my-button>. The node has the same list (node.rs TAGS).
+_TAGS = """
+system-reminder system-note system-message system-notification task-notification teammate-message agent-message cross-session-message
+command-name command-message command-args command-contents local-command-stdout local-command-stderr local-command-caveat bash-input
+bash-stdout bash-stderr user-prompt-submit-hook session-start-hook new-diagnostics ide-selection ide-opened-file ide-diagnostics
+tool-use-error persisted-output pasted-content function-call function-calls function-result function-results tool-call tool-calls
+tool-response tool-responses tool-result tool-results tool-use tool-output environment-context user-instructions developer-instructions
+skills-instructions apps-instructions plugins-instructions turn-aborted subagent-notification user-shell-command user-action
+collaboration-mode model-switch personality-spec codex-internal-context hook-prompt realtime-conversation session-context hook-context
+state-snapshot user-request additional-metadata ephemeral-message user-information user-rules user-info user-query
+""".split()
+_ONE_WORD = ("system", "channel", "invoke", "parameter", "skill", "permissions")  # also words of code: only where they look like a tag
+
+
+def _harness():
+    gap = "[\\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\u061c\u200c-\u200f\ufe00-\ufe0f]"
+    less, begin = "[<\uff1c\ufe64]", "%s*[/\uff0f]?%s*" % (gap, gap)
+    word = "(?:%s)" % "|".join(_ONE_WORD)
+    ends = "(?:{0}*[/\uff0f]?{0}*[>\uff1e\ufe65]|{0}+[A-Za-z_:][\\w:.-]*{0}*=(?!=)|{0}+instructions\\b)".format(gap)
+    return re.compile("{less}(?={begin}(?:[|\uff5c][^\\s<>|\uff5c]{{1,60}}[|\uff5c]|(?i:antml:[a-z_]|(?:{names})(?![\\w:-]))|{word}{ends}))"
+                      "|(?<!\\w){less}(?={begin}(?i:{word}){ends}|[/\uff0f]?(?i:{word})$)".format(
+                          less=less, begin=begin, word=word, ends=ends, names="|".join(n.replace("-", "[-_]") for n in _TAGS)), re.A)
+
+
+_HARNESS = _harness()
+TAGS_SHOWN = ' "[<]" in it stands for "<".'
 
 
 def _notice_line(s):
@@ -12264,9 +12286,11 @@ def notify_text(ident, msgs, more, preview=True, said=None):
         files = " [%d attachment%s]" % (len(m["files"]), "" if len(m["files"]) == 1 else "s") if m.get("files") else ""
         block = ["- %s from %s, %s%s%s." % (
             _name(m["id"]), sender_line(m), where, " (private)" if m.get("mode") == "private" else "", files)]
+        text = shown_text(m)
+        if _HARNESS.search(_text_line(title)) or preview and any(_HARNESS.search(_text_line(l)) for l in _BREAKS.split(text[:NOTIFY_TEXT])):
+            block[0] += TAGS_SHOWN
         if title:
             block.append(_notice_line(title.rstrip("\n")))
-        text = shown_text(m)
         if preview and text:
             block += ["> " + _notice_line(line) for line in _BREAKS.split(text[:NOTIFY_TEXT])]
             if len(text) > NOTIFY_TEXT:

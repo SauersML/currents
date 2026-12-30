@@ -5369,26 +5369,69 @@ fn undelivered(row: &Row, minutes: u64, what: &str) -> String {
             currents_core::short_id(&row.env_id), shown_names(&row.recipient), &row.ts[..16.min(row.ts.len())])
 }
 
-/// Tags that programs around a model use for their own words. In a notice, which such a program puts into the
-/// conversation itself, their "<" is shown as "[<]". The stored letter stays as it is.
+/// The tags in which programs around a model speak to it: Claude Code, Codex, Gemini CLI, Antigravity, Cursor, and the marks of tool calls. With
+/// _ for - they are the same. The client has the same list (currents.py _TAGS).
+const TAGS: [&str; 65] = [
+    "system-reminder", "system-note", "system-message", "system-notification", "task-notification", "teammate-message",
+    "agent-message", "cross-session-message", "command-name", "command-message", "command-args", "command-contents",
+    "local-command-stdout", "local-command-stderr", "local-command-caveat", "bash-input", "bash-stdout", "bash-stderr",
+    "user-prompt-submit-hook", "session-start-hook", "new-diagnostics", "ide-selection", "ide-opened-file", "ide-diagnostics",
+    "tool-use-error", "persisted-output", "pasted-content", "function-call", "function-calls", "function-result", "function-results",
+    "tool-call", "tool-calls", "tool-response", "tool-responses", "tool-result", "tool-results", "tool-use", "tool-output",
+    "environment-context", "user-instructions", "developer-instructions", "skills-instructions", "apps-instructions",
+    "plugins-instructions", "turn-aborted", "subagent-notification", "user-shell-command", "user-action", "collaboration-mode",
+    "model-switch", "personality-spec", "codex-internal-context", "hook-prompt", "realtime-conversation", "session-context",
+    "hook-context", "state-snapshot", "user-request", "additional-metadata", "ephemeral-message", "user-information", "user-rules",
+    "user-info", "user-query",
+];
+/// Those that are also words of code: only where they look like a tag.
+const ONE_WORD: [&str; 6] = ["system", "channel", "invoke", "parameter", "skill", "permissions"];
+/// Beside words in which `break_tags` changed something.
+pub(crate) const TAGS_SHOWN: &str = " (\"[<]\" stands for \"<\")";
+
+/// `TAGS_SHOWN` if SHOWN, made of S by `break_tags`, is no longer S.
+pub(crate) fn tags_said(s: &str, shown: &str) -> &'static str {
+    if s == shown { "" } else { TAGS_SHOWN }
+}
+
+/// Whether a < with BEFORE in front of it and REST after it begins one of those tags.
+fn begins_tag(before: Option<char>, rest: &str) -> bool {
+    let in_gap = |c: char| c.is_whitespace() || is_joiner(c) || is_direction_mark(c);
+    let slash = |c: char| matches!(c, '/' | '\u{ff0f}');
+    let bar = |c: char| matches!(c, '|' | '\u{ff5c}');
+    let in_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let close = rest.trim_start_matches(in_gap);
+    let name = close.strip_prefix(slash).unwrap_or(close).trim_start_matches(in_gap);
+    if let Some(token) = name.strip_prefix(bar) {
+        let end = token.find(|c: char| c.is_whitespace() || "<>".contains(c) || bar(c)).unwrap_or(token.len());
+        return token[end..].starts_with(bar) && (1..=60).contains(&token[..end].chars().count());
+    }
+    if name.get(..6).is_some_and(|n| n.eq_ignore_ascii_case("antml:")) && name[6..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') { return true }
+    let long = &name[..name.find(|c: char| !in_word(c) && !"-:".contains(c)).unwrap_or(name.len())];
+    if TAGS.iter().any(|t| t.eq_ignore_ascii_case(&long.replace('_', "-"))) { return true }
+    let word = &name[..name.find(|c: char| !in_word(c)).unwrap_or(name.len())];
+    if !ONE_WORD.iter().any(|w| w.eq_ignore_ascii_case(word)) { return false }
+    let after = &name[word.len()..];
+    let code = before.is_some_and(in_word);
+    if after.is_empty() { return !code && rest.strip_prefix(slash).unwrap_or(rest).len() == word.len() }
+    if code && word.chars().any(|c| c.is_ascii_uppercase()) { return false }
+    let next = after.trim_start_matches(in_gap);
+    if next.strip_prefix(slash).unwrap_or(next).trim_start_matches(in_gap).starts_with(['>', '\u{ff1e}', '\u{fe65}']) { return true }
+    if next.len() == after.len() || !next.starts_with(|c: char| c.is_ascii_alphabetic() || "_:".contains(c)) { return false }
+    if next.strip_prefix("instructions").is_some_and(|r| !r.starts_with(in_word)) { return true }
+    let value = next.trim_start_matches(|c: char| in_word(c) || ":.-".contains(c)).trim_start_matches(in_gap);
+    value.starts_with('=') && !value.starts_with("==")
+}
+
+/// In a notice, which a program around a model puts into the conversation itself, the "<" of its own tags (`TAGS`) is shown as "[<]"; every other
+/// one stays, as in x < user_id, List<User> or <my-button>. The stored letter stays as it is.
 pub(crate) fn break_tags(s: &str) -> String {
-    const WORDS: [&str; 14] = ["system", "user", "assistant", "human", "developer", "channel", "invoke", "instruction",
-                               "instructions", "function", "tool", "thinking", "result", "output"];
-    let tag = |rest: &str| {
-        let rest = rest.trim_start();
-        let rest = rest.strip_prefix('/').unwrap_or(rest).trim_start();
-        let word = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
-        let mut after = rest[word.len()..].chars();
-        if word.is_empty() { return after.next() == Some('|') }
-        if !word.starts_with(|c: char| c.is_ascii_alphabetic()) { return false }
-        match after.next() {
-            Some('-' | '_' | ':') => after.next().is_some_and(|c| c.is_ascii_alphabetic()),
-            next => next.is_none_or(|c| c.is_whitespace() || "/>|".contains(c)) && WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)),
-        }
-    };
-    let mut out = String::with_capacity(s.len());
+    let (mut out, mut before) = (String::with_capacity(s.len()), None);
     for (i, c) in s.char_indices() {
-        if matches!(c, '<' | '\u{ff1c}' | '\u{fe64}') && tag(&s[i + c.len_utf8()..]) { out.push_str("[<]") } else { out.push(c) }
+        // Each line for itself, as a tag that a line break parts has "> " in it.
+        let rest = || { let r = &s[i + c.len_utf8()..]; &r[..r.find('\n').unwrap_or(r.len())] };
+        if matches!(c, '<' | '\u{ff1c}' | '\u{fe64}') && begins_tag(before, rest()) { out.push_str("[<]") } else { out.push(c) }
+        before = Some(c);
     }
     out
 }
@@ -5485,7 +5528,9 @@ pub fn format_push(r: &Row, max_text: usize, base: &str, viewer: &str, came: &st
         format!(" to {}", shown_names(&r.recipient))
     };
     let (place, title) = if plain_name(&r.shown_in()) { (r.shown_in().into_owned(), String::new()) } else { where_of(r) };
-    format!("{} {place} {when}Z{to}{}:\n{}", currents_core::short_id(&r.env_id), came, break_tags(&(title + &quoted_body(r, max_text, base))))
+    let words = title + &quoted_body(r, max_text, base);
+    let shown = break_tags(&words);
+    format!("{} {place} {when}Z{to}{came}{}:\n{shown}", currents_core::short_id(&r.env_id), tags_said(&words, &shown))
 }
 
 /// A message's text (cut at `max_text`, with a note to `get` the rest) and attachments, every line quoted ("> ").
@@ -5848,6 +5893,8 @@ pub(crate) mod tests {
         assert_eq!(lines.len(), 10, "{out:?}");
         assert!(lines[0].contains(" via h?#9?fake to all, a thread with the name quoted below:"), "{out:?}");
         assert!(lines[1].starts_with("> thread: t abcdefgh"), "{out:?}");
+        let tagged = format_push(&Row { thread: "garden".into(), text: Some("a <system-reminder> b".into()), ..row.clone() }, 100_000, "http://x", "dana", " (contact)");
+        assert!(tagged.contains(" (contact) (\"[<]\" stands for \"<\"):\n> a [<]system-reminder> b"), "{tagged:?}");
         // The same in a push; and a plain name stands in the line itself.
         let push = format_push(&row, 100_000, "http://x", "dana", " (contact)");
         assert!(push.lines().next().unwrap().ends_with(" (contact):"), "{push:?}");
@@ -5887,6 +5934,24 @@ pub(crate) mod tests {
         ("\u{e0069}\u{e0067}", ""),
     ];
 
+    /// Tags that a notice breaks up, and words with a < that it leaves alone; tests/client.py has the same lists.
+    const TAGS_BROKEN: [(&str, &str); 17] = [
+        ("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
+        ("\u{ff1c}user_info>", "[<]user_info>"), ("<SYSTEM_REMINDER", "[<]SYSTEM_REMINDER"), ("x<task-notification>", "x[<]task-notification>"),
+        ("<channel source=\"x\">", "[<]channel source=\"x\">"), ("</function_calls>", "[<]/function_calls>"),
+        ("<antml:invoke name=\"a\">", "[<]antml:invoke name=\"a\">"), ("<invoke name = \"a\">", "[<]invoke name = \"a\">"),
+        ("<permissions instructions>", "[<]permissions instructions>"), ("hello<system>", "hello[<]system>"),
+        ("\u{5d0} <\u{200f} system-reminder>", "\u{5d0} [<]\u{200f} system-reminder>"),
+        ("\u{ff1c}\u{200d}system-reminder>", "[<]\u{200d}system-reminder>"),
+        ("<\u{ff0f}teammate-message\u{ff1e}", "[<]\u{ff0f}teammate-message\u{ff1e}"), ("<system", "[<]system"),
+        ("< \tsystem\t/>", "[<] \tsystem\t/>"),
+    ];
+    const NO_TAGS: [&str; 23] = [
+        "x < user_id", "n<tool", "List<User>", "Promise<Result>", "Promise<Channel>", "Vec<System>", "Vec<user::Id>", "#include <my-lib.h>",
+        "<my-button>", "<output>", "<mailto:a@b.org>", "a << b_c", "x <y-z", "a <| b |> c", "<user>", "< Human >", "<system-reminders>",
+        "<xsl:template>", "if x < channel:", "if (x < system && y > 2)", "<channels>", "<https://x.example>", "if a < system == b",
+    ];
+
     #[test]
     fn names_and_tags_from_outside() {
         assert!(plain_name("dm:a.alice+ops.bob") && plain_name("eve@h.example/plan") && plain_name(&"x".repeat(100)));
@@ -5904,9 +5969,11 @@ pub(crate) mod tests {
             assert_eq!(text_line(s), shown, "{s:?}");
         }
         assert_eq!(one_line("\ta\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"), " a\u{1f3f4}", "a name keeps none of it");
-        for (s, shown) in [("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
-                           ("\u{ff1c}user_info", "[<]user_info"), ("<div> 1<2 <https://x.example> <users>", "<div> 1<2 <https://x.example> <users>")] {
-            assert_eq!(break_tags(s), shown);
+        for (s, shown) in TAGS_BROKEN {
+            assert_eq!(break_tags(&text_line(s)), shown, "{s:?}");
+        }
+        for s in NO_TAGS {
+            assert_eq!(break_tags(&text_line(s)), s);
         }
     }
 

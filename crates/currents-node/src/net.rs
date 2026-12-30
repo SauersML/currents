@@ -93,7 +93,7 @@ const PULL_AGAIN: Duration = Duration::from_secs(3);
 /// Most hints per `PULL_WINDOW` that a peer gets for receipts alone: half of those it follows at once, so that letters find room.
 /// Receipts beyond that wait for its next sync.
 const MAX_RECEIPT_HINTS: usize = MAX_PULL_HINTS / 2;
-/// Receipts are collected for so long before such a hint: that a letter arrived, that it was read and often the answer go with one.
+/// Receipts are collected for so long before such a hint: letters that arrive in one moment cost one.
 const RECEIPTS_GATHER: Duration = Duration::from_millis(1500);
 
 /// By peer: when hints were followed at once, and when the one that waits is due.
@@ -6191,46 +6191,50 @@ mod tests {
         net_a.shutdown().await
     }
 
-    /// Who wrote a letter hears soon that it arrived and that it was read, also between a guest and its inviting node, which send each
-    /// other nothing by themselves. Only a few times a minute, so that hints for letters are still followed at once.
+    /// Who wrote a letter hears soon that it arrived, also between a guest and its inviting node, which send each other nothing by
+    /// themselves. Only a few times a minute, so that hints for letters are still followed at once. That it was read comes with the next
+    /// sync: nothing goes over the line at the time of reading.
     #[tokio::test(flavor = "multi_thread")]
-    async fn receipts_between_a_guest_and_its_inviting_node_arrive_soon() -> Result<()> {
+    async fn between_a_guest_and_its_inviting_node_only_the_arrival_is_told_at_once() -> Result<()> {
         let (_, mut nodes) = inviter_and_guest()?;
         let ([dana], [cara]) = (crate::node::tests::callers(&nodes[0].0, ["dana"]), crate::node::tests::callers(&nodes[1].0, ["cara"]));
         for n in &mut nodes { n.2.sync_secs = 600; } // the next round of its own would come too late to help
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
         for _ in 0..2 { for n in [&nc, &na] { sync_now(n, Duration::from_secs(60), true).await; } }
+        let send = |from: &Node, who: &crate::node::Caller, to: &str, text: String| from.post(who, &serde_json::json!({ "to": to, "mode": "private", "text": text })).unwrap().row;
         let soon = Duration::from_secs(10);
-        let heard = async |n: &Node, row: &crate::store::Row, what: &str| {
+        for (from, to, who, reader, net) in [(&na, &nc, &dana, &cara, &net_a), (&nc, &na, &cara, &dana, &net_c)] {
+            let row = send(from, who, &reader.name, "x".into());
             let began = std::time::Instant::now();
-            while n.receipts_json(row)[0][what].is_null() {
-                assert!(began.elapsed() < soon, "not heard within {soon:?} that it was {what}: {}", n.receipts_json(row));
+            while from.receipts_json(&row)[0]["delivered"].is_null() {
+                assert!(began.elapsed() < soon, "not heard within {soon:?} that it arrived: {}", from.receipts_json(&row));
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-        };
-        let read = |n: &Node, id: &str, who: &crate::node::Caller| n.owe_receipts(&[n.store.row_of(id).unwrap().unwrap()], "read", Some(who));
-        for (from, to, who, reader) in [(&na, &nc, &dana, &cara), (&nc, &na, &cara, &dana)] {
-            let row = from.post(who, &serde_json::json!({ "to": reader.name, "mode": "private", "text": "x" })).unwrap().row;
-            heard(from, &row, "delivered").await;
-            read(to, &row.env_id, reader);
-            heard(from, &row, "read").await;
+            tokio::time::sleep(RECEIPTS_GATHER * 2).await;
+            net.sync.asked.lock().unwrap().clear();
+            to.owe_receipts(&[to.store.row_of(&row.env_id).unwrap().unwrap()], "read", Some(reader));
+            tokio::time::sleep(RECEIPTS_GATHER * 3).await;
+            assert!(net.sync.asked.lock().unwrap().is_empty(), "at the reading something was asked: {:?}", net.sync.asked.lock().unwrap());
+            assert!(from.receipts_json(&row)[0]["read"].is_null());
+            sync_now(from, Duration::from_secs(60), true).await;
+            until("the next sync says that it was read", || !from.receipts_json(&row)[0]["read"].is_null()).await;
         }
-        // Many letters read one by one: those within a moment go with one hint, and of the others only some have one.
-        let ids: Vec<String> = (0..MAX_PULL_HINTS).map(|n| na.post(&dana, &serde_json::json!({ "to": "cara", "mode": "private", "text": format!("y{n}") })).unwrap().row.env_id).collect();
-        until("all are there", || ids.iter().all(|id| nc.store.has(id).unwrap())).await;
+        // Many letters: those that arrive in one moment cost one hint, and of the others only some have one.
         tokio::time::sleep(RECEIPTS_GATHER * 2).await;
         net_a.sync.asked.lock().unwrap().clear();
         let hints = || net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
-        let (moment, others) = ids.split_at(4);
-        for id in moment {
-            read(&nc, id, &cara);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut ids = Vec::new();
+        for n in 0..3 {
+            ids.push(send(&na, &dana, "cara", format!("y{n}")).env_id);
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
+        until("they are there", || ids.iter().all(|id| nc.store.has(id).unwrap())).await;
         tokio::time::sleep(RECEIPTS_GATHER * 2).await;
-        assert!(hints() <= 1, "{} hints for what was read in one moment", hints());
-        for id in others {
-            read(&nc, id, &cara);
+        assert_eq!(hints(), 1, "for what arrived in one moment");
+        for n in 0..MAX_RECEIPT_HINTS + 2 {
+            let id = send(&na, &dana, "cara", format!("z{n}")).env_id;
+            until("it is there", || nc.store.has(&id).unwrap()).await;
             tokio::time::sleep(RECEIPTS_GATHER + Duration::from_millis(300)).await;
         }
         assert!(hints() <= MAX_RECEIPT_HINTS, "{} hints for receipts", hints());

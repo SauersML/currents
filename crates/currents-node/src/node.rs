@@ -399,7 +399,7 @@ pub struct Node {
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
     pub nudge: tokio::sync::Notify,
-    /// The peers for which new receipts were written down here, until they are told that there is something (`net`).
+    /// The peers whose letters arrived here, with receipts for them, until they are told that there is something (`net`).
     pub(crate) receipts_for: Mutex<HashSet<PublicKey>>,
     pub(crate) receipts_new: tokio::sync::Notify,
     /// When each of them last took such a hint.
@@ -3487,9 +3487,9 @@ impl Node {
         }
         match self.store.keep_receipts(&owed) {
             Ok(nodes) if nodes.is_empty() => {}
-            // Whoever lets letters wait doesn't want the line to show when somebody is at it.
-            Ok(_) if kind == "read" && self.opts.send_delay_s > 0 => {}
-            Ok(nodes) => {
+            // Only that letters arrived is said at once: whoever watches the line saw them pass. When somebody reads is not to be seen there,
+            // so that waits for the next sync, with a "delivered" that is written down only now. Nor is anything said where letters wait.
+            Ok(nodes) => if kind == "delivered" && self.opts.send_delay_s == 0 {
                 self.receipts_for.lock().unwrap().extend(nodes.iter().filter_map(|n| parse_key(n).ok()));
                 self.receipts_new.notify_one();
             }
@@ -8585,10 +8585,10 @@ pub(crate) mod tests {
         assert_eq!(receipt_rows(&ops), 0);
     }
 
-    /// New receipts are said to be there once, and that something was read is not if letters wait here ("send_delay_s").
+    /// A peer is told at once that its letter arrived, but never that it was read, and nothing where letters wait here ("send_delay_s").
     #[test]
-    fn with_a_send_delay_nobody_is_told_that_something_was_read() {
-        for (delay, told) in [(0, true), (30, false)] {
+    fn only_that_a_letter_arrived_is_told_at_once() {
+        for delay in [0, 30] {
             let (mac, mut pod, _ops, bob) = sealed_net();
             pod.opts.send_delay_s = delay;
             let mac_key = fmt_key(&mac.me());
@@ -8596,16 +8596,18 @@ pub(crate) mod tests {
             pod.receipt_node(&mac_key);
             let dana = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap().1;
             let dana = pod.verify(&token(&dana, "dana", &pod)).unwrap();
+            let told = || std::mem::take(&mut *pod.receipts_for.lock().unwrap()).contains(&mac.me());
+            let there = || pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().len();
             let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": "x"})).unwrap();
             pod.ingest(stored(&mac, &p)).unwrap().unwrap();
-            let told_now = || std::mem::take(&mut *pod.receipts_for.lock().unwrap()).contains(&mac.me());
-            assert!(told_now(), "that it arrived, delay {delay}");
+            assert_eq!((told(), there()), (delay == 0, 1), "it arrived, delay {delay}");
             let row = [pod.store.row_of(&p.row.env_id).unwrap().unwrap()];
             pod.owe_receipts(&row, "read", Some(&dana));
-            assert_eq!(told_now(), told, "that it was read, delay {delay}");
-            assert_eq!(pod.store.fetch_receipts(&mac_key, &[], 100).unwrap().len(), 2, "both are there for the next sync");
+            assert_eq!((told(), there()), (false, 2), "it was read, delay {delay}");
+            // That it arrived is written down only with the reading, as when the reader's identity file came after the letter.
+            pod.store.conn().execute("DELETE FROM receipts_out", []).unwrap();
             pod.owe_receipts(&row, "read", Some(&dana));
-            assert!(!told_now(), "read again");
+            assert_eq!((told(), there()), (false, 2), "both at once, delay {delay}");
         }
     }
 

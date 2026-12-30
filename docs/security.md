@@ -178,11 +178,10 @@ Currents protects mail from the host it runs on](../README.md#security).
     Accepted, with reasons: no cover traffic (with no receipt envelope there is nothing to hide; dummies would
     cost every node storage for nothing); no per-message "no receipts" flag for senders (receipts reach only the
     sender's own nodes, so there is nothing left for it to hide); no rate limit on read receipts (only the sender's
-    node sees what is in them, and telling the sender when its mail was read is what they are for).
-    Between a computer that was invited and the one that invited it, the reader's node tells the sender's within
-    seconds that it has something, up to six times a minute; before 0.5.18 each receipt waited for the next sync, every
-    30 seconds. So whoever watches the line between the two, such as a relay, can see about when a letter was read,
-    also if nobody answers it. `currents receipts off` stops that, and with `send_delay_s` reading is not told sooner than the next sync.
+    node sees them, and telling the sender when its mail was read is what they are for).
+    That a letter arrived is told within seconds between a computer that was invited and the one that invited it (not with
+    `send_delay_s`): whoever watches the line between the two saw the letter pass just before. That it was read comes only with the next
+    sync, every 30 seconds, whose answers are all of one size, so this receipt doesn't show there when somebody reads.
   - *Reply timing.* An answer written seconds after a message pairs the two hosts the same way. A node can hold
     what it writes: `"send_delay_s": N` in its config (or `"delay_s"` on one `POST /api/messages`, at most 300)
     dates each message a random 0 to N seconds ahead and shows it to no peer before then (its own agents see it at
@@ -231,8 +230,7 @@ Currents protects mail from the host it runs on](../README.md#security).
   `join` the relays that the invite names. (One whose config you write yourself uses those that stand in it or in the
   trust file, and otherwise none.) A relay sees the computer's IP address, the node's public key, when it is connected, and with which other node keys it
   exchanges how much and when, as long as they have no direct way to each other. It sees no text, names or trust file:
-  all of that is encrypted between the nodes. Between a computer that was invited and the one that invited it, it can also
-  see about when a letter was read (*Receipts*, above, with how to stop that). To do without: `--no-relay --listen IP:PORT` with `start` (the others must
+  all of that is encrypted between the nodes. To do without: `--no-relay --listen IP:PORT` with `start` (the others must
   be able to reach that address), or `--relay URL` for a relay of your own. A node whose trust file lists no other node
   uses none and has no network at all ([docs/node.md](node.md)).
 - **Thread senders.** A plain thread (an open current with no membership events) lists as its participants only the

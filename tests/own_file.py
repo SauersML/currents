@@ -68,7 +68,7 @@ class Home:
     def note(self, name="program.json"):
         try:
             with open(os.path.join(self.folder, name), encoding="utf-8") as f:
-                return json.load(f).get("bin")
+                return os.path.normcase(json.load(f).get("bin") or "") or None   # PATHEXT has .EXE: another spelling of the same file
         except FileNotFoundError:
             return None
 
@@ -117,25 +117,25 @@ def main():
         code, said = h.install(fetch(RELEASES + BEFORE + "/install.ps1", os.path.join(work, "before.ps1")), "-Tag", BEFORE)
         check("%s by its own installer" % BEFORE, code == 0, said)
         code, said = h.cl("start", "moss", "--bin", own)
-        if not check("  a node from a file of one's own, noted for the login", code == 0 and h.is_from(own) and h.note("autostart.json") == own, (said, h.runs())):
+        if not check("  a node from a file of one's own, noted for the login", code == 0 and h.is_from(own) and h.note("autostart.json") == os.path.normcase(own), (said, h.runs())):
             return
         code, said = h.install(ours, "-From", dist)
         check("this version is installed: it says whose program the node takes next, and how to keep one's own", code == 0 and "your node's program was " + own in said
-              and "--bin" in said and "currents start NAME" not in said and h.note() == h.node == h.note("autostart.json") and h.is_from(own), (said, h.note(), h.runs()))
+              and "--bin" in said and "currents start NAME" not in said and h.note() == os.path.normcase(h.node) == h.note("autostart.json") and h.is_from(own), (said, h.note(), h.runs()))
         code, said = h.cl("restart")
         check("  a plain restart takes the installed one", code == 0 and h.is_from(h.node) and "its program: " + h.node in said, (said, h.runs()))
         code, said = h.cl("restart", "--bin", own)
-        check("one's own again, by --bin: a newer one is named", code == 0 and h.is_from(own) and "a newer one, " in said and h.note() == own, (said, h.runs()))
+        check("one's own again, by --bin: a newer one is named", code == 0 and h.is_from(own) and "a newer one, " in said and h.note() == os.path.normcase(own), (said, h.runs()))
         code, said = h.cl("restart")
         check("  and a plain restart stays with it", code == 0 and h.is_from(own), (said, h.runs()))
         code, said = h.cl("check")
         check("  check names the way to the installed one, and no path of this person", "from a file of your own" in said and "restart --bin" in said and work not in said, said)
         code, said = h.cl("autostart", "off")
-        check("without the start at login the note stays", code == 0 and h.note() == own and h.note("autostart.json") is None, (said, h.note()))
+        check("without the start at login the note stays", code == 0 and h.note() == os.path.normcase(own) and h.note("autostart.json") is None, (said, h.note()))
         code, said = h.cl("restart")
         check("  and counts", code == 0 and h.is_from(own), (said, h.runs()))
         code, said = h.install(ours, "-From", dist)
-        check("the installer once more", code == 0 and h.note() == h.node, said)
+        check("the installer once more", code == 0 and h.note() == os.path.normcase(h.node), said)
         os.unlink(own) if h.cl("stop")[0] == 0 and not h.runs() else None
         code, said = h.cl("restart")
         check("  one's own file is gone, and the node runs from the installed one", code == 0 and not os.path.exists(own) and h.is_from(h.node), (said, h.runs()))

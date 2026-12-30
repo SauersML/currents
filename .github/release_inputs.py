@@ -6,6 +6,7 @@
   python3 .github/release_inputs.py --sums DIST     whether the programs in DIST are those of $SUMS, a line for each: SHA-256, name
 
 1. The job that builds a published program restores no cache: it builds everything anew.
+   A cache of the Macs with Apple Silicon is only for the image that it was made on: the two parts are to come to the same bytes.
 2. Every workflow says `cache-mode`, and at most `read`. Only the jobs in WRITE may store a cache, and they run no programs from outside.
 3. Every action is fixed to a commit.
 4. The SHA-256 of each program goes from the job that built it to the job that signs as an output of that job, and is compared there.
@@ -24,6 +25,7 @@ import sys
 WRITE = {"audit.yml": {"audit"}, "fuzz.yml": {"fuzz"}, "apple.yml": {"part"}, "build.yml": {"build", "older-nodes", "taken-out"}, "system.yml": {"node", "rust", "mac", "mac-two"}}
 SIGNS = {"build.yml": {"pack", "release"}}
 WITHOUT = "if: ${{ !(inputs.release || startsWith(github.ref, 'refs/tags/')) }}"
+IMAGE = "env-vars: ${{ inputs.os == 'macos-15' && 'ImageOS ImageVersion' || '' }}"
 OUTSIDE = re.compile(r"\bnpm |\bnpx |setup-bun|setup-node|playwright|\| *(?:ba)?sh\b|pip install(?![^\n]*(?:requirements\.txt))")
 
 
@@ -199,6 +201,10 @@ def wrong_in(file, text):
                 wrong.append("job %s may store a cache, and has a program from outside: %s" % (name, outside[0]))
         if name in SIGNS.get(file, ()) and (not mode or mode[1] != "none" or "rust-cache" in job or "actions/cache" in job):
             wrong.append("job %s signs or publishes: `cache-mode: none`, and no cache" % name)
+        if file == "system.yml":
+            for step in re.split(r"^      - ", job, flags=re.M):
+                if "rust-cache@" in step and IMAGE not in step:
+                    wrong.append("job %s has a cache whose name doesn't say on which image of the Mac it was made" % name)
         if file == "system.yml" and name in ("node", "mac"):
             for step in re.split(r"^      - ", job, flags=re.M):
                 if step.startswith("*rust_cache") or re.search(r"rust-cache@|actions/cache", step) and WITHOUT not in step:

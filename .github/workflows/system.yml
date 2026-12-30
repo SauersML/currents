@@ -71,6 +71,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: ${{ github.event_name == 'pull_request' && 'rust' || inputs.os == 'macos-15' && 'apple' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
+          env-vars: ${{ inputs.os == 'macos-15' && 'ImageOS ImageVersion' || '' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true   # what was built is as good when a test fails later
       # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on
@@ -151,6 +152,8 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: ${{ inputs.os == 'macos-15' && 'apple-tests' || 'rust' }}-${{ inputs.os }}-${{ inputs.target }}
+          # From the second try on these Macs have macOS 26. What another image's compiler has built makes other bytes (.github/apple.py).
+          env-vars: ${{ inputs.os == 'macos-15' && 'ImageOS ImageVersion' || '' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true   # what was built is as good when a test fails later
       # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on

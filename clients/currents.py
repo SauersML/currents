@@ -3738,6 +3738,7 @@ def norm_field(s):
 
 
 def norm_text(s):
+    # As those nodes write a text before they look at its signature; newer ones keep it as it was typed (node.rs clean_text).
     s = unicodedata.normalize("NFC", s).replace("\r\n", "\n").replace("\r", "\n")
     return _BIDI.sub("", _CTRL.sub("", s))
 

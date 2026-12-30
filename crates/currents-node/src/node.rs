@@ -4318,17 +4318,16 @@ pub fn mime_type(raw: Option<&str>) -> String {
     }
 }
 
+/// The words of a letter as they are kept and signed: as they were typed, but for one way to end a line and to write an accent, and without NUL,
+/// where SQLite takes a text to end. What could hide or turn something is dealt with where a letter is shown (`text_line`): other nodes' letters
+/// come here as those wrote them.
 pub fn clean_text(v: Option<&Value>, allow_empty: bool) -> Result<String, ApiError> {
     let Some(s) = v.and_then(|v| v.as_str()) else { return Err(ApiError::new(400, "text must be a string")) };
-    let s: String = s.nfc().collect::<String>().replace("\r\n", "\n").replace('\r', "\n");
-    let s: String = s
-        .chars()
-        .filter(|&c| !matches!(c as u32, 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F) && !is_bidi(c))
-        .collect();
+    let s = s.nfc().collect::<String>().replace("\r\n", "\n").replace('\r', "\n").replace('\0', "");
     if s.encode_utf16().count() > MAX_TEXT as usize {
         return Err(ApiError::new(413, format!("text is over {MAX_TEXT} characters; attach it as a file")));
     }
-    if s.trim().is_empty() && !allow_empty {
+    if !allow_empty && s.chars().all(|c| c.is_whitespace() || c.is_control() || is_bidi(c)) {
         return Err(ApiError::new(400, "text is empty"));
     }
     Ok(s)
@@ -5957,6 +5956,21 @@ pub(crate) mod tests {
         "<my-button>", "<output>", "<mailto:a@b.org>", "a << b_c", "x <y-z", "a <| b |> c", "<user>", "< Human >", "<system-reminders>",
         "<xsl:template>", "if x < channel:", "if (x < system && y > 2)", "<channels>", "<https://x.example>", "if a < system == b",
     ];
+
+    #[test]
+    fn a_letter_is_kept_as_it_was_typed() {
+        let kept = |s: &str| clean_text(Some(&json!(s)), false).map_err(|e| e.message);
+        let odd = "\u{5d0}!\u{200f} C++ \u{202e}abc\u{202c} \u{1b}[31mred\u{b}end\u{7f}\tx";
+        assert_eq!(kept(odd).unwrap(), odd);
+        assert_eq!(kept("one\r\ntwo\rthree e\u{301}\0!").unwrap(), "one\ntwo\nthree \u{e9}!");
+        for nothing in ["", " \n", "\u{200f}\u{202e}", "\u{1b}\0"] { assert_eq!(kept(nothing).unwrap_err(), "text is empty", "{nothing:?}"); }
+        let (mac, pod, _, bob) = sealed_net();
+        let sent = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "text": odd })).unwrap();
+        assert_eq!(sent.row.text.as_deref(), Some(odd));
+        let shown = format_message(&sent.row, 1000, "http://x", "h", "");
+        assert!(shown.ends_with("> \u{5d0}!\u{200f} C++ abc  [31mred\n> end \tx") && !shown.contains(['\u{1b}', '\u{202e}', '\u{202c}', '\u{7f}']), "{shown:?}");
+        drop(pod);
+    }
 
     #[test]
     fn what_was_cut_says_so() {

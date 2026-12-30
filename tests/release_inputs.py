@@ -12,7 +12,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, ".github"))
 import agent_programs  # noqa: E402
-from release_inputs import HERE, LEADS, RIGHTS, STEPS, WITHOUT, moving, newest_apart, not_allowed, wrong_in, wrong_sums  # noqa: E402
+from release_inputs import HERE, IMAGE, LEADS, RIGHTS, STEPS, WITHOUT, moving, newest_apart, not_allowed, wrong_in, wrong_sums  # noqa: E402
 
 failed = 0
 
@@ -36,6 +36,11 @@ def noticed(what, file, old, new, says):
 
 noticed("a published program built with a cache at a tag", "system.yml", "        %s\n" % WITHOUT, "", "restores a cache at a tag")
 noticed("the Mac's program with the cache of the tests", "system.yml", "      - *cache\n", "      - *rust_cache\n", "restores a cache at a tag")
+for step in ("&cache", "&rust_cache"):
+    t = text("system.yml")
+    at = t.index("      - %s\n" % step)
+    got = wrong_in("system.yml", t[:at] + t[at:].replace("          %s\n" % IMAGE, "", 1))
+    check("a Mac's cache that doesn't say on which image it was made (%s)" % step, any("which image" in w for w in got), got or "not noticed")
 noticed("a workflow that says nothing", "walk.yml", "cache-mode: read\n", "", "has to say")
 noticed("a workflow that may write as a whole", "agents.yml", "cache-mode: none\n", "cache-mode: write\n", "has to say")
 noticed("a job that may write and isn't one of those", "codex.yml", "    timeout-minutes: 60\n", "    timeout-minutes: 60\n    cache-mode: write\n", "not one of those")

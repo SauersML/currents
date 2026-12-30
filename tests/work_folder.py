@@ -8,6 +8,7 @@ A folder is one of ours only by the file MARK in it, which `make` writes and whi
 folder is ever touched. The nodes of a run are ended before its folder goes.
 """
 import atexit
+import gc
 import json
 import os
 import re
@@ -65,38 +66,143 @@ def _mark(path):
         json.dump({"v": 1, "folder": path, "pid": os.getpid()}, f)
 
 
-def remove(path):
-    """PATH with all in it, its mark last: what is left after a break or a file in use is still known for ours."""
-    mark = os.path.join(path, MARK)
+# Everything is removed through the opened folder, never by its name a second time, and no link is followed: what has
+# a folder's name a moment later may be somebody else's. Windows can't do that: see _remove_by_name. Two steps go by the name
+# all the same: the last rmdir, which takes only an empty folder, and on a Mac the chmod of a folder that nobody may read
+# (_open_folder), as only an opened one could be named otherwise. A file that has its name at that very moment gets 0700.
+BY_FOLDER = os.listdir in os.supports_fd and {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
+
+
+def _open_folder(name, at=None):
+    """The folder NAME (in the opened folder AT) as a descriptor; None where it is a link, no folder or not there."""
+    how = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
+        return os.open(name, how, dir_fd=at)
+    except PermissionError:   # one of ours that nobody may read, as some suites make them
+        pass
+    except OSError:
+        return None
+    try:
+        if hasattr(os, "O_PATH"):   # Linux: the rights of exactly the folder that this opened
+            fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=at)
+            try:
+                os.chmod("/proc/self/fd/%d" % fd, 0o700)
+            finally:
+                os.close(fd)
+        else:
+            os.chmod(name, 0o700, dir_fd=at, follow_symlinks=False)
+        return os.open(name, how, dir_fd=at)
+    except (OSError, NotImplementedError):
+        return None
+
+
+def _empty(fd, keep=()):
+    """Removes all in the opened folder FD but KEEP. A link goes, not what it leads to; of a file only this name goes, and its
+    rights stay as they are: it may have another name elsewhere. A disk that is mounted in it stays."""
+    here = os.fstat(fd)
+    try:
+        if here.st_mode & 0o700 != 0o700:
+            os.fchmod(fd, 0o700)
+        names = os.listdir(fd)
+    except OSError:
+        return
+    for name in names:
+        if name in keep:
+            continue
+        try:
+            if not stat.S_ISDIR(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                os.unlink(name, dir_fd=fd)
+                continue
+            inner = _open_folder(name, fd)
+            if inner is None:
+                continue
+            try:
+                if os.fstat(inner).st_dev != here.st_dev:
+                    continue
+                _empty(inner)
+            finally:
+                os.close(inner)
+            os.rmdir(name, dir_fd=fd)   # only an empty folder can go here
+        except OSError:
+            pass
+
+
+def _same(path, fd):
+    try:
+        a, b = os.lstat(path), os.fstat(fd)
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    except OSError:
+        return False
+
+
+def _remove_open(path, fd):
+    """The opened folder FD with all in it, its mark last: what is left after a break or a file in use is still known for ours."""
+    _empty(fd, (MARK,))
+    try:
+        if os.listdir(fd) in ([], [MARK]) and _same(path, fd):
+            _empty(fd)
+            os.rmdir(path)   # by its name, as there is no other way: it takes no link and nothing that has anything in it
+    except OSError:
+        pass
+
+
+def remove(path):
+    """PATH with all in it; a link stays, and what it leads to."""
+    if not BY_FOLDER:
+        return _remove_by_name(path)
+    fd = _open_folder(path)
+    if fd is not None:
+        try:
+            _remove_open(path, fd)
+        finally:
+            os.close(fd)
+
+
+def _remove_by_name(path, was=None):
+    """For Windows. WAS: (device, number) of the folder that was looked at. It is compared right before; between that and the
+    removal a small gap stays."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or getattr(st, "st_reparse_tag", 0) or (was and was != (st.st_dev, st.st_ino)):
+            return
         names = os.listdir(path)
     except OSError:
         return
     for name in names:
         p = os.path.join(path, name)
-        if name == MARK:
-            continue
-        if os.path.isdir(p) and not os.path.islink(p):
-            shutil.rmtree(p, onerror=_let_write)
-        else:
-            _unlink(p)
-    if os.listdir(path) in ([], [MARK]):
-        _unlink(mark)
-        try:
+        if name != MARK:
+            _remove_tree(p) if os.path.isdir(p) and not os.path.islink(p) else _unlink(p)
+    try:
+        if os.listdir(path) in ([], [MARK]):
+            _unlink(os.path.join(path, MARK))
             os.rmdir(path)
-        except OSError:
-            pass
+    except OSError:
+        pass
+
+
+def _remove_tree(path):
+    """A folder in a work folder, with all in it."""
+    if not BY_FOLDER:
+        shutil.rmtree(path, onerror=_let_write)
+        return
+    fd = _open_folder(path)
+    if fd is None:
+        return
+    try:
+        _empty(fd)
+        os.rmdir(path)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _let_write(f, path, _):
-    """A folder or file that nobody may write to, as some suites make them."""
+    """Windows: a file that nobody may write to can't be removed there. Not one that has another name elsewhere: its rights would change there, too."""
     try:
-        for p in (os.path.dirname(path), path):
-            if not os.path.islink(p):
-                os.chmod(p, 0o700)
-        if f in (os.listdir, os.scandir, getattr(os, "open", None)):
-            shutil.rmtree(path, ignore_errors=True)
-        else:
+        st = os.lstat(path)
+        if stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+            os.chmod(path, 0o700)
             f(path)
     except OSError:
         pass
@@ -129,7 +235,7 @@ def prune(path):
                 dirs.remove(d)
             elif d in ("node_modules", "site-packages", "__pycache__", "uv", ".cache") or any(
                     os.path.lexists(os.path.join(p, x)) for x in ("Local State", "pyvenv.cfg")):
-                shutil.rmtree(p, onerror=_let_write)
+                _remove_tree(p)
                 dirs.remove(d)
         for name in files:
             p = os.path.join(folder, name)
@@ -214,9 +320,29 @@ def _in(path, command):
     return any(re.search(re.escape(p) + r"(?![\w.-])", command) for p in _names_of(path))
 
 
+def _started():
+    """The programs that this process itself started and that still run. For when ps gives no answer: what those started is not known then."""
+    return [p for p in gc.get_objects() if type(p) is subprocess.Popen and p.poll() is None]
+
+
+def _end_started():
+    own = _started()
+    for how in ("terminate", "kill"):
+        for p in own:
+            try:
+                getattr(p, how)()
+            except OSError:
+                pass
+        until = time.time() + 5
+        while any(p.poll() is None for p in own) and time.time() < until:
+            time.sleep(0.1)
+
+
 def _left_over():
     """What this run started and what still runs with one of its folders: nodes, programs in the folder. Not somebody's editor there."""
-    all_ = _processes() or []
+    all_ = _processes()
+    if all_ is None:
+        return None
     ours, grew = {os.getpid()}, True
     while grew:
         more = {pid for pid, parent, _ in all_ if parent in ours} - ours
@@ -251,11 +377,18 @@ def end_processes():
     if WINDOWS:
         return
     left = _left_over()
+    if left is None:
+        print("ps gives no answer: only the programs that this run itself started are ended", file=sys.stderr, flush=True)
+        _end_started()
+        return
     _send(left, signal.SIGTERM)
     until = time.time() + 10
     while left and time.time() < until:
         time.sleep(0.1)
-        left &= _left_over()
+        now = _left_over()
+        if now is None:   # it answered before: those are still ours
+            break
+        left &= now
     _send(left, signal.SIGKILL)
 
 
@@ -315,19 +448,35 @@ def finish():
 
 # ---- what earlier runs left ----
 
-def _is_ours(path):
-    """Whether PATH has our mark, for itself: a real folder of this user."""
+def _is_ours(path, fd=None):
+    """Whether PATH has our mark, for itself: a real folder of this user. (the mark's time, the run's pid, the folder's device
+    and number), or None. All of it is read through the opened folder (FD, if the caller has it)."""
+    if BY_FOLDER and fd is None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return None
+        try:
+            return _is_ours(path, fd)
+        finally:
+            os.close(fd)
     try:
-        st, mark = os.lstat(path), os.lstat(os.path.join(path, MARK))
+        if fd is None:
+            st, name, how = os.lstat(path), os.path.join(path, MARK), {}
+            if getattr(st, "st_reparse_tag", 0):
+                return None
+        else:
+            st, name, how = os.fstat(fd), MARK, {"dir_fd": fd}
+        mark = os.stat(name, follow_symlinks=False, **how)
         if not stat.S_ISDIR(st.st_mode) or not stat.S_ISREG(mark.st_mode) or mark.st_size > 10_000:
             return None
         if hasattr(os, "getuid") and {st.st_uid, mark.st_uid} != {os.getuid()}:
             return None
-        with open(os.path.join(path, MARK), encoding="utf-8") as f:
+        with os.fdopen(os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), **how), encoding="utf-8") as f:
             m = json.load(f)
         if m["v"] != 1 or m["folder"] != os.path.realpath(path):
             return None
-        return mark.st_mtime, int(m["pid"])
+        return mark.st_mtime, int(m["pid"]), (st.st_dev, st.st_ino)
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -360,11 +509,21 @@ def _in_use(paths):
                     pass
     else:
         try:
-            seen += subprocess.run(["lsof", "-w", "-n", "-P", "-Fn", "-u", str(os.getuid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            seen += subprocess.run(["lsof", "-w", "-n", "-P", "-Fcn", "-u", str(os.getuid())], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    timeout=60).stdout.decode(errors="replace").splitlines()
         except (OSError, subprocess.SubprocessError):
             return set(paths)
-    return {p for p in paths if any(_in(p, x) for x in seen)}
+        if "p%d" % os.getpid() not in seen:   # it always finds this very process: so that was no answer
+            return set(paths)
+    used, program = set(), ""
+    for x in seen:
+        if re.fullmatch(r"c[^/]*", x):   # lsof names the program, then its files
+            program = x[1:]
+        for p in paths:
+            if p not in used and _in(p, x):
+                used.add(p)
+                print("still in use, so it stays: %s (%s %s)" % (p, program, x[:200]), file=sys.stderr, flush=True)
+    return used
 
 
 def sweep(folder=None, now=None):
@@ -374,16 +533,32 @@ def sweep(folder=None, now=None):
         names = [n for n in os.listdir(folder) if n.startswith("currents-")]
     except OSError:
         return []
-    old = []
+    old = {}
     for name in names:
         path = os.path.join(folder, name)
         ours = _is_ours(path)
         if ours and now - ours[0] > DAY and path not in _mine:
-            old.append((path, ours[1]))
+            old[path] = ours
     if not old:
         return []
-    used = _in_use([p for p, _ in old])
-    gone = [p for p, pid in old if p not in used and not _runs(pid)]
-    for p in gone:
-        remove(p)
+    used, gone = _in_use(list(old)), []
+    for path, ours in old.items():
+        if path in used or _runs(ours[1]):
+            continue
+        # Who uses them can take a minute to find out. So the folder is opened, looked at once more, and removed through that.
+        if not BY_FOLDER:
+            if _is_ours(path) == ours:
+                _remove_by_name(path, ours[2])
+                gone.append(path)
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            if _is_ours(path, fd) == ours:
+                _remove_open(path, fd)
+                gone.append(path)
+        finally:
+            os.close(fd)
     return gone

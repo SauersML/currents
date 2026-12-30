@@ -52,8 +52,15 @@ def main():
         i["pending"]["made"] = int(time.time()) - 660
         write_private_json(net.ident("d", name), i)
 
+    def reached(name):
+        """Whom d counts as a possible witness: who has just come back is one only after d has reached that node itself."""
+        nodes = req("GET", net.api["d"], "/api/readers", token=net.token("d", name))[1].get("nodes", [])
+        return {h for h in "abc" for n in nodes if n["key"] == net.pub[h] and n["witness"]}
+
     def begin(name):
         check("%s is certified" % name, cl("d", "--as", name, "whoami")[0] == 0)
+        there, secs = wait_for(lambda: reached(name) == set("abc"), timeout=60)
+        check("d has reached all three", there, sorted(reached(name)) if not there else "%.0f s" % secs)
         rc, out = cl("d", "--as", name, "identity", "incept", "--next-out", key(name, 0))
         check("%s begins a log with three witnesses, of whom two can recover it" % name,
               rc == 0 and len(log("d", name).get("witnesses", [])) == 3 and log("d", name)["tv"] == 2, out)

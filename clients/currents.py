@@ -4351,7 +4351,8 @@ def node_beside():
 
 
 def node_exe(a):
-    exe = (getattr(a, "bin", None) or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
+    named = getattr(a, "bin", None)
+    exe = (named and os.name == "nt" and named_program(named) or named or program_on_path("currents-node") or program_on_path("islandmail-node")  # the old name
            or node_beside())
     if not exe:
         raise Fail("currents-node is not on PATH. For one you built yourself: --bin PATH. The installer puts it there: " + INSTALL)
@@ -5692,6 +5693,16 @@ def real_program(exe):
     return exe + ".exe" if os.name == "nt" and exe and not os.path.isfile(exe) and os.path.isfile(exe + ".exe") else exe
 
 
+def named_program(exe):
+    # Windows: the whole path of the file that EXE, as somebody typed it after --bin, stands for, or None where no file is. A name without
+    # a folder is one in the current folder or on PATH. What is run and what is noted both come from here, so they are the same file.
+    here = real_program(os.path.abspath(exe))
+    if os.path.isfile(here):
+        return here
+    found = None if os.path.basename(exe) != exe else program_on_path(exe)
+    return os.path.abspath(found) if found else None
+
+
 def take_installed(config):
     # The command that has the node of CONFIG run from the installer's program, also where another one is noted for it.
     usual = os.path.normcase(os.path.abspath(config)) == os.path.normcase(os.path.abspath(default_config()))
@@ -5706,9 +5717,9 @@ def own_program(config):
 
 def keep_program(config, exe):
     # EXE is the node's program from now on, as somebody named it. Never the Run key: whether the node starts at login is another matter.
-    if os.name != "nt" or not exe:
+    exe = named_program(exe) if os.name == "nt" and exe else None
+    if not exe:
         return
-    exe = real_program(os.path.abspath(exe))
     file, kept = login_file(config)
     try:
         if noted_program(config) != exe or not os.path.exists(program_file(config)):
@@ -5762,9 +5773,9 @@ def program_gone(exe, config, by=None):
     except (FileNotFoundError, NotADirectoryError):
         there = installed_node()
         if by:
-            moved_, then = "put it back there: %s starts it from that place" % by, "" if exe == there else ". Then copy %s to %s" % (there, exe)
+            moved_, then = "put it back there: %s starts it from that place" % by, "" if exe == there else "\nThen copy %s to %s" % (there, exe)
         else:
-            moved_, then = "%s --bin PATH, with the path where it is now" % start_line(config), ". Then: " + take_installed(config)
+            moved_, then = "%s --bin PATH, with the path where it is now" % start_line(config), "\nThen: " + take_installed(config)
             if os.path.exists(there):
                 return "the node's program isn't at %s any more. If you moved or renamed it: %s. To take the installed one: %s" % (exe, moved_, take_installed(config))
         return "the node's program isn't at %s any more. If you moved or renamed it%s %s. To get it anew: %s%s" % (exe, "," if by else ":", moved_, INSTALL, then)
@@ -5787,8 +5798,10 @@ def set_autostart(config, keep_password=False, exe=None):
     if secret and not keep_password and want != old.get("env"):
         return ("the node does not start by itself at login yet: %s holds a password, and it would have to be written into a file. "
                 "If that is fine (only you can read the file): currents autostart --keep-proxy-password" % ", ".join(secret))
+    if exe and not named_program(exe):
+        return "nothing was changed about the start at login: there is no program at %s" % exe
     keep_program(config, exe)
-    exe = real_program(os.path.abspath(exe)) if exe else noted_program(config) or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
+    exe = named_program(exe) if exe else noted_program(config) or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
     try:
         if want or exe:
             write_private(file, json.dumps(dict({"env": want} if want else {}, **({"bin": exe} if exe else {}))))
@@ -6097,7 +6110,7 @@ def restart_node(a, config):
             raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (exe, why))
 
     def program():
-        exe = real_program(a.bin) or noted_program(config) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        exe = (node_exe(a) if a.bin else noted_program(config)) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
         runs(exe, noted=not a.bin)
         return exe
     # While the node still runs: one that can't be started again isn't stopped.
@@ -6778,7 +6791,7 @@ def start_moved(m, exe, back=False):
     kept = login_file(config)[1] if os.name == "nt" else {}
 
     def start():
-        program = exe or noted_program(config) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(None))
+        program = exe and node_exe(argparse.Namespace(bin=exe)) or noted_program(config) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(None))
         return spawn_node(program, config, dict(kept.get("env", {}), **os.environ))
     if not by_service:
         proc = start()

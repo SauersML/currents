@@ -158,6 +158,12 @@ def windows(a, work):
         rc, out = cl("stop")
         check("  and the next login", rc == 0 and login() and wait_for(up, timeout=40)[0], out)
         cl("restart", "--bin", mine[2])
+        rc, out = cl("restart", "--bin", "currents-node", PATH=os.pathsep.join((os.path.dirname(mine[2]), os.environ["PATH"])))
+        check("a name without a folder: the file on PATH is noted, whole", rc == 0 and noted()["bin"] == mine[2], (out, noted()))
+        rc, out = cl("restart")
+        check("  and a plain restart goes on", rc == 0 and up(), out)
+        rc, out = cl("restart", "--bin", "nobody-has-this")
+        check("a name that nobody finds leaves the note and the node", rc == 1 and noted()["bin"] == mine[2] and up(), out)
         broken = os.path.join(work, "broken.exe")
         with open(broken, "w") as f:
             f.write("no program")

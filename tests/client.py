@@ -6434,7 +6434,7 @@ def moved_program():
                 os.makedirs(os.path.dirname(there))
                 open(there, "w").close()
             said = restart(im) or ""
-            assert said.endswith('--bin "%s"' % there) and (im.INSTALL in said) is not is_there, said
+            assert said.endswith('--bin "%s"' % there) and (is_there or im.INSTALL + "\n" in said) and (im.INSTALL in said) is not is_there, said
         assert not im.started and noted() == was, (im.started, noted())
         # With its place it starts, with the proxy as before, and from then on without it. The start at login itself isn't touched (_run_key).
         assert restart(im, works) is None and noted() == dict(was, bin=works), noted()
@@ -6449,6 +6449,20 @@ def moved_program():
             im.run_exe = lambda exe, *words: ("currents-node", None)
             assert (restart(im, short) if before is was else restart(im)) is None and im.started[0][0] == short + ".exe", (before, im.started)
             assert before is not was or noted() == dict(was, bin=short + ".exe"), noted()
+        # A name without a folder, typed elsewhere: the file on PATH is run and noted. One that nobody finds leaves the note, also at `autostart`.
+        noted(was)
+        im = fresh()
+        im.program_on_path = lambda name: short + ".exe" if name == "currents-node" else None
+        im.run_exe = lambda exe, *words: ("currents-node", None)
+        assert restart(im, "currents-node") is None and im.started[0][0] == short + ".exe" and noted() == dict(was, bin=short + ".exe"), (im.started, noted())
+        assert restart(im) is None and im.started[1][0] == short + ".exe", im.started
+        im.keep_program(config, "nobody-has-this")
+        im.keep_program(config, os.path.join(d, "nowhere", "currents-node"))
+        im.at_login, im.proxies = lambda c: ("label", "line"), lambda env: ({}, [])
+        assert "there is no program at nobody-has-this" in im.set_autostart(config, exe="nobody-has-this") and noted() == dict(was, bin=short + ".exe"), noted()
+        im._run_key = lambda do: None
+        im.set_autostart(config, exe="currents-node")
+        assert noted()["bin"] == short + ".exe", noted()
         # check, with an own file noted and an older node: the command that takes the installed one, without this person's path.
         noted(was)
         im = fresh()
@@ -6487,7 +6501,7 @@ def moved_program():
             im.shutil = SimpleNamespace(**dict({n: getattr(shutil, n) for n in dir(shutil)}, which=lambda *a, **k: "/bin/systemctl"))
             im._quiet = lambda *a: SimpleNamespace(returncode=0, stdout="0")
             said = restart(im) or ""
-            assert "isn't at %s any more" % os.path.join(d, "old", "currents-node") in said and "put it back there: " + unit in said and "--bin" not in said and "Then copy" in said, said
+            assert "isn't at %s any more" % os.path.join(d, "old", "currents-node") in said and "put it back there: " + unit in said and "--bin" not in said and "\nThen copy" in said, said
     print("ok: a node's program that was renamed or moved is named once, and the start at login goes with it")
 
 

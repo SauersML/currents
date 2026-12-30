@@ -7145,6 +7145,7 @@ pub(crate) mod tests {
         for (current, n, now) in [("h.bob/plan", "a", vec!["dana", "h.heron"]), ("h.bob/lunch", "d", vec!["dana"])] {
             let first = send(current, n).unwrap();
             assert_eq!(first.reaches, ["dana"]);
+            std::thread::sleep(std::time::Duration::from_millis(5)); // written before h.heron came, by its date, too
             mac.current_add(&bob, current, &["h.heron".into()]).unwrap();
             let again = send(current, n).unwrap();
             assert!(again.repeated && again.row.env_id == first.row.env_id);

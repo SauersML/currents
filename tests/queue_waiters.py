@@ -228,6 +228,7 @@ def main():
         os.unlink(hold)
         one_waiter("the window after that", n, 1)
         once("the letter from between the windows", letters[5])
+        check("and no further one came", len(lines(begun)) == n + 1, len(lines(begun)) - n)
 
         # One that ends while it begins: the next window starts another at once, and doesn't wait till the first would count as hung.
         kill()

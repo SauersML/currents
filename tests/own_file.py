@@ -101,7 +101,7 @@ def main():
         code, said = h.install(ours, "-From", dist)
         check("a first install says how to go on, and speaks of no other program", code == 0 and "currents start NAME" in said and "your node's program" not in said
               and not os.path.exists(h.folder), said)
-        code, said = h.cl("start", "moss", "--no-relay")
+        code, said = h.cl("start", "moss")
         check("  the node runs from the installed file, and nothing is noted", code == 0 and h.is_from(h.node) and h.note() is None, (said, h.runs(), h.note()))
         code, said = h.install(ours, "-From", dist)
         check("over a running node of the installer's own: it names the restart", code == 0 and re.search(r"(?m)^  currents restart\s*$", said)
@@ -116,7 +116,7 @@ def main():
         fetch(RELEASES + BEFORE + "/currents-node-x86_64-windows.exe", own)
         code, said = h.install(fetch(RELEASES + BEFORE + "/install.ps1", os.path.join(work, "before.ps1")), "-Tag", BEFORE)
         check("%s by its own installer" % BEFORE, code == 0, said)
-        code, said = h.cl("start", "moss", "--no-relay", "--bin", own)
+        code, said = h.cl("start", "moss", "--bin", own)
         if not check("  a node from a file of one's own, noted for the login", code == 0 and h.is_from(own) and h.note("autostart.json") == own, (said, h.runs())):
             return
         code, said = h.install(ours, "-From", dist)
@@ -145,8 +145,8 @@ def main():
                 h.cl("autostart", "off")
                 h.cl("stop")
         print("%d failed%s" % (len(FAILED), ": " + "; ".join(FAILED) if FAILED else ""), flush=True)
-    sys.exit(1 if FAILED else 0)
 
 
 if __name__ == "__main__":
     main()
+    sys.exit(1 if FAILED else 0)   # here, as main also returns early, where a way can't go on

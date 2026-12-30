@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+cache-mode: read
 
 concurrency:
   group: walk-${{ github.ref }}
@@ -24,14 +25,14 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux}
-          - {os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe, asset: x86_64-windows.exe}
+          - {os: windows-2025-vs2026, target: x86_64-pc-windows-msvc, exe: .exe, asset: x86_64-windows.exe}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup default stable && rustup target add ${{ matrix.target }}
+      - run: rustup default 1.100.1 && rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: node-${{ matrix.os }}-${{ matrix.target }}
@@ -56,7 +57,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        os: [ubuntu-24.04, windows-latest]
+        os: [ubuntu-24.04, windows-2025-vs2026]
         program: [claude, codex, opencode, opencode1, agy, gemini, pi, shell]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -66,26 +67,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: {name: "dist-${{ matrix.os }}", path: dist}
-      - name: The program, its newest release
+      - name: The program, at its fixed version (.github/agent-programs)
         env:
           PROGRAM: ${{ matrix.program }}
         run: |
-          case $PROGRAM in
-            claude) what=@anthropic-ai/claude-code ;; codex) what=@openai/codex ;; opencode) what=@opencode/cli ;;
-            opencode1) what=opencode-ai@1 ;; gemini) what=@google/gemini-cli ;; pi) what=@earendil-works/pi-coding-agent ;; *) what= ;;
-          esac
-          [ -z "$what" ] || npm install -g --no-audit --no-fund "$what"
-          if [ "$RUNNER_OS" = Windows ]; then
-            python -m pip install -q pywinpty==3.1.2 pyte==0.8.2
-            if [ $PROGRAM = agy ]; then
-              powershell -NoProfile -Command "irm https://antigravity.google/cli/install.ps1 | iex"
-              echo "$LOCALAPPDATA\\agy\\bin" >> "$GITHUB_PATH"
-            fi
-          else
-            python3 -m pip install -q --break-system-packages --user pyte==0.8.2
-            [ $PROGRAM != agy ] || curl -fsSL https://antigravity.google/cli/install.sh | bash
-            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          fi
+          python=python3; user="--break-system-packages --user"
+          if [ "$RUNNER_OS" = Windows ]; then python=python; user=; fi
+          "$python" -m pip install -q $user --require-hashes -r tests/terminal-requirements.txt
+          [ "$PROGRAM" = shell ] || "$python" .github/agent_programs.py "$PROGRAM"
       - name: The way
         run: |
           python=python3; [ "$RUNNER_OS" != Windows ] || python=python

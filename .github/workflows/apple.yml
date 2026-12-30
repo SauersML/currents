@@ -1,25 +1,42 @@
 name: apple
-run-name: apple ${{ inputs.part }} of build ${{ inputs.build }}
+run-name: apple ${{ inputs.node_run && '2 again' || inputs.part }} of build ${{ inputs.build }}
 
-# The Apple Silicon part of a build, in a run of its own. GitHub starts a workflow by hand only if its file is on main: this is its
-# place, and what it does comes with the build that starts it.
+# One part of a build on Apple Silicon, in a run of its own: if GitHub has no machine for it, again.yml starts it again at once. Only
+# build.yml starts it, and takes over what it made (.github/apple.py). Nothing here can sign, draft or publish, or start other runs.
 on:
   workflow_dispatch:
     inputs:
-      commit: {description: The commit of the build, type: string}
-      build: {description: The number of the build's run, type: string}
-      part: {description: What is played, type: choice, options: ["1", "2", codex]}
+      commit: {description: The commit of the build, type: string, required: true}
+      build: {description: The number of the build's run, type: string, required: true}
+      part: {description: What is played, type: choice, options: ["1", "2", codex], required: true}
       release: {description: "The program is published: built without a cache", type: boolean, default: false}
       node_run: {description: "Part 2 with the node of part 1: the run that built it", type: string, default: ""}
       node_sha256: {description: Its SHA-256, type: string, default: ""}
 
 permissions:
+  actions: read
   contents: read
-cache-mode: none
+cache-mode: read
 
 jobs:
   part:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - run: echo "nothing here yet"; exit 1
+    if: inputs.part != 'codex'
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
+    uses: ./.github/workflows/system.yml
+    with:
+      os: macos-15
+      target: aarch64-apple-darwin
+      asset: aarch64-macos
+      part: ${{ inputs.part }}
+      commit: ${{ inputs.commit }}
+      build: ${{ inputs.build }}
+      release: ${{ inputs.release }}
+      node_run: ${{ inputs.node_run }}
+      node_sha256: ${{ inputs.node_sha256 }}
+  codex:
+    if: inputs.part == 'codex'
+    uses: ./.github/workflows/codex.yml
+    with:
+      os: macos-15
+      target: aarch64-apple-darwin
+      asset: aarch64-macos

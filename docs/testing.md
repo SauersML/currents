@@ -10,7 +10,8 @@
 | Another agent's tool server in a Connectome host | by hand | `friend.yml` |
 
 A build runs in parts, each on a machine of its own. It is green only when the parts together are every suite and every Rust test, once
-on each system. When GitHub has no machine for a job of a tag's build, `again.yml` starts that job again. A test that failed is never started
+on each system. The parts on Apple Silicon are runs of their own (`apple.yml`), which the build starts, watches and takes the files from. When
+GitHub has no machine for one of them, or for a job of a tag's build, `again.yml` starts it again. A test that failed is never started
 again by itself.
 
 A run leaves nothing in the temp folder when it passes or when you end it. One that fails leaves its logs, configs and small stores there and
@@ -42,6 +43,10 @@ git fetch --tags && python3 tests/pi_releases.py
 ```
 
 ## The signed trial
+
+If the tag's commit changes files in `.github/workflows` against main, the build's own token may not make the draft (403, job `release`): put
+the commit on main first. Otherwise make an empty draft with a login that has the workflow right, for the tag's full commit
+(`--target`) and with title and notes, and start the job again: it goes on with that draft.
 
 Push the tag, wait until its build run has drafted the release, then:
 

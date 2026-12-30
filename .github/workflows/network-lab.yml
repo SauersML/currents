@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+cache-mode: none
 
 concurrency:
   group: network-lab

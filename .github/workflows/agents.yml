@@ -1,17 +1,24 @@
 name: agents
 
-# Currents in the newest release of each agent program, opened as a person opens it, with a stand-in for the model: no account
-# and no key (tests/agent_programs.py). It publishes nothing and keeps no cache, since programs of others run here.
+# Currents in each agent program, opened as a person opens it, with a stand-in for the model: no account and no key
+# (tests/agent_programs.py). Each Monday with the newest release of each, as people install it, so that we hear first when one breaks
+# Currents: a red means "look", and holds up no release. Before a tag by hand with `fixed`, the versions in .github/agent-programs.
+# The newest come without a sum. So this workflow has no cache, no secrets and only the right to read, and nothing takes a file from it
+# (.github/release_inputs.py).
 on:
   workflow_dispatch:
+    inputs:
+      versions: {description: "The newest releases, or the fixed versions", type: choice, options: [newest, fixed], default: newest}
   schedule:
     - cron: "41 5 * * 1"   # these programs change by the week
 
 permissions:
   contents: read
+cache-mode: none
 
 env:
   CURRENTS_REPO: ${{ github.repository }}
+  VERSIONS: ${{ inputs.versions || 'newest' }}
 
 jobs:
   programs:
@@ -20,9 +27,9 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux}
-          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux, only: opencode, package: "opencode-ai@1"}
+          - {os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: x86_64-linux, only: opencode, programs: opencode1}
           - {os: macos-15, target: aarch64-apple-darwin, asset: aarch64-macos}
-          - {os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe, asset: x86_64-windows.exe}
+          - {os: windows-2025-vs2026, target: x86_64-pc-windows-msvc, exe: .exe, asset: x86_64-windows.exe}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
@@ -34,11 +41,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup default stable && rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: ${{ matrix.os == 'macos-15' && 'all' || 'node' }}-${{ matrix.os }}-${{ matrix.target }}
-          save-if: false
+      - run: rustup default 1.100.1 && rustup target add ${{ matrix.target }}
       - name: Perl for OpenSSL (Windows)
         if: runner.os == 'Windows'
         run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
@@ -51,22 +54,39 @@ jobs:
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
           cp clients/opencode-currents/index.js dist/opencode-currents.js
           (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
-      - name: The newest release of each program
+      - name: Which have a newer release than the fixed one
+        if: matrix.programs
+        continue-on-error: true
+        run: python3 .github/agent_programs.py --newer
+      - name: Each program, its newest release, as people install it
+        if: env.VERSIONS == 'newest'
         run: |
-          if [ -n "${{ matrix.package }}" ]; then
-            npm install -g --no-audit --no-fund "${{ matrix.package }}"
-            python3 -m pip install -q --break-system-packages --user pyte==0.8.2
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -m pip install -q --require-hashes -r tests/terminal-requirements.txt
+          else
+            python3 -m pip install -q --break-system-packages --user --require-hashes -r tests/terminal-requirements.txt
+          fi
+          if [ -n "${{ matrix.programs }}" ]; then
+            npm install -g --no-audit --no-fund opencode-ai@1
             exit
           fi
           npm install -g --no-audit --no-fund @anthropic-ai/claude-code @openai/codex @opencode/cli @google/gemini-cli @earendil-works/pi-coding-agent
           if [ "$RUNNER_OS" = Windows ]; then
-            python -m pip install -q pywinpty==3.1.2 pyte==0.8.2
             powershell -NoProfile -Command "irm https://antigravity.google/cli/install.ps1 | iex"
             echo "$LOCALAPPDATA\\agy\\bin" >> "$GITHUB_PATH"
           else
-            python3 -m pip install -q --break-system-packages --user pyte==0.8.2
             curl -fsSL https://antigravity.google/cli/install.sh | bash
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Each program, at its fixed version (.github/agent-programs)
+        if: env.VERSIONS == 'fixed'
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            python -m pip install -q --require-hashes -r tests/terminal-requirements.txt
+            python .github/agent_programs.py claude codex opencode gemini pi agy
+          else
+            python3 -m pip install -q --break-system-packages --user --require-hashes -r tests/terminal-requirements.txt
+            python3 .github/agent_programs.py ${{ matrix.programs || 'claude codex opencode gemini pi agy' }}
           fi
       - name: Currents in each of them
         run: |

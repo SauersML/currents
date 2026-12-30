@@ -1,0 +1,57 @@
+name: codex
+
+# New mail wakes a real Codex window (tests/codex_wakes.py), with a stand-in for the model. In a job of its own because it
+# publishes nothing: Codex and its npm package never run where a release is packed. It builds the node for itself, so that it
+# waits for no other system and no other test, and nothing waits for it. build.yml calls it, for Apple Silicon by way of apple.yml.
+on:
+  workflow_call:
+    inputs:
+      os: {type: string, required: true}
+      target: {type: string, required: true}
+      asset: {type: string, required: true}
+      exe: {type: string, default: ""}
+
+permissions:
+  contents: read
+cache-mode: read
+
+jobs:
+  wakes:
+    # An Apple Silicon machine that didn't come (again.yml): from the second try on macOS 26, of which there are others.
+    runs-on: ${{ inputs.os == 'macos-15' && github.run_attempt > 1 && 'macos-26' || inputs.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default 1.100.1 && rustup target add ${{ inputs.target }}
+      # The cache that system.yml saves on main. Never saved here, where an npm package runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ${{ inputs.os == 'macos-15' && 'apple' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
+          save-if: false
+      - name: Perl for OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --locked --release -p currents-node --target ${{ inputs.target }}
+      - name: Lay the files out as a release
+        run: |
+          mkdir dist
+          cp "target/${{ inputs.target }}/release/currents-node${{ inputs.exe }}" "dist/currents-node-${{ inputs.asset }}"
+          cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
+          (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
+      - name: Codex, at its fixed version (.github/agent-programs)
+        run: |
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; python -m pip install -q --require-hashes -r tests/terminal-requirements.txt; fi
+          "$python" .github/agent_programs.py codex
+      - name: New mail wakes Codex
+        run: |
+          python=python3; [ "$RUNNER_OS" != Windows ] || python=python
+          "$python" tests/codex_wakes.py dist

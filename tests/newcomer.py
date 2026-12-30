@@ -131,7 +131,7 @@ def short_answers():
         del asked[:]
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                im.cmd_reply(argparse.Namespace(as_=None, id=words[0], text=words[1], dm=False, open=False, file=None))
+                im.cmd_reply(argparse.Namespace(as_=None, id=words[0], text=words[1], dm=False, open=False, file=None, json=False, to_these=None))
         except im.Fail as e:
             return str(e)
     check("ok is an answer, not the ID that begins so", reply("ok") is None and sent == ["ok"] and asked == ["waits234"], (sent, asked))

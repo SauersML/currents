@@ -9045,6 +9045,9 @@ pub(crate) mod tests {
         let fetch = |ack: &Value| {
             let req = serde_json::to_vec(&(network.clone(), json!({"receipts": {"ack": ack}}))).unwrap();
             let raw = crate::net::answer(&pod, &mac.seed.public(), &req).unwrap();
+            // The same to a question that is filled up.
+            let filled = [&req[..], &[b' '; 4096]].concat();
+            assert!(crate::net::answer(&pod, &mac.seed.public(), &filled).unwrap() == raw);
             let held: Vec<Value> = serde_json::from_slice::<Value>(&raw).unwrap()["held"].as_array().cloned().unwrap_or_default();
             (raw.len(), held)
         };

@@ -1472,6 +1472,36 @@ fn pad_receipts(r: &mut Resp) -> Result<()> {
     Ok(())
 }
 
+/// A question for receipts is filled up to the first of these sizes that holds it, as it names those that came last and would be longer with
+/// each. In the first one there is room for nine with names of 12 letters.
+const RECEIPTS_QUESTION: [usize; 2] = [1 << 10, RECEIPTS_ANSWER];
+
+/// The question for receipts that names those of `ack` for which there is room: the peer offers the others again.
+fn receipts_question(network: &str, ack: Vec<crate::store::ReceiptKey>, since: Option<String>) -> Result<Req> {
+    // The mark is the peer's (`seen_by`: 22 characters). With one that is no such mark nothing counts as unchanged.
+    let since = since.map(|s| if s.len() > 64 { String::new() } else { s });
+    let bare = serde_json::to_vec(&(network, Req::Receipts { ack: vec![], since: since.clone() }))?.len();
+    let (mut room, mut named) = (RECEIPTS_QUESTION[1].saturating_sub(bare), Vec::new());
+    for a in ack {
+        let len = serde_json::to_vec(&a)?.len() + 1;
+        if len <= room {
+            room -= len;
+            named.push(a);
+        }
+    }
+    Ok(Req::Receipts { ack: named, since })
+}
+
+/// `req` as it goes out. One for receipts is filled up with spaces, which every version passes over after the end.
+fn question(network: &str, req: &Req) -> Result<Vec<u8>> {
+    let mut raw = serde_json::to_vec(&(network, req))?;
+    if matches!(req, Req::Receipts { .. }) {
+        let size = RECEIPTS_QUESTION.into_iter().find(|s| raw.len() <= *s).context("a question for receipts over its size")?;
+        raw.resize(size, b' ');
+    }
+    Ok(raw)
+}
+
 /// The stored envelopes among `ids`, in order, until `budget` bytes (at least one), and how many ids that covered.
 fn get_within(node: &Node, peer: &[u8; 32], ids: &[String], budget: usize) -> Result<(Vec<String>, usize)> {
     let mut out = Vec::new();
@@ -1650,7 +1680,7 @@ async fn ask(conn: &Connection, network: &str, req: &Req, most: usize, take: imp
 /// `ask`, which gives up once nothing has come for `patience`.
 async fn ask_for(conn: &Connection, network: &str, req: &Req, most: usize, patience: Duration, mut take: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
     let (mut send, mut recv) = tokio::time::timeout(patience, conn.open_bi()).await??;
-    let request = serde_json::to_vec(&(network, req))?;
+    let request = question(network, req)?;
     tokio::time::timeout(patience, send.write_all(&request)).await??;
     send.finish()?;
     let mut read = 0;
@@ -3182,7 +3212,7 @@ impl Ctx {
     async fn take_receipts(&self, conn: &Connection, network: &str, peer: &EndpointId, since: Option<String>) -> Result<bool> {
         let (n, key) = (self.node.clone(), currents_core::keys::fmt_key(peer.as_bytes()));
         let ack = n.receipt_acks.lock().unwrap().remove(&key).unwrap_or_default();
-        let mut r = call(conn, network, &Req::Receipts { ack, since }).await?;
+        let mut r = call(conn, network, &receipts_question(network, ack, since)?).await?;
         r.held.truncate(IDS_PER_GET);
         let same = r.same == Some(true);
         tokio::task::spawn_blocking(move || {
@@ -7894,6 +7924,104 @@ mod tests {
             full.push((node, direct.clone()));
         }
         assert_eq!(evict_stranger(&full, [254u8; 32], direct.as_deref(), entry_key), Some(0));
+    }
+
+    /// Its size says no more than whether many receipts came at once. What it names stays the same, also for a version that knows no mark.
+    #[test]
+    fn a_question_for_receipts_has_one_of_two_sizes() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Before055 { Receipts { ack: Vec<crate::store::ReceiptKey> } }
+        let network = currents_core::b64u(&[7; 32]);
+        let mark = Some(currents_core::b64u(&[7; 16]));
+        let came = |n: usize, agent: &str| -> Vec<crate::store::ReceiptKey> {
+            (0..n).map(|i| (format!("{i:064x}"), agent.to_string(), if i % 2 == 0 { "delivered" } else { "read" }.to_string())).collect()
+        };
+        let asks = |ack: &[crate::store::ReceiptKey], since: Option<String>| {
+            let raw = question(&network, &receipts_question(&network, ack.to_vec(), since.clone()).unwrap()).unwrap();
+            let (_, Req::Receipts { ack: named, since: then }) = serde_json::from_slice::<(String, Req)>(&raw).unwrap() else { panic!() };
+            let (_, Before055::Receipts { ack: before }) = serde_json::from_slice::<(String, Before055)>(&raw).unwrap();
+            assert_eq!(before, named);
+            (raw.len(), named, then)
+        };
+        let longest = "n".repeat(48);
+        for since in [None, Some(String::new()), mark.clone()] {
+            let mut sizes = Vec::new();
+            for n in 0..=20 {
+                let ack = came(n, &longest);
+                let bare = serde_json::to_vec(&(&network, Req::Receipts { ack: ack.clone(), since: since.clone() })).unwrap().len();
+                let (len, named, then) = asks(&ack, since.clone());
+                assert_eq!((len, &named, &then), (if bare <= 1024 { 1024 } else { 4096 }, &ack, &since), "{n} receipts, {bare} bytes");
+                sizes.push(len);
+            }
+            // As when three agents on one computer get a letter and read it.
+            assert!(sizes[..=6].iter().all(|s| *s == 1024) && sizes[20] == 4096, "{sizes:?}");
+            assert_eq!(asks(&came(9, "twelve-chars"), since).0, 1024);
+        }
+        // All that one answer brings can be named.
+        let mut full = Resp { held: came(200, &longest).into_iter().map(|(of, agent, kind)| (of, agent, kind, currents_core::now_ts())).collect(), ..Default::default() };
+        pad_receipts(&mut full).unwrap();
+        let ack: Vec<_> = full.held.into_iter().map(|(of, agent, kind, _)| (of, agent, kind)).collect();
+        assert!(ack.len() > 15);
+        let (len, named, _) = asks(&ack, mark.clone());
+        assert_eq!((len, named), (4096, ack));
+        // A peer that sends more than that, or something else than names and marks.
+        let mut many = came(200, "dana");
+        let (len, named, _) = asks(&many, mark.clone());
+        assert!(len == 4096 && named.len() > 20 && named[..] == many[..named.len()], "{len} {}", named.len());
+        many.truncate(3);
+        many[0].1 = "x".repeat(5000);
+        let (len, named, _) = asks(&many, mark);
+        assert_eq!((len, &named[..]), (1024, &many[1..]));
+        assert_eq!(asks(&[], Some("x".repeat(5000))), (1024, vec![], Some(String::new())));
+    }
+
+    /// The same as it goes over the line, sync after sync, to a peer with more and fewer receipts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_asks_for_receipts_with_one_of_two_sizes() -> Result<()> {
+        #[derive(Debug, Clone)]
+        struct Holds(Arc<std::sync::Mutex<Vec<(usize, usize)>>>);
+        impl ProtocolHandler for Holds {
+            async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let raw = recv.read_to_end(MAX_REQ).await.map_err(AcceptError::from_err)?;
+                    let (_, req): (String, Req) = serde_json::from_slice(&raw).map_err(AcceptError::from_err)?;
+                    let mut resp = Resp::default();
+                    match req {
+                        Req::Certs | Req::CertsSince { .. } => resp.caps = vec!["fetches_receipts".into()],
+                        Req::Receipts { ack, .. } => {
+                            let mut asked = self.0.lock().unwrap();
+                            asked.push((raw.len(), ack.len()));
+                            // Of letters that never came: after a day they are named all the same.
+                            let at = currents_core::ts_from_millis(currents_core::now_millis() - 2 * 86_400_000);
+                            let held = [2, 30, 100].get(asked.len() - 1).copied().unwrap_or(0);
+                            resp.held = (0..held).map(|i| (format!("{i:064x}"), "dana".into(), "read".into(), at.clone())).collect();
+                        }
+                        _ => {}
+                    }
+                    send.write_all(&serde_json::to_vec(&resp).unwrap()).await.map_err(AcceptError::from_err)?;
+                    send.finish().map_err(AcceptError::from_err)?;
+                }
+                Ok(())
+            }
+        }
+        let (a, c, asked) = (Seed::generate(), Seed::generate(), Arc::<std::sync::Mutex<Vec<(usize, usize)>>>::default());
+        let list = on_loopback(&[&a, &c], "olga");
+        let mut nodes = stopped(&[list.clone(), list], &[a, c.clone()], &[])?;
+        let (_, addr, ..) = nodes.pop().unwrap();
+        nodes[0].2.sync_secs = 1;
+        let peer = endpoint_builder(false, false).bind_addr(addr)?.relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::from_bytes(c.bytes())).bind().await?;
+        let router = Router::builder(peer).accept(SYNC_ALPN, Holds(Arc::clone(&asked))).spawn();
+        let (_, net) = running(nodes).await?.pop().unwrap();
+        until("five syncs are through", || asked.lock().unwrap().len() >= 5).await;
+        let got = asked.lock().unwrap()[..5].to_vec();
+        let some = got[3].1;
+        assert!((31..100).contains(&some), "{got:?}");
+        assert_eq!(got, [(1024, 0), (1024, 2), (4096, 30), (4096, some), (1024, 0)]);
+        net.shutdown().await?;
+        router.shutdown().await?;
+        Ok(())
     }
 
     /// Sync client response caps, day validation, per-peer pull hint rate limiting, and `Ids` page cap.

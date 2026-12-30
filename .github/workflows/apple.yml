@@ -1,7 +1,7 @@
 name: apple
 run-name: apple ${{ inputs.node_run && '2 again' || inputs.part }} of build ${{ inputs.build }}
 
-# One part of a build on Apple Silicon, in a run of its own: if GitHub has no machine for it, again.yml starts it again at once. Only
+# One part of a build on Apple Silicon, in a run of its own: if GitHub has no machine for it, the build starts it again at once. Only
 # build.yml starts it, and takes over what it made (.github/apple.py). Nothing here can sign, draft or publish, or start other runs.
 on:
   workflow_dispatch:

@@ -28,6 +28,7 @@ OUTSIDE = re.compile(r"\bnpm |\bnpx |setup-bun|setup-node|playwright|\| *(?:ba)?
 
 
 RIGHTS = {("again.yml", "again"): {"actions"}, ("build.yml", "apple-start"): {"actions"}, ("build.yml", "apple-more"): {"actions"},
+          ("build.yml", "apple-watch"): {"actions"}, ("build.yml", "apple-codex"): {"actions"},
           ("build.yml", "apple-stop"): {"actions"}, ("build.yml", "pack"): {"id-token", "attestations"}, ("build.yml", "release"): {"contents"}}
 NEWEST = "agents.yml"
 OTHER_RUNS = {"system.yml", "signed-trial.yml"}   # these take a file from another run: of the build's own node, and of a release

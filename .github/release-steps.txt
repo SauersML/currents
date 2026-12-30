@@ -367,7 +367,7 @@ concurrency:
     name: aarch64-macos / apple
     needs: [apple-start, apple-watch, apple-more]
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 20
     permissions:
       actions: read
       checks: read
@@ -384,8 +384,6 @@ concurrency:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: env.AGAIN != ''
-        run: python3 .github/apple.py watch "$AGAIN"
       - id: take
         run: python3 .github/apple.py take "$RUNNER_TEMP/apple" "$ONE" "$TWO" "$AGAIN"
       - uses: ./.github/actions/hand-over

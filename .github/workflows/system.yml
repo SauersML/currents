@@ -498,7 +498,7 @@ jobs:
         run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
   # Apple Silicon, each part in a run of its own (apple.yml). GitHub often has no such machine for a quarter of an hour and then drops the
-  # job. Then again.yml starts it once more, and from the second try on it asks for macOS 26, of which there are others.
+  # job. Then the build starts it once more (apple.py), and from the second try on it asks for macOS 26, of which there are others.
   # Part 1 builds the node that is published.
   mac:
     if: inputs.os == 'macos-15' && inputs.part == '1'

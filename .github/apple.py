@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The Apple Silicon part of a build. Each of its jobs is a run of its own (apple.yml), so that one for which GitHub had no machine is
-started again at once (again.yml), and not only when the whole build is over. The build watches them and takes over what they made.
+started again at once, and not only when the whole build is over. The build watches them, starts them again itself, and takes over what they
+made. (again.yml can't: what a job's own token has begun starts no workflow when it ends.)
 
   python3 .github/apple.py note PART NODE [--of RUN]          in such a run: what was played there, and where
-  python3 .github/apple.py watch RUN ...                      in the build: waits until these runs have ended green
+  python3 .github/apple.py watch RUN ...                      in the build: waits until these runs have ended green, and starts one again that got no machine
   python3 .github/apple.py sums ONE TWO                       whether both parts built the same bytes
   python3 .github/apple.py take DIR ONE TWO [AGAIN]           the node, the lists of what passed, and the notes of both parts
   python3 .github/apple.py check NOTES NODE                   whether both notes are of this build and of this very node
@@ -28,7 +29,7 @@ from again import verdict
 SYSTEM, TARGET = "aarch64-macos", "aarch64-apple-darwin"
 ASKS = 8            # each takes GitHub up to a quarter of an hour
 EVERY = 60          # seconds; the calls of one repository are counted
-STARTED_AGAIN = 20 * 60   # how long again.yml may take
+STARTED_AGAIN = 20 * 60   # how long GitHub may refuse to start one again
 LARGEST = 200 << 20
 
 
@@ -46,6 +47,12 @@ def api(path):
         if time.monotonic() > until:
             raise Wrong("GitHub has not answered for 10 minutes: %s" % path)
         time.sleep(30)
+
+
+def start_again(run):
+    """Asks GitHub for a machine once more. It refuses for a moment after a run has ended, and if somebody was faster."""
+    return not subprocess.run(["gh", "api", "--method", "POST", "repos/%s/actions/runs/%d/rerun-failed-jobs" % (os.environ["GITHUB_REPOSITORY"], run)],
+                              stdout=subprocess.DEVNULL).returncode
 
 
 def when(text):
@@ -78,8 +85,8 @@ def told(run, attempt, ask=api):
     return bool(names), why, lines
 
 
-def watch(numbers, commit, ask=api, sleep=time.sleep, clock=time.monotonic, say=print):
-    """Until all runs NUMBERS have ended. (what is wrong, the lines of the summary)."""
+def watch(numbers, commit, ask=api, sleep=time.sleep, clock=time.monotonic, say=print, start=start_again):
+    """Until all runs NUMBERS have ended. One that got no machine is started again. (what is wrong, the lines of the summary)."""
     wrong, lines, seen, missing = [], [], dict.fromkeys(numbers, 0), {}   # the last try looked at; since when a new one is awaited
     left = list(numbers)
     while left:
@@ -105,9 +112,12 @@ def watch(numbers, commit, ask=api, sleep=time.sleep, clock=time.monotonic, say=
                     left.remove(n)
                 else:
                     missing[n] = clock()
+                    start(n)
             elif clock() - missing[n] > STARTED_AGAIN:
-                wrong.append("%s: no machine came, and it was not started again: %s" % (run["display_title"], run["html_url"]))
+                wrong.append("%s: no machine came, and it could not be started again: %s" % (run["display_title"], run["html_url"]))
                 left.remove(n)
+            else:
+                start(n)
         if left:
             sleep(EVERY)
     return wrong, lines

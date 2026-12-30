@@ -12,8 +12,8 @@
 
 A build runs in parts, each on a machine of its own. It is green only when the parts together are every suite and every Rust test, once
 on each system. The parts on Apple Silicon are runs of their own (`apple.yml`), which the build starts, watches and takes the files from. When
-GitHub has no machine for one of them, or for a job of a tag's build, `again.yml` starts it again. A test that failed is never started
-again by itself.
+GitHub has no machine for one of them, the build starts it again; for a job of a tag's build `again.yml` does. A test that failed is never
+started again by itself.
 
 A run leaves nothing in the temp folder when it passes or when you end it. One that fails leaves its logs, configs and small stores there and
 prints where; a later run removes them after a day, if nothing uses them (`tests/work_folder.py`).

@@ -419,8 +419,8 @@ jobs:
       exe: ${{ matrix.exe || '' }}
 
   # Apple Silicon: two parts and Codex, each a run of its own (apple.yml), because GitHub has few such machines and starts nothing of a run
-  # again before all of it is over. This job starts them and does nothing else: only it, apple-more and apple-stop may start or stop
-  # runs, and none of the three has the code or reads a file.
+  # again before all of it is over. This job starts them and does nothing else. Only it, apple-stop and the three jobs that wait for such runs
+  # may start or stop runs. None of the five makes a file or hands one over.
   apple-start:
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.apple == 'true'
@@ -461,14 +461,14 @@ jobs:
             echo "part ${part#*:}: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
           done
 
-  # Waits for both parts, up to 8 tries of each, and says in the summary how long each waited for a machine.
+  # Waits for both parts, starts one again that got no machine, up to 8 tries of each, and says in the summary how long each waited for a machine.
   apple-watch:
     needs: apple-start
     runs-on: ubuntu-24.04
     timeout-minutes: 300
-    permissions: &reads
-      actions: read
-      checks: read
+    permissions: &waits
+      actions: write   # to start one again
+      checks: read     # what GitHub says about a job
       contents: read
     outputs:
       node: ${{ steps.sums.outputs.node }}
@@ -490,9 +490,8 @@ jobs:
   apple-more:
     needs: [apple-start, apple-watch]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      actions: write
+    timeout-minutes: 300
+    permissions: *waits
     outputs:
       again: ${{ steps.start.outputs.again }}
     steps:
@@ -510,14 +509,23 @@ jobs:
           grep -qxE '[0-9]+' <<< "$id"
           echo "again=$id" >> "$GITHUB_OUTPUT"
           echo "part 2 again: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+      - *code
+      - if: steps.start.outputs.again != ''
+        run: python3 .github/apple.py watch "$AGAIN"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGAIN: ${{ steps.start.outputs.again }}
 
   # Takes over from those runs the node, what passed, and their notes, as if they had been made here. It runs nothing of it.
   apple:
     name: aarch64-macos / apple
     needs: [apple-start, apple-watch, apple-more]
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    permissions: *reads
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      checks: read
+      contents: read
     outputs:
       node: ${{ steps.take.outputs.node }}
     env:
@@ -527,8 +535,6 @@ jobs:
       AGAIN: ${{ needs.apple-more.outputs.again }}
     steps:
       - *code
-      - if: env.AGAIN != ''
-        run: python3 .github/apple.py watch "$AGAIN"
       - id: take
         run: python3 .github/apple.py take "$RUNNER_TEMP/apple" "$ONE" "$TWO" "$AGAIN"
       - uses: ./.github/actions/hand-over
@@ -552,7 +558,7 @@ jobs:
     needs: apple-start
     runs-on: ubuntu-24.04
     timeout-minutes: 300
-    permissions: *reads
+    permissions: *waits
     steps:
       - *code
       - run: python3 .github/apple.py watch "$CODEX"

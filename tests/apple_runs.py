@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What a build does with its runs on Apple Silicon (.github/apple.py), with a stand-in for GitHub: when it goes on waiting, when it is red, and
-which files it takes. A run that only lacked a machine is waited for; anything else that isn't green, or isn't exactly what it should be, stops it.
+which files it takes. A run that only lacked a machine is started again; anything else that isn't green, or isn't exactly what it should be, stops it.
 
   python3 tests/apple_runs.py
 """
@@ -39,7 +39,7 @@ class GitHub:
     """Each run is a list of looks: (try, status, the end of that try's job)."""
     def __init__(self, **runs):
         self.runs = {int(n[1:]): list(looks) for n, looks in runs.items()}
-        self.more, self.ends, self.store, self.minutes = {}, {}, {}, 0
+        self.more, self.ends, self.store, self.minutes, self.started, self.refuses = {}, {}, {}, 0, [], 0
 
     def ask(self, path):
         m = re.match(r"actions/runs/(\d+)$", path)
@@ -71,11 +71,21 @@ class GitHub:
         self.store[len(self.store) + 1] = (run, name, {"expired": False, "size_in_bytes": len(b.getvalue()), "created_at": "2026-12-29T10:30:00Z",
                                                      "digest": "sha256:" + hashlib.sha256(b.getvalue()).hexdigest(), **more}, b.getvalue())
 
+    def start(self, n):
+        """As GitHub does it: with a new try, which here gets its machine. Nothing else starts one."""
+        self.started.append(n)
+        if len(self.started) <= self.refuses:
+            return False
+        if len(self.runs[n]) == 1 and self.runs[n][0][2] == "dropped" and (n, self.runs[n][0][0]) in self.ends:
+            attempt = self.runs[n][0][0] + 1
+            self.runs[n] = [(attempt, "queued", ""), (attempt, "completed", "success")]
+        return True
+
     def watch(self, *numbers):
         def sleep(secs):
             self.minutes += secs / 60
             assert self.minutes < 600, "it waits for ever"
-        return apple.watch(numbers or sorted(self.runs), COMMIT, self.ask, sleep, lambda: self.minutes * 60, lambda *_: None)
+        return apple.watch(numbers or sorted(self.runs), COMMIT, self.ask, sleep, lambda: self.minutes * 60, lambda *_: None, self.start)
 
 
 def refused(f, *a):
@@ -97,16 +107,26 @@ check("no machine twice, then one: it waits for the third try", not wrong and [x
 g = GitHub(r1=[queued, (3, "completed", "success")])
 wrong, lines = g.watch()
 check("two tries that began and ended between two looks are in the summary, too", not wrong and len(lines) == 3 and sum("no machine came" in x for x in lines) == 2, (wrong, lines))
-wrong, _ = GitHub(r1=[(n, "completed", "dropped") for n in range(1, 9)]).watch()
-check("after 8 tries without a machine it is red, and says so", len(wrong) == 1 and "no machine came in 8 asks" in wrong[0], wrong)
-g = GitHub(r1=[drop])
+g = GitHub(r1=[(n, "completed", "dropped") for n in range(1, 9)])
 wrong, _ = g.watch()
-check("nobody starts it again: red after some 20 minutes", len(wrong) == 1 and "was not started again" in wrong[0] and 20 <= g.minutes <= 25, (wrong, g.minutes))
+check("after 8 tries without a machine it is red, says so, and starts no ninth", len(wrong) == 1 and "no machine came in 8 asks" in wrong[0] and len(g.started) == 7, (wrong, g.started))
+g = GitHub(r1=[drop], r2=[(1, "completed", "success")])
+wrong, lines = g.watch()
+check("no machine: the build itself starts that run again, once, and no other", not wrong and g.started == [1] and len(lines) == 3 and g.minutes <= 3, (wrong, g.started, lines))
+g = GitHub(r1=[drop])
+g.refuses = 3
+wrong, _ = g.watch()
+check("GitHub refuses at first: it asks at each look", not wrong and g.started == [1] * 4, (wrong, g.started))
+g = GitHub(r1=[drop])
+g.refuses = 1000
+wrong, _ = g.watch()
+check("it can't be started again: red after some 20 minutes", len(wrong) == 1 and "could not be started again" in wrong[0] and 20 <= g.minutes <= 25, (wrong, g.minutes))
 g = GitHub(r1=[(1, "completed", "failure")], r2=[queued, queued, (1, "completed", "success")])
 wrong, lines = g.watch()
 check("a test that failed is red, never waited for; the other is seen to its end", len(wrong) == 1 and "failure" in wrong[0] and len(lines) == 2 and g.minutes == 2, (wrong, lines, g.minutes))
-wrong, _ = GitHub(r1=[(1, "completed", "cancelled")]).watch()
-check("one that somebody stopped is red, too", len(wrong) == 1 and "not for want of a machine" in wrong[0], wrong)
+g = GitHub(r1=[(1, "completed", "cancelled")])
+wrong, _ = g.watch()
+check("one that somebody stopped is red, too, and stays stopped", len(wrong) == 1 and "not for want of a machine" in wrong[0] and not g.started, (wrong, g.started))
 for what, more in (("of another commit", {"head_sha": "d" * 40}), ("of another workflow", {"path": ".github/workflows/walk.yml"}), ("that a person started", {"actor": {"login": "moss"}}),
                    ("of another build", {"display_title": "apple 1 of build 177"}), ("by a push", {"event": "push"})):
     g = GitHub(r1=[(1, "completed", "success")])

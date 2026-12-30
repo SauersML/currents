@@ -2459,6 +2459,10 @@ const SIGN: Duration = Duration::from_millis(100);
 /// How long nothing at all may come on a connection while the same node is heard on another one.
 const SILENT: Duration = Duration::from_secs(1);
 
+/// How many times as long `gone` waits on a connection that loses more than one packet in fifty: there a second without a sign, and two
+/// without an answer, come about by chance (measured: 18 times in 117,607 looks, and each answer was there within seven seconds).
+const LOSSY: u32 = 4;
+
 /// What `gone` finds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Gone {
@@ -2502,10 +2506,14 @@ async fn gone(conn: &Connection, before: (u64, u64), others: impl Fn() -> Vec<Co
         let now = came(conn);
         if conn.close_reason().is_some() || now.1 != before.1 { return Gone::No; }
         // The last signs also need the time to come back.
-        let silent = SILENT.max(SILENT / 2 + others.iter().map(trip).max().unwrap_or_default().max(trip(conn)) * 2);
+        let trips = SILENT / 2 + others.iter().map(trip).max().unwrap_or_default().max(trip(conn)) * 2;
+        let lossy = { let s = conn.stats(); s.lost_packets * 50 > s.udp_tx.datagrams };
+        let silent = SILENT.max(trips) * if lossy { LOSSY } else { 1 };
         // Heard elsewhere just now: so neither the line nor the other computer stands still. Without signs silence says nothing of that.
         if signed && now.0 == before.0 && looked >= silent && heard.values().any(|(_, at)| at.is_some_and(|at| looked - at < SILENT / 2)) { return Gone::Back; }
-        if looked >= DOUBTED_WAIT.max(silent) { return Gone::Yes; }
+        // Something comes, only no answer: somebody is there, and losses may not have shown yet.
+        let answer = DOUBTED_WAIT.max(trips) * if lossy { LOSSY } else if now.0 != before.0 { 2 } else { 1 };
+        if looked >= answer { return Gone::Yes; }
     }
 }
 

@@ -1657,7 +1657,7 @@ impl Node {
         }
     }
 
-    /// The answer to a second try. A private letter reaches those it was sealed to then, not those it would be sealed to now.
+    /// The answer to a second try. A private letter reaches those who can read it, also by a key they were given later, not those a new one would reach.
     fn answered_again(&self, who: &Caller, row: Row, also: Vec<crate::called::Called>) -> Posted {
         let agents = self.agents();
         let reaches = match row.current() {
@@ -3354,7 +3354,7 @@ impl Node {
     /// Drops envelopes this node cannot open once they are `relay_days` old (written and received that long ago),
     /// keeping their ids so no peer sends them again. Until then they wait here for a host that missed them.
     pub fn prune_relayed(&self) -> Result<usize> {
-        self.store.forget_numbers(now_millis())?;
+        if let Err(e) = self.store.forget_numbers(now_millis()) { tracing::warn!("old numbers of letters are not cleared: {e:#}"); }
         if self.opts.relay_days == 0 {
             return Ok(0);
         }
@@ -7133,18 +7133,24 @@ pub(crate) mod tests {
         assert!(!p.repeated && q.repeated && !r.repeated && q.row.env_id == p.row.env_id && r.row.env_id != p.row.env_id);
     }
 
-    /// A second try is answered with the letter that went out, and names those it was sealed to: not who was added since, and still
-    /// who was taken out. So it is, too, when the agent couldn't write there any more.
+    /// A second try is answered with the letter that went out, and names those who can read it: who was added since if they were given
+    /// its key, and still who was taken out. So it is, too, when the agent couldn't write there any more.
     #[test]
     fn a_second_try_names_whom_the_letter_reached() {
+        use currents_core::current::{Event, History};
         let (mac, _pod, _ops, bob, _dana) = plan_of_two();
-        let try_it = |n: &str| mac.from_agent(&bob, &json!({ "current": "h.bob/plan", "text": "soup is on", "number": n.repeat(22) }));
-        let first = try_it("a").unwrap();
-        assert_eq!(first.reaches, ["dana"]);
-        mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
-        let again = try_it("a").unwrap();
-        assert!(again.repeated && again.row.env_id == first.row.env_id);
-        assert_eq!(again.reaches, ["dana"], "h.heron came after it");
+        let made = Event::Create { private: true, history: History::SinceJoin, topic: "".into(), members: vec!["dana".into()] };
+        mac.current_send(&bob, "h.bob/lunch", json!({ "text": "x" }), Some(&made)).unwrap();
+        let send = |current: &str, n: &str| mac.from_agent(&bob, &json!({ "current": current, "text": "soup is on", "number": n.repeat(22) }));
+        for (current, n, now) in [("h.bob/plan", "a", vec!["dana", "h.heron"]), ("h.bob/lunch", "d", vec!["dana"])] {
+            let first = send(current, n).unwrap();
+            assert_eq!(first.reaches, ["dana"]);
+            mac.current_add(&bob, current, &["h.heron".into()]).unwrap();
+            let again = send(current, n).unwrap();
+            assert!(again.repeated && again.row.env_id == first.row.env_id);
+            assert_eq!(again.reaches, now, "{current}: h.heron came after it, and reads it only with the key");
+        }
+        let try_it = |n: &str| send("h.bob/plan", n);
         let second = try_it("b").unwrap();
         assert_eq!((second.repeated, second.reaches.clone()), (false, vec!["dana".to_string(), "h.heron".into()]));
         take_out(&mac, &bob, "h.heron");

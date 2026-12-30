@@ -4391,12 +4391,40 @@ def invite_time(ts):
     return t.strftime("%d %b %H:%M").lstrip("0")
 
 
-def run_exe(exe, *words):
-    # What the node's program EXE answers to WORDS, and None or its own reason why not. Fail: it doesn't run here at all.
+def run_for(secs, *argv, env=None):
+    # What ARGV prints and how it ends, after SECS at most: then it is ended, with what it started, and this raises TimeoutExpired. It writes
+    # into files, as a pipe would be held open by a child that went away into a session of its own.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=os.name != "nt")
+        try:
+            code = p.wait(secs)
+        except BaseException:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                if os.name == "nt":
+                    subprocess.run([os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe"), "/PID", str(p.pid), "/T", "/F"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                else:
+                    os.killpg(p.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                p.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(5)
+            raise
+        said = []
+        for f in out, err:
+            f.seek(0)
+            said.append(f.read().decode("utf-8", "replace"))
+        return subprocess.CompletedProcess(argv, code, *said)
+
+
+def run_exe(exe, *words, secs=None):
+    # What the node's program EXE answers to WORDS, and None or its own reason why not. Fail: it doesn't run here at all, or not within SECS.
     # No backtrace (RUST_BACKTRACE in an agent sandbox): the reason is the last line of the error, not a stack frame.
     env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
     try:
-        p = subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+        p = run_for(secs, exe, *words, env=env) if secs else subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+    except subprocess.TimeoutExpired:
+        raise Fail("currents-node doesn't run here (%s): it gave no answer to %s within %d seconds" % (exe, " ".join(words), secs)) from None
     except OSError as e:  # for another kind of processor, not a program, or not there
         raise Fail("currents-node doesn't run here (%s): %s%s. Get the one for this computer: %s" % (
             exe, e.strerror or e, why_barred(e), INSTALL)) from None
@@ -5755,7 +5783,7 @@ def noted_and_there(a, config):
 
 def program_version(exe):
     try:
-        return version_of(_quiet(exe, "--version").stdout)
+        return version_of(run_for(30, exe, "--version").stdout)
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -5857,20 +5885,14 @@ def service_words(file):
     return words[:1] + words[2:] if "@" in before else words  # then the second is only the name that it is shown with
 
 
-def is_node_name(path):
-    # Whether PATH has the name of a node's program, so that it may be asked for its version; my-node.sh would start one instead.
-    name = os.path.basename(path)
-    return bool(re.fullmatch(r"[^/]*-node(?:[-.][\w.-]*)?", name)) and not re.search(r"(?i)\.(?:\w*sh|py|pl|rb|js|command)$", name)
-
-
 def service_program(file):
-    # The node's program that the system starts by FILE, also through another one (env, caffeinate, sh -c); None where that is something of the person's own.
+    # The node's program that the system starts by FILE, as far as its own words say it: a whole path before the word "run", also after another program
+    # (env, caffeinate), or what 0.5.20 found, a word that is a path ending in -node or begins with one and "run", as after sh -c. Else None: what a
+    # shell or a script of the person's own does can't be read from outside, and guessing at it refuses services that work.
     words = service_words(file)
-    for before, said in list(zip(words, words[1:])):
-        if re.fullmatch(r"-\w*c", before) and " " in said:
-            with contextlib.suppress(ValueError):  # a quote that isn't closed
-                words += shlex.split(said)
-    return next((x for x, then in zip(words, words[1:]) if then == "run" and os.path.isabs(x) and is_node_name(x)), None)
+    name = r"/(?:.*/)?(?:[^/]*-node|(?:currents|islandmail)-node-(?:x86_64|aarch64|arm64)-(?:linux|macos|darwin))"
+    before = next((x for x, then in zip(words, words[1:]) if then == "run" and re.fullmatch(name, x, re.S)), None)
+    return before or next((m[1] for m in (re.match(r"(/[^<>\"\n]*?-node)(?:\Z|\"? run )", x) for x in words) if m), None)
 
 
 def is_script(path):
@@ -5881,30 +5903,25 @@ def is_script(path):
         return False
 
 
-def starts_nothing(file):
-    # Why the service of FILE would start no node, as far as that can be known without a try, where it starts something of the person's own; else None.
-    # What they wrote isn't run for that: it may start a second node. But what it names is.
-    words = service_words(file)
-    if not words or not os.path.isabs(words[0]):
-        return None
-    if not os.path.exists(words[0]):
-        return "%s starts %s, and that isn't there" % (file, words[0])
-    if not os.access(words[0], os.X_OK):
-        return "%s starts %s, and that may not be run" % (file, words[0])
-    if not is_script(words[0]):
-        return None
-    with open(words[0], encoding="utf-8", errors="replace") as f:
-        text = "\n".join(x for x in f.read().splitlines() if not x.lstrip().startswith("#"))
-    text = re.sub(r"\$HOME\b|\$\{HOME\}|(?<![\w/])~(?=/)", lambda m: os.path.expanduser("~"), text)
-    said = re.findall(r"""\"(/[^\"\n]*)\"|'(/[^'\n]*)'|(?<![^\s;&|(=])(/(?:\\.|[^\s\"'\\;&|$()])*)""", text)
-    named = {x for x in (a or b or re.sub(r"\\(.)", r"\1", c) for a, b, c in said) if is_node_name(x)}
-    why = {}
-    for exe in named:
-        try:
-            why[exe] = run_exe(exe, "--version")[1]
-        except Fail as e:
-            why[exe] = str(e)
-    return "%s starts %s, and %s" % (file, words[0], _one_line(next(iter(why.values())))) if why and all(why.values()) else None
+def try_service(file, config, anew):
+    # Before the running node is stopped: Fail where what the system starts by FILE can't start one again. ANEW: the command that starts it without this
+    # look, as a unit may set something that a try here doesn't have. Returns the node's program, or None where that can't be known.
+    words, its = service_words(file), service_program(file)
+    first = words[0] if words and os.path.isabs(words[0]) else None
+    try:
+        gone = its and program_gone(its, config, file)
+        if gone:
+            raise Fail("nothing was changed: " + gone)
+        if first and not (os.path.isfile(first) and os.access(first, os.X_OK)):
+            raise Fail("nothing was changed, as the node wouldn't start again: %s starts %s, and that %s" % (
+                file, first, "is no program that may be run" if os.path.exists(first) else "isn't there"))
+        if its:
+            why = run_exe(its, "--version", secs=30)[1]
+            if why is not None:
+                raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (its, why))
+    except Fail as e:
+        raise Fail("%s\nTo start it anew without this look: %s" % (e, anew)) from None
+    return its
 
 
 def running_program(config):
@@ -6301,14 +6318,16 @@ def restart_node(a, config):
     left_without_room(config, pids)
     note_proxy(config)
     before = {p: proc_start(p) for p in pids}
-    by, held = None, None
+    by, held, anew = None, None, ""
     if service and sys.platform == "darwin":
         job = "gui/%d/%s" % (os.getuid(), service)
         held = re.search(r"^\s*pid = (\d+)", _quiet("launchctl", "print", job).stdout, re.M)
+        anew = as_typed("launchctl", "kickstart", "-k", job)
         by = lambda: (_quiet("launchctl", "kickstart", "-k", job).returncode == 0
                       or _quiet("launchctl", "bootstrap", "gui/%d" % os.getuid(), file).returncode == 0)
     elif service and shutil.which("systemctl"):
         held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
+        anew = as_typed("systemctl", "--user", "restart", service)
         # Where it can't be asked it runs all the same, and starts its node again 10 s after that was ended: a second one would fight with it.
         def by():
             _quiet("systemctl", "--user", "daemon-reload")
@@ -6332,10 +6351,10 @@ def restart_node(a, config):
     kept = login_file(config)[1] if os.name == "nt" else {}
 
     def runs(exe, noted=True):
-        away = noted and program_gone(exe, config, file if by else None)
+        away = noted and program_gone(exe, config)
         if away:
             raise Fail("nothing was changed: " + away)
-        why = run_exe(exe, "--version")[1]
+        why = run_exe(exe, "--version", secs=30)[1]
         if why is not None:
             raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (exe, why))
 
@@ -6346,12 +6365,10 @@ def restart_node(a, config):
     # While the node still runs: one that can't be started again isn't stopped.
     exe = None if by else program()
     if by:
-        its = service_program(file)
-        why = None if its else starts_nothing(file)
-        if its:  # else something of the person's own starts it
-            runs(its)
-        elif why:
-            raise Fail("nothing was changed, as the node wouldn't start again: " + why)
+        its, ran = try_service(file, config, anew), running_program(config)
+        if not its:
+            sys.stderr.write("currents: %s starts something of your own; whether that starts the node again isn't known here\n" % file)
+            sys.stderr.flush()
     with contextlib.suppress(OSError):
         os.unlink(stopped_file(config))
 
@@ -6416,6 +6433,9 @@ def restart_node(a, config):
                 raise Fail(NO_START + BY_ITSELF)
         if time.monotonic() > until:
             other = others_node(config)
+            if by and not other and not node_processes(config):
+                raise Fail("the node did not answer within a minute, and it is down: look at what %s starts (log: %s). To start it by hand until then: %s" % (
+                    file, log, as_typed(its or ran or installed_node(), "run", config)))
             raise Fail("%s (log: %s)" % (other, log) if other else "the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
     keep_program(config, None if by else a.bin)

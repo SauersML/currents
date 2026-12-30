@@ -10,6 +10,7 @@ import contextlib
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -117,6 +118,7 @@ def main():
             check("%s: restart says which one runs, and that a newer one is installed" % what,
                   rc == 0 and "its program: %s, %s" % (runs, im.VERSION) in out and "a newer one, 99.0.0, is at " + installed in out, out)
             if what == "a script":
+                check("  that it can't be known is said first", out.startswith("currents: %s starts something of your own; whether" % file), out)
                 check("  and what it has to start", help_ == "%s starts something of your own, and that has to start %s" % (file, installed), out)
             else:
                 check("  and the line that helps", help_.startswith("mv -n ") and help_.endswith(" && currents restart") and "ln -s" in help_, out)
@@ -144,23 +146,30 @@ def main():
                   and os.path.samefile(runs, installed), (line, r, os.listdir(theirs)))
             os.unlink(runs)
             os.rename(runs + ".kept", runs)
-        # A script that would start nothing any more: said while the node still runs, and that one goes on.
-        before = [pid for pid, cmd in im.command_lines().items() if cmd.endswith(" run " + config)]
-        for what, line, mode in (("is gone", None, 0), ("may not be run", 'exec "%s" run "$1"' % own, 0o600), ("starts a program that doesn't run here", 'exec "%s.broken" run "$1"' % own, 0o700)):
-            if line is None:
+        # A script that isn't there or may not be run: said while the node still runs, and that one goes on. What a script does can't be known, so then
+        # that is said before, and if no node comes, how to start one by hand.
+        runs_now = lambda: [pid for pid, cmd in im.command_lines().items() if cmd.endswith(" run " + config)]
+        before = runs_now()
+        for what in "isn't there", "is no program that may be run":
+            if what == "isn't there":
                 os.rename(script, script + ".away")
             else:
-                with open(script, "w") as f:
-                    f.write("#!/bin/sh\n# as before: exec '%s' run\n%s\n" % (own, line))
-                os.chmod(script, mode)
-                with open(own + ".broken", "w") as f:
-                    f.write("no program")
-                os.chmod(own + ".broken", 0o700)
+                shutil.copy2(script + ".away", script)
+                os.chmod(script, 0o600)
             rc, out = cl("restart")
-            check("a script that %s: nothing is stopped, and it is said" % what, rc == 1 and "nothing was changed, as the node wouldn't start again: " + file in out
-                  and before == [pid for pid, cmd in im.command_lines().items() if cmd.endswith(" run " + config)], (out, before))
+            check("a script that %s: nothing is stopped, and it is said" % what, rc == 1 and "nothing was changed, as the node wouldn't start again: %s starts %s, and that %s" % (file, script, what) in out
+                  and "To start it anew without this look: " in out and len(before) == 1 and before == runs_now(), (out, before))
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(script, 0o700)
+        rc, out = cl("restart")
+        by_hand = out.partition("To start it by hand until then: ")[2].strip()
+        check("a script that starts nothing: said before that it isn't known, and then that the node is down", rc == 1 and not runs_now()
+              and out.startswith("currents: %s starts something of your own; whether that starts the node again isn't known here\n" % file) and "and it is down: look at what %s starts" % file in out, out)
+        check("  with the line that starts it by hand", shlex.split(by_hand)[1:] == ["run", config] and os.path.samefile(shlex.split(by_hand)[0], own), out)
         # The system refuses, as systemd does after five starts in ten seconds: then what it starts is started without it.
         service(own, "run", config)
+        check("the service has its node again", cl("restart")[0] == 0 and len(runs_now()) == 1)
         for how in ("always",) if sys.platform == "darwin" else ("once", "always"):
             with open(os.path.join(home, "refuses"), "w") as f:
                 f.write(how)

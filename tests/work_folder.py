@@ -67,7 +67,9 @@ def _mark(path):
 
 
 # Everything is removed through the opened folder, never by its name a second time, and no link is followed: what has
-# a folder's name a moment later may be somebody else's. Windows can't do that: see _remove_by_name.
+# a folder's name a moment later may be somebody else's. Windows can't do that: see _remove_by_name. Two steps go by the name
+# all the same: the last rmdir, which takes only an empty folder, and on a Mac the chmod of a folder that nobody may read
+# (_open_folder), as only an opened one could be named otherwise. A file that has its name at that very moment gets 0700.
 BY_FOLDER = os.listdir in os.supports_fd and {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd and hasattr(os, "O_NOFOLLOW")
 
 

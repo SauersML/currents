@@ -148,6 +148,7 @@ mod tests {
     #[test]
     fn a_program_that_ends_while_others_use_the_store_says_nothing_wrong() {
         const STORE: &str = "CURRENTS_TEST_END_STORE";
+        const PROGRAM: &str = "CURRENTS_TEST_END_PROGRAM"; // which of the twenty: a process number can come again, on Windows soon
         let open = |path: &std::path::Path| {
             let db = rusqlite::Connection::open(path).unwrap();
             db.execute_batch("PRAGMA key = 'for this test alone'; PRAGMA cache_size = 0; PRAGMA synchronous = FULL;").unwrap();
@@ -155,10 +156,11 @@ mod tests {
             db
         };
         if let Some(path) = std::env::var_os(STORE) {
+            let program = std::env::var(PROGRAM).unwrap();
             for n in 0..3 {
-                let mut db = open(path.as_ref());
+                let (mut db, program) = (open(path.as_ref()), program.clone());
                 std::thread::spawn(move || for i in 0.. {
-                    let id = format!("{}-{n}-{i}", std::process::id());
+                    let id = format!("{program}-{n}-{i}");
                     let wrote = db.transaction().and_then(|tx| {
                         tx.execute("INSERT INTO a VALUES (?, printf('%0900d', 1))", [&id])?;
                         tx.execute("INSERT INTO b VALUES (?)", [&id])?;
@@ -189,7 +191,7 @@ mod tests {
         for i in 0..20 {
             let out = Command::new(std::env::current_exe().unwrap())
                 .args(["restart::tests::a_program_that_ends_while_others_use_the_store_says_nothing_wrong", "--exact", "--nocapture"])
-                .env(STORE, &path).output().unwrap();
+                .env(STORE, &path).env(PROGRAM, i.to_string()).output().unwrap();
             let said = String::from_utf8_lossy(&out.stderr);
             assert!(out.status.success() && !said.contains("FAILED"), "program {i}: {} {said}", out.status);
             let db = open(&path);

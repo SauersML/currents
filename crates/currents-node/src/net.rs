@@ -2595,7 +2595,7 @@ const SILENT: Duration = Duration::from_secs(1);
 
 /// How many times as long `gone` waits on a connection that loses more than one packet in fifty: there a second without a sign, and two
 /// without an answer, come about by chance (measured: 18 times in 117,607 looks, and each answer was there within seven
-/// seconds; with these times once in 117,420, on a connection too new to have shown a loss).
+/// seconds; with `gone` as it is, 3 times in 117,585, on connections too new to have shown a loss).
 const LOSSY: u32 = 4;
 
 /// What `gone` finds.

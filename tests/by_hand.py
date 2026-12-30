@@ -12,8 +12,25 @@ import re
 import shutil
 import signal
 import socket
+import threading
+import time
 
 from two_nodes import Network, check, free_port, open_again, report, run_client, suite_args, wait_for
+
+
+def odd_program(first):
+    # The address of a program that answers the first question with FIRST and is silent to every other one.
+    s, asked = socket.create_server(("127.0.0.1", 0)), []
+
+    def run():
+        while True:
+            c = s.accept()[0]
+            asked.append(c)  # kept, so it stays open
+            if len(asked) == 1:
+                c.recv(4096)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(first) + first)
+    threading.Thread(target=run, daemon=True).start()
+    return "http://127.0.0.1:%d" % s.getsockname()[1]
 
 
 def main():
@@ -157,6 +174,13 @@ def main():
             rc, out = cl("restart", "--bin", a.bin, **more)
             check("restart with the address %s in CURRENTS_URL: the usual node runs again" % what, rc == 0 and "the node runs again" in out and number() != old, out)
             check("  and it says which one that is" if url != off else "  and nothing is said of it", ("CURRENTS_URL names another one, at " + url in out) == (url != off), out)
+        key = '"node": "ed25519:%s", "envelope_version": 1' % ("A" * 43)
+        for what, first in (("is silent after its first answer", "{%s, \"auth\": [\"agent-token\"]}" % key), ("has a number where words belong", "{%s, \"auth\": 5}" % key),
+                            ("answers in thousands of brackets", '{"node":' + "[" * 200000)):
+            old, url, began = number(), odd_program(first.encode()), time.monotonic()
+            rc, out = cl("restart", "--bin", a.bin, **dict(there, CURRENTS_URL=url, ISLANDMAIL_URL=url))
+            check("a program at CURRENTS_URL that %s doesn't hold up a restart" % what, rc == 0 and "the node runs again" in out and number() != old
+                  and time.monotonic() - began < 45, "%d s\n%s" % (time.monotonic() - began, out))
         old = number()
         rc, out = cl("stop", **more)
         check("stop with another node's: refused, and it runs on", rc == 1 and "none was stopped" in out and number() == old and up("a")

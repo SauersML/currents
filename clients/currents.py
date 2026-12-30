@@ -4212,7 +4212,8 @@ def one_node(config):
 
 def another_answers(config):
     # The address in CURRENTS_URL, if a node answers there that is another than that of the config in the usual place, and no CONFIG was
-    # named; else "". Whatever can't be told for sure is no other node: an old address there never holds up a restart.
+    # named; else "". Asked once, for 5 seconds, and by what it says its key is, as nothing is sent there: whatever answers oddly is no other
+    # node, and doesn't break off a restart.
     global MAIL
     url, usual = env_var("URL"), default_config()
     if config or url is None or not has_config(usual):
@@ -4220,10 +4221,11 @@ def another_answers(config):
     saved = MAIL
     try:
         MAIL = checked_node_url(url.rstrip("/"))
-        if at_own_address(usual) or not node_up(5) or node_key() == "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(None)[2]))):
+        if at_own_address(usual):
             return ""
-        return MAIL
-    except (Fail, OSError, ValueError):
+        there, own = whose_node(None)
+        return MAIL if own and re.fullmatch(r"ed25519:[\w-]{43}", str(there)) and there != own else ""
+    except (Fail, OSError, ValueError, RecursionError):  # the last: JSON in thousands of brackets
         return ""
     finally:
         MAIL = saved

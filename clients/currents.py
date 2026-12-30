@@ -3040,7 +3040,7 @@ def where_of(m):
 
 # Tags that programs around a model use for their own words. In a notice, which such a program puts into the
 # conversation itself, their "<" is shown as "[<]". The stored letter stays as it is (get --json).
-_HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
+_HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*(?:/\s*)?(?:\||[a-z][a-z0-9]*[-_:][a-z]|(?:system|user|assistant|human|developer|channel|"
                       r"invoke|instructions?|function|tool|thinking|result|output)(?:[\s/>|]|$)))".replace(
                           r"[\s", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000").replace(
                           r"\s*", r"[\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*"), re.I | re.A)

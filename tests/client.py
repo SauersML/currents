@@ -3529,6 +3529,16 @@ def refused_in_a_restart():
     print("ok: a node that another command restarts is waited for, one that is off isn't")
 
 
+def long_runs_in_a_notice():
+    """Whatever stands in a letter, the notice about it is ready at once: no pattern goes over a long run of blanks again and again."""
+    im = load()
+    for text in ("<" + " " * 100000, "</" + " " * 100000, "<" + " \t" * 50000 + "/", "< " * 50000, "<" * 100000, "</ " * 30000):
+        began = time.monotonic()
+        im._notice_line(text)
+        assert time.monotonic() - began < 5, (text[:4], time.monotonic() - began)
+    print("ok: a notice is ready at once, also for a long run of blanks")
+
+
 def started_this_moment():
     """A program that was started this moment can still show the command line of the one that started it: it is looked at again."""
     im = load()
@@ -7506,6 +7516,7 @@ if __name__ == "__main__":
     reset_before_the_answer()
     refused_in_a_restart()
     started_this_moment()
+    long_runs_in_a_notice()
     stopped_until_it_comes_back()
     why_the_old_folder_stays()
     changes_after_a_new_key()

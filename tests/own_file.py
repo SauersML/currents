@@ -28,11 +28,13 @@ BEFORE, BETWEEN = "v0.5.19", "v0.5.20"   # their installers leave the path in au
 UPDATE = r"""
 import importlib.util, sys
 s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
-im.ask_github = lambda *a, **k: (im.version_of(sys.argv[3]), None, True)
+newest = im.version_of(sys.argv[3])
+im.ask_github = lambda *a, **k: (newest, None, True)
 im.RELEASES = "file://" + sys.argv[2] + "/latest"
 sys.argv[1:] = ["update"]
 im.main()
 """
+POWERSHELL = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 FAILED = []
 
 
@@ -75,7 +77,7 @@ class Home:
         return self.run(os.path.join(self.bin, "currents.exe"), *args)
 
     def install(self, script, *options):
-        return self.run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *options)
+        return self.run(POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, *options)
 
     def note(self, name="program.json"):
         try:
@@ -87,7 +89,7 @@ class Home:
     def runs(self):
         """The file that the node of this home runs from, or None."""
         ps = "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like \"*$env:FOLDER*config.json*\" -and $_.Name -like '*node*' } | ForEach-Object { $_.ExecutablePath }"
-        said = subprocess.run(["powershell", "-NoProfile", "-Command", ps], env=dict(os.environ, FOLDER=self.folder), capture_output=True, text=True).stdout.split("\n")
+        said = subprocess.run([POWERSHELL, "-NoProfile", "-Command", ps], env=dict(os.environ, FOLDER=self.folder), capture_output=True, text=True).stdout.split("\n")
         said = [x.strip() for x in said if x.strip()]
         return said[0] if len(said) == 1 else said or None
 
@@ -158,7 +160,9 @@ def left_behind(work, home, own, dist, ours, before, new, way):
     check("%s:   and after the next login" % way, code == 0 and runs(), (said, line, h.runs(), h.build()))
     code, said = h.cl("check")
     check("%s:   check has nothing against the node" % way, "file of your own" not in said and "still runs" not in said, said)
-    h.cl("autostart", "off")
+    # What the page of v0.5.20 names, and then without the start at login.
+    said = [h.cl("autostart", "--bin", h.node), h.cl("restart"), h.cl("autostart", "off"), h.cl("restart")]
+    check("%s:   and with the start at login switched off" % way, not any(code for code, _ in said) and runs(), (said, h.runs(), h.build()))
     h.cl("stop")
 
 

@@ -6556,6 +6556,7 @@ def last_word_names_the_program():
         # macOS and Linux: the file of the service names the program, and a restart doesn't read it anew. A link at that place helps.
         if os.name != "nt":
             unix = load()
+            im_node_exe = unix.node_exe
             unit, mine = os.path.join(d, "currents-node.service"), os.path.join(d, "own", "my-node")
             with open(mine, "w") as f:
                 f.write("mine")
@@ -6563,10 +6564,16 @@ def last_word_names_the_program():
                 f.write("[Service]\nExecStart=%s run %s\n" % (mine, config))
             unix.installed_node, unix.service_file, unix.program_version = lambda: theirs, lambda c: unit, {mine: (0, 5, 21, 10 ** 6), theirs: (0, 5, 22, 10 ** 6)}.get
             line = unix.take_newest(config)
+            unix.default_config, unix.node_exe, unix.VERSION = lambda: config, lambda a: theirs, "0.5.22"
+            unix._quiet = lambda *a: SimpleNamespace(stdout="currents-node 0.5.22")
+            row = unix.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))   # check may name no path in what is passed on
+            assert row[0] == "wrong" and "still runs 0.5.21, from a file of your own" in row[1] and unix.AT_THE_END in row[1] and row[2] is None and d not in row[1], row
             assert line in unix.program_said(mine, unit) and line.endswith("&& currents restart"), line
             assert subprocess.run(line.replace("&& currents restart", ""), shell=True).returncode == 0
             assert os.path.realpath(mine) == os.path.realpath(theirs) and open(mine + ".old").read() == "mine"
             assert unix.take_newest(config) == "currents restart" and "newer" not in unix.program_said(mine, unit)
+            assert unix.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))[2] == "currents restart"
+            unix.node_exe = im_node_exe
             # Without such a file a plain restart takes the first one on PATH: where that is another one, --bin is named.
             unix.service_file, first = lambda c: None, os.path.join(d, "own", "first")
             with open(first, "w") as f:

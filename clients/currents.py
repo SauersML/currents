@@ -7775,6 +7775,9 @@ def not_asked(asked, what):
         what, "this network uses no relay" if asked is False else "whether this network uses a relay can't be seen while another program has its files open")
 
 
+AT_THE_END = "The line that takes the installed one is at the end"  # apart from what is passed on, as it has a path in it
+
+
 def check_program(newest, running, asked=True, by_hand=False):
     state, words, do = check_versions(newest, running, asked, by_hand)
     if own_program(default_config()) and not by_hand and "file of your own" not in words:
@@ -7807,6 +7810,8 @@ def check_versions(newest, running, asked, by_hand):
     if running and running != ours and not by_hand and own_program(default_config()):  # the path as PowerShell has it, as this output is passed on
         return "wrong", "%s is installed, but the node still runs %s, from a file of your own. To take the installed one" % (
             version_text(ours), version_text(running)), r'currents restart --bin "$HOME\.local\bin\currents-node.exe"'
+    if running and running != ours and not by_hand and os.name != "nt" and take_newest(default_config()) != "currents restart":
+        return "wrong", "%s is installed, but the node still runs %s, from a file of your own. %s" % (version_text(ours), version_text(running), AT_THE_END), None
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)) + (
             ". It was set up by hand: end it and start it as before" if by_hand else ""), None if by_hand else "currents restart"
@@ -8210,9 +8215,10 @@ def cmd_check(a):
     row("again", lambda: None if closed or not ident else check_again(ident))
     checks = CHECKS + ((("old", "old name"),) if rows["old"] else ()) + ((("again", "changes"),) if rows["again"] else ())
     ok = not any(r and r[0] == "wrong" for r in rows.values())
+    line = {"line": take_newest(default_config())} if AT_THE_END in rows["program"][1] else {}
     if a.json:
         print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do", "code"), (w,) + tuple(rows[w]) + (code_of(w, *rows[w][:2]),)))
-                                               for w, _ in checks]}, indent=1))
+                                               for w, _ in checks], **line}, indent=1))
     else:
         for what, title in checks:
             state, says, do = rows[what]
@@ -8226,6 +8232,8 @@ def cmd_check(a):
         if typed:
             print("This shell doesn't know the command currents: type %s in its place" % typed)
         print(("The node was started, nothing else was changed." if woken else "Nothing was changed.") + " No name, key, address or path is in this: you can send it to whoever invited you, or to us: " + REPORT)
+        if line:
+            print("\nOnly for you, as a path of yours is in it. This takes the installed program, also after later updates:\n" + line["line"])
     sys.exit(0 if ok else 1)
 
 

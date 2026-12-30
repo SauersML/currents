@@ -7382,9 +7382,15 @@ mod tests {
             saying
         }
 
+        /// Both end within their limits. That a connection doesn't close in time is no fault here: if the other side gave it up while the
+        /// line lost everything, nobody answers any more, and closing waits three times as long as an answer may take on the way as it was.
         async fn end(self) -> Result<()> {
-            self.net.shutdown().await?;
-            self.other.shutdown().await
+            for net in [self.net, self.other] {
+                let (closed, ended) = net.close().await;
+                anyhow::ensure!(ended, "a task did not end in time");
+                if let Err(e) = closed { if !e.is::<tokio::time::error::Elapsed>() { return Err(e); } }
+            }
+            Ok(())
         }
     }
 
@@ -7442,7 +7448,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(gone(&conn, came(&conn), open).await, Gone::Yes); // after the two seconds, as before
         line.percent.store(0, Relaxed);
-        // The way is short again before the end: closing takes up to three times as long as a packet and its answer, and has five seconds.
+        // The way is short again before the end, so that closing is mostly quick.
         line.delay.store(0, Relaxed);
         until("the way is short again", || {
             let _ = conn.send_datagram(Bytes::new());

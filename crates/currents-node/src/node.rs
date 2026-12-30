@@ -8037,7 +8037,7 @@ pub(crate) mod tests {
             let found = node.search(&eve, &json!({ "q": q })).unwrap().json(&node, &eve);
             found["hits"].as_array().unwrap().iter().find(|h| h["line"] == q).map(|h| h["shown_in"].clone())
         };
-        assert_eq!(place("straight there"), Some(json!("mail:h.eve/launch")));
+        assert_eq!(place("straight there"), Some(Value::Null), "it names the thread it stands in itself");
         assert_eq!(place("to you two"), Some(json!("mail:dm:dana+h.eve")));
         node.send(&finn, &json!({ "to": "h.eve", "thread": "harbour", "text": "a plain letter" })).unwrap();
         assert_eq!(place("a plain letter"), Some(Value::Null));

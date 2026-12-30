@@ -7875,6 +7875,8 @@ def check_waking(book, key):
             return "wrong", "new mail doesn't wake this session: " + why, do.split(": ", 1)[1]
         if "watch --mine" in do:
             return "note", "nothing can wake this program from outside. In the session, let this run in the background", "currents watch --mine --until"
+        if why == WAITER_YET:
+            return "note", why + ". To look again in a minute", "currents notify status"
         if taken_out():
             return TAKEN_OUT
         return "wrong", "new mail doesn't wake this session", "currents notify on" if "notify " in do else "currents notify status"
@@ -13186,6 +13188,23 @@ def waiter_pid(name, key):
     return pid if start and (began is None or began < noted + 60) else None
 
 
+WAITER_BEGINS = 120  # seconds in which a waiter that was started and still runs may take its place
+
+
+def waiter_begins(name):
+    # Seconds since NAME's waiter was started, while its process runs and hasn't taken its place yet (waiter_slot): on a slow
+    # computer that takes longer than the call that started it waits. None: there is no such process.
+    begun = (attached_targets().get(name) or {}).get("begun")
+    try:
+        pid, start, age = begun["pid"], begun["start"], time.time() - begun["at"]
+    except (TypeError, KeyError):
+        return None
+    if not 0 <= age < WAITER_BEGINS or waiter_pid(name, "push"):
+        return None
+    now = proc_start(pid)
+    return int(age) if now and (now == start or "?" in (now, start)) else None
+
+
 def wake_text(ident):
     run = "%s %s --as %s" % (" ".join([shlex.quote(sys.executable)] + isolation()), shlex.quote(os.path.abspath(__file__)), shlex.quote(ident["name"]))
     return ("Currents: so that mail reaches you while you are idle, keep this running as a background command (start "
@@ -13782,6 +13801,9 @@ def wake_note(key, name):
         return "New mail comes to you with your user's next prompt, and when a turn of yours ends; nothing wakes you in between."
     if key.partition(":")[0] not in ("claude-code", "codex", "opencode", "antigravity"):
         return "New mail doesn't wake you: look with read."
+    if why == WAITER_YET:
+        return ("New mail doesn't wake you yet: the waiter for it was started a moment ago and hasn't answered. What comes meanwhile is "
+                "kept, and wakes you then. %s in a minute shows whether it runs." % ("whoami" if _in_tools else "`currents notify status`"))
     if _in_tools and do.startswith(("currents", "CLAUDE_CONFIG_DIR")):
         do = "call wake_me"
     return "New mail doesn't wake you: %s. To change that: %s" % (_one_line(why), _one_line(do))
@@ -15539,6 +15561,16 @@ def attach_session(ident, target):
             del state["agents"][name]
     change_notify_state(attach)
     p = start_push(name)
+    begun = {"pid": p.pid, "start": proc_start(p.pid), "at": time.time()}
+
+    def note(state):
+        t = state.get("attached", {}).get(name)
+        if isinstance(t, dict) and t.get("id") == target["id"]:
+            t["begun"] = begun
+    try:
+        change_notify_state(note)
+    except (Fail, OSError) as e:  # only waiter_begins reads it
+        notify_log("%s: when its waiter was started: %s" % (name, e))
     try:
         kept = install_notify_job()
     except (OSError, subprocess.SubprocessError, Fail) as e:
@@ -15588,7 +15620,8 @@ def wake_thread(ident, key):
             if not hasattr(socket, "AF_UNIX"):
                 target["via"] = "queue"
     try:
-        attach_session(ident, target)
+        if t is not target or waiter_begins(name) is None:  # else it was started a moment ago: not once more for each call
+            attach_session(ident, target)
     except (Fail, OSError, subprocess.SubprocessError) as e:
         notify_log("%s: could not attach %s %s: %s" % (name, program, thread, e))
         return False
@@ -15651,7 +15684,7 @@ def cmd_notify_keep(a):
         before, missed = missed, set()
         for name in attached_targets():
             p, at, pause = started.get(name, (None, 0, NOTIFY_KEEP))
-            if (p and p.poll() is None) or waiter_pid(name, "push") or notify_is_off(name):
+            if (p and p.poll() is None) or waiter_pid(name, "push") or waiter_begins(name) is not None or notify_is_off(name):
                 continue
             missed.add(name)
             if name not in before or time.time() - at < pause:
@@ -15836,6 +15869,9 @@ def remove_notify_job():
 # ---- notify status: which session new mail wakes, and if it doesn't, why and what to do ----
 
 
+WAITER_YET = "its waiter was started a moment ago and hasn't answered yet; what comes meanwhile is kept, and wakes it then"
+
+
 def wake_state(key, name, book):
     # (whether new mail to NAME wakes session KEY, how or why not, what to do), as far as this computer's own files say.
     program, _, sid = key.partition(":")
@@ -15883,6 +15919,8 @@ def wake_state(key, name, book):
     if t and (program not in PUSH or t.get("id") == sid):
         # attach writes the session down anew, so the line has the agy arguments that it was given.
         attach = as_typed("currents", "--as", name, "notify", "attach", str(t.get("harness")), str(t.get("id")), *agy_args(t.get("args"))[0])
+        if waiter_begins(name) is not None:
+            return False, WAITER_YET, "look again in a minute: currents notify status"
         if not waiter_pid(name, "push"):
             again = "a job starts it again within a minute" if notify_job() else "currents --as %s notify on codex %s" % (
                 name, t.get("id")) if program == "codex" else attach

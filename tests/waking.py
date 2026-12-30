@@ -28,6 +28,7 @@ from two_nodes import check, client_env, client_module, free_port, not_played, r
 
 T1, T2, T3, T4 = ("01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "01a25ded-1111-7db2-a084-a364f372aaaa",
                   "01a25ded-2222-7db2-a084-a364f372bbbb")
+T5 = "01a25ded-3333-7db2-a084-a364f372cccc"
 
 
 class AppServer:
@@ -242,6 +243,50 @@ def main():
         text = call("wake_me", T2)
         check("until it wants to be woken again", wait_for(lambda: waiter("alice.review"))[0], text)
 
+        # A slow computer: the waiter that a call starts takes its place long after that call has answered.
+        slow = os.path.join(work, "slow")
+        shutil.copytree(os.path.dirname(os.path.abspath(a.currents)), slow, ignore=shutil.ignore_patterns("__pycache__"))
+        with open(os.path.join(slow, "currents.py"), encoding="utf-8") as f:
+            script = f.read()
+        begins, held = "def cmd_notify_push(a):\n", os.path.join(work, "slow.held")
+        check("the waiter's beginning is where this test holds it up", script.count(begins) == 1)
+        with open(os.path.join(slow, "currents.py"), "w", encoding="utf-8") as f:
+            f.write(script.replace(begins, begins + "    with open(%r, 'a') as f:\n        f.write('%%d\\n' %% os.getpid())\n"
+                                                    "    while not os.path.exists(%r):\n        time.sleep(0.1)\n" % (held + ".pids", held + ".go")))
+        late = Tools(os.path.join(slow, "currents.py"), env, work, client="codex-mcp-client")
+        tools.append(late)
+
+        def later(tool, **args):
+            r = late.ask("tools/call", {"name": tool, "arguments": args, "_meta": {
+                "threadId": T5, "x-codex-turn-metadata": {"thread_id": T5, "turn_trigger": "user"}}})
+            return (r.get("content") or [{"text": str(r)}])[0]["text"]
+
+        def begun():
+            try:
+                with open(held + ".pids") as f:
+                    return f.read().split()
+            except FileNotFoundError:
+                return []
+        said = [later("set_name", name="slow"), later("whoami"), later("whoami")]
+        check("while its waiter begins a thread hears that, not that none runs", all(
+            "was started a moment ago and hasn't answered" in x and "isn't running" not in x for x in said), said)
+        check("and status says so, too", "was started a moment ago" in status("alice.slow") and "isn't running" not in status("alice.slow"), status("alice.slow"))
+        check("no call starts another meanwhile", wait_for(begun)[0] and len(begun()) == 1, begun())
+        text = call("send", T1, to="alice.slow", text="a patient plover")
+        with open(held + ".go", "w"):
+            pass
+        check("once it has begun, the letter from before wakes the thread", got(T5, "a patient plover"), (text, server.turns[-3:]))
+        text = wait_for(lambda: (lambda t: t if "New mail starts a turn" in t else "")(later("whoami")), timeout=30, every=1)[0]
+        check("and the thread hears that new mail wakes it", text, later("whoami"))
+        check("one turn for one letter", len(got(T5, "a patient plover") or []) == 1, server.turns[-3:])
+        os.unlink(held + ".go")
+        os.kill(waiter("alice.slow"), signal.SIGKILL)
+        check("its waiter has ended", wait_for(lambda: not waiter("alice.slow"))[0])
+        check("with none and none begun, status says that none runs", "isn't running" in status("alice.slow"), status("alice.slow"))
+        cl("--as", "alice.slow", "notify", "off")
+        with open(held + ".go", "w"):   # for one that the job may have started
+            pass
+
         # A thread that attached itself and is left alone for a day: another session may have its name, and its letters.
         with im.Book() as book:
             book["sessions"]["codex:" + T1]["seen"] -= 2 * 86400
@@ -251,8 +296,13 @@ def main():
         check("a name left alone for a day goes to the next session", ok and "You are alice in" in text, text)
         check("and its letters no longer start turns in the old thread", wait_for(lambda: not waiter("alice"))[0]
               and "alice" not in state()["attached"], state())
+        # Its waiter is a program that this call starts, and a slow computer may take longer for that than the call waits: then a later one says it.
         text = call("whoami", T1)
-        check("the old thread hears that, under a name of its own", "You were alice before" in text and "New mail starts a turn" in text, text)
+        before = "You were alice before" in text
+        if "hasn't answered" in text:
+            text = wait_for(lambda: (lambda t: t if "New mail starts a turn" in t else "")(call("whoami", T1)), timeout=60, every=1)[0] or (
+                "after 60 s its waiter hadn't answered: " + call("whoami", T1))
+        check("the old thread hears that, under a name of its own", before and "New mail starts a turn" in text, text)
 
         # --queue by mistake, while the app-server runs.
         rc, out = cl("--as", "alice.review", "notify", "attach", "--queue", "codex", T2)

@@ -879,10 +879,10 @@ def not_held_up(d):
     got = d.js("(() => { const ten = ('The beans are up, all of them. '.repeat(64) + '\\u{1f331} ').repeat(10), parts = s => asLetter(s).querySelectorAll('.part').length; "
                "return [ten.length, parts(ten), parts('w\\u0119\\u017cszy, \\u201e\\u017c\\u00f3\\u0142ty\\u201d \\u2013 ko\\u0144. '.repeat(1000)), parts('The beans \\u2192 up. '.repeat(499)), parts('The beans \\u2192 up. '.repeat(501))]; })()")
     check("a long English letter with ten emoji is one block, and Polish, too", got[0] > 19000 and got[1:4] == [0, 0, 0] and got[4] > 1, got)
-    got = d.js("(() => { const flag = '\\u{1f3f4}\\u{e0067}\\u{e0062}\\u{e0065}\\u{e006e}\\u{e0067}\\u{e007f}', out = []; for (const [words, line, plain] of [['\\tx', '\\tx'], [flag + '!', flag + '!'], "
+    got = d.js("(() => { const flag = '\\u{1f3f4}\\u{e0067}\\u{e0062}\\u{e0065}\\u{e006e}\\u{e0067}\\u{e007f}', out = []; for (const [words, line, name] of [['\\tx', '\\tx'], [flag + '!', flag + '!'], "
                "['\\u{1f3f4}\\u{e006f}\\u{e0062}\\u{e007f}', '\\u{1f3f4}'], ['\\u{845b}\\u{e0100}', '\\u{845b}\\u{e0100}'], ['\\u05d0!\\u200f\\u200e \\u05d1', '\\u05d0!\\u200f \\u05d1'], ['no\\u200f such', 'no such'], "
                "['\\u05d0\\u202e\\u05d1\\u200b', '\\u05d0\\u202e\\u05d1\\u202c', '\\u05d0\\u05d1'], ['\\u2066a\\n\\u202eb\\u202c', '\\u2066a\\u2069\\n\\u202eb\\u202c', 'a\\nb'], ['\\u{e0069}', '']]) "
-               "if (written(words) !== line || shown(words) !== (plain ?? line) || (line && asLetter('`' + words.split('\\n').pop() + '`').textContent !== line.split('\\n').pop())"
+               "if (written(words) !== line || shown(words) !== (name ?? line) || (line && asLetter('`' + words.split('\\n').pop() + '`').textContent !== line.split('\\n').pop())"
                " || (line && brief(plain('a' + words)).textContent !== ('a' + line).replace(/\\s+/g, ' ').trim())) out.push([words, written(words), shown(words)]); return out; })()")
     check("a flag's letters, a kanji's variant, a direction mark and what turns the text stay in a letter; hidden text doesn't, and a name keeps nothing that turns it", got == [], got)
     # Where no sentence, blank or line ends, a cut is still between two whole characters, and nothing is copied that was not there.

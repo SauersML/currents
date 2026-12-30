@@ -1255,6 +1255,14 @@ try {
         }
     }
 
+    $own = $false
+    # A node that went by a file of the person's own: what is installed now is the last word, and it says so. Not in a version before 0.5.22 (-Tag).
+    if (Select-String -Quiet -SimpleMatch 'add_parser("installed")' (Join-Path $Share "currents.py")) {
+        if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "installed")) -ne 0) {
+            Write-Host "currents: the installed program could not be noted as your node's ($("$LastLine" -replace '^currents: ', ''))"
+        } elseif ($LastLine -like "currents: *") { Write-Host $LastLine; $own = $true }
+    }
+
     $help = Start-Beside (Join-Path $venv "Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "--help") "help"   # beside the next, which can take a second
 
     # The user's own Path as it is written: [Environment] would put in what each %VARIABLE% stands for today, for good.
@@ -1307,6 +1315,8 @@ try {
         } else {
             Write-Host "Restart it the way you started it."
         }
+    } elseif ($own) {
+        Write-Host "Installed currents-node and currents in $BinDir. A running node keeps its old version until you restart it."
     } else {
         Write-Host "Installed currents-node and currents in $BinDir. If your line has an invite in it, it goes on by itself now. If not, one of these:"
         Write-Host ""

@@ -151,8 +151,9 @@ Rename-Item C:\PATH\currents-node-x86_64-windows.exe currents-node.exe
 currents restart --bin C:\PATH\currents-node.exe
 ```
 
-From then on a plain `currents restart` and the start at login take that file. If you have turned the start at login off, nothing is noted:
-then give `--bin PATH` with each restart. If you start the file yourself with
+From then on a plain `currents restart` and the start at login take that file, also if you turn the start at login off and on again.
+If you run the installer or `currents update` later, the program that it installs is your node's from the next restart on: the last thing you
+did counts. The installer says so, with the command that keeps yours. `currents restart` says which file runs and its version. If you start the file yourself with
 `Start-Process`, Windows may ask first whether to open it, because it was downloaded.
 
 A node that is gone for good, its folder deleted, say, still has its address noted here, and a new one is not set up in its

@@ -144,7 +144,7 @@ def main():
               (rc, took, out))
         other.end()
         rc, out, _ = second.end()
-        check("  a second restart waited for the first, and then starts the node", rc == 0 and out.split() == "the node runs again".split() and runs(), (rc, out))
+        check("  a second restart waited for the first, and then starts the node", rc == 0 and out.strip().splitlines()[0].strip() == "the node runs again" and runs(), (rc, out))
 
         # Another reason.
         trust = os.path.join(folder, "node", "members.json")

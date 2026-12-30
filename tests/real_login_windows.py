@@ -326,7 +326,7 @@ def main():
     login()
     works("after the next login", True)
     rc, said = cl("restart")
-    check("a second restart is an ordinary one", rc == 0 and said == "the node runs again", said)
+    check("a second restart is an ordinary one", rc == 0 and said.splitlines()[0] == "the node runs again" and "its program: " in said, said)
     works("restarted twice", True)
 
     fresh()

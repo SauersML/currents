@@ -6459,6 +6459,63 @@ def moved_program():
     print("ok: a node's program that was renamed or moved is named once, and the start at login goes with it")
 
 
+def last_word_names_the_program():
+    """Windows: the node's program is the one that was named last, by --bin or by the installer, also while the start at login is off.
+    restart says which one runs, and names a newer one at the installer's place; check does without a path."""
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        config, note, login = (os.path.join(d, n) for n in ("config.json", "program.json", "autostart.json"))
+        own, theirs = os.path.join(d, "own", "node.exe"), os.path.join(d, "bin", "currents-node.exe")
+        for path in own, theirs:
+            os.makedirs(os.path.dirname(path))
+            open(path, "w").close()
+        with open(config, "w") as f:
+            f.write("{}")
+        im = load()
+        im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, name="nt"))
+        im.restrict, im.installed_node, im.default_config = lambda *a, **k: None, lambda: theirs, lambda: config
+        im.at_login, taken = lambda c: ("org.currents.node", "line"), []
+        im._run_key = lambda do: taken.append(1)
+        im.VERSION, versions = "0.5.22", {own: (0, 5, 21, 10 ** 6), theirs: (0, 5, 22, 10 ** 6)}
+        im.program_version = versions.get
+
+        def said(fn, *a):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fn(*a)
+            return out.getvalue()
+
+        def read(path):
+            return json.load(open(path)) if os.path.exists(path) else None
+        # No note: the installer says and writes nothing, as before.
+        assert said(im.cmd_installed, None) == "" and not os.path.exists(note), read(note)
+        # Noted by a version before this one, and the start at login turned off: the proxy goes, the program stays.
+        with open(login, "w") as f:
+            json.dump({"env": {"HTTPS_PROXY": "http://p:1"}, "bin": own}, f)
+        assert im.noted_program(config) == own
+        said(im.cmd_autostart, SimpleNamespace(config=config, off=True))
+        assert taken and not os.path.exists(login) and im.noted_program(config) == own, (read(login), read(note))
+        # restart names both; check names no path.
+        words = im.program_said(own)
+        assert own + ", 0.5.21" in words and "a newer one, 0.5.22, is at " + theirs in words and "restart --bin" in words, words
+        assert "newer" not in im.program_said(theirs)
+        im.node_exe, im._quiet = lambda a: theirs, lambda *a: SimpleNamespace(stdout="currents-node 0.5.22")
+        row = im.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))
+        assert row[0] == "note" and "0.5.21 from a file of your own" in row[1] and "--bin" in row[2] and d not in str(row), row
+        assert im.check_program((0, 5, 22, 10 ** 6), (0, 5, 22, 10 ** 6))[:2] == ("good", "0.5.22, the newest; the node runs from a file of your own")
+        # The installer is the last word, also for a client before this one; then --bin is.
+        with open(login, "w") as f:
+            json.dump({"bin": own}, f)
+        words = said(im.cmd_installed, None)
+        assert im.noted_program(config) == theirs and read(login) == {"bin": theirs} and own in words and words.startswith("currents: ") and words.count("\n") == 1, words
+        assert said(im.cmd_installed, None) == ""
+        im.keep_program(config, own)
+        assert im.noted_program(config) == own and read(login) == {"bin": own}, (read(note), read(login))
+        assert im.check_program((0, 5, 22, 10 ** 6), (0, 5, 22, 10 ** 6))[0] == "good"
+    print("ok: the node's program is the one named last, by a person or by the installer, and restart says which one runs")
+
+
 def helper_that_reads_nothing():
     """A helper of the mail tools that hangs before it has read a long letter: the call is given up in time, and the helper ends."""
     im, started = load(), []
@@ -7810,6 +7867,7 @@ if __name__ == "__main__":
     number_goes_to_another_node()
     windows_nodes_name()
     moved_program()
+    last_word_names_the_program()
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
     little_is_loaded()

@@ -6,6 +6,7 @@
 | The signed trial: a release's files before it is published | by hand, before publishing | `signed-trial.yml` |
 | The network lab: joining from the networks people have | Mondays, and by hand | `network-lab.yml` |
 | An agent in a sandbox such as claude.ai's, from the installer to the first letter | when what it uses changes, Mondays, and by hand | `sandbox.yml` |
+| The browser view in Firefox and WebKit | every night, and by hand before a tag | `browsers.yml` |
 | A published release through its installers | when it is published | `install-release.yml` |
 | Another agent's tool server in a Connectome host | by hand | `friend.yml` |
 
@@ -40,6 +41,21 @@ and `build.yml` asks it, too:
 ```sh
 git fetch --tags && python3 tests/pi_releases.py
 ```
+
+## The browser view in Firefox and WebKit
+
+`tests/run.py` plays the browser view in Chrome. Before a tag, start this on the branch whose head gets the tag:
+
+```sh
+gh workflow run browsers.yml --ref BRANCH
+```
+
+It builds the node of that commit and plays a click, a tap and a key while a letter comes in, in Firefox and in WebKit. The run's summary
+names the commit, which has to be the one that gets the tag, and what failed. It holds back no release by itself: read it before you tag.
+WebKit on Linux is the engine of Safari, but not Safari itself, and not a phone.
+
+Playwright and the two browsers come from outside, so they never run where a release is built. Its version, which also fixes those of the
+browsers, is in `tests/browsers-requirements.txt`.
 
 ## The signed trial
 

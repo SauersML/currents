@@ -20,6 +20,8 @@ use serde_json::json;
 pub const PAGE: i64 = 1000;
 pub const PAGE_CHARS: usize = 4_000_000;
 pub const MAX_TEXT: i64 = 100_000;
+/// How long the number of a letter is known. A client forgets it far sooner.
+const NUMBER_MS: i64 = 24 * 3600 * 1000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
 /// Identity ML-KEM key records of nobody known here that may stay (`keep_identity_kems`).
 const STALE_KEMS: usize = 10_000;
@@ -148,6 +150,9 @@ CREATE TABLE IF NOT EXISTS anchors (day TEXT NOT NULL, node TEXT NOT NULL, hash 
 CREATE TABLE IF NOT EXISTS anchor_keys (node TEXT PRIMARY KEY, spec TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS late (env_id TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID;
 -- Files that an agent of this computer handed in, and each letter's sealed copy of one, with the name it gave (`Store::own_name`).
+-- The number with which an agent of this computer sent a letter, for a second try (`Store::sent_with`). WHAT is a hash of its words.
+CREATE TABLE IF NOT EXISTS sent_with (agent TEXT NOT NULL, number TEXT NOT NULL, what TEXT NOT NULL, env_id TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (agent, number)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS own_files (id TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pruned_day ON pruned (day, env_id);
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
@@ -335,7 +340,13 @@ pub struct Extra {
     pub alarm: Option<i64>,
     /// It waits here for its time (`held`).
     pub held: Option<crate::held::Waits>,
+    /// The number its agent gave it, which goes into no letter.
+    pub number: Option<Number>,
 }
+
+/// `number`: what the client calls one letter in all its tries. `what`: a hash of the letter's words, readers and place.
+#[derive(Clone, Debug)]
+pub struct Number { pub agent: String, pub number: String, pub what: String }
 
 impl Extra {
     pub fn of(meta_raw: &str, meta: &currents_core::current::Meta) -> Extra {
@@ -1623,6 +1634,11 @@ impl Store {
             if tx.prepare("SELECT 1 FROM revocations WHERE node = ? AND key = ?")?.exists([&c.node, &c.key])? { return Ok(None); }
         }
         let replay = tx.prepare("SELECT 1 FROM messages WHERE agent_sig = ?")?.exists([sig])?;
+        if let Some(n) = &extra.number {
+            tx.execute("DELETE FROM sent_with WHERE at < ?", [received_ms - NUMBER_MS])?;
+            tx.execute("INSERT OR REPLACE INTO sent_with (agent, number, what, env_id, at) VALUES (?, ?, ?, ?, ?)",
+                       params![n.agent, n.number, n.what, env.id, received_ms])?;
+        }
         let n = tx.execute(
             "INSERT OR IGNORE INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, \
              readers, parents, node, received, blobs, files, agent_sig, kind, meta, mentions, reply_to, audience, agent_key, ck) \
@@ -2374,6 +2390,14 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// The letter that the agent sent with this number, and the hash it had. One that was not sent (`held`) is none.
+    pub fn sent_with(&self, agent: &str, number: &str) -> Result<Option<(Row, String)>> {
+        let db = self.read();
+        let Some((env, what)) = db.query_row("SELECT env_id, what FROM sent_with WHERE agent = ? AND number = ?", [agent, number],
+                                             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(None) };
+        Ok(row_by(&db, &format!("env_id = ? AND {}", crate::held::NOT_KEPT), params![MAX_TEXT, env])?.map(|r| (r, what)))
     }
 
     /// The same sender's identical message within the repeat window (a client resending after a dropped answer).

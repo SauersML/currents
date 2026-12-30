@@ -21,6 +21,8 @@ use crate::store::{Grant, Read, Receipt, ReceiptTo, Row, Store, MAX_TEXT};
 
 pub const MAX_FIELD: usize = 120;
 const REPEAT_MS: i64 = 10 * 60 * 1000;
+/// Said of a number that another letter has: the client takes a new one (`put_letter`).
+const OTHER_LETTER: &str = "this number belongs to another letter";
 const RATE_WINDOW_MS: i64 = 3_600_000;
 
 /// Most keys of vouched agents and their homes whose ML-KEM records a node keeps (`Node::known_in_order`).
@@ -1882,7 +1884,26 @@ impl Node {
         let repeatable = file_ids.is_empty() && meta.event.is_none() && meta.grant.is_empty();
         // A resend while the first try is still being sealed waits here, then finds it stored.
         let sending = repeatable.then(|| self.sending.lock().unwrap());
-        if repeatable {
+        // A client that gives each letter a number says by it which one is a second try: the same words with another number are a new
+        // letter. Without one, as from a client before 0.5.19, the same words within REPEAT_MS count as one, and it tells its agent so.
+        let number = match body.get("number").filter(|_| repeatable) {
+            None | Some(Value::Null) => None,
+            Some(n) => {
+                let n = n.as_str().filter(|n| (16..=64).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                    .ok_or_else(|| ApiError::new(400, "number must be 16 to 64 letters, digits, - or _"))?;
+                // Not who is in a current just now: a second try is one after somebody has come, too.
+                let to = if meta.current.is_some() { "" } else { to.as_str() };
+                let what = json!([to, thread, mode.as_str(), text, meta.reply_to]).to_string();
+                Some(crate::store::Number { agent: who.key.clone(), number: n.into(), what: blake3::hash(what.as_bytes()).to_hex().to_string() })
+            }
+        };
+        if let Some(n) = &number {
+            if let Some((row, what)) = self.store.sent_with(&n.agent, &n.number)? {
+                if what != n.what || !self.store.visible(&row, who) { return Err(ApiError::new(409, OTHER_LETTER)); }
+                let no_way = self.without_way(&row, &agents);
+                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub, mode), row, repeated: true, sealed: None, waits: vec![], no_way, also, pass: None }));
+            }
+        } else if repeatable {
             let since = ts_from_millis(now_millis() - REPEAT_MS);
             if let Some(row) = self.store.repeat(who, crate::store::Extra::of(&meta_raw, &meta).kind, &since, &to, &thread, &text, meta.reply_to.as_deref())?
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
@@ -2047,7 +2068,7 @@ impl Node {
             hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide,
             // In one step with the letter. One that nobody owes a receipt for is passed over when it is due.
             alarm: (!bookkeeping && mode == Mode::Private).then(|| t + self.undelivered_minutes() as i64 * 60_000),
-            held: held.map(|h| crate::held::Waits { due: t, ..h }), ..extra };
+            held: held.map(|h| crate::held::Waits { due: t, ..h }), number, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         if ahead { self.store.note_sent_ahead(&env.id)?; }
@@ -7049,6 +7070,27 @@ pub(crate) mod tests {
         for i in 0..70 { hold(&node, &format!("h.n{i}"), &Seed::generate()); }
         node.certify_identities();
         assert_eq!(node.store.certs_from(&fmt_key(&node.me())).unwrap(), 70);
+    }
+
+    /// A letter's number says which one is a second try: the same number is one letter, over a restart too, and another number is a
+    /// new one, whatever the words. Without a number the same words soon after are one letter, as clients before 0.5.19 say.
+    #[test]
+    fn a_second_try_is_known_by_its_number() {
+        let (mac, _pod, _ops, bob) = sealed_net();
+        let send = |text: &str, number: Option<&str>| mac.post(&bob, &json!({ "to": "dana", "mode": "private", "thread": "tea", "text": text, "number": number }));
+        let (one, two) = ("a".repeat(22), "b".repeat(22));
+        let first = send("yes", Some(&one)).unwrap();
+        let again = send("yes", Some(&one)).unwrap();
+        assert!(!first.repeated && again.repeated && again.row.env_id == first.row.env_id);
+        let new = send("yes", Some(&two)).unwrap();
+        assert!(!new.repeated && new.row.env_id != first.row.env_id, "a second yes can be meant");
+        let e = send("no", Some(&one)).err().unwrap();
+        assert_eq!((e.status, e.message.as_str()), (409, OTHER_LETTER));
+        assert!(send("yes", None).unwrap().repeated && !send("maybe", None).unwrap().repeated && send("maybe", None).unwrap().repeated);
+        assert_eq!(send("yes", Some("short")).err().unwrap().status, 400);
+        // It stays on this computer.
+        let env: String = mac.store.conn().query_row("SELECT env FROM envelopes WHERE id = ?", [&first.row.env_id], |r| r.get(0)).unwrap();
+        assert!(!env.contains(&one) && !first.row.to_message().to_string().contains(&one));
     }
 
     /// An agent writes as many letters as it likes, to all too, and attaches as many files. Only the limit in the config ends that, and

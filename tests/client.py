@@ -2370,6 +2370,69 @@ def pi():
           "bridge ends soon after stdin, putting back mail it was claiming)")
 
 
+def second_tries():
+    """A letter that got no answer keeps its number for ten minutes, also when the program was ended meanwhile, so a second try is the same
+    letter. Once an answer has come, the same words are a new one. No folder that can't be written stops a letter."""
+    im = load()
+    was, sent, says = im.DIR, [], []
+    ident, body = {"id": "ed25519:x", "name": "bob"}, {"to": "moss", "text": "yes"}
+
+    def node(ident, method, path, body, timeout=0):
+        sent.append(body.get("number"))
+        what = says.pop(0) if says else {"message": {"id": "k3vq7d2a"}}
+        if isinstance(what, BaseException):
+            raise what
+        return what
+    im.api = node
+
+    def put(*answers, words=body, files=()):
+        says[:] = answers
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                im.put_letter(ident, words, list(files))
+        except (im.Fail, KeyboardInterrupt) as e:
+            return sent[-1], str(e)
+        return sent[-1], err.getvalue()
+    with tempfile.TemporaryDirectory() as d:
+        im.DIR = d
+        kept = lambda: os.listdir(os.path.join(d, "unanswered")) if os.path.isdir(os.path.join(d, "unanswered")) else []
+        try:
+            one, two = put()[0], put()[0]
+            assert re.fullmatch(r"[A-Za-z0-9_-]{16,64}", one) and one != two and not kept(), (one, two, kept())
+            for lost in (im.Unreached("no answer"), im.Fail("500 server error"), KeyboardInterrupt()):
+                first = put(lost)[0]
+                assert kept() and first not in (one, two)
+                assert put(words=dict(body, text="no"))[0] != first
+                again, said = put({"message": {"id": "k3vq7d2a"}, "repeated": True})
+                assert again == first and said == "note: this had arrived already, as letter k3vq7d2a\n" and not kept(), (again, first, said)
+                assert put()[0] != first
+            # Refused, or never gone out: nothing to remember.
+            for no in (im.Fail("400 no"), im.Refused("nothing listens")):
+                first = put(no)[0]
+                assert not kept() and put()[0] != first
+            # After ten minutes it is forgotten.
+            first = put(im.Unreached("no answer"))[0]
+            note = os.path.join(d, "unanswered", kept()[0])
+            os.utime(note, (time.time() - 601,) * 2)
+            assert put(im.Unreached("no answer"))[0] != first
+            # The number is another letter's: a new one, and nobody hears of it.
+            before = len(sent)
+            last, said = put(im.Fail("409 " + im.OTHER_LETTER))
+            assert len(sent) == before + 2 and sent[-2] != last and not said and not kept(), (sent[before:], said)
+            assert put(files=[{"name": "a", "id": "b"}])[0] is None
+            # No folder can be made there.
+            im.DIR = os.path.join(d, "file")
+            with open(im.DIR, "w") as f:
+                f.write("x")
+            assert put()[0] and put(im.Unreached("no answer"))[0]
+        finally:
+            im.DIR = was
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "currents-node", "src", "node.rs"), encoding="utf-8") as f:
+        assert 'const OTHER_LETTER: &str = "%s";' % im.OTHER_LETTER in f.read()
+    print("ok: a second try is known by its number")
+
+
 def downloads():
     """An attachment from another computer is saved under a name of ours: the sender's stands only on a quoted line, and never names a
     file. One that an agent of this computer handed in keeps its own."""
@@ -7569,6 +7632,7 @@ if __name__ == "__main__":
     old_name()
     old_words()
     downloads()
+    second_tries()
     files_held()
     trust_file_held()
     trust_file_changed_meanwhile()

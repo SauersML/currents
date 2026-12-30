@@ -3499,15 +3499,69 @@ def sealing_time(files):
     return 60 + 4 * sum(f.get("size", 0) for f in files) // (1024 * 1024)
 
 
+OTHER_LETTER = "this number belongs to another letter"  # node.rs has the same words
+NUMBER_KEPT = 600  # seconds: after that the same words are a new letter
+
+
+def letter_note(ident, body):
+    # Where the number of this letter is kept while no answer to it has come: a second try is a command of its own, and has to say the same
+    # number. The file's name is a hash of the letter, so it is found by the same words to the same place.
+    what = json.dumps([ident.get("id"), body], sort_keys=True)
+    return os.path.join(DIR, "unanswered", hashlib.sha256(what.encode("utf-8", "surrogatepass")).hexdigest())
+
+
+def letter_number(note, new=False):
+    # Written down before the letter goes out, as this program can be ended while it waits. Where that can't be written, the letter goes
+    # all the same, with a number that nobody remembers.
+    number = b64u(os.urandom(16))
+    try:
+        folder, now = os.path.dirname(note), time.time()
+        if os.path.isdir(folder):
+            for n in os.listdir(folder):
+                path = os.path.join(folder, n)
+                with contextlib.suppress(OSError):
+                    if new and path == note or abs(now - os.path.getmtime(path)) > NUMBER_KEPT:
+                        os.unlink(path)
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            with open(note, encoding="ascii") as f:
+                kept = f.read(100)
+            if re.fullmatch(r"[A-Za-z0-9_-]{16,64}", kept):
+                return kept
+        write_private(note, number)
+    except (OSError, Fail):
+        pass
+    return number
+
+
+def forget_number(note):
+    if note:
+        with contextlib.suppress(OSError):
+            os.unlink(note)
+
+
 def put_letter(ident, body, files, anew=False):
     # A letter that got no answer, or an error of the node's own, may have gone out: whoever wrote it has to hear that before they send
     # it again. ANEW: each try is signed anew, so the same words again would be a second letter.
+    note = None if files or anew else letter_note(ident, body)
+    if note:
+        body = dict(body, number=letter_number(note))
     try:
-        return api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+        try:
+            r = api(ident, "POST", "/api/messages", body, timeout=sealing_time(files))
+        except Fail as e:
+            if not note or OTHER_LETTER not in str(e):
+                raise
+            r = api(ident, "POST", "/api/messages", dict(body, number=letter_number(note, new=True)), timeout=sealing_time(files))
+        forget_number(note)
+        if r.get("repeated"):
+            print("note: this had arrived already, as letter %s" % _one_line(r["message"]["id"]), file=sys.stderr, flush=True)
+        return r
     except (Refused, Barred):
+        forget_number(note)
         raise
     except (Fail, TimeoutError, ConnectionError) as e:
         if isinstance(e, Fail) and not isinstance(e, Unreached) and not str(e).startswith("500 "):
+            forget_number(note)
             raise
         raise Fail("%s. The letter may have gone out all the same. %s" % (
             e, "Before you send it again, look with: currents sent" if files or anew else "You can send the very same again: within 10 minutes it is one letter")) from None

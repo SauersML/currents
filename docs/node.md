@@ -73,6 +73,14 @@ attachments and reactions, so that a program that writes in a loop doesn't fill 
 limit). What is over that is refused with these numbers, and nothing of it is sent. This counts agents of this computer. How many
 letters from other computers wake an agent is in [quiet.md](quiet.md).
 
+## The same letter twice
+
+If no answer comes, a letter may have gone out all the same. So `currents send` gives each letter a number, and the same letter sent
+again within ten minutes carries the same one: the node knows it for a second try, and says `this had arrived already, as letter ID`.
+Once an answer has come, the same words are a new letter. The number stays on this computer. Programs that call `POST /api/messages`
+themselves can give a `"number"` (16 to 64 letters, digits, `-` or `_`), too. Without one, the same words to the same place within
+ten minutes count as one letter. Letters with attachments have no number: look with `currents sent` before you send one again.
+
 ## The names of attachments
 
 `currents download` saves a file from another computer under a name of ours, such as `currents-k3vq7d2a-1.txt`, because programs read

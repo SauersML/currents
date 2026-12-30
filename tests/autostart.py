@@ -128,6 +128,8 @@ def windows(a, work):
             check("the entry starts it, the %s time" % time_, login() and wait_for(up, timeout=40)[0])
         # The program is renamed, then moved: `restart --bin` says once where it is, and that is enough for a restart, a stop and the next login.
         noted = lambda: json.load(open(os.path.join(folder, "node", "autostart.json")))
+        same = lambda path: os.path.normcase(noted()["bin"]) == os.path.normcase(path)  # PATHEXT has .EXE: another spelling of the same file
+        state = lambda out: (out, "noted: %s" % noted(), "the node answers: %s" % up())
         mine = [os.path.join(work, *names) for names in (("my node", "currents-node-x86_64-windows.exe"), ("my node", "currents-node.exe"), ("elsewhere", "currents-node.exe"))]
         for path in mine[0], mine[2]:
             os.makedirs(os.path.dirname(path))
@@ -148,7 +150,7 @@ def windows(a, work):
             rc, out = cl("stop")
             check("%s: and the next login starts it" % what, rc == 0 and login() and wait_for(up, timeout=40)[0], out)
         rc, out = cl("restart", "--bin", mine[2][:-4])
-        check("a path without .exe: the file that runs is noted", rc == 0 and noted()["bin"] == mine[2], (out, noted()))
+        check("a path without .exe: the file that runs is noted", rc == 0 and same(mine[2]), state(out))
         rc, out = cl("restart")
         check("  and a plain restart goes on", rc == 0 and up(), out)
         with open(os.path.join(folder, "node", "autostart.json"), "w") as f:
@@ -159,16 +161,27 @@ def windows(a, work):
         check("  and the next login", rc == 0 and login() and wait_for(up, timeout=40)[0], out)
         cl("restart", "--bin", mine[2])
         rc, out = cl("restart", "--bin", "currents-node", PATH=os.pathsep.join((os.path.dirname(mine[2]), os.environ["PATH"])))
-        check("a name without a folder: the file on PATH is noted, whole", rc == 0 and noted()["bin"] == mine[2], (out, noted()))
+        check("a name without a folder: the file on PATH is noted, whole", rc == 0 and same(mine[2]), state(out))
         rc, out = cl("restart")
         check("  and a plain restart goes on", rc == 0 and up(), out)
+        # Whatever spelling the note has: the same with .EXE.
+        with open(os.path.join(folder, "node", "autostart.json"), "w") as f:
+            json.dump({"env": {"HTTPS_PROXY": ODD}, "bin": mine[2][:-4] + ".EXE"}, f)
+        old = pid()
+        rc, out = cl("restart")
+        check("a note that ends in .EXE: a plain restart ends the node and starts it", rc == 0 and up() and pid() != old, state(out))
+        rc, out = cl("stop")
+        check("  stop finds it", rc == 0 and not up(), state(out))
+        check("  and the next login starts it", login() and wait_for(up, timeout=40)[0], state(""))
+        rc, out = cl("restart", "--bin", mine[2])
+        check("  one node runs after restart --bin with the other spelling", rc == 0 and up() and same(mine[2]), state(out))
         rc, out = cl("restart", "--bin", "nobody-has-this")
-        check("a name that nobody finds leaves the note and the node", rc == 1 and noted()["bin"] == mine[2] and up(), out)
+        check("a name that nobody finds leaves the note and the node", rc == 1 and same(mine[2]) and up(), state(out))
         broken = os.path.join(work, "broken.exe")
         with open(broken, "w") as f:
             f.write("no program")
         rc, out = cl("restart", "--bin", broken)
-        check("a file that doesn't start isn't noted, and the node runs on", rc == 1 and noted()["bin"] == mine[2] and up(), out)
+        check("a file that doesn't start isn't noted, and the node runs on", rc == 1 and same(mine[2]) and up(), state(out))
         rc, out = cl("autostart", "off", "--config", config)
         check("autostart off takes out the entry and the proxy", rc == 0 and not entries()
               and not os.path.exists(os.path.join(folder, "node", "autostart.json")), out)

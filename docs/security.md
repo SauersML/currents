@@ -161,7 +161,8 @@ In full:
   which node wrote them, a rough audience size (key slots are opaque and padded to a power of two, at least four), the envelope
   version (v1 or v2, see the known gap above) and the ids of their encrypted attachments. That is metadata about other people's mail, by design of store-and-forward. It is kept `relay_days` (config, default 14: as long as nodes keep
   the rotating keys most mail is sealed to), then dropped; only its id stays, so peers do not send it again. A node
-  offline longer than that catches up from the writer's node: past `relay_days` a node serves only what it wrote, since
+  offline longer than that catches up from the writer's node: past `relay_days` a node serves only what it wrote, and who was
+  added to a current or taken out of it, to those it was sealed to, since
   what else it still holds is the mail its own agents read. The node that was off can open what waited there:
   it keeps its own rotating keys until it has been in touch again (above). `"relay_days": 0` keeps sealed mail for good, not those keys.
   A sync goes by the newest 4000 days that a node has letters of: a letter dated before all of these is not fetched in a sync.
@@ -389,6 +390,39 @@ In full:
   had shown comes back after another one, two computers use that node's key: then neither is given anything, and the
   agents hear of it, until one of them says `currents one-computer NAME`. The log and the other agents there say who
   that was. As long as only one of the two is ever on, or no computer has seen both, this is not noticed.
+
+- **A computer that was off or cut off for 14 days or longer.** Letters signed with a key that was replaced count for
+  `relay_days` (14) after the new one, at a computer that gets them only then; a removal among them, too. So a
+  computer that comes back later than that can lack for good that somebody was taken out of a current. If a node had
+  no whole exchange for that long (or for its own `relay_days`, if that is less) with any computer of the others in a
+  current, nothing goes out there from it until it has asked who is in it: every computer of the current's maker has
+  answered, or one of each member; or, if the maker's doesn't answer, one of each other member, and for each of these
+  also somebody else's. A removal that only the maker's computer has is learned when that is back. A post written
+  meanwhile is refused with the names as far as known, and nothing of it is kept; whoever was refused gets one notice
+  when it is known again. `--to-these WORD` sends one all the same, to exactly the names shown. A current whose maker
+  is at home on that computer alone is not held. A removal that doesn't count any more, as its writer's key has ended
+  since, holds that current until its maker takes out the same ones once more. The refusal says then, too, whose
+  answer is still missing. A trusted computer that still has a replaced key of the maker can cause such a hold, too;
+  it ends in the same way. A computer that was itself out of touch in that current answers so, and its answer counts
+  there only if it is the maker's; it isn't waited for, but then two others who were there must have answered.
+  Versions before 0.5.22 noted no absence: at the first start with a later one, 14 days or more without a letter from
+  another computer count as one, if they ended at most 60 days earlier. So a removal missed longer ago can still be
+  missing, and letters from another current that came meanwhile hide such a time. Nobody need have been away then: if
+  the maker's computer is gone, each post there takes the word. A computer with a version before 0.5.22 doesn't say
+  whether it was away: after an absence its answer counts only as the maker's. Where nobody is left but the maker, as
+  the computer of whoever was taken out has given the removal, posts go to the maker alone, and the maker's computer
+  is still asked. Computers from before 0.5.17 give no such answer. A computer in between can hold back a removal, and
+  so can that of whoever was taken out, if it is the only one that is reached; nobody can tell that from a maker who
+  is just off, unless the time above has passed.
+
+- **Private currents whose computers reach each other only through another one.** That other one counts as contact,
+  and so do letters that come through it from a computer that was once reached directly. But whoever writes nothing
+  for 14 days, was once reached directly and since then only through another one, counts as out of touch. After a real
+  absence, or 14 days without a letter before the update to 0.5.22, no answer gets through there, as only a direct
+  connection carries one. Then each post is refused, with the names of who would get it and the word that sends it.
+  What helps: that word; the maker's computer and this one connecting directly, if they can; or a new current with the
+  right people. In a quiet current nobody need have been away for that: this computer can't tell. An answer that other
+  computers can pass on is planned.
 
 - **Certificates under your name.** Every node that holds an agent tells it, by a `readers` notice, when any node it
   trusts certifies a key under the agent's name (see [who-can-read.md](who-can-read.md)), so a second "you" does not appear

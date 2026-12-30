@@ -253,7 +253,7 @@ impl Node {
     }
 
     /// The window in which mail by a key replaced through a co-signed rotation still lands (relay_days).
-    fn relay_ms(&self) -> u64 {
+    pub(crate) fn relay_ms(&self) -> u64 {
         let days = if self.opts.relay_days == 0 { crate::store::RELAY_DAYS } else { self.opts.relay_days };
         days * 86_400_000
     }

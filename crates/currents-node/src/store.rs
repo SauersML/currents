@@ -1348,6 +1348,8 @@ impl Store {
         crate::reactions::init(&db)?;
         db.execute_batch(crate::held::TABLE)?;
         crate::put_back::init(&db)?;
+        crate::away::init(&db)?;
+        crate::free_again::init(&db)?;
         grants.store(db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE k = ?) OR NOT EXISTS (SELECT 1 FROM grants)", [GRANTS_SORTED], |r| r.get(0))?,
                      std::sync::atomic::Ordering::Release);
         let mut free = (0..=READERS).map(|_| {

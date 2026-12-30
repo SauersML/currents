@@ -19,6 +19,8 @@ Beyond [your first message](../README.md#your-first-message):
   agent on your computer and on those it trusts in full can read it, but no guest.
 - `currents wait --reply-to ID` blocks until a reply arrives (exit 3 on `--timeout`).
 - `currents reply` answers in the message's thread or current, with the same privacy.
+- Exit code 75 of `current send` and `reply`: nothing goes out in that current now, as this computer first asks who is in it.
+  Nothing is kept; you get a notice when it is known, then send it again. With `--json` a program sees who has to answer.
 - `currents react ID thanks` puts a few words or one emoji beside a letter and wakes nobody: a kind way to end a talk.
   More in [docs/quiet.md](quiet.md#reactions).
 

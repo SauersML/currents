@@ -6349,6 +6349,63 @@ def number_goes_to_another_node():
     print("ok: a node that got the number of another one that has ended isn't taken for it")
 
 
+def a_held_current():
+    """Where nothing goes out in a current now, a program sees it by the exit code and in JSON, and a person by the words; it is asked again for 20 seconds."""
+    im = load()
+    ident = {"name": "dana", "id": "x"}
+    fields = {"code": "held", "current": "moss/plan", "since": "2026-12-15T09:00Z", "waits_for": ["moss"], "names": ["fig", "moss"], "word": "12ab"}
+
+    def refused(said):
+        return im.http_error(im.urllib.error.HTTPError("http://127.0.0.1:1/api/messages", 409, "Conflict", {}, io.BytesIO(json.dumps(said).encode())))
+    e = refused(dict(fields, error="not sent: wait"))
+    assert isinstance(e, im.Held) and e.held == fields and "not sent: wait" in str(e), e
+    assert not isinstance(refused({"error": "not sent: too long"}), im.Held)
+    # Asked again after a sync, by the field and not by the words; from a node before 0.5.22 by the words.
+    synced = []
+    im.sync_now = lambda *a, **k: synced.append(1)
+    im.REFUSED_WAIT = 15
+    for first in (e, im.Fail("409 /api/messages: not sent: this computer's mail was put back from an earlier copy")):
+        tries = []
+
+        def send():
+            tries.append(1)
+            if len(tries) == 1:
+                raise first
+            return "sent"
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert im.once_known(ident, send) == "sent" and len(tries) == 2, tries
+    assert len(synced) == 2
+    # Where nobody's answer is missing, asking doesn't end it.
+    out = refused(dict(fields, waits_for=[], out=["fig"], maker="moss", error="not sent: ask moss"))
+    try:
+        im.once_known(ident, lambda: (_ for _ in ()).throw(out))
+        raise AssertionError("it isn't refused")
+    except im.Held:
+        assert len(synced) == 2, "it waited"
+    # --json: one line, whether it went or not.
+    args = type("A", (), {"json": True})
+
+    def said(send):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                im.told_as_json(args, send)
+            except im.Held:
+                pass
+        return json.loads(out.getvalue())
+
+    def no(a):
+        raise e
+
+    def yes(a):
+        print("posted")
+        return {"id": "AbC", "thread": "moss/plan", "reaches": ["moss"]}
+    assert said(no) == dict(fields, state="held")
+    assert said(yes) == {"state": "sent", "id": "AbC", "thread": "moss/plan", "names": ["moss"]}
+    assert im.tool_command("react", {"id": "AbC", "words": "yes", "to_these": "12ab"})[0][:2] == ["react", "--to-these=12ab"]
+    print("ok: a held current is told to programs by exit code and JSON, and asked again for a while")
+
+
 def windows_nodes_name():
     """On Windows, too, the node is known when its program still has the name of its file in a release, and no other program is taken for it."""
     from types import SimpleNamespace
@@ -7855,6 +7912,7 @@ if __name__ == "__main__":
     wake_short_pages()
     remove_with_config_port()
     number_goes_to_another_node()
+    a_held_current()
     windows_nodes_name()
     moved_program()
     helper_that_reads_nothing()

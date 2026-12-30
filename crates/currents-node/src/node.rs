@@ -47,11 +47,13 @@ pub struct ApiError {
     pub status: u16,
     pub message: String,
     pub retry_after: Option<u32>,
+    /// Nothing goes out in a current now (`put_back`): what a program has to know of it beside the words, "code" among it.
+    pub held: Option<Box<Value>>,
 }
 
 impl ApiError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        ApiError { status, message: message.into(), retry_after: None }
+        ApiError { status, message: message.into(), retry_after: None, held: None }
     }
 }
 
@@ -1189,6 +1191,7 @@ impl Node {
         let at = self.kel_agents_at(members, at, &certs, ts, cut);
         let v = env.verify_opened(o, members, &at).inspect_err(|_| {
             if let Err(e) = self.tell_not_let_in(env, o, members) { tracing::warn!("telling of a letter that waits: {e:#}"); }
+            if let Err(e) = self.note_ended_removal(env, o, members) { tracing::warn!("a removal that doesn't count here can't be noted: {e:#}"); }
         })?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
         self.keep_to_invited(env, o, members, granted)?;
@@ -1204,6 +1207,12 @@ impl Node {
 
     pub fn agents(&self) -> Vec<Agent> {
         self.roster.read().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn caller_for_tests(&self, name: &str) -> Caller {
+        let seed = self.held().into_iter().find(|(n, _)| n == name).unwrap().1;
+        self.verify(&tests::token(&seed, name, self)).unwrap()
     }
 
     #[cfg(test)]
@@ -1616,6 +1625,7 @@ impl Node {
                 status: 429,
                 message: format!("rate limit: at most {max} {kind} per hour per sender"),
                 retry_after: Some(600),
+                held: None,
             });
         }
         v.push(now);
@@ -1854,7 +1864,8 @@ impl Node {
                     return Err(ApiError::new(400, format!(
                         "a post in current {current} goes to {:?} in {} mode (GET /api/recipients?room=…)", plan.to, plan.mode.as_str())));
                 }
-                pass = self.may_seal_in(current, meta.event.as_ref(), plan.names.as_deref(), &plan.keys, body["to_these"].as_str().or(word), passed)?;
+                pass = self.may_seal_in(current, meta.event.as_ref(), plan.names.as_deref(), &plan.keys, body["to_these"].as_str().or(word), passed)
+                    .map_err(|e| if own || bookkeeping { e } else { self.was_refused(who, current, e) })?;
                 plan.keys
             }
             (None, None) => {
@@ -1962,7 +1973,7 @@ impl Node {
             let now = now_millis();
             let pending: Vec<&PublicKey> = left.iter().filter(|k| !self.kem_waited(k, now)).collect();
             if !bookkeeping && !pending.is_empty() {
-                return refuse(ApiError { status: 503, retry_after: Some(5), message: format!(
+                return refuse(ApiError { status: 503, held: None, retry_after: Some(5), message: format!(
                     "{NO_KEM}{} yet: not sent while it may still arrive by sync. After {} s without it, mail to \
                      this audience is sealed v1 (classical key wrap) for every reader", pending.iter().map(|k| label(k)).collect::<Vec<_>>().join(", "),
                     KEM_GRACE_MS / 1000) });
@@ -1994,7 +2005,7 @@ impl Node {
                 tracing::warn!("members mail sealed without {} (no ML-KEM key from them yet)", left.join(", "));
                 targets.retain(|w| w.target.kem.is_some());
             } else if let Some(w) = targets.iter().find(|w| w.target.kem.is_none()) {
-                return refuse(ApiError { status: 503, retry_after: Some(30), message: format!(
+                return refuse(ApiError { status: 503, held: None, retry_after: Some(30), message: format!(
                     "{NO_KEM}{}; that identity's node must run a currents-node that publishes ML-KEM keys and sync \
                      with this one first", label(&w.key)) });
             }
@@ -2548,6 +2559,7 @@ impl Node {
             body["event"] = serde_json::to_value(e).map_err(|e| ApiError::from(anyhow::Error::from(e)))?;
         }
         let mut posted = self.post_by(who, &body, None, by)?;
+        if event.is_none() { self.store.not_refused_any_more(&who.key, current)?; }
         if posted.repeated && !body["numbered"].is_null() { return Ok(posted); } // it says whom it reached then
         let passed = posted.pass.take();
         if matches!(event, Some(currents_core::current::Event::Create { .. })) { self.made_here(current)?; }
@@ -2752,7 +2764,7 @@ impl Node {
         let ev = Event::Add { members: to_add.clone() };
         let plan = self.current_plan(current, &who.name, Some(&ev).filter(|_| !to_add.is_empty()), &members, &agents)?;
         // Before anything is asked of anybody, and before the letters from before go to them.
-        let pass = self.may_seal_in(current, Some(&ev), plan.names.as_deref(), &plan.keys, by.word, None)?;
+        let pass = self.may_seal_in(current, Some(&ev), plan.names.as_deref(), &plan.keys, by.word, None).map_err(|e| self.was_refused(who, current, e))?;
         // Who joins with an invite is from another computer.
         if !joins { self.leave_places(current, &to_add, &agents)?; }
         // Which of the current's letters somebody who joined has already, with each key that counts for the name. A computer that was set
@@ -2795,7 +2807,7 @@ impl Node {
             if !pending.is_empty() {
                 let what = if coming { format!("waiting a few seconds for it to sync before adding them to {current}") }
                            else { "their computer must run a Currents that publishes ML-KEM keys, and sync with this one first".into() };
-                return Err(ApiError { status: 503, retry_after: Some(if coming { 5 } else { 30 }), message: format!("{NO_KEM}{} yet ({what})", pending.join(", ")) });
+                return Err(ApiError { status: 503, held: None, retry_after: Some(if coming { 5 } else { 30 }), message: format!("{NO_KEM}{} yet ({what})", pending.join(", ")) });
             }
         }
         // Before the add, so that a no leaves the current as it is.
@@ -2899,6 +2911,8 @@ impl Node {
                 let earlier = match posts { 0 => String::new(), 1 => " and its earlier message".into(), n => format!(" and its {n} earlier messages") };
                 note = format!(". Not everybody gets this current{earlier} at once. {hangs}{older}");
             }
+            // Said besides, never instead: whether that computer had them in time is known there alone.
+            note += &self.lost_by_a_new_key(current, names, &all)?;
             note += &kept_back.unwrap_or_default();
             let also = sealed_to().ok().and_then(|k| self.called_who_gets(&who.name, current, names, &k).ok()).map_or_else(String::new, |r| crate::called::words(&r.1));
             if !also.is_empty() { note += &format!("; {also}"); }
@@ -5117,6 +5131,7 @@ impl Node {
         if info["member"] == true {
             let without = self.said_of_late(current, &who.name)?;
             if !without.is_empty() { info["not_reached"] = json!(without); }
+            if let Some(held) = self.held_json(current)? { info["held"] = held; }
         }
         Ok(info)
     }
@@ -5155,7 +5170,8 @@ impl Node {
                  {creator} invites you (currents invite --name {name}), and you join with that (currents join). {then}"),
             _ if listed => format!(
                 "{name} is a member of {id}, but this host hasn't received the current's keys yet; they come when {creator} \
-                 next adds someone or vouches (or ask {creator} to run: currents current vouch {id})"),
+                 next adds someone or vouches (or ask {creator} to run: currents current vouch {id}). If it still isn't here then, {creator} may have \
+                 had a new key since {id} was made, and this computer came into the network later: then a new current with the same people helps"),
             _ => unknown,
         }
     }

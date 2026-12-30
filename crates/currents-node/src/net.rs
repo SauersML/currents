@@ -223,6 +223,10 @@ struct Resp {
     /// When these changes were looked up, by the clock of the node that gives them (ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     changes_at: Option<i64>,
+    /// The currents among them of which the peer doesn't know for sure who is in them: it was out of touch there itself (`away`).
+    /// Sent also when there are none: without it the peer has a version that doesn't say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes_unsure: Option<Vec<String>>,
     /// For `changekeys`: (id, content key).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     change_keys: Vec<(String, String)>,
@@ -1315,7 +1319,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
         Req::Changes { after } => {
             r.changes_at = Some(currents_core::now_millis()); // before the look
             match node.changes_for(peer, after)? {
-                Some((ids, more, whole)) => (r.ids, r.changes_more, r.whole) = (ids, more, Some((whole, false))),
+                Some((ids, more, whole, unsure)) => (r.ids, r.changes_more, r.whole, r.changes_unsure) = (ids, more, Some((whole, false)), Some(unsure)),
                 None => r.whole = Some((false, true)),
             }
         }
@@ -1508,7 +1512,8 @@ fn get_within(node: &Node, peer: &[u8; 32], ids: &[String], budget: usize) -> Re
     let mut bytes = 0usize;
     let served = node.served_for(peer);
     for (i, id) in ids.iter().enumerate() {
-        if let Some(e) = node.store.served_envelopes(std::slice::from_ref(id), &served)?.pop() {
+        let passed_on = node.store.served_envelopes(std::slice::from_ref(id), &served)?.pop();
+        if let Some(e) = match passed_on { None => node.old_change_for(peer, id)?, e => e } {
             if !out.is_empty() && bytes + e.len() > budget {
                 return Ok((out, i));
             }
@@ -2291,6 +2296,7 @@ struct KelLook {
 
 /// This node has all that `peer` had at `began`. A later time stands, unless this node's clock was set back since.
 fn note_synced(node: &Node, peer: &EndpointId, began: i64) {
+    if let Err(e) = block_in_place(|| node.note_exchange(peer.as_bytes(), began)) { tracing::warn!("when {} was last reached can't be noted: {e:#}", peer.fmt_short()); }
     let mut synced = node.synced.lock().unwrap();
     let at = synced.entry(*peer.as_bytes()).or_insert(began);
     if *at < began || *at > currents_core::now_millis() { *at = began; }
@@ -3164,11 +3170,15 @@ impl Ctx {
     async fn take_changes(&self, conn: &Connection, network: &str, peer: &EndpointId) -> Result<()> {
         let node = &self.node;
         let Some(n) = block_in_place(|| node.asks_for_changes(peer.as_bytes()))? else { return Ok(()) };
-        let (mut after, mut all, asked, mut theirs) = (0, true, currents_core::now_millis(), None);
+        let (mut after, mut all, asked, mut theirs, mut unsure) = (0, true, currents_core::now_millis(), None, Some(HashSet::new()));
         for _ in 0..MAX_ID_PAGES {
             let page = call(conn, network, &Req::Changes { after }).await?;
             let (whole, two) = page.whole.context("missing answer on changes")?;
             theirs = theirs.or(page.changes_at);
+            match (&mut unsure, page.changes_unsure) {
+                (Some(all), Some(some)) => all.extend(some.into_iter().take(crate::put_back::PAGE)),
+                _ => unsure = None,
+            }
             if two { return block_in_place(|| node.heard_of_two(n)); }
             anyhow::ensure!(page.ids.len() <= crate::put_back::PAGE && page.ids.iter().all(|id| currents_core::envelope::is_id(id)), "invalid page of changes");
             let (absent, _) = block_in_place(|| node.changes_lacking(&page.ids))?;
@@ -3188,19 +3198,21 @@ impl Ctx {
                 rest = &rest[taken..];
             }
             let (_, shut) = block_in_place(|| node.changes_lacking(&page.ids))?;
+            // What opens here and doesn't count needs no key from the peer, who would take the question for that of a copy.
+            let mut looked = block_in_place(|| node.judged_already(&refused))?;
+            refused.retain(|id, _| !looked.contains(id));
             let ids: Vec<String> = shut.iter().chain(refused.keys()).cloned().collect();
-            let mut looked = Default::default();
             if !ids.is_empty() {
                 let mut keys = call(conn, network, &Req::ChangeKeys { ids: ids.clone() }).await?.change_keys;
                 keys.retain(|(id, _)| ids.contains(id));
-                looked = block_in_place(|| node.open_changes(peer.as_bytes(), asked, &keys, refused));
+                looked.extend(block_in_place(|| node.open_changes(peer.as_bytes(), asked, &keys, refused)));
             }
             let (absent, shut) = block_in_place(|| node.changes_lacking(&page.ids))?;
             all &= whole && absent.iter().chain(&shut).all(|id| looked.contains(id));
             match page.changes_more {
                 Some(next) => { anyhow::ensure!(next > after, "non-increasing changes_more"); after = next; }
                 None => {
-                    if all { block_in_place(|| node.heard_changes(peer.as_bytes(), n, asked, theirs.unwrap_or(0)))?; }
+                    if all { block_in_place(|| node.heard_changes_but(peer.as_bytes(), n, asked, theirs.unwrap_or(0), unsure.as_ref()))?; }
                     return Ok(());
                 }
             }
@@ -3441,6 +3453,7 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
     let network = node.members.read().unwrap().network.clone();
     node.look_for_missing_keys(&keys)?;
+    node.begin_exchanges()?;
     rotate(node, &keys, &network, currents_core::now_millis())?;
     let mut tasks = Vec::new();
 
@@ -3478,6 +3491,12 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
                 Ok(Ok(now)) => seen = now,
                 Ok(Err(e)) => tracing::warn!("telling who was taken out of a current: {e:#}"),
                 Err(e) => tracing::warn!("telling who was taken out of a current: {e}"),
+            }
+            let n = late.clone();
+            match tokio::task::spawn_blocking(move || n.say_free_again()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("telling that a current is free again: {e:#}"),
+                Err(e) => tracing::warn!("telling that a current is free again: {e}"),
             }
         }
     }));

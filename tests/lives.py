@@ -25,6 +25,7 @@ import math
 import os
 import random
 import re
+import shlex
 import runpy
 import shutil
 import signal
@@ -246,7 +247,7 @@ def in_words(s, story):
     host = lambda i: story["hosts"][i]["name"] + "'s computer"
     d, last = s["do"], ", for %d rounds" % s["last"] if s.get("last") else ""
     of = "#%s" % (s.get("of") or s.get("current"))
-    say = {"wait": lambda: "nothing for %d s" % s["secs"], "show": lambda: "%s looks what is to be done again" % s["who"], "build": lambda: "%s builds a new key" % s["who"],
+    say = {"ask": lambda: "%s: %s" % (s["who"], " ".join(s["words"])), "hello": lambda: "%s writes %s a private letter" % (s["who"], s["name"]), "asked": lambda: "%s is refused, and the refusal names what %s has to run" % (s["who"], s["other"]), "ran": lambda: "%s runs what the refusal named" % s["other"], "mark": lambda: "the days are over", "older": lambda: "%s sends by the client of %s" % (s["who"], s["version"]), "notices": lambda: "what %s was told, and what lies where" % s["who"], "word": lambda: "%s sends, and again with the word of the refusal" % s["who"], "sealed": lambda: "whether %s's letters go to %s" % (s["who"], s["to"]), "wait": lambda: "nothing for %d s" % s["secs"], "show": lambda: "%s looks what is to be done again" % s["who"], "build": lambda: "%s builds a new key" % s["who"],
            "stand": lambda: "the new key of %s is signed by its rotation key, and stands" % s["who"], "rotate": lambda: "%s gets a new key" % s["who"], "write": lambda: "%s writes to %s%s%s%s" % (s["who"], ", ".join(s["to"]), " openly" if s["open"] else "", " with a file" if s["file"] else "",
                                                        " in the thread " + s["thread"] if s["thread"] else ""),
            "answer": lambda: "%s answers %s" % (s["who"] or "a reader", of), "react": lambda: "a reader reacts to %s: %s" % (of, s["word"] or "takes it back"),
@@ -322,7 +323,7 @@ class Host:
     def wrap(self):
         # The program the client starts as this computer's node: it sets the test's options in a new config first.
         real = self.world.bin if self.version is None else os.path.join(self.world.old, self.version, "currents-node")
-        env = {"CURRENTS_TEST_CLOCK": self.file("clock"), "ISLANDMAIL_TEST_CLOCK": self.file("clock"), "RUST_LOG": "currents_node=info,iroh=warn,iroh_gossip=warn", "RUST_BACKTRACE": "1", **self.weather(),
+        env = {"CURRENTS_TEST_CLOCK": self.file("clock"), "ISLANDMAIL_TEST_CLOCK": self.file("clock"), "RUST_LOG": "currents_node=info,currents_node::net=debug,iroh=warn,iroh_gossip=warn", "RUST_BACKTRACE": "1", **self.weather(),
                **({"LIVES_CLOCK": self.file("clock")} if self.version else {})}
         text = "#!/bin/sh\n" + "".join("export %s='%s'\n" % x for x in env.items()) + \
             "[ \"$1\" = run ] && '%s' -I -S -c '%s' \"$2\"\nexec '%s' \"$@\"\n" % (sys.executable, (
@@ -463,9 +464,9 @@ class World:
                 self.told.append("%6.1f FALLS: %s: %s" % (time.time() - self.began, kind, says))
 
     # ---- asking a node, by its API or with the command
-    def command(self, who, *args, stdin=None, timeout=100, host=None, quiet=False):
+    def command(self, who, *args, stdin=None, timeout=100, host=None, quiet=False, script=None):
         h = host or self.home[who]
-        argv = [h.script(), *(["--take"] if who in self.story["wakers"] else []), *(["--as", who] if who else []), *args]  # a session has the name, and keeps it
+        argv = [script or h.script(), *(["--take"] if who in self.story["wakers"] else []), *(["--as", who] if who else []), *args]  # a session has the name, and keeps it
         if h.ms:
             argv = [os.path.abspath(__file__), "--at", str(h.ms)] + argv
         t = time.time()
@@ -633,7 +634,7 @@ class World:
             l["besides"] = json.dumps({k: v for k, v in r.items() if k not in ("message", "reaches", "sealed", "repeated")})  # such as who can't have it yet
         elif status == 0 or status and (status < 500 or status == 503):
             l["out"] = "no"
-        self.say("  #%d: %s %s" % (l["id"], l["out"], json.dumps(r)[:200] if status not in (200, 201) else "reaches " + ", ".join(sorted(l["reaches"])) + (" (waits)" if l["waits"] else "")))
+        self.say("  #%d: %s %s" % (l["id"], l["out"], "%s %s" % (status, json.dumps(r)[:1500]) if status not in (200, 201) else "reaches " + ", ".join(sorted(l["reaches"])) + (" (waits)" if l["waits"] else "")))
 
     def said(self, l, rc, out):
         # The same of the command.
@@ -961,6 +962,105 @@ class World:
             if rc != 0:
                 self.fall("the test itself", "identity %s of %s: %s" % (words[0], s["who"], out[-400:]))
 
+    def do_ask(self, s):
+        # A command of WHO about the current.
+        c = self.currents_made[s["current"]]["id"]
+        rc, out = self.command(s["who"], *[w.replace("CURRENT", c) for w in s["words"]])
+        self.say("  ASK #%d %s %s -> %s %s" % (s["id"], s["who"], " ".join(s["words"]), rc, " / ".join(out.splitlines())[:400]))
+
+    def do_word(self, s):
+        # WHO sends by the command, and once more with the word that the refusal gives for sending all the same.
+        c = self.currents_made[s["current"]]["id"]
+        l = self.letter(s, s["who"], set(), self.text(s), current=c)
+        rc, out = self.command(s["who"], "current", "send", c, l["text"])
+        word = re.search(r"--to-these (\S+)", out)
+        self.say("  WORD #%d first: %s %s" % (s["id"], rc, " / ".join(out.splitlines())[:2500]))
+        if rc == 75:  # a client that has a code of its own for it, and --json
+            code, both = self.command(s["who"], "current", "send", c, "--json", l["text"])
+            try:
+                said = json.JSONDecoder().raw_decode(both[both.index("{"):])[0]
+            except ValueError:
+                said = {"none": both[:300]}
+            self.say("  JSON #%d %s %s" % (s["id"], code, json.dumps(said)[:1200]))
+        if word:
+            if s.get("between"):  # who is in it changes after the word was given
+                # The word of the post is for its names only; the change is refused with a word of its own.
+                given = word[1].rstrip(".,")
+                for step in ("between", "with its own"):
+                    rc, out = self.command(s["who"], *[w.replace("CURRENT", c).replace("WORD", given) for w in s["between"]])
+                    self.say("  WORD #%d %s: %s %s" % (s["id"], step, rc, " / ".join(out.splitlines())[:2500]))
+                    own = re.search(r"--to-these (\S+)", out)
+                    if rc == 0 or not own:
+                        break
+                    given = own[1].rstrip(".,")
+            rc, out = self.command(s["who"], "current", "send", c, "--to-these", word[1].rstrip(".,"), l["text"])
+            self.say("  WORD #%d with it: %s %s" % (s["id"], rc, " / ".join(out.splitlines())[:2500]))
+        self.said(l, rc, out)
+
+    def do_hello(self, s):
+        # A private letter from WHO to NAME, and whether NAME's computer has it within SECS: so the two reach each other.
+        text, t, got = "hello #%d" % s["id"], time.time(), False
+        rc, out = self.command(s["who"], "send", "--to", s["name"], text)
+        while rc == 0 and not got and time.time() - t < s["secs"]:
+            time.sleep(1)
+            got = bool(self.store(self.home[s["name"]], "SELECT 1 FROM messages WHERE text = '%s'" % text))
+        self.say("  HELLO #%d %s to %s: %s after %.0f s, %s %s" % (s["id"], s["who"], s["name"], "there" if got else "not there", time.time() - t, rc, " / ".join(out.splitlines())[:300]))
+
+    def do_asked(self, s):
+        # WHO is refused. The command that the refusal names is for OTHER; without one, the plain removal of NAMES.
+        c = self.currents_made[s["current"]]["id"]
+        l = self.letter(s, s["who"], set(), self.text(s), current=c)
+        rc, out = self.command(s["who"], "current", "send", c, l["text"])
+        self.said(l, rc, out)
+        self.say("  ASKS #%d %s %s" % (s["id"], rc, " / ".join(out.splitlines())[:1500]))
+        if rc == 0:
+            return
+        named = re.search(r"currents current remove ((?:'[^']+'|[^\s'@]+)(?: '?@[\w.-]*\w'?)+)", out)
+        self.asked = ("named" if named else "not-named", [w.rstrip(",") for w in shlex.split(named.group(1))] if named else [c, *("@" + n for n in s["names"])])
+
+    def do_ran(self, s):
+        # OTHER runs the very command that a refusal named (do_asked).
+        if not getattr(self, "asked", None):
+            return
+        named, words = self.asked
+        code, told = self.command(s["other"], "current", "remove", *words)
+        self.say("  RAN #%d %s %s: %s %s" % (s["id"], named, " ".join(words), code, " / ".join(told.splitlines())[:700]))
+
+    def do_mark(self, s):
+        pass
+
+    def do_older(self, s):
+        # WHO sends by the client of an older release, to this node.
+        import lzma
+        c, path = self.currents_made[s["current"]]["id"], os.path.join(self.home[s["who"]].home, "older-%s.py" % s["version"])
+        with lzma.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "old-clients", s["version"] + ".py.xz")) as f, open(path, "wb") as g:
+            g.write(f.read())
+        l = self.letter(s, s["who"], set(), self.text(s), current=c)
+        rc, out = self.command(s["who"], "current", "send", c, l["text"], script=path)
+        self.say("  OLDER #%d %s: %s %s" % (s["id"], s["version"], rc, " / ".join(out.splitlines())[:900]))
+        self.said(l, rc, out)
+
+    def do_notices(self, s):
+        # What WHO's own computer told them since the start, and which letters with a word of this test are in the store of each computer.
+        for to, thread, text in self.store(self.home[s["who"]], "SELECT recipient, thread, text FROM messages WHERE day = 'local' AND text IS NOT NULL ORDER BY id"):
+            self.say("  NOTICE #%d to %s in %s: %s" % (s["id"], to, thread.replace(" ", "_"), " / ".join(text.splitlines())[:700]))
+        for h in self.hosts:
+            if h.joined:
+                there = sorted({w for t, in self.store(h, "SELECT text FROM messages WHERE day != 'local' AND text IS NOT NULL") for w in re.findall(r"\bw(\d+)x\b", t)})
+                self.say("  THERE #%d %s: %s" % (s["id"], h.name, " ".join(str(int(w)) for w in there)))
+
+    def do_sealed(self, s):
+        # For each letter of WHO in the current, whether it is sealed to a key of TO, and whether the node of TO can read it.
+        self.note_keys()
+        for l in self.letters.values():
+            if l["who"] == s["who"] and not l["env"] and l["current"]:  # sent by the command
+                found = [e for e, t in self.store(self.home[s["who"]], "SELECT env_id, text FROM messages WHERE thread = '%s'" % l["current"]) if t == l["text"]]
+                l["env"] = found[0] if found else l["env"]
+            if l["who"] == s["who"] and l["env"] and "/" in (l["current"] or ""):
+                to = json.loads((self.store(self.home[s["who"]], "SELECT audience FROM messages WHERE env_id = '%s'" % l["env"]) or [["[]"]])[0][0] or "[]")
+                got = self.store(self.home[s["to"]], "SELECT text, ck FROM messages WHERE env_id = '%s'" % l["env"])
+                self.say("  SEALED #%d by %s: %s, %s for %s" % (l["id"], s["who"], "sealed" if self.keys.get(s["to"], set()) & set(to) else "not sealed", "open" if got and any(got[0]) else "not open", s["to"]))
+
     def do_wait(self, s):
         time.sleep(s["secs"])
 
@@ -1249,7 +1349,7 @@ class World:
         p = subprocess.run([h.exe(), "query", h.config, sql], capture_output=True, text=True, timeout=60)
         if p.returncode:
             self.fall("the test itself", "%s's store can't be read: %s" % (h.name, p.stderr[-300:]))
-        return [json.loads(line) for line in p.stdout.splitlines()] if not p.returncode else []
+        return [json.loads(line) for line in p.stdout.split("\n") if line] if not p.returncode else []
 
     def note_keys(self):
         # Every key an agent ever had: a store forgets the old one after a rotation.

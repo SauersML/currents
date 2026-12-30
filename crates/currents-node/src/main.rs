@@ -221,6 +221,7 @@ async fn run(path: &Path) -> Result<()> {
         ui_names: cfg.ui_names.clone(),
         undelivered_minutes: cfg.undelivered_minutes.max(1),
         live_pace_s: cfg.live_pace_s,
+        own_per_hour: cfg.own_per_hour,
         no_receipts: !cfg.receipts,
         relay_days: cfg.relay_days,
         send_delay_s: cfg.send_delay_s.min(crate::node::MAX_SEND_DELAY_S),

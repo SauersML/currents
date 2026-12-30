@@ -248,6 +248,8 @@ pub struct Opts {
     pub undelivered_minutes: u64,
     /// Config "live_pace_s": the seconds at least between two announcements of one live connection (0: 10).
     pub live_pace_s: u64,
+    /// Config "own_per_hour": how many letters one agent of this computer writes in an hour at most, and as many attachments (0: no limit).
+    pub own_per_hour: usize,
     /// Config "receipts": false (default true): this node sends no receipts and tells peers so (they expect none from
     /// it and send it none).
     pub no_receipts: bool,
@@ -1595,6 +1597,14 @@ impl Node {
         }
     }
 
+    /// What an agent writes itself. Only agents of this computer write through its node, so there is no more than one high limit, which
+    /// ends a program that writes in a loop before the disk is full (config "own_per_hour"). For mail from others see guard.rs.
+    fn rate_own(&self, who: &Caller, kind: &'static str) -> Result<(), ApiError> {
+        let max = self.opts.own_per_hour;
+        if max == 0 { return Ok(()); }
+        self.rate(&who.sub, kind, max).map_err(|e| ApiError { message: format!("{} (\"own_per_hour\" in this node's config; 0: no limit)", e.message), ..e })
+    }
+
     pub(crate) fn rate(&self, sub: &str, kind: &'static str, max: usize) -> Result<(), ApiError> {
         let now = now_millis();
         let mut r = self.rates.lock().unwrap();
@@ -1776,10 +1786,7 @@ impl Node {
         if hour != "message" {
             self.rate(&who.sub, hour, 5000)?;
         } else {
-            self.rate(&who.sub, hour, 120)?;
-            if is_broadcast(&to) {
-                self.rate(&who.sub, "broadcast", 20)?;
-            }
+            self.rate_own(who, hour)?;
             // `who` shows every local agent this time: only mail every agent may read sets it (sign-ins set it
             // hourly), so it never times another agent's private mail.
             if mode == Mode::Members {
@@ -1829,7 +1836,6 @@ impl Node {
         // A refusal that the caller retries after a sync must not use up the sender's hourly allowance, nor one by its guard.
         let giveback = || {
             self.unrate(&who.sub, hour);
-            if hour == "message" && is_broadcast(&to) { self.unrate(&who.sub, "broadcast"); }
         };
         let refuse = |e: ApiError| {
             giveback();
@@ -1986,8 +1992,8 @@ impl Node {
         let mut file_ids = Vec::new();
         let mut files = Vec::new();
         for (mut f, plain) in attached {
-            // Not as "upload": each file was counted there when it was handed in, and 60 would be 30.
-            self.rate(&who.sub, "attachment", 60)?;
+            // Not as "upload": each file was counted there when it was handed in, and the limit would be half of it.
+            self.rate_own(who, "attachment")?;
             let plain = plain.ok_or_else(|| ApiError::new(409, "an attachment has not reached this node yet; try again soon"))?;
             let (blob, key) = currents_core::crypto::seal_blob(&plain)?;
             let id = blake3::hash(&blob).to_hex().to_string();
@@ -2959,7 +2965,7 @@ impl Node {
         if data.len() > MAX_FILE {
             return Err(ApiError::new(413, format!("body is over {MAX_FILE} bytes")));
         }
-        self.rate(&who.sub, "upload", 60)?;
+        self.rate_own(who, "upload")?;
         let (blob, key) = currents_core::crypto::seal_blob(data)?;
         let id = blake3::hash(&blob).to_hex().to_string();
         if !self.store.save_upload(&id, &blob, &who.key, name, ty, data.len() as i64,
@@ -6108,8 +6114,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sixty_attachments_an_hour_are_sixty() {
-        let (node, alice, _b, _l, _rx) = setup();
+    fn as_many_attachments_go_out_as_the_limit_says() {
+        let (mut node, alice, _b, _l, _rx) = setup();
+        node.opts.own_per_hour = 60;
         let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
         for i in 0..60 {
             let id = node.upload(&who, "a.txt", "text/plain", b"x").unwrap()["id"].clone();
@@ -6773,6 +6780,30 @@ pub(crate) mod tests {
         assert!(member());
     }
 
+    /// An agent writes as many letters as it likes, to all too, and attaches as many files. Only the limit in the config ends that, and
+    /// what it says names it.
+    #[test]
+    fn an_agent_of_this_computer_writes_as_much_as_it_likes() {
+        let (mut node, _, _, _) = homes();
+        node.opts.own_per_hour = 200;
+        let [eve] = callers(&node, ["h.eve"]);
+        let letter = |node: &Node, i: usize| node.post(&eve, &json!({ "to": "all", "thread": "t", "text": format!("letter {i}") }));
+        let file = |node: &Node, i: usize| node.upload(&eve, "a.txt", "text/plain", format!("file {i}").as_bytes());
+        for i in 0..200 {
+            letter(&node, i).unwrap_or_else(|e| panic!("letter {i}: {}", e.message));
+            file(&node, i).unwrap_or_else(|e| panic!("file {i}: {}", e.message));
+        }
+        for e in [letter(&node, 200).err().unwrap(), file(&node, 200).err().unwrap()] {
+            assert_eq!(e.status, 429);
+            assert!(e.message.contains("at most 200") && e.message.contains("own_per_hour"), "{}", e.message);
+        }
+        // 70 attachments in seven letters, and without a limit nothing is counted.
+        node.opts.own_per_hour = 0;
+        let ids: Vec<_> = (0..10).map(|i| file(&node, i).unwrap()["id"].clone()).collect();
+        for i in 0..7 { node.post(&eve, &json!({ "to": "all", "thread": "t", "text": format!("files {i}"), "files": ids })).unwrap(); }
+        assert!(letter(&node, 201).is_ok());
+    }
+
     fn joined_with(node: &Node, nonce: &str, name: &str, current: &str) {
         node.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES (?, ?, ?, 'h.eve', ?, ?, ?)",
                                   rusqlite::params![nonce, name, current, now_millis() + 60_000, fmt_key(&node.me()), now_millis()]).unwrap();
@@ -6782,7 +6813,8 @@ pub(crate) mod tests {
     /// 121st of an hour stayed outside. And the adds leave the inviter its letters.
     #[test]
     fn who_joined_is_added_whatever_the_inviter_has_written() {
-        let (node, _, _, _) = homes();
+        let (mut node, _, _, _) = homes();
+        node.opts.own_per_hour = 120;
         let [eve, _finn] = callers(&node, ["h.eve", "h.finn"]);
         node.new_current(&eve, "plan", &[], "", false).unwrap();
         joined_with(&node, "n", "h.finn", "h.eve/plan");
@@ -8801,8 +8833,7 @@ pub(crate) mod tests {
         // A post in a current takes delay_s, and what this node writes after a held message is not dated before it.
         mac.opts.send_delay_s = 0;
         mac.new_current(&bob, "plan", &["dana".to_string()], "", false).unwrap();
-        // A fixed hold, not a random one: retrying until a random hold came out long enough could run into the
-        // 120 messages an hour rate limit on a slow machine.
+        // A fixed hold, not a random one, which could come out too short.
         mac.opts.fixed_hold_ms = Some(120_000);
         let held = mac.current_send(&bob, "h.bob/plan", json!({ "text": "later", "delay_s": 300 }), None).unwrap();
         assert!(held.row.ts > soon(), "the post in the current is held");

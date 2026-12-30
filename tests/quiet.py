@@ -87,7 +87,7 @@ class Quiet:
         return os.path.join(self.work, name)
 
 
-HUMS = ["hum%d" % i for i in range(1, 5)]  # a sender may write 120 letters an hour
+HUMS = ["hum%d" % i for i in range(1, 5)]
 
 
 def main():

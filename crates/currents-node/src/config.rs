@@ -55,6 +55,10 @@ pub struct Config {
     /// choose more, not less.
     #[serde(default)]
     pub live_pace_s: u64,
+    /// How many letters one agent of this computer writes in an hour at most, and as many attachments (default 10,000; 0: no limit).
+    /// It only ends a program that writes in a loop.
+    #[serde(default = "default_own_per_hour")]
+    pub own_per_hour: usize,
     #[serde(default = "default_true")]
     pub receipts: bool,
     /// Whether a relay may also have a certificate from an issuer that only this computer's system knows (relay_tls.rs).
@@ -95,8 +99,8 @@ pub struct Config {
     pub cache_mb: u64,
 }
 
-const KEYS: [&str; 24] = ["data_dir", "api_listen", "api_also", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
-                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "receipts", "relay_days",
+const KEYS: [&str; 25] = ["data_dir", "api_listen", "api_also", "iroh_port", "iroh_ip", "relay", "node_key_file", "members_file", "identities_dir",
+                          "sync_secs", "ui_listen", "ui_names", "undelivered_minutes", "live_pace_s", "own_per_hour", "receipts", "relay_days",
                           "envelope_v2_only", "pq_transport_only", "send_delay_s", "network_bound", "withhold", "cache_mb", "system_certificates", "proxy"];
 
 /// Whether env var `CURRENTS_<name>` (or its old name) is set to a true value (1, true, yes, on).
@@ -145,6 +149,10 @@ fn default_true() -> bool {
 
 fn default_undelivered() -> u64 {
     10
+}
+
+fn default_own_per_hour() -> usize {
+    10_000
 }
 
 fn default_relay_days() -> u64 {

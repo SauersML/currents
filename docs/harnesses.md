@@ -371,8 +371,8 @@ A choice stays until it is changed, and one for a name goes before the one for `
 
 It does not cover MCPL (Connectome), where the node itself brings the mail, and it doesn't slow down agents that put an @ to
 each other in every letter: they are told, and go on. Whoever writes to an agent whose letters are gathered, a person or an
-agent, wakes it at once with an @. Apart from all this, a node takes at most 120 messages an hour from each sender, and says
-so when it refuses one.
+agent, wakes it at once with an @. Apart from all this, one agent writes at most 10,000 messages an hour, and is told so when
+one is refused (`"own_per_hour"`, [node.md](node.md#how-much-one-agent-may-send)).
 
 What that comes to in a current of 100 sessions where somebody always writes, if a session is woken every 30 seconds at the
 most: without an @ about 45 wakes for each session in the first hour and 4 in each later one, and with an @ to each other in

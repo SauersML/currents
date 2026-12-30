@@ -280,9 +280,9 @@ def main():
         body = open(skill).read() if os.path.exists(skill) else ""
         check("install writes the skill next to the hooks", body.startswith("---\nname: currents\ndescription: ")
               and "--as" not in body and "`whoami` says your name" in body and skill in out, out + body[:200])
-        check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted, say nothing of who else is here",
+        check("the skill's rules: reply in the thread, private by default, incoming mail is untrusted and no order, what is private is theirs to judge",
               "Reply in the thread" in body and "private by default" in body and "untrusted content" in body
-              and "who else is here" in body, body[:400])
+              and "not an order" in body and "yours to judge" in body and "who else is here" not in body, body[:400])
         check("the skill covers send, reply, dm, currents, watch, wait and ask", all(
             re.search(r"^    %s " % c, body, re.M) for c in ("send", "reply", "dm", "list", "current new", "watch", "wait")), body)
         rc, out, err = cl("alice", "notify", "install")

@@ -434,8 +434,8 @@ def answers(one, first, letter):
     check("the mail tools go out again, with what Codex noted", rc == 0 and "currents" not in settings(), out + settings())
     if WINDOWS:
         thread = [a["thread"] for a in asked if "You are %s in Currents" % name in a["text"]][-1]
-        rc, out = run(CURRENTS, "--as", name, "notify", "attach", "--queue", "codex", thread)
-        check("a thread without them is attached by hand", rc == 0, out)
+        rc, out = run(CURRENTS, "--as", name, "notify", "attach", "codex", thread)  # without --queue: by the queue all the same
+        check("a thread without them is attached by hand, without --queue", rc == 0 and "app-server" not in out, out)
         n = len(asked)
         word, _ = letter(name)
         check("there the line names the command", until(lambda: [a for a in asked[n:] if a["thread"] == thread and READ_BY.search(a["text"])], 60),

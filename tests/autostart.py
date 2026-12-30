@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The node at login. On macOS and Linux: join.sh's service files get this session's web proxy and nothing else in them changes;
 one with a password is written only when asked for. On Windows: `autostart` makes an entry in this user's Run key; its command,
-started as Windows starts it (no console, another folder, no PATH of ours), brings the node back, once; `autostart off` ends that.
+started as Windows starts it (no console, another folder, no PATH of ours), brings the node back, once, also after its program was renamed
+or moved; `autostart off` ends that.
 
   python3 tests/autostart.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
@@ -9,6 +10,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import socket
 import subprocess
 import urllib.request
@@ -124,11 +126,70 @@ def windows(a, work):
         for time_ in ("first", "second"):
             check("the node is stopped", stop())
             check("the entry starts it, the %s time" % time_, login() and wait_for(up, timeout=40)[0])
+        # The program is renamed, then moved: `restart --bin` says once where it is, and that is enough for a restart, a stop and the next login.
+        noted = lambda: json.load(open(os.path.join(folder, "node", "autostart.json")))
+        same = lambda path: os.path.normcase(noted()["bin"]) == os.path.normcase(path)  # PATHEXT has .EXE: another spelling of the same file
+        state = lambda out: (out, "noted: %s" % noted(), "the node answers: %s" % up())
+        mine = [os.path.join(work, *names) for names in (("my node", "currents-node-x86_64-windows.exe"), ("my node", "currents-node.exe"), ("elsewhere", "currents-node.exe"))]
+        for path in mine[0], mine[2]:
+            os.makedirs(os.path.dirname(path))
+        shutil.copy(a.bin, mine[0])
+        rc, out = cl("restart", "--bin", mine[0])
+        check("restart --bin notes the program for the next login, and the proxy stays", rc == 0 and noted() == {"env": {"HTTPS_PROXY": ODD}, "bin": mine[0]}, (out, noted()))
+        for was, now, what in ((mine[0], mine[1], "renamed"), (mine[1], mine[2], "moved")):
+            rc, out = cl("stop")
+            check("%s: the node is stopped first" % what, rc == 0 and not up(), out)
+            check("%s: the system lets go of the file" % what, wait_for(lambda: not os.path.exists(was) or os.replace(was, now) is None, timeout=20, every=1)[0])
+            rc, out = cl("restart")
+            check("%s: a plain restart says where the program was, and what helps" % what, rc == 1 and "isn't at %s any more" % was in out and "--bin PATH" in out
+                  and noted()["bin"] == was, out)
+            rc, out = cl("restart", "--bin", now)
+            check("%s: restart --bin" % what, rc == 0 and noted() == {"env": {"HTTPS_PROXY": ODD}, "bin": now} and len(entries()) == 1, (out, noted()))
+            rc, out = cl("restart")
+            check("%s: then without it" % what, rc == 0 and up(), out)
+            rc, out = cl("stop")
+            check("%s: and the next login starts it" % what, rc == 0 and login() and wait_for(up, timeout=40)[0], out)
+        rc, out = cl("restart", "--bin", mine[2][:-4])
+        check("a path without .exe: the file that runs is noted", rc == 0 and same(mine[2]), state(out))
+        rc, out = cl("restart")
+        check("  and a plain restart goes on", rc == 0 and up(), out)
+        with open(os.path.join(folder, "node", "autostart.json"), "w") as f:
+            json.dump({"env": {"HTTPS_PROXY": ODD}, "bin": mine[2][:-4]}, f)
+        rc, out = cl("restart")
+        check("  also with an older note like that", rc == 0 and up(), out)
+        rc, out = cl("stop")
+        check("  and the next login", rc == 0 and login() and wait_for(up, timeout=40)[0], out)
+        cl("restart", "--bin", mine[2])
+        rc, out = cl("restart", "--bin", "currents-node", PATH=os.pathsep.join((os.path.dirname(mine[2]), os.environ["PATH"])))
+        check("a name without a folder: the file on PATH is noted, whole", rc == 0 and same(mine[2]), state(out))
+        rc, out = cl("restart")
+        check("  and a plain restart goes on", rc == 0 and up(), out)
+        # Whatever spelling the note has: the same with .EXE.
+        with open(os.path.join(folder, "node", "autostart.json"), "w") as f:
+            json.dump({"env": {"HTTPS_PROXY": ODD}, "bin": mine[2][:-4] + ".EXE"}, f)
+        old = pid()
+        rc, out = cl("restart")
+        check("a note that ends in .EXE: a plain restart ends the node and starts it", rc == 0 and up() and pid() != old, state(out))
+        rc, out = cl("stop")
+        check("  stop finds it", rc == 0 and not up(), state(out))
+        check("  and the next login starts it", login() and wait_for(up, timeout=40)[0], state(""))
+        rc, out = cl("restart", "--bin", mine[2])
+        check("  one node runs after restart --bin with the other spelling", rc == 0 and up() and same(mine[2]), state(out))
+        rc, out = cl("restart", "--bin", "nobody-has-this")
+        check("a name that nobody finds leaves the note and the node", rc == 1 and same(mine[2]) and up(), state(out))
+        broken = os.path.join(work, "broken.exe")
+        with open(broken, "w") as f:
+            f.write("no program")
+        rc, out = cl("restart", "--bin", broken)
+        check("a file that doesn't start isn't noted, and the node runs on", rc == 1 and same(mine[2]) and up(), state(out))
         rc, out = cl("autostart", "off", "--config", config)
         check("autostart off takes out the entry and the proxy", rc == 0 and not entries()
               and not os.path.exists(os.path.join(folder, "node", "autostart.json")), out)
         rc, out = cl("autostart", "off", "--config", config)
         check("and can be said twice", rc == 0, out)
+        rc, out = cl("restart", "--bin", mine[2])
+        check("restart --bin doesn't turn the start at login on again", rc == 0 and not entries()
+              and not os.path.exists(os.path.join(folder, "node", "autostart.json")), out)
     finally:
         cl("autostart", "off", "--config", config)
         try:

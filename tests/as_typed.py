@@ -48,12 +48,15 @@ def main():
             want = words if h == "a" else "".join(c for c in words if c not in HIDDEN + "\u200f")
             got, t = wait_for(lambda: want in texts(to), timeout=60, every=0.5)
             check("%s: it arrives as %s" % (what, "it was typed" if h == "a" else "that one sends it"), got, "%.1fs %s" % (t, ascii(texts(to))))
+            mid = ids(to).get(want) or "none"
             rc, out = cl(to, "read", "--latest", "50")
+            check("%s: all of its reader's mail shown, nothing reaches the terminal" % what, rc == 0 and "red" in out and not any(c in out for c in "\x1b\x0b"), ascii(out[-300:]))
+            # That mail has letters of the reader's own, too, which were typed otherwise: this one by itself.
+            rc, out = cl(to, "get", mid)
             check("%s: shown, it holds nothing that reaches the terminal, and what turns the text only at this build" % what, rc == 0 and "red" in out
-                  and not any(c in out for c in "\x1b\x0b") and ("\u202eabc\u202c" in out) == (to == "c"), ascii(out[-300:]))
+                  and not any(c in out for c in "\x1b\x0b") and ("\u202eabc\u202c" in out) == (to == "c"), ascii(out))
             if knows or "b" not in (h, to):
                 # The reader says a few words to it. An older node takes them, and leaves out what turns the text, in its own as in ours.
-                mid = ids(to).get(want) or "none"
                 rc, out = cl(to, "react", mid, "so \u202eit")
                 check("%s: its reader reacts" % what, rc == 0, out[-300:])
                 said = "so \u202eit" if "b" not in (h, to) else "so it"

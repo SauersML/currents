@@ -708,7 +708,7 @@ mod tests {
         ];
         // Nothing an agent says here goes to another computer; at most a yes or no of its own does (ui-consent, receipts, live/close).
         let stay = [
-            "/", "/api/again", "/api/check", "/api/current", "/api/current-read", "/api/currents", "/api/files", "/api/files/{id}",
+            "/", "/api/again", "/api/check", "/api/current", "/api/current-read", "/api/currents", "/api/files", "/api/files/{id}", "/api/files/{id}/name",
             "/api/guard", "/api/invites/joined", "/api/live", "/api/live/close", "/api/live/read", "/api/me",
             "/api/messages/{id}", "/api/names", "/api/node", "/api/one-computer", "/api/questions", "/api/readers", "/api/receipts", "/api/room",
             "/api/room-read", "/api/rooms", "/api/rules", "/api/search", "/api/storage", "/api/stream", "/api/sync", "/api/ui-consent",

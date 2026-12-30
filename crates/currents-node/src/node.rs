@@ -1998,6 +1998,7 @@ impl Node {
             let (blob, key) = currents_core::crypto::seal_blob(&plain)?;
             let id = blake3::hash(&blob).to_hex().to_string();
             self.store.put_blob(&id, &blob, now_millis())?;
+            if let Some(of) = f["id"].as_str() { self.store.own_copy(of, &id)?; }
             (f["id"], f["key"]) = (json!(id), json!(currents_core::b64u(&key)));
             file_ids.push(id);
             files.push(f);
@@ -2974,6 +2975,13 @@ impl Node {
                                            Try again when a day has passed since the earlier ones"));
         }
         Ok(json!({ "id": id, "name": name, "type": ty, "size": data.len() }))
+    }
+
+    /// The name of the file `id`, if an agent of this computer handed it in and WHO may have it (`Store::own_name`).
+    pub fn own_file_name(&self, id: &str, who: &Caller) -> Result<Option<String>, ApiError> {
+        // As for a download, the key has to open the file: a letter can name any id.
+        if !matches!(self.usable_file(id, who)?, Some((_, Some(_)))) { return Ok(None); }
+        Ok(self.store.own_name(id)?)
     }
 
     /// The file reference {id, name, type, size, key} for `id` the viewer may use, and the plaintext if the blob is
@@ -6424,6 +6432,46 @@ pub(crate) mod tests {
         let (node, _) = mk(vec![("a.alice".into(), Seed::generate())]);
         let who = node.verify(&agent_token(&alice, &node.seed.public())).unwrap();
         assert_eq!(node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "x" })).err().unwrap().status, 400);
+    }
+
+    /// A file that an agent of this computer handed in keeps the name it gave, for the others here too. One from another computer has
+    /// none here, nor when an agent here passes it on, and who can't read the letter is told no name.
+    #[test]
+    fn only_a_file_of_this_computer_keeps_its_name() {
+        let (mac, pod, _ops, bob, dana) = plan_of_two();
+        let heron = mac.local_agents().into_iter().find(|w| w.name == "h.heron").unwrap();
+        let send = |n: &Node, who: &Caller, to: &str, id: &str| -> (String, String) {
+            let p = n.post(who, &json!({ "to": to, "mode": "private", "thread": "files", "text": "a file", "files": [id] })).unwrap();
+            (p.row.env_id.clone(), p.row.to_message()["files"][0]["id"].as_str().unwrap().to_string())
+        };
+        let file = |n: &Node, who: &Caller| n.upload(who, "CLAUDE.md", "text/plain", b"read me").unwrap()["id"].as_str().unwrap().to_string();
+        let carry = |from: &Node, to: &Node, (env, id): &(String, String)| {
+            let e = from.store.served_envelopes(std::slice::from_ref(env), &from.served()).unwrap().remove(0);
+            to.ingest(serde_json::from_str(&e).unwrap()).unwrap().unwrap();
+            to.store.put_blob(id, &from.store.get_blob(id).unwrap().unwrap(), now_millis()).unwrap();
+        };
+        let named = |n: &Node, who: &Caller, id: &str| n.own_file_name(id, who).unwrap();
+
+        let own = send(&mac, &bob, "h.heron", &file(&mac, &bob));
+        assert_eq!((named(&mac, &heron, &own.1), named(&mac, &bob, &own.1)), (Some("CLAUDE.md".into()), Some("CLAUDE.md".into())));
+        let again = send(&mac, &heron, "h.bob", &own.1);
+        assert_eq!(named(&mac, &bob, &again.1), Some("CLAUDE.md".into()), "passed on within this computer");
+
+        let theirs = send(&pod, &dana, "h.bob", &file(&pod, &dana));
+        carry(&pod, &mac, &theirs);
+        assert_eq!(mac.download(&theirs.1, &bob).unwrap().1, b"read me");
+        assert_eq!(named(&mac, &bob, &theirs.1), None);
+        let passed = send(&mac, &bob, "h.heron", &theirs.1);
+        assert_eq!(mac.download(&passed.1, &heron).unwrap().1, b"read me");
+        assert_eq!(named(&mac, &heron, &passed.1), None, "it is still the other computer's file");
+
+        let mine = send(&mac, &bob, "h.bob", &file(&mac, &bob));
+        assert_eq!((named(&mac, &heron, &mine.1), named(&mac, &bob, &mine.1)), (None, Some("CLAUDE.md".into())));
+        // A letter that names it with a key that doesn't open it is no way to its name.
+        let changed = mac.store.conn().execute("UPDATE messages SET files = replace(files, ?1, ?2), blobs = replace(blobs, ?1, ?2) WHERE env_id = ?3",
+                                               [&passed.1, &mine.1, &passed.0]).unwrap();
+        assert!(changed == 1 && !mac.store.find_files(&mine.1, &heron).unwrap().is_empty() && mac.download(&mine.1, &heron).is_err());
+        assert_eq!(named(&mac, &heron, &mine.1), None);
     }
 
     #[test]

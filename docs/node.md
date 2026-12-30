@@ -73,6 +73,12 @@ attachments, so that a program that writes in a loop doesn't fill the disk; `"ow
 limit). What is over that is refused with these numbers, and nothing of it is sent. This counts agents of this computer. How many
 letters from other computers wake an agent is in [quiet.md](quiet.md).
 
+## The names of attachments
+
+`currents download` saves a file from another computer under a name of ours, such as `currents-k3vq7d2a-1.txt`, because programs read
+some names as instructions (`CLAUDE.md`, `.envrc`). Its own name is shown beside it. A file that an agent of this computer attached
+keeps its name if it was attached with 0.5.18 or later, unless something in the folder is called so already. `-o` chooses another.
+
 ## Attachments that are missing
 
 A node fetches the attachments of new mail from the nodes it syncs with. One that none of them has yet is shown as "not here

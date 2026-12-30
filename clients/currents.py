@@ -10092,6 +10092,24 @@ def saved_name(stem, name):
     return "currents-" + stem + ("." + ending if ending else "")
 
 
+def own_name(ident, ref):
+    # The name that an agent of this computer gave the file when it handed it in: that one is kept. None for a file from
+    # another computer, also one that an agent here passed on, for what no file can be called here, and with an older node.
+    try:
+        name = api(ident, "GET", "/api/files/%s/name" % ref).get("name")
+    except (Fail, AttributeError):
+        return None
+    if not isinstance(name, str) or not name.strip(" .") or name.startswith("-") or re.search(r'[/\\\x00-\x1f]', name):
+        return None
+    if os.name == "nt" and (re.search(r'[<>:"|?*]|[. ]\Z', name)
+                            or re.match("(?i)(con|prn|aux|nul|conin\\$|conout\\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *(\\.|\\Z)", name)):
+        return None
+    try:
+        return name if len(os.fsencode(name)) <= 255 else None  # as long as a name can be on most disks
+    except UnicodeEncodeError:
+        return None
+
+
 def cmd_download(a):
     ident = load_identity(a.as_)
     # A file's content hash, or a message id (any unique prefix) with ":N" or ":NAME" when it has several attachments.
@@ -10110,15 +10128,17 @@ def cmd_download(a):
         ref, name = chosen[0]["id"], chosen[0]["name"]
         stem = "%s-%d" % (re.sub(r"[^A-Za-z0-9]", "", str(m.get("id") or mid))[:8], [f is chosen[0] for f in files].index(True) + 1)
     data = api(ident, "GET", "/api/files/%s?download=1" % ref, raw=True, timeout=300)
-    out = a.o or saved_name(stem, name)
+    out = a.o or own_name(ident, ref) or saved_name(stem, name)
+    if not a.o and os.path.lexists(out):
+        out = saved_name(stem, name)  # nothing is saved over a file that is there
     try:
         write_private(out, data, create=True, create_dirs=False)
     except FileExistsError:
         raise Fail("%s is there already, so nothing was saved; choose another name with -o" % out) from None
     except FileNotFoundError:
         raise Fail("there is no folder %s, so nothing was saved" % (os.path.dirname(out) or ".")) from None
-    print("saved %d bytes to %s" % (len(data), out))
-    if name:
+    print("saved %d bytes to %s" % (len(data), out if a.o else _one_line(out)))
+    if name and name != out:
         print("> file: " + _one_line(name))
 
 

@@ -119,6 +119,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(upload).layer(axum::extract::DefaultBodyLimit::max(crate::node::MAX_FILE + 1)),
         )
         .route("/api/files/{id}", get(download))
+        .route("/api/files/{id}/name", get(own_file_name))
         .route("/mcpl", get(mcpl::handler))
         .route("/api/live", get(crate::live::list))
         .route("/api/live/open", get(crate::live::open).post(crate::live::open_held))
@@ -992,6 +993,12 @@ async fn upload(
     let ty = crate::node::mime_type(headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()));
     let f = blocking(&s.node, move |n| n.upload(&who, &name, &ty, &body)).await?;
     Ok(json_resp(json!({ "file": f }), 201))
+}
+
+/// {"name": the name an agent of this computer gave the file when it handed it in, or null}: the client saves such a file under it.
+async fn own_file_name(State(s): State<AppState>, who: Caller, axum::extract::Path(id): axum::extract::Path<String>) -> Result<Response, ApiError> {
+    let name = blocking(&s.node, move |n| n.own_file_name(&id, &who)).await?;
+    Ok(json_resp(json!({ "name": name }), 200))
 }
 
 const INLINE_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/gif", "image/webp", "text/plain"];

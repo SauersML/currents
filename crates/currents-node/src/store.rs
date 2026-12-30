@@ -147,6 +147,8 @@ CREATE TABLE IF NOT EXISTS anchors (day TEXT NOT NULL, node TEXT NOT NULL, hash 
   sig TEXT NOT NULL, PRIMARY KEY (day, node, hash)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS anchor_keys (node TEXT PRIMARY KEY, spec TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS late (env_id TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID;
+-- Files that an agent of this computer handed in, and each letter's sealed copy of one, with the name it gave (`Store::own_name`).
+CREATE TABLE IF NOT EXISTS own_files (id TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pruned_day ON pruned (day, env_id);
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
   INSERT OR IGNORE INTO pending_blobs SELECT value FROM json_each(NEW.blobs)
@@ -2939,8 +2941,21 @@ impl Store {
         tx.execute("INSERT INTO blobs (id, data, size, created) VALUES (?, ?, ?, ?)", params![id, blob, blob.len() as i64, now])?;
         tx.execute("INSERT INTO uploads (id, owner, name, type, size, key, created) VALUES (?, ?, ?, ?, ?, ?, ?)",
                    params![id, owner, name, ty, size, key, now])?;
+        tx.execute("INSERT OR IGNORE INTO own_files (id, name) VALUES (?, ?)", [id, name])?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The name that an agent of this computer gave the file `id` when it handed it in. None: it came from another computer, also where
+    /// an agent here passed it on. It is not the name in a letter, as a letter from elsewhere can name a file of this computer, too.
+    pub fn own_name(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT name FROM own_files WHERE id = ?", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// COPY is the file `id` sealed anew for a letter: the same file under another id.
+    pub fn own_copy(&self, id: &str, copy: &str) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO own_files (id, name) SELECT ?2, name FROM own_files WHERE id = ?1", [id, copy])?;
+        Ok(())
     }
 
     /// File references {id, name, type, size, key} the viewer may use: its own upload first, then the attachments with

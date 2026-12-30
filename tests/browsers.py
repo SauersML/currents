@@ -2,6 +2,7 @@
 """The browser view in Firefox and in WebKit, the engine of Safari: a click, a tap or a key counts also when a letter comes in
 between press and release, and the page goes on showing what comes after each. tests/page.py has all the rest, in Chrome.
 
+  export PLAYWRIGHT_BROWSERS_PATH=/tmp/ms-playwright   # not in the home folder: this test has one of its own
   python3 -m pip install -r tests/browsers-requirements.txt && python3 -m playwright install --with-deps firefox webkit
   python3 tests/browsers.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 

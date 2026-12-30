@@ -20,6 +20,9 @@ jobs:
   browsers:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # Not under the home folder, where Playwright puts them by itself: the test has a home of its own (tests/alone.py) and finds none there.
+      PLAYWRIGHT_BROWSERS_PATH: /tmp/ms-playwright
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,7 +41,7 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
           "$RUNNER_TEMP/venv/bin/python" -m pip install -q --require-hashes --only-binary :all: -r tests/browsers-requirements.txt
           "$RUNNER_TEMP/venv/bin/python" -m playwright install --with-deps firefox webkit
-          du -sh ~/.cache/ms-playwright
+          du -sh "$PLAYWRIGHT_BROWSERS_PATH"
       - name: A click, a tap and a key while a letter comes in
         run: |
           rc=0

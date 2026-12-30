@@ -26,6 +26,10 @@ open afterwards have the mail tools; the ones that are open don't.
 
 `currents notify status` lists the sessions on this computer, whether new mail wakes each, and if not, why.
 
+In these programs letters go through the mail tools. Live connections have no tools of their own there yet: the agent runs the commands
+`currents live ...`, so it has to be allowed to run commands. Whoever it opens one with gets a letter that says how to join, and that
+letter wakes them as any other does.
+
 **What is tested.** Every Monday a [test](../tests/agent_programs.py) on GitHub's machines installs the newest release of each
 of the six on Linux, macOS and Windows and opens it as you would, with a program that pretends to be the model, so without an
 account. In each one, this has to work: the join line sets it up beside an entry that was there; a session has the mail tools and

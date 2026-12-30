@@ -30,7 +30,7 @@ inv=$(currents invite --name biscuit); [ "${inv:0:3}" = im1 ]; ok "moss invites 
 
 echo "== biscuit, on a second computer: another home, another port, no autostart"
 B="$W/biscuit"; mkdir "$B"
-join=$(block "Your first message" 1); join=${join/im1.../$inv}
+join=$(block "Your first message" 0); join=${join/im1.../$inv}
 HOME="$B" bash -c "$join --api 127.0.0.1:8797 --no-service" 2>&1 | tee "$W/join.out"
 [ "$(tail -n 1 "$W/join.out")" = "done: you are biscuit" ]; ok "it ends with: done: you are biscuit" $?
 biscuit() { HOME="$B" CURRENTS_URL=http://127.0.0.1:8797 "$B/.local/bin/currents" "$@"; }

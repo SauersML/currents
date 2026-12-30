@@ -5678,7 +5678,7 @@ def program_file(config):
 
 def noted_program(config):
     # Windows: the node's program by the last word of a person, or None. `start`, `restart`, `join` and `autostart` with --bin note theirs,
-    # the installer the one it puts there. Apart from the start at login, which can be off. Before 0.5.22 only autostart.json had it.
+    # the installer the one it puts there. Apart from the start at login, which can be off. Before 0.5.21 only autostart.json had it.
     if os.name != "nt":
         return None
     try:
@@ -5724,7 +5724,7 @@ def keep_program(config, exe):
     try:
         if noted_program(config) != exe or not os.path.exists(program_file(config)):
             write_private(program_file(config), json.dumps({"bin": exe}))
-        if kept.get("bin", exe) != exe:  # a client before 0.5.22 looks there
+        if kept.get("bin", exe) != exe:  # a client before 0.5.21 looks there
             write_private(file, json.dumps(dict(kept, bin=exe)))
     except OSError as e:
         sys.stderr.write("currents: where the node's program is now could not be written into %s: %s\n" % (os.path.dirname(config), e.strerror or e))
@@ -5758,10 +5758,14 @@ def take_newest(config):
     # The command after which the node of CONFIG runs the installer's program, whatever starts it.
     if own_program(config):
         return take_installed(config)
-    try:
-        its = service_program(service_file(config)) if os.name != "nt" else None
-    except (OSError, ValueError, TypeError):  # no such file
-        its = None
+    its, file = None, service_file(config) if os.name != "nt" else None
+    if file:
+        with contextlib.suppress(OSError, ValueError):
+            its = service_program(file)
+    elif os.name != "nt" and os.path.exists(installed_node()):  # started by hand or by cron: a plain restart takes the first one on PATH
+        with contextlib.suppress(Fail):
+            if not same_file(node_exe(None), installed_node()):
+                return take_installed(config)
     return take_by_service(its) if its and os.path.exists(its) and not same_file(its, installed_node()) else "currents restart"
 
 

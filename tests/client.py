@@ -6412,7 +6412,7 @@ def moved_program():
                 return str(e)
 
         def noted(value=None):
-            if value is not None:  # as a version before 0.5.22 left it, without the note of its own
+            if value is not None:  # as a version before 0.5.21 left it, without the note of its own
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(os.path.join(d, "program.json"))
                 with open(note, "w") as f:
@@ -6567,6 +6567,16 @@ def last_word_names_the_program():
             assert subprocess.run(line.replace("&& currents restart", ""), shell=True).returncode == 0
             assert os.path.realpath(mine) == os.path.realpath(theirs) and open(mine + ".old").read() == "mine"
             assert unix.take_newest(config) == "currents restart" and "newer" not in unix.program_said(mine, unit)
+            # Without such a file a plain restart takes the first one on PATH: where that is another one, --bin is named.
+            unix.service_file, first = lambda c: None, os.path.join(d, "own", "first")
+            with open(first, "w") as f:
+                f.write("first")
+            unix.program_on_path = lambda name: first
+            assert unix.take_newest(config) == unix.take_installed(config) and unix.take_newest(config).endswith("--bin " + unix.as_typed(theirs)), unix.take_newest(config)
+            unix.program_on_path = lambda name: theirs
+            assert unix.take_newest(config) == "currents restart"
+            unix.program_on_path, unix.node_beside = lambda name: None, lambda: None
+            assert unix.take_newest(config) == "currents restart"
         # The installer is the last word, also for a client before this one; then --bin is.
         with open(login, "w") as f:
             json.dump({"bin": own}, f)

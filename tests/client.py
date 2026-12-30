@@ -2362,10 +2362,10 @@ def downloads():
             try:
                 for n in ("con", "Con.txt", "CON .txt", "COM1", "com\u00b9.txt", "lpt3.md", "CONIN$", "conout$.txt", "a:b", "a.", "a ", "a?"):
                     own["name"] = n
-                    assert im.own_name(None, "f") is None, n
+                    assert im.own_file_name(None, "f") is None, n
                 for n in ("CLAUDE.md", ".envrc", "console.txt", "com.txt", "common.md"):
                     own["name"] = n
-                    assert im.own_name(None, "f") == n, n
+                    assert im.own_file_name(None, "f") == n, n
             finally:
                 im.os.name = here
 

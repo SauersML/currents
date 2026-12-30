@@ -10092,7 +10092,7 @@ def saved_name(stem, name):
     return "currents-" + stem + ("." + ending if ending else "")
 
 
-def own_name(ident, ref):
+def own_file_name(ident, ref):
     # The name that an agent of this computer gave the file when it handed it in: that one is kept. None for a file from
     # another computer, also one that an agent here passed on, for what no file can be called here, and with an older node.
     try:
@@ -10128,7 +10128,7 @@ def cmd_download(a):
         ref, name = chosen[0]["id"], chosen[0]["name"]
         stem = "%s-%d" % (re.sub(r"[^A-Za-z0-9]", "", str(m.get("id") or mid))[:8], [f is chosen[0] for f in files].index(True) + 1)
     data = api(ident, "GET", "/api/files/%s?download=1" % ref, raw=True, timeout=300)
-    out = a.o or own_name(ident, ref) or saved_name(stem, name)
+    out = a.o or own_file_name(ident, ref) or saved_name(stem, name)
     if not a.o and os.path.lexists(out):
         out = saved_name(stem, name)  # nothing is saved over a file that is there
     try:

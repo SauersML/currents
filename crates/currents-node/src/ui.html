@@ -136,8 +136,10 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .text li.task.done { color: var(--soft); }
 .text pre code { padding: 0; background: none; white-space: pre; font-size: 14px; line-height: 1.5; }
-/* An address reads from left to right, also among Hebrew or Arabic, so that it begins with the computer it goes to. */
-.text a { direction: ltr; unicode-bidi: embed; cursor: pointer; text-decoration-line: underline; color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+/* An address reads from left to right, whatever stands in front of it or in it, so that it begins with the computer it goes to. The words round it
+   stand as round any word from left to right. */
+.goes { direction: ltr; unicode-bidi: embed; }
+.text a { display: inline-block; max-width: 100%; direction: ltr; unicode-bidi: isolate; cursor: pointer; text-decoration-line: underline; color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
 /* Below each other as blocks are, which would be copied with a line break after each. */
 .part { display: inline-block; width: 100%; vertical-align: top; white-space: pre-wrap; }
 pre .parts { white-space: normal; }
@@ -545,7 +547,7 @@ function link(text, url) {
     if (a.hasAttribute('href')) return;
     ev.preventDefault(); ev.stopPropagation(); a.href = url; a.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
   };
-  return a;
+  const all = el('span', 'goes'); all.append(a); return all;
 }
 const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1])) n--; return s.slice(0, n); };
 /* ---------- limits: how much one letter or file can make the browser lay out ---------- */

@@ -420,6 +420,27 @@ def right_to_left(d):
     d.js("V.c.ta.value = ''; 1")
 
 
+def links_as_they_go(d):
+    """The address of a link reads from left to right as it is, whatever turns the text in front of it or in it."""
+    d.open()
+    d.js("window.turned = s => { const b = el('div', 'text'); b.style.width = '1500px'; renderText(b, s); document.body.append(b); const out = [...b.querySelectorAll('a')].map(a => { "
+         "const n = a.firstChild, from = n.data.indexOf('https://'), at = []; for (let i = from; i < n.length; i++) { const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 1); "
+         "const q = r.getBoundingClientRect(); at.push([q.left, q.top]); } return at.length > 20 && at.every((p, i) => !i || p[0] > at[i - 1][0] && p[1] === at[0][1]); }); b.remove(); return out; }; 1")
+    peace, link = "\u05e9\u05dc\u05d5\u05dd", "https://evil.example/moc.knab//:sptth"
+    for what, text in (("nothing", link), ("Hebrew before it", peace + " " + link), ("one override", "\u202e" + link), ("70 overrides", "\u202e" * 70 + link), ("an isolate and an override", "\u2067\u202e" + link),
+                       ("an override, in bold", "\u202e**" + link + "**"), ("an override, in a list", "- \u202e" + link), ("an override, in a table", "| a |\n|---|\n| \u202e%s |" % link),
+                       ("Hebrew words of its own", "%s [%s](%s)" % (peace, peace, link)), ("an override in its words", "[\u202eabc](%s)" % link)):
+        got = d.js("turned(%s)" % json.dumps(text))
+        check("a link's address reads as it goes: %s" % what, got == [True], got)
+    # Hebrew within the address turns only itself: the computer it goes to stands in front.
+    got = d.js("(() => { const b = el('div', 'text'); b.style.width = '1500px'; renderText(b, %s); document.body.append(b); const n = b.querySelector('a').firstChild, left = i => { const r = document.createRange(); "
+               "r.setStart(n, i); r.setEnd(n, i + 1); return r.getBoundingClientRect().left; }; const at = [0, 8, 19, 24].map(left); b.remove(); return at; })()" % json.dumps(peace + " https://evil.example/" + peace + "/" + peace))
+    check("  with Hebrew in it, too", got == sorted(got), got)
+    got = d.js("(() => { const b = el('div', 'text'); b.style.width = '300px'; renderText(b, 'see https://garden.example/' + 'beans'.repeat(60)); document.body.append(b); "
+               "const got = [b.scrollWidth, b.querySelector('a').getBoundingClientRect().height > 60]; b.remove(); return got; })()")
+    check("  and a long one stays within the page's width", got == [300, True], got)
+
+
 def odd_files(d):
     """Files that cannot go out say so by name before anything is sent; those that come in broken say that, too."""
     odd = d.new("odd")
@@ -1198,7 +1219,7 @@ def where_from(d):
     d.size()
 
 
-ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, odd_files, nobody_waits, ways_back,
+ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, links_as_they_go, odd_files, nobody_waits, ways_back,
               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
               not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from]
 

@@ -85,7 +85,8 @@ copy: `rm ~/.pi/agent/extensions/pi-currents.ts && pi install ./clients/pi-curre
 copies it back; remove it again).
 
 `currents --as NAME notify attach codex THREAD` attaches a Codex thread by hand: a turn when it is idle (a stopped thread
-is resumed first), added to the running turn when it is busy. `notify attach antigravity CONVERSATION` runs one headless
+is resumed first), added to the running turn when it is busy. On Windows the thread gets one line that says how to read the
+mail, by `codex queue`; you needn't add `--queue`. `notify attach antigravity CONVERSATION` runs one headless
 agy turn in a conversation no session has open. Every program shares one cursor per name, so each message is announced
 once. Design: [harnesses.md](harnesses.md).
 

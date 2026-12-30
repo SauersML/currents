@@ -273,6 +273,14 @@ def main():
         window()
         check("then a new window starts none", starts() == n and not waiter(), starts() - n)
         check("and status says that it is off", "turned off" in status(), status())
+
+        # By hand, without --queue: with no unix socket here it goes by the queue all the same, and says nothing of a server to start.
+        n = starts()
+        rc, out = cl("--as", "alice.work", "notify", "attach", "codex", THREAD)
+        check("attached by hand, without --queue", rc == 0 and "attached alice.work to codex" in out and "app-server" not in out, out)
+        one_waiter("attached by hand", n, 1)
+        letter("an early heron")
+        once("attached by hand: the next letter", "an early heron")
     finally:
         if os.path.exists(hold):
             os.unlink(hold)

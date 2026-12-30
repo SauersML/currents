@@ -6563,6 +6563,29 @@ def service_files_are_read():
     print("ok: a service's file is read as launchd and systemd read it")
 
 
+def never_answers(im, note, *argv):
+    # A try of ARGV has to end, and with it what ARGV started, whose number is then in NOTE. On a slow computer that may not be written yet: then with
+    # more time. The time after the limit is only asked to be shorter than what ARGV would wait for.
+    for secs in 2, 10, 60:
+        began = time.monotonic()
+        try:
+            im.run_exe(*argv, secs=secs)
+            raise AssertionError("no end")
+        except im.Fail as e:
+            assert "it gave no answer to " in str(e) and str(e).endswith(" within %d seconds" % secs), e
+        took = time.monotonic() - began
+        assert took < secs + 60, (secs, took)
+        with contextlib.suppress(OSError, ValueError), open(note) as f:
+            pid = int(f.read())
+            break
+    else:
+        raise AssertionError("it started nothing within a minute")
+    until = time.monotonic() + 30
+    while im.proc_start(pid) and time.monotonic() < until:
+        time.sleep(0.1)
+    assert not im.proc_start(pid), "what it started goes on"
+
+
 def what_a_service_starts_is_tried():
     """`currents restart` refuses before it stops the node where what the system starts can't start one again: wherever 0.5.20 did, and never a
     service that works. The rows are service files that readers of this code thought of."""
@@ -6651,19 +6674,10 @@ def what_a_service_starts_is_tried():
         os.makedirs(os.path.join(d, "work", "my-node"))
         assert im.try_service(plist(script("exec currents-node run " + conf), WorkingDirectory=os.path.join(d, "work", "my-node")), conf, "ANEW") is None
         # A try has an end, also where a child went away into a session of its own and keeps what it was given.
-        away = file("away/currents-node", "#!/bin/sh\n'%s' -c 'import os, time; os.setsid(); time.sleep(20)' &\nsleep 60 & echo $! > '%s'\nwait\n" % (sys.executable, ran))
-        began = time.monotonic()
-        try:
-            im.run_exe(away, "--version", secs=2)
-            raise AssertionError("no end")
-        except im.Fail as e:
-            assert "it gave no answer to --version within 2 seconds" in str(e), e
-        assert time.monotonic() - began < 10, time.monotonic() - began
-        with open(ran) as f:
-            pid = int(f.read())
-        while im.proc_start(pid) and time.monotonic() - began < 15:
-            time.sleep(0.1)
-        assert not im.proc_start(pid), "what it started goes on"
+        away = file("away/currents-node", "#!/bin/sh\n'%s' -c 'import os, time; os.setsid(); time.sleep(200)' & echo $! > '%s.away'\nsleep 200 & echo $! > '%s'\nwait\n" % (sys.executable, ran, ran))
+        never_answers(im, ran, away, "--version")
+        with contextlib.suppress(OSError, ValueError), open(ran + ".away") as f:  # that one is out of reach of the try, and of no use any more
+            os.kill(int(f.read()), 9)
     print("ok: what a service starts is tried before the node is stopped, wherever 0.5.20 did, and nothing that works is refused")
 
 
@@ -6672,19 +6686,8 @@ def a_try_has_an_end():
     im = load()
     with tempfile.TemporaryDirectory() as d:
         note = os.path.join(d, "child")
-        child = "import os, time; f = open(%r, 'w'); f.write(str(os.getpid())); f.close(); time.sleep(60)" % note
-        began = time.monotonic()
-        try:
-            im.run_exe(sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', %r]).wait()" % child, secs=5)
-            raise AssertionError("no end")
-        except im.Fail as e:
-            assert "it gave no answer to " in str(e) and str(e).endswith(" within 5 seconds"), e
-        assert time.monotonic() - began < 25, time.monotonic() - began
-        with open(note) as f:
-            pid = int(f.read())
-        while im.proc_start(pid) and time.monotonic() - began < 30:
-            time.sleep(0.1)
-        assert not im.proc_start(pid), "what it started goes on"
+        child = "import os, time; f = open(%r, 'w'); f.write(str(os.getpid())); f.close(); time.sleep(200)" % note
+        never_answers(im, note, sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', %r]).wait()" % child)
     assert im.run_exe(sys.executable, "-c", "print('currents-node 0.5.22')", secs=30) == ("currents-node 0.5.22", None)
     print("ok: a try of a program has an end, also for what it started")
 

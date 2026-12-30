@@ -34,13 +34,18 @@ if sys.argv[1:2] != ["queue"]:
 with open(%r, "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 """
-# What is put into this test's copy of the client: a waiter notes its number and stays at its beginning while the file HOLD is there, and
-# a new window notes when it is through with the waiters.
+# What is put into this test's copy of the client: who starts a waiter notes that, so each start counts before the call or the window that
+# did it is through, however long the new process takes to come. A waiter notes its number and stays at its beginning while the file HOLD
+# is there, and a new window notes when it is through with the waiters.
 PUSH = "def cmd_notify_push(a):\n"
 HELD = PUSH + """    with open(%r, "a") as f:
         f.write("%%d\\n" %% os.getpid())
     while os.path.exists(%r):
         time.sleep(0.05)
+"""
+START = "def start_push(name):\n"
+COUNTED = START + """    with open(%r, "a") as f:
+        f.write("started\\n")
 """
 ANEW = "def queue_waiters_anew():\n"
 NOTED = ANEW + """    waiters_anew()
@@ -56,7 +61,7 @@ def main():
     a, work = suite_args("currents")
     api, udp = free_port(), free_port(socket.SOCK_DGRAM)
     folder, home, bin_, copy = (os.path.join(work, x) for x in ("client", "home", "bin", "copy"))
-    asked, begun, hold, looked = (os.path.join(work, x) for x in ("asked", "begun", "hold", "looked"))
+    asked, begun, hold, looked, started = (os.path.join(work, x) for x in ("asked", "begun", "hold", "looked", "started"))
     os.makedirs(bin_)
     os.makedirs(os.path.join(work, "codex"))
     fake = os.path.join(bin_, "fake_codex.py")
@@ -74,8 +79,8 @@ def main():
     client = os.path.join(copy, "currents.py")
     with open(client, encoding="utf-8") as f:
         script = f.read()
-    check("the client's waiter and its new window are where this test looks on", script.count(PUSH) == 1 and script.count(ANEW) == 1)
-    script = script.replace(PUSH, HELD % (begun, hold)).replace(ANEW, NOTED % looked)
+    check("the client's waiter and its new window are where this test looks on", all(script.count(x) == 1 for x in (PUSH, START, ANEW)))
+    script = script.replace(PUSH, HELD % (begun, hold)).replace(START, COUNTED % started).replace(ANEW, NOTED % looked)
     if hasattr(socket, "AF_UNIX"):
         before = "\nVERSION = "
         check("and the place to take the unix sockets away", script.count(before) == 1)
@@ -99,6 +104,9 @@ def main():
                 return f.read().splitlines()
         except FileNotFoundError:
             return []
+
+    def starts():
+        return len(lines(started))
 
     def running():
         return [int(p) for p in lines(begun) if im.proc_start(int(p))]
@@ -156,16 +164,16 @@ def main():
     def one_waiter(what, before, new):
         """BEFORE: how many had been started till then; NEW: how many come in this part."""
         check("%s: one waiter runs" % what, wait_for(lambda: waiter() and running() == [waiter()], timeout=60)[0], (waiter(), running()))
-        n = len(lines(begun)) - before
+        n = starts() - before
         check("%s: %s" % (what, "one was started" if new else "none was started"), n == new, n)
 
     def kill(pid=None):
         pid = pid or waiter()
         if pid is None:   # a check before this one was red for that
-            return len(lines(begun))
+            return starts()
         os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))   # on Windows this ends it at once, too
         check("the waiter is killed", wait_for(lambda: not running() and not waiter())[0], (pid, running()))
-        return len(lines(begun))
+        return starts()
 
     letters = ["a patient plover", "a second plover", "a lonely crake", "a merry crake", "a stubborn knot", "a clever knot", "a last godwit", "a shy dunlin"]
     try:
@@ -187,7 +195,7 @@ def main():
         check("who writes meanwhile isn't told that nothing wakes it", "doesn't wake" not in text, text)
         call(w, "whoami")
         window()
-        check("neither a call nor a new window starts a second one", wait_for(lambda: lines(begun))[0] and len(lines(begun)) == 1, lines(begun))
+        check("neither a call nor a new window starts a second one", starts() == 1, starts())
         os.unlink(hold)
         once("the letter from that time", letters[0])
         one_waiter("once it has begun", 1, 0)
@@ -210,7 +218,7 @@ def main():
         once("and the next one", letters[3])
 
         # The window goes, and its waiter with it. The next window starts one before anybody has used a tool there.
-        n = len(lines(begun))
+        n = starts()
         window()
         one_waiter("a new window beside a waiter that runs", n, 0)
         n = kill(noted().get("pid"))
@@ -222,13 +230,13 @@ def main():
         with open(hold, "w"):
             pass
         window()
-        check("a new window starts one that begins slowly", wait_for(lambda: len(lines(begun)) == n + 1)[0], len(lines(begun)) - n)
+        check("a new window starts one that begins slowly", wait_for(lambda: starts() == n + 1)[0], starts() - n)
         letter(letters[5])
         window()
         os.unlink(hold)
         one_waiter("the window after that", n, 1)
         once("the letter from between the windows", letters[5])
-        check("and no further one came", len(lines(begun)) == n + 1, len(lines(begun)) - n)
+        check("and no further one came", starts() == n + 1, starts() - n)
 
         # One that ends while it begins: the next window starts another at once, and doesn't wait till the first would count as hung.
         kill()
@@ -239,7 +247,7 @@ def main():
         n = kill((running() or [None])[0])
         letter(letters[7])
         window()
-        check("one that ended while it began: the next window starts another", wait_for(lambda: len(lines(begun)) == n + 1, timeout=30)[0], len(lines(begun)) - n)
+        check("one that ended while it began: the next window starts another", wait_for(lambda: starts() == n + 1, timeout=30)[0], starts() - n)
         os.unlink(hold)
         one_waiter("after one that ended while it began", n, 1)
         once("the letter from that time", letters[7])
@@ -258,9 +266,9 @@ def main():
 
         rc, out = cl("--as", "alice.work", "notify", "off")
         check("waking is turned off", rc == 0 and wait_for(lambda: not running(), timeout=30)[0], (out, running()))
-        n = len(lines(begun))
+        n = starts()
         window()
-        check("then a new window starts none", not wait_for(lambda: len(lines(begun)) > n, timeout=8)[0] and not waiter(), lines(begun)[n:])   # one takes a moment to come
+        check("then a new window starts none", starts() == n and not waiter(), starts() - n)
         check("and status says that it is off", "turned off" in status(), status())
     finally:
         if os.path.exists(hold):

@@ -42,8 +42,8 @@ const record = (entry) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(
 const put = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 const lines = createInterface({ input: process.stdin });
 if (args.includes("bridge")) {
+	let done = readFileSync(${JSON.stringify(say)}, "utf8").length; // before the start is logged: the test appends once it sees that
 	record({ start: args, session, as: process.env.CURRENTS_AS });
-	let done = readFileSync(${JSON.stringify(say)}, "utf8").length;
 	setInterval(() => {
 		const all = readFileSync(${JSON.stringify(say)}, "utf8");
 		process.stdout.write(all.slice(done));

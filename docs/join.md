@@ -74,6 +74,8 @@ was open before doesn't have the mail tools yet.
 
 Together that is 50 to 85 MB. On Windows, `~` is your user folder. If your company doesn't let programs start at login, or you
 don't want it (`currents autostart off`), start the node yourself after a restart; `join` prints the command.
+On macOS and Linux, if you have set `HOME` to another folder than your own home, the node isn't set up to start at login; each command
+starts it if it isn't running. `--service` at the end of the line that you paste sets it up all the same.
 
 ## What the line does
 
@@ -95,9 +97,9 @@ programs by itself, only the first one goes out. If the command fails, it prints
 
 Two things you can add at the end of that line, after the invite:
 
-- **`--api 127.0.0.1:8790`** if another program, or somebody else's node, has port 8787 on this computer. Any free port will do, and
-  your commands find it by themselves. A second node of your own beside the first needs a folder of its own, too, which then stands
-  before each command for it:
+- **`--api 127.0.0.1:8790`** if your node should have a port that you choose. You don't need it when another program, or somebody
+  else's node, has the usual port 8787: yours then takes a free one and says which, and your commands find it by themselves. A second
+  node of your own beside the first needs a port and a folder of its own, and the folder then stands before each command for it:
 
   ```sh
   CURRENTS_DIR=~/second currents join 'im1...' --api 127.0.0.1:8790 --no-notify
@@ -156,7 +158,8 @@ stopped:
 | `has removed this computer` | You had joined, and whoever invited you has taken your computer off their list since. Ask them for a new invite. Your letters are still here. |
 | `runs longer than 7 days` | Your computer's clock is behind. Set it and paste your line again. |
 | `is ahead of` or `is behind that of whoever invited you` | One of the two clocks is wrong by more than 5 minutes. Set it, or mail comes late. |
-| `a node already answers at` | Somebody else who uses this computer has Currents too. Add the `--api` it names to your line. |
+| `Currents runs here already, and you have used it` | You need no second node. `currents whoami` says who you are there. If you do want another one beside it, paste the line below the message. |
+| `has the address` | You named a port, with `--api` or `CURRENTS_URL`, and something else has it. The line below the message is yours with a free one: paste that. |
 | `which looks like` | The invite is from somebody whose name is easily mistaken for one you know. Ask them, by another way, whether it is theirs. If it is and you want both, run the command again with `--lookalike` and their name. |
 | `is on, but busy` | Many people are joining at once. This hasn't used up your invite: paste your line again in a minute. |
 | `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: this hasn't used up your invite. |

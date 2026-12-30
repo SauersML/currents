@@ -35,7 +35,7 @@ import time
 import work_folder
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SUITES = ["client", "settings", "names", "by_hand", "mistakes", "waking", "codex_turns", "open_sessions", "two_nodes", "network", "big_files", "current",
+SUITES = ["client", "settings", "names", "taken_port", "by_hand", "mistakes", "waking", "codex_turns", "open_sessions", "two_nodes", "network", "big_files", "current",
           "start", "forget", "update", "check", "autostart", "invite", "people", "guest", "join_many", "open_joins:1", "open_joins:2", "trust_held", "tool_calls", "put_out", "trust_lock", "first_hour", "what_helps", "newcomer", "join_sh", "installer", "broken_off", "hub_current", "added", "late_current", "late_keys", "late_writer", "places", "same_name:1", "same_name:2", "same_name:3", "exchange", "agy_program", "hooks", "hook_requests", "no_way", "privacy", "notify",
           "api_guard", "typed", "stand_in", "go_between", "gossip_churn", "receipts", "readers", "kel", "identity", "guest_identity", "recover_again", "mcpl_command", "live:1", "live:2",
           "private_talk", "quiet", "page", "view_load", "ten_guests", "search", "waiting", "last_read", "two_homes", "sessions_in", "reactions", "leaving", "together", "lives:1", "lives:2", "lives:3", "lives:4", "invite_batch", "power_cut", "odd_input", "local_only", "private_files", "goes_wrong", "no_room", "leaves_nothing", "round", "port_taken", "many_agents", "proxy_refuses", "own_first", "turns", "notices", "old_word", "bring_over:1", "bring_over:2"]
@@ -44,7 +44,7 @@ SUITES = ["client", "settings", "names", "by_hand", "mistakes", "waking", "codex
 # About how many seconds each takes, on an Intel Mac with four at once (v0.5.10): the longest start first, and the parts take
 # equally long. One that isn't here counts 60.
 SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names": 240, "live:1": 380, "quiet": 420, "ten_guests": 180,
-           "big_files": 150, "by_hand": 20, "receipts": 130, "network": 130, "added": 110, "current": 200, "hub_current": 160,
+           "big_files": 150, "taken_port": 45, "by_hand": 20, "receipts": 130, "network": 130, "added": 110, "current": 200, "hub_current": 160,
            "notify": 125, "check": 500, "page": 550, "gossip_churn": 100, "waking": 85, "codex_turns": 460, "two_nodes": 95, "invite": 100, "start": 130,
            "first_hour": 75, "what_helps": 45, "newcomer": 60, "join_sh": 150, "mistakes": 73, "live:2": 66, "join_many": 65, "identity": 190, "same_name:1": 390, "same_name:2": 260, "same_name:3": 390, "guest_identity": 40, "recover_again": 60, "readers": 49, "settings": 39, "api_guard": 37,
            "notices": 40, "old_word": 60, "bring_over:1": 490, "bring_over:2": 940, "late_current": 33, "late_keys": 90, "late_writer": 40, "places": 60, "search": 30, "waiting": 40, "last_read": 15, "together": 45, "two_homes": 60, "private_talk": 23, "open_sessions": 22, "autostart": 17, "kel": 15, "go_between": 6,

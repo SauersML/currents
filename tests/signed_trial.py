@@ -279,7 +279,7 @@ try:
         rc, out = b.install(); check("bob: the installer", rc == 0, out)
         rc, out = b.cur("join", inv, "--listen", b.udp, "--api", b.api); check("bob joins: joined as bob", rc == 0 and "joined as bob" in out, out)
     else:
-        rc, out = b.run("bash", "-s", "--", inv, "--listen", b.udp, "--api", b.api, input=open(DIST + "/join.sh").read())
+        rc, out = b.run("bash", "-s", "--", inv, "--service", "--listen", b.udp, "--api", b.api, input=open(DIST + "/join.sh").read())
         check("bob joins with one line, autostart on: done: you are bob", rc == 0 and out.rstrip().endswith("done: you are bob"), out)
         cfg = open(b.p(".currents", "node", "config.json")).read(); check("  at the address it was given", json.loads(cfg)["iroh_port"] == int(b.udp.split(":")[1]), cfg)
     note(out); letters(a, b, "first")

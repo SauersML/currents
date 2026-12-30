@@ -255,7 +255,7 @@ def two_networks(a, work):
         rc, out = cl("rook", "join", first)
         check("an invite that is used up: the reason, then where to look", rc == 1 and "already used" in out and "currents check" in out.partition("already used")[2], out)
         rc, out = cl("rook", "read")
-        check("and no mail or key is made out of it", rc == 1 and "nobody has let this computer in" in out and not os.path.exists(os.path.join(home("rook"), "c", "identities", "wren.json")), out)
+        check("and no mail or key is made out of it", rc == 1 and not os.path.exists(os.path.join(home("rook"), "c", "identities", "wren.json")), out)
         cl("ash", "start", "ash", "--no-relay")
         cl("ash", "current", "new", "party")
         cl("ash", "current", "send", "party", "mine")

@@ -107,10 +107,10 @@ def main():
             got = go(who, "join", line)
             check("a revoked invite: ask for a new one, and why", got[0] == 1 and "ask whoever invited you for a new invite" in got[1]
                   and "> the invite was revoked" in got[1], got[1])
-            was = load(who, "node", "members.json")["network"]
+            check("and nothing of it is left", not os.path.exists(at(who, "node", "config.json")) and not os.path.exists(at(who, "node", "data")), os.listdir(at(who, "node")))
             got = go(who, *(words or ("join", invite("heron", who))))
             check("then %s works" % (" ".join(words) if words else "an invite of another network"),
-                  got[0] == 0 and load(who, "node", "members.json")["network"] != was, got[1])
+                  got[0] == 0 and os.path.exists(at(who, "node", "config.json")), got[1])
         got = go("cedar", "join", invite("moss", "elm"))
         check("who is in a network stays in it, and reads how to be in two", got[0] == 1 and "CURRENTS_DIR" in got[1] and "--api" in got[1], got[1])
         ports["elm"] = (free_port(socket.SOCK_DGRAM), free_port())

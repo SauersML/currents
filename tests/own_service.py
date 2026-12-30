@@ -30,6 +30,7 @@ def runs():
 if "print" in a: print("\tpid = %%d" %% pid)
 elif "show" in a: print(pid)
 elif "reset-failed" in a and os.path.exists(refuses) and open(refuses).read() == "once": os.unlink(refuses)
+elif "bootstrap" in a and os.path.exists(refuses): sys.exit(1)
 elif "restart" in a or "kickstart" in a:
     if runs(): os.kill(pid, signal.SIGTERM)
     while runs(): time.sleep(0.1)
@@ -144,30 +145,32 @@ def main():
             os.unlink(runs)
             os.rename(runs + ".kept", runs)
         # A script that would start nothing any more: said while the node still runs, and that one goes on.
-        before = [pid for pid, line in im.command_lines().items() if line.endswith(" run " + config)]
-        for what, text, mode in (("is gone", None, 0), ("may not be run", 'exec "%s" run "$1"' % own, 0o600), ("starts a program that doesn't run here", 'exec "%s.broken" run "$1"' % own, 0o700)):
-            if text is None:
+        before = [pid for pid, cmd in im.command_lines().items() if cmd.endswith(" run " + config)]
+        for what, line, mode in (("is gone", None, 0), ("may not be run", 'exec "%s" run "$1"' % own, 0o600), ("starts a program that doesn't run here", 'exec "%s.broken" run "$1"' % own, 0o700)):
+            if line is None:
                 os.rename(script, script + ".away")
             else:
                 with open(script, "w") as f:
-                    f.write("#!/bin/sh\n# as before: exec '%s' run\n%s\n" % (own, text))
+                    f.write("#!/bin/sh\n# as before: exec '%s' run\n%s\n" % (own, line))
                 os.chmod(script, mode)
                 with open(own + ".broken", "w") as f:
                     f.write("no program")
                 os.chmod(own + ".broken", 0o700)
             rc, out = cl("restart")
             check("a script that %s: nothing is stopped, and it is said" % what, rc == 1 and "nothing was changed, as the node wouldn't start again: " + file in out
-                  and before == [pid for pid, line in im.command_lines().items() if line.endswith(" run " + config)], (out, before))
-        if sys.platform != "darwin":
-            service(own, "run", config)
-            for how in "once", "always":
-                with open(os.path.join(home, "refuses"), "w") as f:
-                    f.write(how)
-                rc, out = cl("restart")
-                pid = int(open(os.path.join(home, "service.pid")).read())
-                check("systemd refuses %s: %s" % (how, "it is asked again, and has the node" if how == "once" else "the node runs, and it is said that nothing starts it again"),
-                      rc == 0 and "the node runs again" in out and ("but not by its service" in out) == (how == "always") and bool(im.proc_start(pid)) == (how == "once"), out)
-            os.unlink(os.path.join(home, "refuses"))
+                  and before == [pid for pid, cmd in im.command_lines().items() if cmd.endswith(" run " + config)], (out, before))
+        # The system refuses, as systemd does after five starts in ten seconds: then what it starts is started without it.
+        service(own, "run", config)
+        for how in ("always",) if sys.platform == "darwin" else ("once", "always"):
+            with open(os.path.join(home, "refuses"), "w") as f:
+                f.write(how)
+            rc, out = cl("restart")
+            alone = [pid for pid, cmd in im.command_lines().items() if cmd.endswith(" run " + config)]
+            with open(os.path.join(home, "service.pid")) as f:
+                served = int(f.read()) in alone
+            check("the system refuses (%s): %s" % (how, "it is asked again, and has the node" if how == "once" else "the node runs, and it is said that nothing starts it again"),
+                  rc == 0 and len(alone) == 1 and "the node runs again" in out and ("but not by its service" in out) == (how != "once") and served == (how == "once") and "its program: " + own in out, (out, alone, served))
+        os.unlink(os.path.join(home, "refuses"))
         # A program that somebody built, newer than what is installed.
         install("0.4.9")
         service(own, "run", config)

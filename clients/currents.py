@@ -5834,8 +5834,13 @@ def service_words(file):
         return [str(its["Program"]), *words[1:]] if isinstance(its, dict) and its.get("Program") else words
     command = ""
     for path in unit_files(file):
-        with open(path, encoding="utf-8", errors="surrogateescape") as f:
-            lines, part = f.read().splitlines(), ""
+        try:
+            with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                lines, part = f.read().splitlines(), ""
+        except OSError:
+            if path == file:
+                raise
+            continue  # systemd of this user can't read that drop-in either
         while lines:
             line = lines.pop(0)
             while line.endswith("\\") and lines:  # it goes on in the next one, past comments
@@ -6370,6 +6375,7 @@ def restart_node(a, config):
     log, started, before_it, told = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config), 0
     served = bool(by and by())
     if not served:
+        exe = exe or by and its or program()  # before anything is stopped: what the service starts, if that is a program, as it was tried
         stop(pids)
         if not gone(15):  # one that hangs
             for p in pids:
@@ -6377,7 +6383,6 @@ def restart_node(a, config):
         if not gone(15):
             raise Fail("the node did not stop; try this again in a minute")
         store_free(config, 15)  # if it isn't, the new node says who has it
-        exe = exe or program()
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
     look = until - 55

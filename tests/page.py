@@ -436,7 +436,7 @@ def links_as_they_go(d):
     d.js("window.goesTo = s => { const b = asLetterText(s), a = b.querySelector('a'); a.onpointerdown(); const own = a.textContent.match(/ \\((https:.*)\\)$/); "
          "return [own ? own[1] : a.textContent, decodeURI(a.href), !!own || b.textContent === written(s).replaceAll('**', '').replace(/(garden[^ ]*)\\u202e(?=[a-z/.])/, '$1')]; }; "
          "window.asLetterText = s => { const b = el('div', 'text'); renderText(b, s); return b; }; 1")
-    beans = "https://garden.example/beans"
+    beans, persian = "https://garden.example/beans", "https://garden.example/\u0645\u06cc\u200c\u0631\u0648\u062f"  # U+200C is part of that word
     for what, text, goal in (
             ("nothing", link, link), ("one override", "\u202e" + link, link), ("70 overrides", "\u202e" * 70 + link, link), ("in bold", "\u202e**" + link + "**", link),
             ("an override at its end", beans + "\u202e", beans), ("an override at its end, and words", beans + "\u202e and peas", beans), ("an override in the middle", beans + "\u202e/peas", beans + "/peas"), ("an override in the computer's name", "https://garden\u202e.example/beans", beans),
@@ -444,7 +444,9 @@ def links_as_they_go(d):
             ("a mark behind a full stop", peace + " " + beans + ".\u200f", beans), ("Hebrew in it", peace + " " + beans + "/" + peace, beans + "/" + peace),
             ("words of its own", "%s [%s](%s)" % (peace, peace, link), link), ("an override in its words", "[\u202eabc](%s)" % link, link),
             ("words of its own, and an override at its end", "[beans](%s\u202e)" % beans, beans), ("words of its own, and an override in the middle", "[beans](%s\u202e/peas)" % beans, beans + "/peas"),
-            ("words of its own, and an override in front", "[beans](\u202e%s)" % beans, beans), ("words of its own, and a mark", "%s [%s](%s\u200f)" % (peace, peace, beans), beans)):
+            ("words of its own, and an override in front", "[beans](\u202e%s)" % beans, beans), ("words of its own, and an override in the computer's name", "[beans](https://garden\u202e.example/beans)", beans),
+            ("a Persian word in it", persian, persian), ("a Persian word in it, words of its own, and an override", "[beans](\u202e%s\u202e)" % persian, persian),
+            ("characters that nobody sees", "https://gar\u200bden.example/\u2060be\ufeffans\u200b", beans), ("words of its own, and a mark", "%s [%s](%s\u200f)" % (peace, peace, beans), beans)):
         got = d.js("goesTo(%s)" % json.dumps(text))
         check("a link goes where it says: %s" % what, got == [goal, goal, True], ascii(got))
     # Hebrew within the address turns only itself: the computer it goes to stands in front.

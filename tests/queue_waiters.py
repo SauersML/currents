@@ -259,7 +259,8 @@ def main():
         check("waking is turned off", rc == 0 and wait_for(lambda: not running(), timeout=30)[0], (out, running()))
         n = len(lines(begun))
         window()
-        check("then a new window starts none", len(lines(begun)) == n and not waiter() and "turned off" in status(), (lines(begun)[n:], status()))
+        check("then a new window starts none", not wait_for(lambda: len(lines(begun)) > n, timeout=8)[0] and not waiter(), lines(begun)[n:])   # one takes a moment to come
+        check("and status says that it is off", "turned off" in status(), status())
     finally:
         if os.path.exists(hold):
             os.unlink(hold)

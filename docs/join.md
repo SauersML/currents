@@ -142,6 +142,19 @@ Its line of codes is explained in [networks.md](networks.md#the-codes), which al
 it, your next command does. `currents stop` stops it, and says whether it comes back by itself at your next login or when the computer starts again. Your line says when a newer version is out, with the
 command that updates; it updates nothing itself.
 
+**Without the installer, on Windows.** You can use the downloaded `currents-node-x86_64-windows.exe` as it is: `currents start NAME --bin PATH`
+(or `join` with `--bin PATH`) starts it. If you rename or move the file later, stop the node first, and then say once where the file is:
+
+```powershell
+currents stop
+Rename-Item C:\PATH\currents-node-x86_64-windows.exe currents-node.exe
+currents restart --bin C:\PATH\currents-node.exe
+```
+
+From then on a plain `currents restart` and the start at login take that file. If you have turned the start at login off, nothing is noted:
+then give `--bin PATH` with each restart. If you start the file yourself with
+`Start-Process`, Windows may ask first whether to open it, because it was downloaded.
+
 A node that is gone for good, its folder deleted, say, still has its address noted here, and a new one is not set up in its
 place. `currents forget` lists what was seen, `currents forget PORT` shows what is left of one, and with `--yes` that is put aside
 in a folder `unused-*`. Nothing is deleted. It refuses while something answers at that address or the system starts the node.

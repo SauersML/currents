@@ -6374,6 +6374,91 @@ def windows_nodes_name():
     print("ok: on Windows the node is known under the name of its file in a release")
 
 
+def moved_program():
+    """The node's program was renamed or moved: a restart names what helps, and `restart --bin` once is enough, also for the start at login.
+    One that turned that start off stays without it, and a file that doesn't start isn't noted."""
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        config, note, gone = os.path.join(d, "config.json"), os.path.join(d, "autostart.json"), os.path.join(d, "old", "currents-node-x86_64-windows.exe")
+        works, broken = sys.executable, os.path.join(d, "broken")  # each program that answers to --version will do
+        with open(broken, "w") as f:
+            f.write("no program")
+        os.chmod(broken, 0o700)
+
+        def fresh(windows=True, service=None, comes=True):
+            im = load()
+            im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, name="nt" if windows else "posix"))
+            im.known_node, im.started = lambda c: (service, "org.currents.node" if service else None, []), []
+            im.left_without_room = im.note_proxy = im.store_free = im.waits_for_room = im.use_node = lambda *a: None
+            im.own_node_up, im.whose_node = lambda c: comes, lambda c: (None, "key")
+            im.others_node, im.restrict = lambda *a: "", lambda *a, **k: None
+            im.why_ended = lambda *a: "its store is damaged"
+            im.node_config = lambda c: (c, None, None, "members.json")
+            im._run_key = lambda do: (_ for _ in ()).throw(AssertionError("the start at login was touched"))
+
+            def spawn(exe, config, env=None):
+                im.started.append((exe, (env or {}).get("HTTPS_PROXY")))
+                return SimpleNamespace(pid=4711, log_began=0, poll=lambda: None if comes else 1)
+            im.spawn_node = spawn
+            im.time = SimpleNamespace(**dict({n: getattr(time, n) for n in dir(time)}, sleep=lambda s: None, monotonic=iter(range(0, 10 ** 6, 5)).__next__))
+            return im
+
+        def restart(im, exe=None):
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    im.restart_node(SimpleNamespace(bin=exe, config=config), config)
+            except im.Fail as e:
+                return str(e)
+
+        def noted(value=None):
+            if value is not None:
+                with open(note, "w") as f:
+                    json.dump(value, f)
+            return json.load(open(note)) if os.path.exists(note) else None
+        was = {"env": {"HTTPS_PROXY": "http://proxy.work:3128"}, "bin": gone}
+
+        # Renamed or moved: a plain restart says so and what helps, and starts nothing.
+        noted(was)
+        im = fresh()
+        said = restart(im) or ""
+        assert "isn't at %s any more" % gone in said and "currents restart" in said and "--bin PATH" in said and im.INSTALL in said, said
+        assert not im.started and noted() == was, (im.started, noted())
+        # With its place it starts, with the proxy as before, and from then on without it. The start at login itself isn't touched (_run_key).
+        assert restart(im, works) is None and noted() == dict(was, bin=works), noted()
+        assert restart(im) is None and im.started == [(works, "http://proxy.work:3128")] * 2, im.started
+        # `start --bin` and `join --bin` for a node that is there and off do the same.
+        noted(was)
+        im = fresh()
+        im.came_up, im.runs_node, im.started_pid = lambda c: False, lambda c: False, lambda c: 1
+        im.service_file, im.start_node = lambda c: None, lambda exe, c: 4711
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert im.bring_up(config, SimpleNamespace(bin=works)) is True and noted() == dict(was, bin=works), noted()
+        # One that doesn't run here, and one whose node ends at its start: the note stays.
+        noted(was)
+        assert "doesn't run here" in (restart(fresh(), broken) or "") and noted() == was, noted()
+        said = restart(fresh(comes=False), works) or ""
+        assert "its store is damaged" in said and noted() == was, (said, noted())
+        # A path that is wrong as typed is said as before, not as one that was noted.
+        assert "any more" not in (restart(fresh(), gone) or ""), noted()
+        # Without a program in the note, or without a note (`autostart off`), nothing is written.
+        for left in ({"env": was["env"]}, None):
+            os.unlink(note) if left is None else noted(left)
+            assert restart(fresh(), works) is None and noted() == left, noted()
+        # macOS and Linux: the file of the service names the program, and restart --bin doesn't change that file.
+        unit = os.path.join(d, "currents-node.service")
+        with open(unit, "w") as f:
+            f.write("[Service]\nExecStart=%s run %s\n" % (os.path.join(d, "old", "currents-node"), config))
+        im = fresh(windows=False, service=unit)
+        im.sys = SimpleNamespace(**dict({n: getattr(sys, n) for n in dir(sys)}, platform="linux"))
+        im.shutil = SimpleNamespace(**dict({n: getattr(shutil, n) for n in dir(shutil)}, which=lambda *a, **k: "/bin/systemctl"))
+        im._quiet = lambda *a: SimpleNamespace(returncode=0, stdout="0")
+        said = restart(im) or ""
+        if os.name != "nt":
+            assert "isn't at %s any more" % os.path.join(d, "old", "currents-node") in said and "put it back there: " + unit in said and "--bin" not in said, said
+    print("ok: a node's program that was renamed or moved is named once, and the start at login goes with it")
+
+
 def helper_that_reads_nothing():
     """A helper of the mail tools that hangs before it has read a long letter: the call is given up in time, and the helper ends."""
     im, started = load(), []
@@ -7724,6 +7809,7 @@ if __name__ == "__main__":
     remove_with_config_port()
     number_goes_to_another_node()
     windows_nodes_name()
+    moved_program()
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
     little_is_loaded()

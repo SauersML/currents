@@ -4827,6 +4827,7 @@ def bring_up(config, a):
     except NodeStopped as e:
         raise Fail("this computer's node stopped at start: %s. Run this again when that is solved (config: %s, log: %s)"
                    % (e, config, os.path.join(os.path.dirname(config), "node.log")))
+    keep_program(config, getattr(a, "bin", None))
     sys.stderr.write("currents: this computer's node was not running; started it (pid %d)\n" % pid)
     return True
 
@@ -5670,6 +5671,36 @@ def login_file(config):
         return path, {}
 
 
+def keep_program(config, exe):
+    # Windows: the node was started with EXE, which somebody named. Where a program is noted for its start at login, that is this one from
+    # now on, so a file that was renamed or moved is named once. Without such a note nothing is written: whoever turned that start off
+    # (`autostart off` takes the note away) wants it so.
+    if os.name != "nt" or not exe:
+        return
+    file, kept = login_file(config)
+    exe = os.path.abspath(exe)
+    if not kept.get("bin") or kept["bin"] == exe:
+        return
+    try:
+        write_private(file, json.dumps(dict(kept, bin=exe)))
+    except OSError as e:
+        sys.stderr.write("currents: the node runs, but where its program is now could not be written into %s: %s\n" % (file, e.strerror or e))
+
+
+def program_gone(exe, config, by=None):
+    # What to say when the node's program isn't where our note, or BY, the file of a service, has it; "" when it is there.
+    try:
+        os.stat(exe)
+    except (FileNotFoundError, NotADirectoryError):
+        again = start_line(config)
+        return "the node's program isn't at %s any more. %s. To get it anew: %s" % (
+            exe, "If you moved or renamed it, put it back there: %s starts it from that place" % by if by
+            else "If you moved or renamed it: %s --bin PATH, with the path where it is now" % again, INSTALL)
+    except OSError:
+        pass
+    return ""
+
+
 def installed_node():
     return os.path.join(os.path.expanduser("~"), ".local", "bin", "currents-node" + (".exe" if os.name == "nt" else ""))
 
@@ -5737,7 +5768,7 @@ def cmd_run_node(a):
                                  env=dict(kept.get("env", {}), **os.environ),
                                  creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
         except OSError as e:  # nobody sees what pythonw says
-            log.write(("currents: the node did not start at login: %s: %s\n" % (exe, e)).encode())
+            log.write(("currents: the node did not start at login: %s\n" % (program_gone(exe, config) or "%s: %s" % (exe, e))).encode())
             raise
     with open(os.path.join(folder, "node.pid"), "w") as f:
         f.write("%d\n" % p.pid)
@@ -5873,6 +5904,8 @@ def cmd_restart(a):
             for name in ("CURRENTS_DIR", "ISLANDMAIL_DIR"):
                 os.environ.pop(name, None)
         done = bring_over(old, a.bin)
+        if done is not None:
+            keep_program(default_config(), a.bin)
         if done:
             print("the node runs again. What was here under the old name, %s, is now under Currents, in ~/.currents; the old paths and commands lead there" % OLD_NAME)
         elif done is False:
@@ -5980,14 +6013,17 @@ def restart_node(a, config):
 
     kept = login_file(config)[1] if os.name == "nt" else {}
 
-    def runs(exe):
+    def runs(exe, noted=True):
+        away = noted and program_gone(exe, config, file if by else None)
+        if away:
+            raise Fail("nothing was changed: " + away)
         why = run_exe(exe, "--version")[1]
         if why is not None:
             raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (exe, why))
 
     def program():
         exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
-        runs(exe)
+        runs(exe, noted=not a.bin)
         return exe
     # While the node still runs: one that can't be started again isn't stopped.
     exe = None if by else program()
@@ -6062,6 +6098,7 @@ def restart_node(a, config):
             other = others_node(config)
             raise Fail("%s (log: %s)" % (other, log) if other else "the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
+    keep_program(config, None if by else a.bin)
     print("the node runs again")
     if whose_node(config)[1] is None:
         sys.stderr.write("currents: this node's own key can't be read here, so it could not be compared with the one of the node that answers\n")

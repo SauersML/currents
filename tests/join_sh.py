@@ -104,7 +104,7 @@ def main():
             pass
 
     names_check = re.compile(r"what works on this computer and what doesn't, with what helps: \S*currents check$", re.M)
-    for who in ("moss", "bob", "fern", "kelp"):
+    for who in ("moss", "bob", "fern", "kelp", "reed"):
         install(who)
     try:
         rc, out = currents("moss", "start", "moss", "--no-relay", *fresh("moss"))
@@ -117,6 +117,22 @@ def main():
         check("a refused join names check, after the reason", rc == 1 and "the invite was revoked" in out and names_check.search(out.partition("was revoked")[2]), out)
         check("a newer version is named once, with the one command", out.count("a newer version is out, v99.0.0.") == 1 and
               re.search(r"To update: curl -fsSL https://github.com/SauersML/currents/releases/latest/download/install.sh \| bash && \S+/currents restart$", out, re.M), out)
+        node = home("fern", ".currents", "node", "config.json")
+        check("nothing of it is left, and no program", not os.path.exists(node) and not im.node_processes(node), os.listdir(os.path.dirname(node)))
+
+        # The port that the line names is another program's.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", ports["reed"][0]))
+            s.listen(5)
+            line = invite("reed")
+            rc, out = paste("reed", line, "--no-test")
+            with open(os.path.join(work, "join.sh"), encoding="utf-8") as f:  # as with curl: the script comes on stdin
+                p = subprocess.run(["bash", "-s", "--", line, "--no-service", *fresh("reed")], env=env("reed"), cwd=home("reed"), stdin=f, capture_output=True, text=True, timeout=300)
+        whole = re.search(r"(?m)^  (bash \S+/join\.sh im1\w+ .*--no-service --no-test --api 127\.0\.0\.1:\d+)$", out)
+        check("a port that is taken: what was pasted, whole, with a free one", rc == 1 and whole and whole[1].count("--api") == 1, out)
+        check("and with curl", p.returncode == 1 and re.search(r"(?m)^  curl -fsSL https://github\.com/SauersML/currents/releases/latest/download/join\.sh \| bash -s -- %s .* --api 127\.0\.0\.1:\d+$" % line, p.stdout + p.stderr), p.stdout + p.stderr)
+        rc, out = run("reed", "bash", "-c", whole[1] if whole else "false")
+        check("that line works as it is", rc == 0 and out.splitlines()[-1] == "done: you are reed", out)
         line = invite("fern")
         stop("moss")
         rc, out = paste("fern", line, "--no-test", release="v0.0.1")

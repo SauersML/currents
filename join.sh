@@ -44,6 +44,15 @@ LABEL=org.currents.node UNIT=currents-node
 LABEL="${CURRENTS_SERVICE_LABEL:-${ISLANDMAIL_SERVICE_LABEL:-$LABEL}}"
 LOG="$IM/join.log"
 
+# What was pasted, without --api: where another program has the node's port, the client says the whole line with a free one.
+if [ -f "${BASH_SOURCE[0]:-}" ]; then LINE="bash $(printf %q "${BASH_SOURCE[0]}")"
+else LINE="curl -fsSL https://github.com/$REPO/releases/${RELEASE:+download/}${RELEASE:-latest/download}/join.sh | bash -s --"; fi
+skip=""
+for w in "$@"; do
+    if [ -n "$skip" ]; then skip=""; elif [ "$w" = --api ]; then skip=1; else LINE="$LINE $(printf %q "$w")"; fi
+done
+export CURRENTS_JOIN_LINE="$LINE"
+
 INVITE="" START="" TEST_TO="" TEST=1 API="" LISTEN="" SERVICE=1 REF="" FROM="" KEEP=""
 die() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; exit 1; }
 no() { printf 'currents: error: %s. Nothing was changed.\n' "$*" >&2; exit 1; }   # before anything is done, so without a log
@@ -95,6 +104,12 @@ why() {  # its last line, when it failed; with the line before it, when the last
 look_here() { say "what works on this computer and what doesn't, with what helps: $TYPED check"; }   # `check` is there from 0.5.6 on
 refused() {  # the client's lines on a web proxy that refuses the relays, if this run met one
     tail -n "+$((lines + 1))" "$LOG" | awk '/not connected yet: the web proxy of this network refuses/ {on = 1} on'
+}
+port_said() { tail -n "+$((lines + 1))" "$LOG" | grep -E '^currents: (.* has the usual address |what this join set up is still )' || true; }   # what the client did about a taken port, or couldn't clear away
+paste_this() {  # the client's last line, when it is the whole line to paste, with what it says before that
+    tail -n 1 "$LOG" | grep -q '^  .* --api [0-9.:]*$' || return 0
+    printf 'currents: error: %s\n' "$(tail -n 2 "$LOG" | sed 's/^currents: //')" >&2
+    exit 1
 }
 failed() { printf 'currents: error: %s (log: %s)\n' "$*" "$LOG" >&2; look_here >&2; exit 1; }   # for a join that failed
 
@@ -293,8 +308,9 @@ if [ -n "$NAME" ] && [ -z "$INVITE" ]; then
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
 elif [ -n "$START" ]; then
     say "making the first node of a new network, for $START"
-    run "$IMC" start "$START" ${API:+--api "$API"} ${LISTEN:+--listen "$LISTEN"} || die "$(why)"
+    run "$IMC" start "$START" ${API:+--api "$API"} ${LISTEN:+--listen "$LISTEN"} || { paste_this; die "$(why)"; }
     NAME="$START"
+    port_said
     say "computers in this network find each other through iroh's public relays, which see which computers talk, never what they say"
 elif [ -n "$INVITE" ] && [ ${#NAMES[@]} = 0 ] && [ -n "$NAME" ] && [ -f "$IM/selftest-$NAME.ok" ] && [[ "$(tail -n 1 "$LOG")" == *expired* ]]; then
     node_up || { say "starting the node"; start_node_bg || die "the node did not start; see $IM/node/node.log"; }
@@ -326,8 +342,11 @@ else
     jout=$("$IMC" "${jargs[@]}" 2>>"$LOG") || {
         shown=$(refused)
         if [ -n "$shown" ]; then printf '%s\n' "$shown" >&2; exit 1; fi
+        paste_this
+        port_said
         failed "join failed: $(why)"
     }
+    port_said
     printf '%s\n' "$jout" >>"$LOG"
     # Programs from before v0.5.6 stay when they are installed, and don't say whether an earlier try went through.
     if ! printf '%s\n' "$jout" | grep -Eq '^(already )?joined as ' && knows "$NAME" "$INVITER"; then

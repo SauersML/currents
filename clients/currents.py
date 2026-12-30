@@ -109,7 +109,8 @@ if __name__ == "__main__":
         os.environ["CURRENTS_" + sys.argv[1][2:].upper()] = sys.argv[2]
         del sys.argv[1:3]
 
-MAIL = env_var("URL", "http://127.0.0.1:8787").rstrip("/")
+USUAL = "127.0.0.1:8787"  # where a node answers unless its config says something else
+MAIL = env_var("URL", "http://" + USUAL).rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
 VERSION = "0.5.17"  # as in Cargo.toml (tests/check.py compares the two)
@@ -4065,6 +4066,14 @@ def own_node():
             pass  # a config that can't be read: the usual address
 
 
+def before_commands():
+    # What each command needs before it to reach the node at MAIL, "" where it finds that by itself: by the config in the usual place.
+    url = env_var("URL")
+    if MAIL == "http://" + USUAL and url is None or at_own_address(default_config()) and (url is None or url.rstrip("/") == MAIL):
+        return ""
+    return "CURRENTS_URL=%s " % MAIL
+
+
 def use_node(cfg):
     global MAIL
     MAIL = checked_node_url("http://" + cfg.get("api_listen", "127.0.0.1:8787").replace("localhost:", "127.0.0.1:"))
@@ -4319,23 +4328,57 @@ def cmd_nodekey(a):
         print(new_node_key(node_exe(a), os.path.dirname(config)))
 
 
-def no_node_at(api):
-    # Before a host without a config is set up: nothing answers at API, and no node has before. One that has keeps its
+def free_api():
+    # An address near the usual one that nothing holds now, and where no node of this user has been. Not one that the system hands out by
+    # itself: after a restart of the computer another program might have that.
+    first, known = int(USUAL.rpartition(":")[2]), known_nodes()
+    for port in range(first + 1, first + 100):
+        if "http://127.0.0.1:%d" % port in known:
+            continue
+        with contextlib.suppress(OSError, OverflowError), socket.socket() as s:
+            if os.name == "nt":  # else Windows shares a port that another program has on all addresses
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind(("127.0.0.1", port))
+            return "127.0.0.1:%d" % port
+    raise Fail("no port from %d to %d is free on this computer; nothing was changed. Name another one: --api 127.0.0.1:PORT" % (first + 1, first + 99))
+
+
+def same_line(api):
+    # The line that was typed, whole and with API, on a line of its own to paste. join.sh says what was pasted into the terminal.
+    line, words = env_var("JOIN_LINE"), sys.argv[1:]
+    if env_var("JOIN_SH") and line:
+        return "\n  %s --api %s" % (line, api)
+    for i in range(len(words) - 1, -1, -1):
+        if words[i] == "--api":
+            del words[i:i + 2]
+        elif words[i].startswith("--api="):
+            del words[i]
+    return "\n  " + as_typed("currents", *(["--dir", DIR] if env_var("DIR") else []), *words, "--api", api)
+
+
+def no_node_at(a, config):
+    # Before a host without a config is set up: nothing answers at --api, and no node of this user has before. One that has keeps its
     # config elsewhere and may only be restarting: a new node would take its port and cut its agents off from their
-    # mail.
-    use_node({"api_listen": api})
+    # mail. Where another has the usual address, and none was asked for, this node gets one of its own: its config says which, and the
+    # commands go by that.
+    use_node({"api_listen": a.api})
     just_starting()
     up = node_up()
     if up or taken_by_another():
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            free = s.getsockname()[1]
-        if not up:
-            raise Fail("another program on this computer has the address %s, where the node would answer; nothing was changed. Give the node a "
-                       "port of its own: the same command with --api 127.0.0.1:%d" % (urllib.parse.urlsplit(MAIL).netloc, free))
-        raise Fail("a node already answers at %s, and it isn't set up in %s. If it is yours, give its --config CONFIG.json. If it is "
-                   "somebody else's who uses this computer, give yours a port of its own: the same command with --api 127.0.0.1:%d"
-                   % (MAIL, os.path.dirname(default_config()), free))
+        if has_config(config):  # the same command run twice: it is that one's
+            raise Fail("another command is setting up this computer's node right now; run this again")
+        free, at = free_api(), urllib.parse.urlsplit(MAIL).netloc
+        if up and MAIL in known_nodes():
+            raise Fail("Currents runs here already, and you have used it: a node answers at %s. So nothing was changed. Who you are there: currents "
+                       "whoami. For a second one beside it:%s" % (at, same_line(free)))
+        who = "somebody else's Currents, or one that was set up by hand," if up else "another program"
+        if a.api != USUAL or env_var("URL") is not None:
+            raise Fail("%s has the address %s on this computer; nothing was changed. This is the same with a port that is free:%s" % (who, at, same_line(free)))
+        a.api = free
+        use_node({"api_listen": free})
+        sys.stderr.write("currents: %s has the usual address %s on this computer, so your node answers at %s. That changes nothing for you%s\n" % (
+            who, at, free, "" if a.config else ": each command finds it by itself"))
+        return
     if MAIL in known_nodes():
         raise Fail("this computer has had a node at %s, and it may only be restarting; nothing was changed. If it stays away, "
                    "start it the way it was started. For a second node beside it: --api 127.0.0.1:PORT. If the old one is gone "
@@ -4719,7 +4762,7 @@ def nothing_there(config, a):
     # Before a first run, while nothing is written yet: Fail when it can't work, or when a node is at --api already. False:
     # that is the node of CONFIG, just set up by the same command run twice.
     try:
-        no_node_at(a.api)
+        no_node_at(a, config)
         listen_port(a)
     except Fail:
         if has_config(config):
@@ -4786,8 +4829,8 @@ def start_network(a, config, name, invite):
         if relay == ["n0"]:
             sys.stderr.write("currents: computers in this network find each other through iroh's public relays, which see "
                              "which computers talk, never what they say (yours instead: --relay URL; none: --no-relay)\n")
-    if MAIL != "http://127.0.0.1:8787":
-        sys.stderr.write("currents: your node is not at the usual address: set CURRENTS_URL=%s for your commands\n" % MAIL)
+    if before_commands():
+        sys.stderr.write("currents: your node is not at the usual address: set %sfor your commands\n" % before_commands())
     set_main_name(name)
     autostart_after(a, config)
 
@@ -7822,6 +7865,31 @@ def ends_when_asked(config, gone):
     return True
 
 
+def undo_first_run(config, had):
+    # The invite was refused, and this join has set up the node of CONFIG a moment ago: that goes again, all but what was there before (HAD:
+    # a node key by `nodekey`, a log). Nobody was let in, so no letter and no key of an agent is in it. Where that fails, it is said what stays.
+    folder = os.path.dirname(config)
+    try:
+        if not never_joined(config) or service_file(config):
+            raise Fail("it is in use")
+        stop_for_good(config)
+        for n in network_files(folder)[::-1]:  # the config first: without it nothing starts this node again
+            path = os.path.join(folder, n)
+            if n in had or not os.path.lexists(path):
+                continue
+            if os.path.isdir(path) and not os.path.islink(path):
+                _while_open_elsewhere(shutil.rmtree, path)
+            else:
+                _while_open_elsewhere(os.unlink, path)
+        known = known_nodes()  # it wasn't in there before (no_node_at), and the next try would take it for a node that is only restarting
+        if known.pop(MAIL, None):
+            write_private(known_nodes_path(), json.dumps(known, indent=1))
+        _node_info.clear()
+    except (Fail, OSError) as e:
+        sys.stderr.write("currents: what this join set up is still in %s (%s). It does no harm: the next join or start clears it away\n"
+                         % (folder, _one_line(str(e))))
+
+
 def stop_for_good(config):
     # Stops the node of CONFIG, also one that launchd or systemd runs. Returns whether one of them does.
     file = service_file(config)
@@ -8108,7 +8176,7 @@ def join_network(a, config, inv):
         for name in inv["names"]:
             if os.path.exists(ident_path(name)):
                 other_network(_read_identity(name), inv["network"])
-    fresh = moving or not has_config(config) and nothing_there(config, a)
+    fresh, had = moving or not has_config(config) and nothing_there(config, a), None
     if fresh and not moving and inv["for_key_prefix"]:
         for_this_key(inv, config, a)
     with setting_up(config):
@@ -8140,6 +8208,8 @@ def join_network(a, config, inv):
             if network != inv["network"] and not make_room(config):
                 raise Fail("this computer's node (%s) is on another network than the invite; nothing was changed. Run the same again" % config)
         if not has_config(config):
+            folder = os.path.dirname(config)
+            had = [n for n in ("node.seed", "node.log") if os.path.lexists(os.path.join(folder, n))]
             first_run(config, inv, a)
         elif not moving and not bring_up(config, a):
             raise Fail("the node for %s is not running. %s" % (config, start_again(config)))
@@ -8192,6 +8262,8 @@ def join_network(a, config, inv):
                 cmd_restart(argparse.Namespace(config=config, bin=a.bin))
             out = ask()
     except Fail as e:
+        if had is not None and str(e).startswith("409 /api/joins: the inviting node refused") and "try again" not in str(e):
+            undo_first_run(config, had)
         said = join_refusal(str(e).removeprefix("503 /api/joins: "))
         if "has removed this computer" in said:
             said = said.removeprefix("409 /api/joins: ")
@@ -8255,7 +8327,7 @@ def join_network(a, config, inv):
         # A node older than this client. The inviter's key comes only from a computer that has let this one in.
         before = any(_addr(n["name"]) == _addr(out["from"]) for n in api(ident, "GET", "/api/names")["names"])
     names = ", ".join(out["names"])
-    url = "CURRENTS_URL=%s " % MAIL if MAIL != "http://127.0.0.1:8787" else ""
+    url = before_commands()
     who = _name(out["from"]) if out["from"] else "THEIR-AGENT"
     if out["joined"] or before:
         with contextlib.suppress(FileNotFoundError):
@@ -9652,7 +9724,7 @@ def show_welcome(ident, inviter=""):
     print("\n".join(map(_one_line, as_it_wakes(text).split("\n"))))
     if check_refused():
         print("What works here: letters between the agents on this computer, and letters as files. What doesn't: " + NOBODY_THERE.rstrip())
-    if MAIL != "http://127.0.0.1:8787":
+    if before_commands():
         print("Your node is not at the usual address: put CURRENTS_URL=%s before these commands" % MAIL if os.name != "nt" else
               "Your node is not at the usual address: first run $env:CURRENTS_URL='%s'" % MAIL)
     return True

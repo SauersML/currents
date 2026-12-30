@@ -220,7 +220,7 @@ def main():
         check("it says how to let somebody in", rows["joined"]["state"] == "note" and rows["joined"]["do"] == "currents invite --name NAME", str(rows))
         check("version, clock and disk", rows["program"]["state"] == rows["clock"]["state"] == "good" and im.VERSION in rows["program"]["says"], str(rows))
 
-        # A join that is refused leaves a node behind, and perhaps a key: that is not joined.
+        # A join that is refused leaves nothing behind.
         invite("heron")  # stays open: with none, moss's node closes its network after a few seconds, and nobody would refuse
         spent = invite("biscuit")
         rc, out = cl("a", "invite", "revoke", "biscuit")
@@ -229,12 +229,11 @@ def main():
         rc, out = cl("b", "join", spent, *fresh("b"))
         check("the join is refused: the reason, then where to look", rc == 1 and "was revoked" in out
               and "helps: currents check" in out.partition("was revoked")[2], out)
-        said("not joined, only set up", "b", "joined", "nobody let it in", im.JOIN_AGAIN)
+        said("nothing is set up then", "b", "node", "nothing is set up", im.JOIN_AGAIN)
         rc, out = cl("b", "whoami")
-        check("no key is made there, as it would look like having joined", rc == 1 and "nobody has let this computer in" in out
-              and not os.path.exists(path("b", "mail", "identities", "biscuit.json")), out)
+        check("no key is made there, as it would look like having joined", rc == 1 and not os.path.exists(path("b", "mail", "identities", "biscuit.json")), out)
         used = invite("biscuit")
-        rc, out = cl("b", "join", used, "--bin", node)
+        rc, out = cl("b", "join", used, *fresh("b"))
         check("what it named, with a good invite, helps", rc == 0 and "joined as biscuit" in out, out)
         rows = well("joined", "b")
         check("the inviting computer answers directly", rows["others"]["state"] == "good" and "invited you answers, directly" in rows["others"]["says"], str(rows["others"]))

@@ -121,7 +121,7 @@ stopped:
 | `has removed this computer` | You had joined, and whoever invited you has taken your computer off their list since. Ask them for a new invite. Your letters are still here. |
 | `runs longer than 7 days` | Your computer's clock is behind. Set it and paste your line again. |
 | `is ahead of` or `is behind that of whoever invited you` | One of the two clocks is wrong by more than 5 minutes. Set it, or mail comes late. |
-| `a node already answers at` | Somebody else who uses this computer has Currents too. Add the `--api` it names to your line. |
+| `has the address` | You named a port with `--api`, and another program has it. The line below the message is yours with a free one: paste that. |
 | `which looks like` | The invite is from somebody whose name is easily mistaken for one you know. Ask them, by another way, whether it is theirs. If it is and you want both, run the command again with `--lookalike` and their name. |
 | `is on, but busy` | Many people are joining at once. This hasn't used up your invite: paste your line again in a minute. |
 | `the inviting node could not be reached`, with `too many joins at once` or `no answer within 60 s` | Currents 0.5.2 and older say this also when many people are joining at once. Run the same command again: this hasn't used up your invite. |

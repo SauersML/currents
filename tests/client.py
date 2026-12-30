@@ -6508,6 +6508,62 @@ def moved_program():
     print("ok: a node's program that was renamed or moved is named once, and the start at login goes with it")
 
 
+def service_files_are_read():
+    """What starts the node by a service's file is read as launchd and systemd read it."""
+    if os.name == "nt":
+        return
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        d, was = os.path.realpath(d), {k: os.environ.get(k) for k in ("HOME", "XDG_RUNTIME_DIR")}
+        unit, conf = os.path.join(d, "a-b.service"), "/c d/config.json"
+        os.environ.update(HOME="/home/m\u00f6ss", XDG_RUNTIME_DIR="/run/user/7")
+        try:
+            def words(command, before="", after=""):
+                with open(unit, "w", encoding="utf-8") as f:
+                    f.write("[Unit]\nDescription=x\n\n[Service]\n%sExecStart=%s\n%s\n[Install]\nWantedBy=default.target\n" % (before, command, after))
+                return im.service_words(unit)
+            node = "/my \u00f6wn/currents-node"
+            for command, want in (
+                    ("/x/currents-node run /y", ["/x/currents-node", "run", "/y"]),
+                    ('"%s" "run" "%s"' % (node, conf), [node, "run", conf]), ("'%s' run '%s'" % (node, conf), [node, "run", conf]),
+                    ("%s run %s" % (im.unit_word(node + '"\\%'), im.unit_word(conf)), [node + '"\\%', "run", conf]),
+                    (r"/my\x20\u00f6wn/currents-node   run\t/c\sd/config.json", ["/my \u00f6wn/currents-node", "run\t/c d/config.json"]),
+                    (r"/my\040\xc3\xb6wn/currents-node run /y", ["/my \u00f6wn/currents-node", "run", "/y"]),
+                    ("%h/bin/currents-node run %h/100%%/%t/%Z", ["/home/m\u00f6ss/bin/currents-node", "run", "/home/m\u00f6ss/100%//run/user/7/%Z"]),
+                    ("-/x/currents-node run /y", ["/x/currents-node", "run", "/y"]), ("+-/x/currents-node run /y", ["/x/currents-node", "run", "/y"]),
+                    ("@/x/currents-node shown run /y", ["/x/currents-node", "run", "/y"]), ("-@/x/currents-node shown run /y", ["/x/currents-node", "run", "/y"]),
+                    ("/x/currents-node \\\n  # why\n  run \\\n  /y", ["/x/currents-node", "run", "/y"]), ("", [])):
+                assert words(command) == want, (command, im.service_words(unit), want)
+            assert words("/x/currents-node run /y", 'Environment="A=ExecStart=/no/currents-node run"\n#ExecStart=/no/currents-node run /y\nExecStartPre=/bin/true\n')[0] == "/x/currents-node"
+            assert words("/a/currents-node run /y", after="ExecStart=\nExecStart=/b/currents-node run /y\n")[0] == "/b/currents-node"
+            # Drop-ins: read after the file, by name; one name counts once, from the folder that is nearer.
+            words("/a/currents-node run /y")
+            for folder, name, text in (("a-b.service.d", "20.conf", "[Service]\nExecStart=\nExecStart=/c/currents-node run /y\n"), ("a-b.service.d", "10.conf", "[Service]\nExecStart=\nExecStart=/b/currents-node run /y\n"),
+                                       ("a-.service.d", "20.conf", "[Service]\nExecStart=\n"), ("a-b.service.d", "30.txt", "[Service]\nExecStart=\n"), ("a-b.service.d", "40.conf", "[Unit]\nExecStart=\n")):
+                os.makedirs(os.path.join(d, folder), exist_ok=True)
+                with open(os.path.join(d, folder, name), "w") as f:
+                    f.write(text)
+            assert im.service_words(unit)[0] == "/c/currents-node", im.service_words(unit)
+        finally:
+            for k, v in was.items():
+                os.environ.pop(k)
+                if v is not None:
+                    os.environ[k] = v
+        plist = os.path.join(d, "x.plist")
+        import plistlib
+        for value, want in (({"ProgramArguments": [node, "run", conf]}, [node, "run", conf]), ({"Program": node, "ProgramArguments": ["shown", "run", conf]}, [node, "run", conf]), ({"Label": "x"}, [])):
+            with open(plist, "wb") as f:
+                plistlib.dump(value, f)
+            assert im.service_words(plist) == want, im.service_words(plist)
+        # Which of them is the node's program, and which something of the person's own.
+        for name, more, its in (("currents-node", "run", True), ("currents-node-x86_64-linux", "run", True), ("my-node", "run", True), ("my-node.sh", "run", False), ("start", "run", False),
+                                ("currents-node", "", False), ("currents-node-0.5.19.old", "run", True)):
+            with open(plist, "wb") as f:
+                plistlib.dump({"ProgramArguments": [x for x in ("/x/" + name, more, conf) if x]}, f)
+            assert im.service_program(plist) == ("/x/" + name if its else None), (name, im.service_program(plist))
+    print("ok: a service's file is read as launchd and systemd read it")
+
+
 def last_word_names_the_program():
     """Windows: the node's program is the one that was named last, by --bin or by the installer, also while the start at login is off.
     restart says which one runs, and names a newer one at the installer's place; check does without a path."""
@@ -7986,6 +8042,7 @@ if __name__ == "__main__":
     windows_nodes_name()
     moved_program()
     last_word_names_the_program()
+    service_files_are_read()
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
     little_is_loaded()

@@ -5760,15 +5760,142 @@ def program_version(exe):
         return None
 
 
+def unit_words(line):
+    # The words of a command in a systemd unit, split as systemd does it (systemd.service, "Command lines"): quotes go, escapes and specifiers are put
+    # in. One that isn't known here stays as it is written.
+    simple = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34, "'": 39, "s": 32}
+    words, word, quote, i = [], None, "", 0
+    while i < len(line):
+        c = line[i]
+        i += 1
+        if c == "\\" and i < len(line):
+            word = b"" if word is None else word
+            m = re.compile(r"x[0-9a-fA-F]{2}|[0-3][0-7]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}").match(line, i)
+            if line[i] in simple:
+                word, i = word + bytes([simple[line[i]]]), i + 1
+            elif m:
+                said = m[0]
+                n, i = int(said, 8) if said[0].isdigit() else int(said[1:], 16), m.end()
+                word += bytes([n]) if said[0] == "x" or said[0].isdigit() else chr(min(n, 0x10ffff)).encode("utf-8", "replace")
+            else:
+                word += b"\\"
+        elif quote:
+            if c == quote:
+                quote = ""
+            else:
+                word += c.encode("utf-8", "surrogateescape")
+        elif c in "\"'":
+            quote, word = c, b"" if word is None else word
+        elif c in " \t":
+            if word is not None:
+                words.append(word)
+            word = None
+        else:
+            word = (word or b"") + c.encode("utf-8", "surrogateescape")
+    if word is not None:
+        words.append(word)
+    home = os.path.expanduser("~")
+    known = {"%": "%", "h": home, "E": os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "t": os.environ.get("XDG_RUNTIME_DIR"),
+             "U": str(os.getuid()) if os.name != "nt" else None}
+    return [re.sub("%(.)", lambda m: known.get(m[1]) or m[0], os.fsdecode(w) if os.name != "nt" else w.decode("utf-8", "replace")) for w in words]
+
+
+def unit_files(file):
+    # FILE, a unit of this user, and then its drop-ins in the order in which systemd reads them. One name counts once, from the first folder that has it.
+    name, home = os.path.basename(file), os.path.expanduser("~")
+    folders = [os.path.dirname(file), os.path.join(home, ".config", "systemd", "user.control"), os.path.join(home, ".config", "systemd", "user"), "/etc/systemd/user",
+               os.path.join(home, ".local", "share", "systemd", "user"), "/run/systemd/user", "/usr/local/lib/systemd/user", "/usr/lib/systemd/user"]
+    stem, whose = name[:-len(".service")], [name]
+    whose += [stem[:n + 1] + ".service" for n in range(len(stem) - 2, 0, -1) if stem[n] == "-"] + ["service"]  # currents-.service.d, service.d
+    found = {}
+    for of in whose:
+        for folder in folders:
+            with contextlib.suppress(OSError):
+                for x in os.listdir(os.path.join(folder, of + ".d")):
+                    if x.endswith(".conf"):
+                        found.setdefault(x, os.path.join(folder, of + ".d", x))
+    return [file] + [found[x] for x in sorted(found)]
+
+
+def service_words(file):
+    # macOS and Linux: the program that the system starts by FILE, and its words; [] when that can't be read.
+    if file.endswith(".plist"):
+        with open(file, "rb") as f:
+            data = f.read()
+        import plistlib
+        try:
+            its = plistlib.loads(data)
+        except Exception:  # what a broken file raises differs with Python's version
+            its = [html.unescape(x) for x in re.findall(r"<string>([^<]*)</string>", data.decode("utf-8", "replace"))]
+            at = next((n for n, x in enumerate(its) if x.startswith("/")), None)
+            return [] if at is None else its[at:]
+        words = (its.get("ProgramArguments") or []) if isinstance(its, dict) else its
+        words = [str(x) for x in words] if isinstance(words, list) else []
+        return [str(its["Program"]), *words[1:]] if isinstance(its, dict) and its.get("Program") else words
+    command = ""
+    for path in unit_files(file):
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            lines, part = f.read().splitlines(), ""
+        while lines:
+            line = lines.pop(0)
+            while line.endswith("\\") and lines:  # it goes on in the next one, past comments
+                more = lines.pop(0)
+                line = line if more.lstrip()[:1] in ("#", ";") else line[:-1] + " " + more
+            line = line.strip()
+            if line[:1] == "[":
+                part = line
+            key, eq, value = line.partition("=")
+            if part == "[Service]" and eq and key.rstrip() == "ExecStart" and line[0] not in "#;":
+                command = command or value.strip() if value.strip() else ""  # an empty one takes back what was said before
+    before = re.match(r"[@:+!|-]*", command)[0]
+    words = unit_words(command[len(before):])
+    return words[:1] + words[2:] if "@" in before else words  # then the second is only the name that it is shown with
+
+
+def is_node_name(path):
+    # Whether PATH has the name of a node's program, so that it may be asked for its version; my-node.sh would start one instead.
+    name = os.path.basename(path)
+    return bool(re.fullmatch(r"[^/]*-node(?:[-.][\w.-]*)?", name)) and not re.search(r"(?i)\.(?:\w*sh|py|pl|rb|js|command)$", name)
+
+
 def service_program(file):
-    # macOS and Linux: the node's program that FILE, by which the system starts the node, names; None where a script of the person's own does.
-    with open(file, encoding="utf-8") as f:
-        its = re.search(r"(?m)(?:<string>|^ExecStart=\"?)(/[^<>\"\n]*?-node[\w.-]*)(?:</string>\s*<string>run<|\"? run )", f.read())
-    its = its and (html.unescape(its[1]) if file.endswith(".plist") else re.sub(r"\\(.)", r"\1", its[1]).replace("%%", "%"))
-    with contextlib.suppress(OSError):  # my-node.sh is a script, too, and isn't run to see its version
-        with open(its or os.devnull, "rb") as f:
-            its = None if f.read(2) == b"#!" else its
-    return its
+    # The node's program that the system starts by FILE; None where that is something of the person's own, by its name or by its words.
+    words = service_words(file)
+    return words[0] if words[1:2] == ["run"] and os.path.isabs(words[0]) and is_node_name(words[0]) else None
+
+
+def is_script(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def starts_nothing(file):
+    # Why the service of FILE would start no node, as far as that can be known without a try, where it starts something of the person's own; else None.
+    # What they wrote isn't run for that: it may start a second node. But what it names is.
+    words = service_words(file)
+    if not words or not os.path.isabs(words[0]):
+        return None
+    if not os.path.exists(words[0]):
+        return "%s starts %s, and that isn't there" % (file, words[0])
+    if not os.access(words[0], os.X_OK):
+        return "%s starts %s, and that may not be run" % (file, words[0])
+    if not is_script(words[0]):
+        return None
+    with open(words[0], encoding="utf-8", errors="replace") as f:
+        text = "\n".join(x for x in f.read().splitlines() if not x.lstrip().startswith("#"))
+    text = re.sub(r"\$HOME\b|\$\{HOME\}|(?<![\w/])~(?=/)", lambda m: os.path.expanduser("~"), text)
+    said = re.findall(r"""\"(/[^\"\n]*)\"|'(/[^'\n]*)'|(?<![^\s;&|(=])(/(?:\\.|[^\s\"'\\;&|$()])*)""", text)
+    named = {x for x in (a or b or re.sub(r"\\(.)", r"\1", c) for a, b, c in said) if is_node_name(x)}
+    why = {}
+    for exe in named:
+        try:
+            why[exe] = run_exe(exe, "--version")[1]
+        except Fail as e:
+            why[exe] = str(e)
+    return "%s starts %s, and %s" % (file, words[0], _one_line(next(iter(why.values())))) if why and all(why.values()) else None
 
 
 def running_program(config):
@@ -5797,7 +5924,7 @@ def service_help(file):
         its = service_program(file)
     except (OSError, ValueError):
         its = None
-    if not its or not program_version(its):
+    if not its or is_script(its) or not program_version(its):
         return "%s starts something of your own, and that has to start %s" % (file, installed_node())
     return "currents stop && currents restart" if same_file(its, installed_node()) else take_by_service(its)
 
@@ -6176,7 +6303,16 @@ def restart_node(a, config):
     elif service and shutil.which("systemctl"):
         held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
         # Where it can't be asked it runs all the same, and starts its node again 10 s after that was ended: a second one would fight with it.
-        by = lambda: _quiet("systemctl", "--user", "daemon-reload") and _quiet("systemctl", "--user", "restart", service).returncode == 0 or not systemd_answers() and comes_again(25)
+        def by():
+            _quiet("systemctl", "--user", "daemon-reload")
+            for again in "restart", None:
+                if _quiet("systemctl", "--user", "restart", service).returncode == 0:
+                    return True
+                if not systemd_answers():
+                    return comes_again(25)
+                if again:  # after five starts in ten seconds it refuses; this lets it begin to count anew
+                    _quiet("systemctl", "--user", "reset-failed", service)
+            return False
 
     def comes_again(secs):
         until = time.monotonic() + secs
@@ -6204,8 +6340,11 @@ def restart_node(a, config):
     exe = None if by else program()
     if by:
         its = service_program(file)
-        if its:  # else a script of the person's own starts it
+        why = None if its else starts_nothing(file)
+        if its:  # else something of the person's own starts it
             runs(its)
+        elif why:
+            raise Fail("nothing was changed, as the node wouldn't start again: " + why)
     with contextlib.suppress(OSError):
         os.unlink(stopped_file(config))
 
@@ -6229,7 +6368,8 @@ def restart_node(a, config):
     if by and by_hand and gone(15, by_hand) and of_service not in pids:
         store_free(config, 15)
     log, started, before_it, told = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config), 0
-    if not (by and by()):
+    served = bool(by and by())
+    if not served:
         stop(pids)
         if not gone(15):  # one that hangs
             for p in pids:
@@ -6273,6 +6413,10 @@ def restart_node(a, config):
         time.sleep(0.2)
     keep_program(config, None if by else a.bin)
     print("the node runs again")
+    if by and not served:
+        sys.stderr.write("currents: but not by its service, %s: %s didn't start it, so nothing starts the node after a crash or at login. %s\n" % (
+            file, "launchd" if sys.platform == "darwin" else "systemd", "Once more: currents restart" if sys.platform == "darwin" else
+            "Why: systemctl --user status " + service))
     if exe:
         print(program_said(exe))
     elif by:

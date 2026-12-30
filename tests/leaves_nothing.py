@@ -43,7 +43,7 @@ put("big/mail.sqlite", b"1" * 5000000)
 put("big/mail.sqlite-wal", b"1" * 5000000)
 put("long.log", b"line\n" * 10)
 print("FOLDER", work, net.nodes["moss"].proc.pid, extra.pid, flush=True)
-if end == "wait": time.sleep(300)
+for _ in range(3000 if end == "wait" else 0): time.sleep(0.1)   # in short steps: a signal just before one long sleep would be heard only after it
 if end == "fall": raise ValueError("fell")
 two_nodes.check("it is", end == "pass")
 if end == "pass": net.nodes["moss"].stop()
@@ -202,6 +202,81 @@ def main():
         time.sleep(0.3)
         gone = work_folder.sweep(temp)
     check("and goes once nobody uses it", [os.path.basename(x) for x in gone] == ["currents-used"], str(gone))
+    if not WINDOWS:
+        # What is somebody else's stays as it is, its rights too, whatever has its name in a folder of ours or takes a folder's name meanwhile.
+        theirs = leave("theirs", mark=False)
+        notes = os.path.join(theirs, "in", "a.log")
+        os.chmod(notes, 0o440)
+
+        def as_before():
+            st = os.stat(notes)
+            with open(notes) as f:
+                return f.read() == "tea" and st.st_mode & 0o777 == 0o440 and os.stat(theirs).st_mode & 0o777 == rights
+        rights, look = os.stat(theirs).st_mode & 0o777, work_folder._in_use
+        shut = leave("currents-shut")
+        for d in ("shut", "dark"):
+            os.makedirs(os.path.join(shut, d))
+            os.link(notes, os.path.join(shut, d, "same file"))
+            os.symlink(notes, os.path.join(shut, d, "to a file"))
+            os.symlink(theirs, os.path.join(shut, d, "to a folder"))
+            os.chmod(os.path.join(shut, d), 0o500 if d == "shut" else 0)
+        gone = work_folder.sweep(temp)
+        check("a folder of ours that nobody may write to or read goes", gone == [os.path.realpath(shut)] and not os.path.exists(shut), str((gone, there())))
+        check("a file and a folder of somebody else that it had a link to are as before", as_before(), oct(os.stat(notes).st_mode))
+        for how in ("a link", "another folder", "a link at the last moment"):
+            swapped, aside = leave("currents-swapped"), os.path.join(work, "aside " + how)
+            real, asked = work_folder._is_ours, []
+
+            def swap():
+                os.rename(swapped, aside)
+                os.rename(theirs, swapped) if how == "another folder" else os.symlink(theirs, swapped)
+
+            def meanwhile(paths):
+                used = look(paths)
+                asked.append(paths)
+                if how != "a link at the last moment":
+                    swap()
+                return used
+
+            def last(path, *more):   # the folder is open, and its mark was read through that
+                ours = real(path, *more)
+                if more and asked:
+                    swap()
+                return ours
+            work_folder._in_use = meanwhile
+            if how == "a link at the last moment":
+                work_folder._is_ours = last
+            work_folder.sweep(temp)
+            work_folder._in_use, work_folder._is_ours = look, real
+            if how == "another folder":
+                if os.path.exists(swapped):
+                    os.rename(swapped, theirs)
+            check("a folder of ours has become %s meanwhile: nothing of somebody else's is touched" % how, os.path.exists(notes) and as_before(), str(there()))
+            if os.path.islink(swapped):
+                work_folder.remove(swapped)
+                check("%s: nor when it is named for removal" % how, os.path.exists(notes) and as_before())
+                os.unlink(swapped)
+        # A program of somebody else, in a folder whose name begins like ours, and with that in its command line.
+        p, folder, *pids = begin("wait")
+        beside = folder + "-mine"
+        os.mkdir(beside)
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)", beside], cwd=beside, start_new_session=True)
+        p.send_signal(signal.SIGTERM)
+        stopped("beside somebody's folder", p, pids)
+        check("somebody else's program and folder beside ours are still there", other.poll() is None and os.path.isdir(beside) and not os.path.exists(folder), str(there()))
+        other.kill()
+        other.wait()
+    if not WINDOWS and not os.path.isdir("/proc/self/fd"):
+        silent, path = os.path.join(work, "silent"), os.environ["PATH"]
+        os.mkdir(silent)
+        with open(os.path.join(silent, "lsof"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(os.path.join(silent, "lsof"), 0o700)
+        unknown = leave("currents-unknown")
+        os.environ["PATH"] = silent + os.pathsep + path
+        gone = work_folder.sweep(temp)
+        os.environ["PATH"] = path
+        check("without an answer who uses it, a folder stays", os.path.exists(unknown) and not gone, str(gone))
     report(work)
 
 

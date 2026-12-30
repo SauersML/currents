@@ -6257,7 +6257,7 @@ mod tests {
         for n in &mut nodes { n.2.sync_secs = 600; } // the next round of its own would come too late to help
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
-        for _ in 0..2 { for n in [&nc, &na] { sync_now(n, Duration::from_secs(60), true).await; } }
+        for _ in 0..2 { for n in [&nc, &na] { sync_now(n, Duration::from_secs(60), true, None).await; } }
         let send = |from: &Node, who: &crate::node::Caller, to: &str, text: String| from.post(who, &serde_json::json!({ "to": to, "mode": "private", "text": text })).unwrap().row;
         let soon = Duration::from_secs(10);
         for (from, to, who, reader, net) in [(&na, &nc, &dana, &cara, &net_a), (&nc, &na, &cara, &dana, &net_c)] {
@@ -6273,7 +6273,7 @@ mod tests {
             tokio::time::sleep(RECEIPTS_GATHER * 3).await;
             assert!(net.sync.asked.lock().unwrap().is_empty(), "at the reading something was asked: {:?}", net.sync.asked.lock().unwrap());
             assert!(from.receipts_json(&row)[0]["read"].is_null());
-            sync_now(from, Duration::from_secs(60), true).await;
+            sync_now(from, Duration::from_secs(60), true, None).await;
             until("the next sync says that it was read", || !from.receipts_json(&row)[0]["read"].is_null()).await;
         }
         // Many letters: those that arrive in one moment cost one hint, and of the others only some have one.

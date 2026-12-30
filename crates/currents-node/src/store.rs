@@ -149,10 +149,10 @@ CREATE TABLE IF NOT EXISTS anchors (day TEXT NOT NULL, node TEXT NOT NULL, hash 
   sig TEXT NOT NULL, PRIMARY KEY (day, node, hash)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS anchor_keys (node TEXT PRIMARY KEY, spec TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS late (env_id TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID;
--- Files that an agent of this computer handed in, and each letter's sealed copy of one, with the name it gave (`Store::own_name`).
 -- The number with which an agent of this computer sent a letter, for a second try (`Store::sent_with`). WHAT is a hash of its words.
 CREATE TABLE IF NOT EXISTS sent_with (agent TEXT NOT NULL, number TEXT NOT NULL, what TEXT NOT NULL, env_id TEXT NOT NULL, at INTEGER NOT NULL,
   PRIMARY KEY (agent, number)) WITHOUT ROWID;
+-- Files that an agent of this computer handed in, and each letter's sealed copy of one, with the name it gave (`Store::own_name`).
 CREATE TABLE IF NOT EXISTS own_files (id TEXT PRIMARY KEY, name TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS pruned_day ON pruned (day, env_id);
 CREATE TRIGGER IF NOT EXISTS queue_missing_blobs AFTER INSERT ON messages WHEN NEW.blobs != '[]' BEGIN
@@ -345,7 +345,7 @@ pub struct Extra {
 }
 
 /// `number`: what the client calls one letter in all its tries. `what`: a hash of the letter's words, readers and place.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Number { pub agent: String, pub number: String, pub what: String }
 
 impl Extra {
@@ -1635,7 +1635,6 @@ impl Store {
         }
         let replay = tx.prepare("SELECT 1 FROM messages WHERE agent_sig = ?")?.exists([sig])?;
         if let Some(n) = &extra.number {
-            tx.execute("DELETE FROM sent_with WHERE at < ?", [received_ms - NUMBER_MS])?;
             tx.execute("INSERT OR REPLACE INTO sent_with (agent, number, what, env_id, at) VALUES (?, ?, ?, ?, ?)",
                        params![n.agent, n.number, n.what, env.id, received_ms])?;
         }
@@ -2390,6 +2389,12 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Numbers are forgotten after a day: nobody tries that long.
+    pub fn forget_numbers(&self, now_ms: i64) -> Result<()> {
+        self.conn().execute("DELETE FROM sent_with WHERE at < ?", [now_ms - NUMBER_MS])?;
+        Ok(())
     }
 
     /// The letter that the agent sent with this number, and the hash it had. One that was not sent (`held`) is none.

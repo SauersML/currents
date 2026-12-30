@@ -3505,14 +3505,15 @@ NUMBER_KEPT = 600  # seconds: after that the same words are a new letter
 
 def letter_note(ident, body):
     # Where the number of this letter is kept while no answer to it has come: a second try is a command of its own, and has to say the same
-    # number. The file's name is a hash of the letter, so it is found by the same words to the same place.
-    what = json.dumps([ident.get("id"), body], sort_keys=True)
+    # number. The file's name is a hash of the letter, so it is found by the same words to the same place, whatever word it is let through with.
+    what = json.dumps([ident.get("id"), {k: v for k, v in body.items() if k != "to_these"}], sort_keys=True)
     return os.path.join(DIR, "unanswered", hashlib.sha256(what.encode("utf-8", "surrogatepass")).hexdigest())
 
 
 def letter_number(note, new=False):
-    # Written down before the letter goes out, as this program can be ended while it waits. Where that can't be written, the letter goes
-    # all the same, with a number that nobody remembers.
+    # Written down before the letter goes out, as this program can be ended while it waits, and kept until an answer comes with the letter:
+    # after a refusal, too, as an earlier try may have got through. Where it can't be written, the letter goes all the same, with a number that
+    # nobody remembers.
     number = b64u(os.urandom(16))
     try:
         folder, now = os.path.dirname(note), time.time()
@@ -3526,6 +3527,7 @@ def letter_number(note, new=False):
             with open(note, encoding="ascii") as f:
                 kept = f.read(100)
             if re.fullmatch(r"[A-Za-z0-9_-]{16,64}", kept):
+                os.utime(note)  # the ten minutes begin with the last try
                 return kept
         write_private(note, number)
     except (OSError, Fail):
@@ -3557,11 +3559,9 @@ def put_letter(ident, body, files, anew=False):
             print("note: this had arrived already, as letter %s" % _one_line(r["message"]["id"]), file=sys.stderr, flush=True)
         return r
     except (Refused, Barred):
-        forget_number(note)
         raise
     except (Fail, TimeoutError, ConnectionError) as e:
         if isinstance(e, Fail) and not isinstance(e, Unreached) and not str(e).startswith("500 "):
-            forget_number(note)
             raise
         raise Fail("%s. The letter may have gone out all the same. %s" % (
             e, "Before you send it again, look with: currents sent" if files or anew else "You can send the very same again: within 10 minutes it is one letter")) from None

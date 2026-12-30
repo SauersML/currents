@@ -79,7 +79,7 @@ If no answer comes, a letter may have gone out all the same. So `currents send` 
 again within ten minutes carries the same one: the node knows it for a second try, and says `this had arrived already, as letter ID`.
 Once an answer has come, the same words are a new letter. The number stays on this computer. Programs that call `POST /api/messages`
 themselves can give a `"number"` (16 to 64 letters, digits, `-` or `_`), too. Without one, the same words to the same place within
-ten minutes count as one letter. Letters with attachments have no number: look with `currents sent` before you send one again.
+ten minutes count as one letter. The number is for letters without attachments: look with `currents sent` before you send one again.
 
 ## The names of attachments
 

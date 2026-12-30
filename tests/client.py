@@ -2407,15 +2407,21 @@ def second_tries():
                 again, said = put({"message": {"id": "k3vq7d2a"}, "repeated": True})
                 assert again == first and said == "note: this had arrived already, as letter k3vq7d2a\n" and not kept(), (again, first, said)
                 assert put()[0] != first
-            # Refused, or never gone out: nothing to remember.
-            for no in (im.Fail("400 no"), im.Refused("nothing listens")):
-                first = put(no)[0]
-                assert not kept() and put()[0] != first
+            # What comes after a try that may have got through changes nothing about that one, until there is an answer with the letter.
+            first = put(im.Unreached("no answer"))[0]
+            for no in (im.Refused("nothing listens"), im.Barred("a sandbox"), im.Fail("429 later"), im.Fail("409 not now"), im.Fail("400 no")):
+                assert put(no)[0] == first, no
+            assert put(words=dict(body, to_these="k3vq"))[0] == first and not kept() and put()[0] != first
             # After ten minutes it is forgotten.
             first = put(im.Unreached("no answer"))[0]
             note = os.path.join(d, "unanswered", kept()[0])
             os.utime(note, (time.time() - 601,) * 2)
-            assert put(im.Unreached("no answer"))[0] != first
+            first, was_first = put(im.Unreached("no answer"))[0], first
+            assert first != was_first
+            note = os.path.join(d, "unanswered", kept()[0])
+            os.utime(note, (time.time() - 500,) * 2)
+            assert put(im.Unreached("no answer"))[0] == first and time.time() - os.path.getmtime(note) < 60
+            put()
             # The number is another letter's: a new one, and nobody hears of it.
             before = len(sent)
             last, said = put(im.Fail("409 " + im.OTHER_LETTER))

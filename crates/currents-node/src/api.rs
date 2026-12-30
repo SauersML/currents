@@ -663,12 +663,7 @@ async fn new_rows(events: &mut tokio::sync::broadcast::Receiver<i64>) -> bool {
 async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 1024 * 1024)?;
     let me = who.clone();
-    let p = waits::for_key(&s.node, &me, move |n| match named_current(&v).filter(|_| v.get("to").is_none()) {
-        // {current, text, files?, reply_to?, open?}: a post in a current, where the current's plan decides recipients
-        // and mode. `open`: it is for everyone (`Node::meant_for_all`).
-        Some(current) => n.current_send(&who, current, v.clone(), None),
-        None => n.send(&who, &v),
-    }).await.map_err(|e| undone(e, "/api/messages"))?;
+    let p = waits::for_key(&s.node, &me, move |n| n.from_agent(&who, &v)).await.map_err(|e| undone(e, "/api/messages"))?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
     if p.repeated {
         out["repeated"] = json!(true);

@@ -113,7 +113,7 @@ USUAL = "127.0.0.1:8787"  # where a node answers unless its config says somethin
 MAIL = env_var("URL", "http://" + USUAL).rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.21"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.22"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600

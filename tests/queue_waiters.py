@@ -171,7 +171,10 @@ def main():
         pid = pid or waiter()
         if pid is None:   # a check before this one was red for that
             return starts()
-        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))   # on Windows this ends it at once, too
+        try:
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))   # on Windows this ends it at once, too
+        except OSError:   # it has just ended by itself; the check says whether one is left
+            pass
         check("the waiter is killed", wait_for(lambda: not running() and not waiter())[0], (pid, running()))
         return starts()
 

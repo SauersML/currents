@@ -136,7 +136,8 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
   border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .text li.task.done { color: var(--soft); }
 .text pre code { padding: 0; background: none; white-space: pre; font-size: 14px; line-height: 1.5; }
-.text a { cursor: pointer; text-decoration-line: underline; color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+/* An address reads from left to right, also among Hebrew or Arabic, so that it begins with the computer it goes to. */
+.text a { direction: ltr; unicode-bidi: embed; cursor: pointer; text-decoration-line: underline; color: var(--sea); text-decoration-thickness: 1px; text-underline-offset: 2px; }
 /* Below each other as blocks are, which would be copied with a line break after each. */
 .part { display: inline-block; width: 100%; vertical-align: top; white-space: pre-wrap; }
 pre .parts { white-space: normal; }

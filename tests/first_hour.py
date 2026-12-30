@@ -16,7 +16,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
-from two_nodes import Network, check, free_port, report, run, suite_args, wait_for
+from two_nodes import Network, check, free_port, in_use, report, run, suite_args, wait_for
 
 
 def main():
@@ -151,8 +151,13 @@ def main():
         check("a second person on this computer reads which --api to add, and nothing is set up", got[0] == 1 and free
               and not os.path.exists(at("kestrel", "node")), got[1])
         if free:
-            ports["kestrel"] = (ports["kestrel"][0], int(free[1].rpartition(":")[2]))
-            got = go("kestrel", "join", line)
+            for _ in range(6):  # another suite may have taken that port since it was named; then there is a new one
+                ports["kestrel"] = (ports["kestrel"][0], int(free[1].rpartition(":")[2]))
+                got = go("kestrel", "join", line)
+                again = re.search(r"--api (127\.0\.0\.1:\d+)$", got[1], re.M)
+                if got[0] == 0 or not again or not in_use(ports["kestrel"][1]):
+                    break
+                free = again
             check("and it works", joined(got, "kestrel"), got[1])
 
         if os.name != "nt" and shutil.which("bash"):

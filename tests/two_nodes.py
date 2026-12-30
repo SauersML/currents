@@ -93,6 +93,13 @@ def work_directory(path):
 _CLAIMS = []
 
 
+def in_use(port):
+    """Whether a program on this computer answers at PORT."""
+    with socket.socket() as s:
+        s.settimeout(2)
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+
+
 def free_port(kind=socket.SOCK_STREAM):
     # A port for a node to bind later, at the address the node uses (API: TCP on loopback; QUIC: UDP on all). Never a
     # port 0 number: those come from the OS's ephemeral range (Linux 32768+, macOS and Windows 49152+), which every

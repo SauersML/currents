@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from two_nodes import check, client_module, free_port, not_played, report, suite_args, wait_for
+from two_nodes import check, client_module, free_port, in_use, not_played, report, suite_args, wait_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIVES = 90  # seconds an invite of the last part is good for: a slow computer has to have joined by then
@@ -150,10 +150,16 @@ def main():
             rc, out = paste("reed", line, "--no-test")
             with open(os.path.join(work, "join.sh"), encoding="utf-8") as f:  # as with curl: the script comes on stdin
                 p = subprocess.run(["bash", "-s", "--", line, "--no-service", *fresh("reed")], env=env("reed"), cwd=home("reed"), stdin=f, capture_output=True, text=True, timeout=300)
-        whole = re.search(r"(?m)^  (bash \S+/join\.sh im1\w+ .*--no-service --no-test --api 127\.0\.0\.1:\d+)$", out)
+        names = re.compile(r"(?m)^  (bash \S+/join\.sh im1\w+ .*--no-service --no-test --api 127\.0\.0\.1:(\d+))$")
+        whole = names.search(out)
         check("a port that is taken: what was pasted, whole, with a free one", rc == 1 and whole and whole[1].count("--api") == 1, out)
         check("and with curl", p.returncode == 1 and re.search(r"(?m)^  curl -fsSL https://github\.com/SauersML/currents/releases/latest/download/join\.sh \| bash -s -- %s .* --api 127\.0\.0\.1:\d+$" % line, p.stdout + p.stderr), p.stdout + p.stderr)
         rc, out = run("reed", "bash", "-c", whole[1] if whole else "false")
+        for _ in range(5):  # another suite may have taken that port since it was named; then there is a new line
+            if rc == 0 or not whole or not in_use(whole[2]) or not names.search(out):
+                break
+            whole = names.search(out)
+            rc, out = run("reed", "bash", "-c", whole[1])
         check("that line works as it is", rc == 0 and out.splitlines()[-1] == "done: you are reed", out)
         line = invite("fern")
         stop("moss")

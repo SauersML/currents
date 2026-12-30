@@ -3031,7 +3031,7 @@ _FLAGS = "|".join("\U0001f3f4%s\U000e007f" % "".join(chr(0xe0000 + ord(c)) for c
 _PART_OF = re.compile("(%s|(?<=[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\U000e0100-\U000e01ef])|%s"
                       % (_FLAGS, _UNSEEN.pattern))
 _MARK = "[\u061c\u200e\u200f]"
-_MARKS = re.compile("[\u061c\u200c-\u200f\ufe00-\ufe0f]*%s[\u061c\u200c-\u200f\ufe00-\ufe0f]*" % _MARK)
+_MARKS = re.compile("(?<![\u061c\u200c-\u200f\ufe00-\ufe0f])[\u061c\u200c-\u200f\ufe00-\ufe0f]*%s[\u061c\u200c-\u200f\ufe00-\ufe0f]*" % _MARK)
 _TURNS = re.compile("[\u202a-\u202e\u2066-\u2069]")
 _RIGHT_TO_LEFT = re.compile("[\u0590-\u060f\u061d-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\U00010800-\U00010fff\U0001e800-\U0001efff]")
 

@@ -154,6 +154,16 @@ def main():
         check("check names the update", "99.0.0 is out: currents update" in out, out)
         GitHub.newest = new
 
+        # "updated" is only said when the node runs the new version: here it goes on from a file that no installer changed.
+        installed()
+        GitHub.newest = "98.0.0"
+        release("v98.0.0")
+        rc, out = cl("update")
+        check("the node goes on with an older program: that is said, and not that it was updated", rc == 1 and "98.0.0 is installed, but the node still runs %s" % new in out
+              and "To take the installed one: " in out and "updated from" not in out, out)
+        GitHub.newest = new
+        release("v" + new)
+
         # A node that is off stays off.
         installed()
         p = pid()

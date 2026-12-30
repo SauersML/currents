@@ -5741,6 +5741,30 @@ def program_version(exe):
         return None
 
 
+def service_program(file):
+    # macOS and Linux: the node's program that FILE, by which the system starts the node, names; None where a script of the person's own does.
+    with open(file, encoding="utf-8") as f:
+        its = re.search(r"(?m)(?:<string>|^ExecStart=\"?)(/[^<>\"\n]*?-node)(?:</string>|\"? run )", f.read())
+    return its and (html.unescape(its[1]) if file.endswith(".plist") else re.sub(r"\\(.)", r"\1", its[1]).replace("%%", "%"))
+
+
+def take_by_service(exe):
+    # The system goes on with what it has read of its file, so not that file is changed but what lies at the place that it names: a link
+    # there leads to the installer's program, also after later updates.
+    return " && ".join((as_typed("mv", exe, exe + ".old"), as_typed("ln", "-s", installed_node(), exe), as_typed("currents", "restart")))
+
+
+def take_newest(config):
+    # The command after which the node of CONFIG runs the installer's program, whatever starts it.
+    if own_program(config):
+        return take_installed(config)
+    try:
+        its = service_program(service_file(config)) if os.name != "nt" else None
+    except (OSError, ValueError, TypeError):  # no such file
+        its = None
+    return take_by_service(its) if its and os.path.exists(its) and not same_file(its, installed_node()) else "currents restart"
+
+
 def program_said(exe, service=None):
     # Which file the node runs from, and a newer one at the installer's place, if that is another. SERVICE: the file that names EXE.
     runs, there = program_version(exe), installed_node()
@@ -5748,8 +5772,8 @@ def program_said(exe, service=None):
     if os.path.exists(there) and not same_file(exe, there):
         newer = program_version(there)
         if newer and runs and newer > runs:
-            say += "\na newer one, %s, is at %s. To take it: %s" % (version_text(newer), there, "write its path into %s, then currents restart" % service
-                                                                    if service else as_typed("currents", "restart", "--bin", there))
+            say += "\na newer one, %s, is at %s. To take it: %s" % (version_text(newer), there, take_by_service(exe) if service else as_typed(
+                "currents", "restart", "--bin", there))
     return say
 
 
@@ -6116,9 +6140,7 @@ def restart_node(a, config):
     # While the node still runs: one that can't be started again isn't stopped.
     exe = None if by else program()
     if by:
-        with open(file, encoding="utf-8") as f:
-            its = re.search(r"(?m)(?:<string>|^ExecStart=\"?)(/[^<>\"\n]*?-node)(?:</string>|\"? run )", f.read())
-        its = its and (html.unescape(its[1]) if file.endswith(".plist") else re.sub(r"\\(.)", r"\1", its[1]).replace("%%", "%"))
+        its = service_program(file)
         if its:  # else a script of the person's own starts it
             runs(its)
     with contextlib.suppress(OSError):
@@ -7629,7 +7651,7 @@ def cmd_update(a):
     if newest <= ours:
         print("%s is installed, the newest" % version_text(ours))
         if running and running != ours:
-            print("but the node still runs %s: %s" % (version_text(running), take_installed(config) if own_program(config) else "currents restart"))
+            print("but the node still runs %s: %s" % (version_text(running), take_newest(config)))
         return
     if newest[3] < 10 ** 6:  # GitHub never names a trial as the latest release
         raise Fail("the newest release is said to be %s, a trial. Those are installed only with --tag. Nothing was changed" % version_text(newest))
@@ -7677,6 +7699,13 @@ def cmd_update(a):
         r = subprocess.run(me + ["restart"], stdin=subprocess.DEVNULL)
         if r.returncode:
             raise Fail("%s is installed, but the node did not start again. Once more: currents restart" % version_text(newest))
+        try:  # it can have started from another file than the one that was installed
+            now = version_of(http("GET", MAIL + "/api/node", timeout=5).get("build"))
+        except (Fail, OSError, AttributeError):
+            now = None
+        if now != newest:
+            raise Fail("%s is installed, but %s. To take the installed one: %s" % (
+                version_text(newest), "the node still runs %s" % version_text(now) if now else "which version the node runs can't be seen", take_newest(config)))
     print("updated from %s to %s%s" % (version_text(ours), version_text(newest), "" if running else
                                        ". The node wasn't running, so it wasn't started" if has_config(config) else ""))
     print("Sessions of your agents that are open now keep the old mail tools until they start anew")

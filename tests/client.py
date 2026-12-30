@@ -6553,6 +6553,20 @@ def last_word_names_the_program():
         row = im.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))
         assert row[0] == "wrong" and "still runs 0.5.21, from a file of your own" in row[1] and "--bin" in row[2] and d not in str(row), row
         assert im.check_program((0, 5, 22, 10 ** 6), (0, 5, 22, 10 ** 6))[:2] == ("good", "0.5.22, the newest; the node runs from a file of your own")
+        # macOS and Linux: the file of the service names the program, and a restart doesn't read it anew. A link at that place helps.
+        if os.name != "nt":
+            unix = load()
+            unit, mine = os.path.join(d, "currents-node.service"), os.path.join(d, "own", "my-node")
+            with open(mine, "w") as f:
+                f.write("mine")
+            with open(unit, "w") as f:
+                f.write("[Service]\nExecStart=%s run %s\n" % (mine, config))
+            unix.installed_node, unix.service_file, unix.program_version = lambda: theirs, lambda c: unit, {mine: (0, 5, 21, 10 ** 6), theirs: (0, 5, 22, 10 ** 6)}.get
+            line = unix.take_newest(config)
+            assert line in unix.program_said(mine, unit) and line.endswith("&& currents restart"), line
+            assert subprocess.run(line.replace("&& currents restart", ""), shell=True).returncode == 0
+            assert os.path.realpath(mine) == os.path.realpath(theirs) and open(mine + ".old").read() == "mine"
+            assert unix.take_newest(config) == "currents restart" and "newer" not in unix.program_said(mine, unit)
         # The installer is the last word, also for a client before this one; then --bin is.
         with open(login, "w") as f:
             json.dump({"bin": own}, f)

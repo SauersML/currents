@@ -145,8 +145,9 @@ def main():
               and "currents restart" not in out and "The node was started, nothing else was changed." in out, out)
         check("  it has reached moss by then", re.search(r"^other computer +good: ", out, re.M), out)
         rc, out, _ = go("fern", "check", CURRENTS_EPHEMERAL="0")
+        left = im.node_processes(at("fern", ".currents", "node", "config.json"))  # not by its old number: Windows soon gives that to another program
         check("  elsewhere it only looks, and says that the node isn't running", rc == 1 and "it isn't running: currents restart" in out
-              and "Nothing was changed." in out and not (pid("fern") and im.proc_start(pid("fern"))), out)
+              and "Nothing was changed." in out and not left, "%s, exit %s: %s" % (left, rc, out))
         rc, out = turn("exchange", "wren")
         check("exchange with somebody unknown says how two computers come into one network", rc == 1 and "they invite you" in out
               and "currents invite --name wren" in out and "/api/" not in out, out)

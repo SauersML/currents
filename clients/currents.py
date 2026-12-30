@@ -3306,8 +3306,9 @@ def receipt_line(m):
 
 
 def _reaction(r):
-    # pickle "thanks": the words are a stranger's and stand in a line of our own, so no quote in them can end theirs.
-    return '%s "%s"' % (_who(r["from"]), _notice_line(r["text"]).replace('"', "'")[:64])
+    # pickle "thanks": the words are a stranger's and stand in a line of our own, so as a JSON string: a quote in them is a \" there and
+    # can't end theirs.
+    return "%s %s" % (_who(r["from"]), json.dumps(_notice_line(r["text"]), ensure_ascii=False))
 
 
 def reaction_line(m):

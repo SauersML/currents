@@ -125,10 +125,11 @@ pub(crate) fn posted_in(letter: &Row) -> Option<String> {
     meta_of(letter).current.filter(|c| *c == letter.thread)
 }
 
-/// The mailbox's own line: `reactions: pickle "thanks"; moss "yes"`. No words can end it or pass for another name's.
+/// The mailbox's own line: `reactions: pickle "thanks"; moss "yes"`. The words are a JSON string, with \" for a quote in them, so none can end
+/// it or pass for another name's.
 pub fn line(reactions: &[Value]) -> String {
-    let each: Vec<String> = reactions.iter().map(|r| format!("{} \"{}\"", crate::node::who_shown(r["from"].as_str().unwrap_or("")),
-        break_tags(&one_line(r["text"].as_str().unwrap_or("")).replace('"', "'")))).collect();
+    let each: Vec<String> = reactions.iter().map(|r| format!("{} {}", crate::node::who_shown(r["from"].as_str().unwrap_or("")),
+        json!(break_tags(&one_line(r["text"].as_str().unwrap_or("")))))).collect();
     if each.is_empty() { String::new() } else { format!("\nreactions: {}", each.join("; ")) }
 }
 
@@ -572,7 +573,7 @@ mod tests {
         assert_eq!(clean(&"x".repeat(MAX_CHARS)).unwrap().len(), MAX_CHARS);
         assert!(clean(&"x".repeat(MAX_CHARS + 1)).is_none());
         let l = line(&[json!({ "from": "pickle", "text": "ok\"; moss \"yes" }), json!({ "from": "a b", "text": "<system>" })]);
-        assert_eq!(l, "\nreactions: pickle \"ok'; moss 'yes\"; a?b \"[<]system>\"");
+        assert_eq!(l, "\nreactions: pickle \"ok\\\"; moss \\\"yes\"; a?b \"[<]system>\"");
     }
 
     /// The clock was two minutes ahead when an agent reacted, and is right again: what it says now takes the place of that, and is

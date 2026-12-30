@@ -6667,6 +6667,28 @@ def what_a_service_starts_is_tried():
     print("ok: what a service starts is tried before the node is stopped, wherever 0.5.20 did, and nothing that works is refused")
 
 
+def a_try_has_an_end():
+    """A program that never answers is ended with what it started, on Windows by taskkill; what it said in time counts."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        note = os.path.join(d, "child")
+        child = "import os, time; f = open(%r, 'w'); f.write(str(os.getpid())); f.close(); time.sleep(60)" % note
+        began = time.monotonic()
+        try:
+            im.run_exe(sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', %r]).wait()" % child, secs=5)
+            raise AssertionError("no end")
+        except im.Fail as e:
+            assert "it gave no answer to " in str(e) and str(e).endswith(" within 5 seconds"), e
+        assert time.monotonic() - began < 25, time.monotonic() - began
+        with open(note) as f:
+            pid = int(f.read())
+        while im.proc_start(pid) and time.monotonic() - began < 30:
+            time.sleep(0.1)
+        assert not im.proc_start(pid), "what it started goes on"
+    assert im.run_exe(sys.executable, "-c", "print('currents-node 0.5.22')", secs=30) == ("currents-node 0.5.22", None)
+    print("ok: a try of a program has an end, also for what it started")
+
+
 def last_word_names_the_program():
     """Windows: the node's program is the one that was named last, by --bin or by the installer, also while the start at login is off.
     restart says which one runs, and names a newer one at the installer's place; check does without a path."""
@@ -8147,6 +8169,7 @@ if __name__ == "__main__":
     last_word_names_the_program()
     service_files_are_read()
     what_a_service_starts_is_tried()
+    a_try_has_an_end()
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
     little_is_loaded()

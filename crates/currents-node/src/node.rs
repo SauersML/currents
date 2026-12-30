@@ -5350,12 +5350,14 @@ pub(crate) fn text_line(s: &str) -> String {
 /// S with the closing characters of all that is still open at its end. U+2069 ends an isolate and all that was opened in it, U+202C what was
 /// opened last, if that is no isolate.
 pub(crate) fn closed(mut s: String) -> String {
-    let mut still = Vec::new();
+    let (mut still, mut isolates) = (Vec::new(), 0);
     for c in s.chars().filter(|c| turns_text(*c)) {
         match c {
             '\u{202c}' => { if still.last() == Some(&c) { still.pop(); } }
-            '\u{2069}' => { if let Some(k) = still.iter().rposition(|o| *o == c) { still.truncate(k) } }
-            _ => still.push(if c >= '\u{2066}' { '\u{2069}' } else { '\u{202c}' }),
+            '\u{2069}' if isolates == 0 => {}
+            '\u{2069}' => { isolates -= 1; while still.pop().is_some_and(|o| o != c) {} }
+            '\u{2066}'.. => { isolates += 1; still.push('\u{2069}') }
+            _ => still.push('\u{202c}'),
         }
     }
     s.extend(still.iter().rev());
@@ -6069,6 +6071,17 @@ pub(crate) mod tests {
         let shown = format_message(&named, 1000, "http://x", "h", "");
         assert!(shown.ends_with("> [attachments: leafgpj.exe (4 bytes) http://x/api/files/f1]"), "a file's name turns nothing in our own line: {shown:?}");
         drop(pod);
+    }
+
+    #[test]
+    fn many_characters_that_turn_the_text_hold_nothing_up() {
+        let began = std::time::Instant::now();
+        let (many, ends) = (|c: &str| c.repeat(50_000), "\u{202c}".repeat(50_000));
+        assert_eq!(closed(many("\u{202a}") + &many("\u{2069}")), many("\u{202a}") + &many("\u{2069}") + &ends);
+        assert_eq!(closed(many("\u{2066}") + &many("\u{2069}")), many("\u{2066}") + &many("\u{2069}"));
+        let gap = format!("<{}", " ".repeat(100_000));
+        assert_eq!(break_tags(&gap), gap);
+        assert!(began.elapsed() < std::time::Duration::from_secs(2), "{:?}", began.elapsed());
     }
 
     #[test]

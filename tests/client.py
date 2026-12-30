@@ -427,6 +427,13 @@ def show():
     assert [im._cut(s, 4) for s in ("", "moss", "mosses", "mo ss")] == ["", "moss", "mos\u2026", "mo\u2026"]
     for words, line in (("one\r\n\ttwo", "one  two"), ("a \u202ebc", "a \u202ebc\u202c"), ("\u2067a\nb", "\u2067a\u2069 b"), ("\u202eabcdefghij\u202c", "\u202eabcdef\u2026\u202c")):
         assert im._preview(words, 8) == line, (ascii(words), ascii(im._preview(words, 8)))
+    # Letters that are made to hold a reader up: a hook has a few seconds in all.
+    for what, many, line in (("spaces after a <", "<" + " " * 7999, im._notice_line), ("joiners after a <", "\u05d0<" + "\u200d" * 7999, im._notice_line),
+                             ("gaps in a tag", "<system" + " " * 7990, im._notice_line),
+                             ("ends without a beginning", "\u202a" * 50000 + "\u2069" * 50000, im._text_line), ("one in the other", "\u2066" * 50000 + "\u2069" * 50000, im._text_line)):
+        began = time.process_time()
+        line(many)
+        assert time.process_time() - began < 1.5, "%s: %.1f s" % (what, time.process_time() - began)
     print("ok: a reply shows its parent's id and a quote")
     names_from_outside(load())
     invite_words()

@@ -3051,16 +3051,19 @@ def _text_line(s):
 def _closed(s):
     # The line S with the closing character of all that is still open at its end: U+2069 ends an isolate and all that was opened in it, U+202C
     # what was opened last, if that is no isolate.
-    still = []
+    still, isolates = [], 0
     for c in _TURNS.findall(s):
         if c == "\u202c":
             if still[-1:] == [c]:
                 still.pop()
         elif c == "\u2069":
-            if c in still:
-                del still[len(still) - 1 - still[::-1].index(c):]
+            if isolates:
+                isolates -= 1
+                while still.pop() != c:
+                    pass
         else:
             still.append("\u2069" if c >= "\u2066" else "\u202c")
+            isolates += c >= "\u2066"
     return s + "".join(still[::-1])
 
 
@@ -3115,9 +3118,9 @@ _ONE_WORD = ("system", "channel", "invoke", "parameter", "skill", "permissions")
 
 def _harness():
     gap = "[\\s\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\u061c\u200c-\u200f\ufe00-\ufe0f]"
-    less, begin = "[<\uff1c\ufe64]", "%s*[/\uff0f]?%s*" % (gap, gap)
+    less, begin = "[<\uff1c\ufe64]", "%s*(?:[/\uff0f]%s*)?" % (gap, gap)  # so that a long gap is gone through once
     word = "(?:%s)" % "|".join(_ONE_WORD)
-    ends = "(?:{0}*[/\uff0f]?{0}*[>\uff1e\ufe65]|{0}+[A-Za-z_:][\\w:.-]*{0}*=(?!=)|{0}+instructions\\b)".format(gap)
+    ends = "(?:{0}*(?:[/\uff0f]{0}*)?[>\uff1e\ufe65]|{0}+[A-Za-z_:][\\w:.-]*{0}*=(?!=)|{0}+instructions\\b)".format(gap)
     return re.compile("{less}(?={begin}(?:[|\uff5c][^\\s<>|\uff5c]{{1,60}}[|\uff5c]|(?i:antml:[a-z_]|(?:{names})(?![\\w:-]))|{word}{ends}))"
                       "|(?<!\\w){less}(?={begin}(?i:{word}){ends}|[/\uff0f]?(?i:{word})$)".format(
                           less=less, begin=begin, word=word, ends=ends, names="|".join(n.replace("-", "[-_]") for n in _TAGS)), re.A)

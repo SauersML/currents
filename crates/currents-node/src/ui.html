@@ -307,11 +307,11 @@ const shown = (s, letter) => {
 };
 const TURN = /[\u202a-\u202e\u2066-\u2069]/;
 const closed = line => {
-  const still = [];
+  const still = []; let isolates = 0;
   for (const c of line) {
     if (c === '\u202c') { if (still[still.length - 1] === c) still.pop(); }
-    else if (c === '\u2069') { const k = still.lastIndexOf(c); if (k >= 0) still.length = k; }
-    else if (TURN.test(c)) still.push(c >= '\u2066' ? '\u2069' : '\u202c');
+    else if (c === '\u2069') { if (isolates) { isolates--; while (still.pop() !== c); } }
+    else if (TURN.test(c)) { if (c >= '\u2066') { isolates++; still.push('\u2069'); } else still.push('\u202c'); }
   }
   return line + still.reverse().join('');
 };

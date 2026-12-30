@@ -92,6 +92,7 @@ def main():
         with open(os.path.join(folder, "identities", name + ".json")) as f:
             ident = json.load(f)
         wait_for(lambda: im.api(ident, "GET", "/api/messages?to_me=1")["messages"], timeout=20)  # the node's first letter
+        cl("--as", name, "read", "--to-me")  # read, so it isn't new to its program
         im.start_cursor(ident, "notify")
 
     class Bridge:

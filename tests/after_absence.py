@@ -18,6 +18,7 @@ import urllib.request
 from json import loads
 
 import lives
+import suite_end
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DAY = 86_400_000
@@ -501,6 +502,7 @@ def main():
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("%d checks, %d failed" % (len(cases), bad), flush=True)
+    suite_end.reached()
     sys.exit(1 if bad else 0)
 
 

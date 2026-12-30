@@ -480,9 +480,15 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("bin", "currents", "old", "workdir", "keep"):
         ap.add_argument("--" + name, type=os.path.abspath, required=name in ("bin", "currents"))
+    ap.add_argument("--half", help="KofN: the K-th of N parts, as with tests/run.py after_absence:1of3")
     ap.add_argument("only", nargs="*")
     a = ap.parse_args()
     cases = [c for c in CASES if not a.only or c in a.only]
+    if a.half:
+        k, n = map(int, a.half.split("of"))
+        if not 1 <= k <= n:
+            ap.error("--half %s: K is 1 to N" % a.half)
+        cases = cases[k - 1::n]
     root = tempfile.mkdtemp(prefix="absent-")
     a.jobs, a.shim, a.patience, a.longest = 6, None, 20, 1500
     if sys.platform == "linux" and shutil.which("cc"):

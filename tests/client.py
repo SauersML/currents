@@ -860,6 +860,8 @@ def current_wake():
             after = int(q.get("after", 0))
             pool = to_me if q.get("to_me") == "1" else [m for m in current_posts if m["current"] == q.get("thread")]
             return {"messages": [m for m in pool if m["seq"] > after][:int(q.get("limit", 50))]}
+        if url.path == "/api/currents":
+            return {"currents": []}  # nothing unread
         if url.path == "/api/current-ops" and body.get("op") == "accept":  # `notify current X all` accepts it
             return {}
         if url.path == "/api/wake":

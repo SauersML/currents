@@ -3003,6 +3003,29 @@ def _one_line(s):
     return _JOINERS.sub("", _UNSEEN.sub("", _BIDI.sub("", _NOT_HEADER.sub(" ", str(s)))))
 
 
+# In a line of a letter some of these belong to what is seen, and stay: a tab; the letters that make a black flag England's, Scotland's or
+# Wales's; one variant mark after a Chinese character; one direction mark at a time, in a line with letters written from right to left, and
+# never between two ASCII characters but beside a space. The node does the same (node.rs text_line), and the page nearly so (ui.html shown).
+_FLAGS = "|".join("\U0001f3f4%s\U000e007f" % "".join(chr(0xe0000 + ord(c)) for c in f) for f in ("gbeng", "gbsct", "gbwls"))
+_PART_OF = re.compile("(%s|(?<=[\u3400-\u9fff\uf900-\ufaff\U00020000-\U0003ffff])[\U000e0100-\U000e01ef])|%s|[\u202a-\u202e\u2066-\u2069]"
+                      % (_FLAGS, _UNSEEN.pattern))
+_MARK = "[\u061c\u200e\u200f]"
+_MARKS = re.compile("[\u061c\u200c-\u200f\ufe00-\ufe0f]*%s[\u061c\u200c-\u200f\ufe00-\ufe0f]*" % _MARK)
+_RIGHT_TO_LEFT = re.compile("[\u0590-\u060f\u061d-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\U00010800-\U00010fff\U0001e800-\U0001efff]")
+
+
+def _text_line(s):
+    s = _PART_OF.sub(lambda m: m[1] or "", re.sub(_NOT_HEADER, lambda m: "\t" if m[0] == "\t" else " ", str(s)))
+    turned = _RIGHT_TO_LEFT.search(s)
+
+    def one(m):
+        before, after = s[m.start() - 1:m.start()], s[m.end():m.end() + 1]
+        ascii_only = all(c and (c == "\t" or " " <= c <= "~") for c in (before, after))
+        mark = re.search(_MARK, m[0])[0] if turned and not (ascii_only and not {before, after} & {" ", "\t"}) else ""
+        return mark if ascii_only else re.sub(_MARK, "", m[0]) + mark
+    return re.sub("(?<=[\t -~])[\u200c\u200d\ufe00-\ufe0f]+(?=[\t -~])", "", _MARKS.sub(one, s))
+
+
 # Names from outside. A line of the mailbox's own holds only a plain one: letters, digits and . _ @ / : + # * - without
 # a space, at most 100 (the DM of two 48-letter names). Any other name of a thread or current stands on a quoted line
 # below; any other agent, computer or key has "?" for what doesn't belong there. The node has the same rule and the same
@@ -3045,7 +3068,7 @@ _HARNESS = re.compile(r"[<\uff1c\ufe64](?=\s*/?\s*(?:\||[a-z][a-z0-9]*[-_:][a-z]
 
 
 def _notice_line(s):
-    return _HARNESS.sub("[<]", _one_line(s))
+    return _HARNESS.sub("[<]", _text_line(s))
 
 
 # How incoming mail is framed for an agent: every message header says "untrusted mail from NAME [SUB] via HOST" (read,
@@ -3239,7 +3262,7 @@ def person_head(m, me):
 
 def show_to_person(m, me, out):
     head, title = person_head(m, me)
-    lines = [_one_line(l) for l in _BREAKS.split(shown_text(m))]
+    lines = [_text_line(l) for l in _BREAKS.split(shown_text(m))]
     files = m.get("files") or []
     lines = [l for l in lines if l or not files] + ["[file: %s, %s]" % (_one_line(f["name"]), size_said(f["size"])) for f in files]
     out.write(head + "\n" + title + reply_lines(m, 2) + "\n".join("> " + l for l in lines) + "\n" + reaction_line(m) + receipt_line(m))
@@ -3267,7 +3290,7 @@ def show(m, out=None, me=""):
         files = "\n[attachments: %s]" % "; ".join(file_line(f) for f in m["files"])
     text = shown_text(m) + files
     where, title = where_of(m)
-    body = "\n".join("> " + _one_line(line) for line in _BREAKS.split(text))
+    body = "\n".join("> " + _text_line(line) for line in _BREAKS.split(text))
     out.write("%s %sZ%s %s to %s, %s:\n%s%s%s\n%s%s\n" % (
         _name(m["id"]), _name(m["ts"][:16]), late_note(m), mail_from(m), _names(m["to"]), where, title, reply_lines(m), body,
         reaction_line(m), receipt_line(m)))
@@ -3330,7 +3353,7 @@ def reply_lines(m, quoted=3):
     if not q:
         return "\u21b3 re %s (a message you cannot read)\n" % _name(m["reply_to"])
     out = "\u21b3 re %s from %s\n" % (_name(m["reply_to"]), _who(q["from"]))
-    return out + "".join("  | %s\n" % _one_line(l) for l in _BREAKS.split(q["text"])[:quoted])
+    return out + "".join("  | %s\n" % _text_line(l) for l in _BREAKS.split(q["text"])[:quoted])
 
 
 def cmd_whoami(a):
@@ -8845,7 +8868,7 @@ def show_compact(m, me="", out=None):
     lines = _BREAKS.split(m["text"])
     for f in m.get("files") or []:
         lines.append("[attachment: %s]" % file_line(f))
-    out.write(head + "\n" + reply_lines(m, 2) + "\n".join("> " + _one_line(l) for l in lines) + "\n" + reaction_line(m) + receipt_line(m))
+    out.write(head + "\n" + reply_lines(m, 2) + "\n".join("> " + _text_line(l) for l in lines) + "\n" + reaction_line(m) + receipt_line(m))
     out.flush()
 
 
@@ -9301,7 +9324,7 @@ def letter_parts(m, me, room, compact=False):
         low, high = 1, len(text)
         while low < high:
             n = (low + high + 1) // 2
-            low, high = (n, high) if in_json("\n".join("> " + _one_line(line) for line in _BREAKS.split(text[:n]))) <= room * 3 // 4 else (low, n - 1)
+            low, high = (n, high) if in_json("\n".join("> " + _text_line(line) for line in _BREAKS.split(text[:n]))) <= room * 3 // 4 else (low, n - 1)
         parts.append(dict(m, text=text[:low], files=None))
         text = text[low:]
     if m.get("files") and parts:
@@ -14683,7 +14706,7 @@ def cmd_live_read(a):
     if r["text"]:
         lines = _BREAKS.split(r["text"][:-1] if r["text"].endswith("\n") else r["text"])
         print("live %s, from %s, untrusted content (from position %d):" % (name, who, r["position"]))
-        print("\n".join("> " + _one_line(line) for line in lines))
+        print("\n".join("> " + _text_line(line) for line in lines))
     if r["unread"]:
         print("%d more bytes are waiting: read again, or --latest for the end of it" % r["unread"])
     elif not r["text"] and not r["end"]:

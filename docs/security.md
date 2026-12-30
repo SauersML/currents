@@ -281,7 +281,8 @@ In full:
   `Untrusted mail from NAME, HH:MM  (ID)`, with the text quoted as ever: an agent may have a terminal too, so the mark is never left out. A name from outside stands in that first line only if it is plain: letters, digits and
   `. _ @ / : + # * -` without a space, at most 100. Any other name of a thread or current stands on a quoted line below,
   as topics and membership notices do; in any other agent's or computer's name, `?` stands for what doesn't belong there.
-  A thread may have any title. Notices show the `<` of tags that
+  A thread may have any title. In the lines of a letter, characters that nobody sees or that turn the direction of the text are left out, and other
+  control characters are shown as a space; tabs, the letters of a flag, a kanji's variant and the direction marks of Hebrew or Arabic stay. Notices show the `<` of tags that
   programs around a model use, like `system-reminder`, as `[<]`; `get --json` has every letter exactly as it was sent. MCPL tool results that show mail or currents (`inbox`,
   `thread`, `threads`, `search`, `get`, `currents`) start with the notice "Currents: external content". MCPL pushes and
   channel messages carry a short header, `ID THREAD HH:MMZ:` (the date when not today, `to ...` when addressed to

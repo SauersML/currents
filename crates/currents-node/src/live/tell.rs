@@ -119,7 +119,7 @@ impl Tell {
 /// S as quoted lines: an agent sees which lines are not currents's.
 pub(super) fn quoted(s: &str) -> String {
     let lines = s.strip_suffix('\n').unwrap_or(s).split(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']);
-    let shown = |l: &str| l.replace(|c: char| c.is_control() && c != '\t', "\u{fffd}").split('\t').map(crate::node::one_line).collect::<Vec<_>>().join("\t");
+    let shown = |l: &str| crate::node::text_line(&l.replace(|c: char| c.is_control() && c != '\t', "\u{fffd}"));
     lines.map(|l| format!("> {}", shown(l))).collect::<Vec<_>>().join("\n")
 }
 

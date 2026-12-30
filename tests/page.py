@@ -879,6 +879,10 @@ def not_held_up(d):
     got = d.js("(() => { const ten = ('The beans are up, all of them. '.repeat(64) + '\\u{1f331} ').repeat(10), parts = s => asLetter(s).querySelectorAll('.part').length; "
                "return [ten.length, parts(ten), parts('w\\u0119\\u017cszy, \\u201e\\u017c\\u00f3\\u0142ty\\u201d \\u2013 ko\\u0144. '.repeat(1000)), parts('The beans \\u2192 up. '.repeat(499)), parts('The beans \\u2192 up. '.repeat(501))]; })()")
     check("a long English letter with ten emoji is one block, and Polish, too", got[0] > 19000 and got[1:4] == [0, 0, 0] and got[4] > 1, got)
+    got = d.js("(() => { const flag = '\\u{1f3f4}\\u{e0067}\\u{e0062}\\u{e0065}\\u{e006e}\\u{e0067}\\u{e007f}', out = []; for (const [words, line] of [['\\tx', '\\tx'], [flag + '!', flag + '!'], "
+               "['\\u{1f3f4}\\u{e006f}\\u{e0062}\\u{e007f}', '\\u{1f3f4}'], ['\\u{845b}\\u{e0100}', '\\u{845b}\\u{e0100}'], ['\\u05d0!\\u200f\\u200e \\u05d1', '\\u05d0!\\u200f \\u05d1'], ['no\\u200f such', 'no such'], "
+               "['\\u05d0\\u202e\\u05d1\\u200b', '\\u05d0\\u05d1'], ['\\u{e0069}', '']]) if (shown(words) !== line) out.push([words, shown(words)]); return out; })()")
+    check("a flag's letters, a kanji's variant and a direction mark stay in a letter; hidden text doesn't", got == [], got)
     # Where no sentence, blank or line ends, a cut is still between two whole characters, and nothing is copied that was not there.
     got = d.js("(() => { const signs = new Intl.Segmenter(undefined, { granularity: 'grapheme' }), out = []; "
                "for (const [what, one] of Object.entries({ thai: '\\u0e01\\u0e34\\u0e19\\u0e02\\u0e49\\u0e32\\u0e27', hindi: '\\u0915\\u094d\\u0937\\u093f\\u0928\\u0940', tamil: '\\u0ba8\\u0bbf\\u0b95\\u0bcd', family: '\\u05d0\\u{1f469}\\u200d\\u{1f33e}', "

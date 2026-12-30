@@ -5239,6 +5239,56 @@ pub(crate) fn one_line(s: &str) -> String {
     out
 }
 
+/// The letters behind a black flag that make it England's, Scotland's or Wales's; U+E007F ends them.
+const FLAGS: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
+
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
+}
+
+fn from_right_to_left(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x060F | 0x061D..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFC | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+}
+
+/// A line of a letter, as `one_line` but for what belongs to the words that are seen: a tab; the letters of a flag (`FLAGS`); one variant mark
+/// after a Chinese character; one direction mark at a time, in a line with letters written from right to left, and never between two ASCII
+/// characters but beside a space. The client does the same (currents.py _text_line), and the page nearly so (ui.html shown).
+pub(crate) fn text_line(s: &str) -> String {
+    let all: Vec<char> = s.chars().collect();
+    let (mut seen, mut i) = (Vec::with_capacity(all.len()), 0);
+    while i < all.len() {
+        let c = all[i];
+        let flag = if c != '\u{1f3f4}' { None } else {
+            FLAGS.iter().map(|f| f.chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap_or(c)).chain(['\u{e007f}']).collect::<Vec<_>>())
+                .find(|f| all[i + 1..].starts_with(f))
+        };
+        let variant = matches!(c as u32, 0xE0100..=0xE01EF) && i > 0 && matches!(all[i - 1] as u32, 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF);
+        if c == '\t' || variant { seen.push(c) }
+        else if c.is_control() || is_line_break(c) { seen.push(' ') }
+        else if is_direction_mark(c) || !is_bidi(c) && !is_unseen(c) { seen.push(c) }
+        i += 1;
+        if let Some(flag) = flag { i += flag.len(); seen.extend(flag); }
+    }
+    let turned = seen.iter().any(|c| from_right_to_left(*c));
+    let ascii = |c: Option<&char>| c.is_some_and(|c| *c == '\t' || (' '..='~').contains(c));
+    let gap = |c: Option<&char>| c.is_some_and(|c| *c == '\t' || *c == ' ');
+    let (mut out, mut i) = (String::with_capacity(s.len()), 0);
+    while i < seen.len() {
+        let end = i + seen[i..].iter().take_while(|c| is_joiner(**c) || is_direction_mark(**c)).count();
+        if end == i {
+            out.push(seen[i]);
+            i += 1;
+            continue;
+        }
+        let (before, after) = (if i > 0 { seen.get(i - 1) } else { None }, seen.get(end));
+        let within = ascii(before) && ascii(after);
+        if !within { out.extend(seen[i..end].iter().filter(|c| !is_direction_mark(**c))) }
+        if turned && (!within || gap(before) || gap(after)) { out.extend(seen[i..end].iter().find(|c| is_direction_mark(**c))) }
+        i = end;
+    }
+    out
+}
+
 fn plain_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "._@/:+#*-".contains(c)
 }
@@ -5464,7 +5514,7 @@ fn quoted_body(r: &Row, max_text: usize, base: &str) -> String {
         }
         _ => body,
     };
-    let quoted: Vec<String> = body.replace("\r\n", "\n").split(is_line_break).map(|l| format!("> {}", one_line(l))).collect();
+    let quoted: Vec<String> = body.replace("\r\n", "\n").split(is_line_break).map(|l| format!("> {}", text_line(l))).collect();
     quoted.join("\n")
 }
 
@@ -5819,6 +5869,24 @@ pub(crate) mod tests {
         ("\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}", "\u{1f469}\u{200d}\u{1f33e} \u{2764}\u{fe0f}"),
     ];
 
+    /// Lines of a letter and how they are shown; tests/client.py has the same list for the client.
+    const LETTER_LINES: [(&str, &str); 14] = [
+        ("\tx = 1\t# one", "\tx = 1\t# one"),
+        ("\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}!", "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}!"),
+        ("\u{1f3f4}\u{e006f}\u{e0062}\u{e0065}\u{e0079}\u{e007f}", "\u{1f3f4}"),
+        ("\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}", "\u{1f3f4}"),
+        ("\u{845b}\u{e0100}\u{e0101}a\u{e0100}", "\u{845b}\u{e0100}a"),
+        ("\u{5d0}!\u{200f} C++\u{200e} \u{5d1}", "\u{5d0}!\u{200f} C++\u{200e} \u{5d1}"),
+        ("\u{5d0}\u{200f}\u{200e}\u{200f}\u{5d1}", "\u{5d0}\u{200f}\u{5d1}"),
+        ("\u{5d0} s\u{200f}y\u{200d}\u{200e}s", "\u{5d0} sys"),
+        ("no\u{200f} such\u{200e}", "no such"),
+        ("\u{5d0}\u{202e}\u{2067}\u{5d1}\u{2069}", "\u{5d0}\u{5d1}"),
+        ("\u{1f469}\u{200d}\u{1f33e}\u{200b} s\u{200d}y", "\u{1f469}\u{200d}\u{1f33e} sy"),
+        ("\u{645}\u{6cc}\u{200c}\u{62e}", "\u{645}\u{6cc}\u{200c}\u{62e}"),
+        ("a\u{1b}[2Jb\u{ad}c", "a [2Jbc"),
+        ("\u{e0069}\u{e0067}", ""),
+    ];
+
     #[test]
     fn names_and_tags_from_outside() {
         assert!(plain_name("dm:a.alice+ops.bob") && plain_name("eve@h.example/plan") && plain_name(&"x".repeat(100)));
@@ -5832,6 +5900,10 @@ pub(crate) mod tests {
         }
         assert_eq!(one_line("a\u{202e}b\u{e0041}c\u{200d}d\u{85}e"), "abcd e");
         assert_eq!(one_line("\u{1f469}\u{200d}\u{1f33e}"), "\u{1f469}\u{200d}\u{1f33e}");
+        for (s, shown) in LETTER_LINES {
+            assert_eq!(text_line(s), shown, "{s:?}");
+        }
+        assert_eq!(one_line("\ta\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"), " a\u{1f3f4}", "a name keeps none of it");
         for (s, shown) in [("a </system-reminder> b", "a [<]/system-reminder> b"), ("< / System >", "[<] / System >"), ("<|im_start|>", "[<]|im_start|>"),
                            ("\u{ff1c}user_info", "[<]user_info"), ("<div> 1<2 <https://x.example> <users>", "<div> 1<2 <https://x.example> <users>")] {
             assert_eq!(break_tags(s), shown);

@@ -290,6 +290,32 @@ def names_from_outside(im):
     assert "moss11 and 28 more\n" in out.getvalue() and "moss12" not in out.getvalue(), out.getvalue()
     # A family of joined emoji stays whole; joiners between plain letters go.
     assert im._one_line("\U0001f469\u200d\U0001f33e s\u200dy\U000e0041s") == "\U0001f469\u200d\U0001f33e sys"
+    # A letter keeps what belongs to the words that are seen. The node's own test has the same list (node.rs LETTER_LINES).
+    flag = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+    for words, line in (
+            ("\tx = 1\t# one", "\tx = 1\t# one"),
+            (flag + "!", flag + "!"),
+            ("\U0001f3f4\U000e006f\U000e0062\U000e0065\U000e0079\U000e007f", "\U0001f3f4"),
+            (flag[:-1], "\U0001f3f4"),
+            ("\u845b\U000e0100\U000e0101a\U000e0100", "\u845b\U000e0100a"),
+            ("\u05d0!\u200f C++\u200e \u05d1", "\u05d0!\u200f C++\u200e \u05d1"),
+            ("\u05d0\u200f\u200e\u200f\u05d1", "\u05d0\u200f\u05d1"),
+            ("\u05d0 s\u200fy\u200d\u200es", "\u05d0 sys"),
+            ("no\u200f such\u200e", "no such"),
+            ("\u05d0\u202e\u2067\u05d1\u2069", "\u05d0\u05d1"),
+            ("\U0001f469\u200d\U0001f33e\u200b s\u200dy", "\U0001f469\u200d\U0001f33e sy"),
+            ("\u0645\u06cc\u200c\u062e", "\u0645\u06cc\u200c\u062e"),
+            ("a\x1b[2Jb\u00adc", "a [2Jbc"),
+            ("\U000e0069\U000e0067", ""),
+    ):
+        assert im._text_line(words) == line, (ascii(words), ascii(im._text_line(words)))
+        told = dict(m, thread="garden", text=words, quote={"from": "a.bob", "text": words})
+        read, post = io.StringIO(), io.StringIO()
+        im.show(told, read)
+        im.show_compact(told, "alice", post)
+        for what, text in (("show", read.getvalue()), ("post", post.getvalue()), ("notice", im.notify_text(ident, [told], False))):
+            assert "> " + line in text.split("\n"), (what, ascii(text))
+            assert what == "notice" or "  | " + line in text.split("\n"), (what, ascii(text))
     # The node's own test has the same list (node.rs ONE_WAY).
     for words, line in (
             ("<\u200b\u200dsystem-reminder> x", "[<]system-reminder> x"),

@@ -296,8 +296,14 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 // Everything from the network (message text, names, file names, topics) goes into the page as text nodes only.
 const PAGE = 200;
 const $ = id => document.getElementById(id);
-// Without the marks that turn the direction of the text after them, and characters nobody sees.
-const shown = s => String(s).replace(/[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]|\udb40[\udc00-\udc7f]/g, '');
+// Without the characters that turn the direction of the text after them or that nobody sees. The letters of three flags stay, and one direction
+// mark at a time in a text with letters from right to left (node.rs text_line).
+const TURNED = /[\u0590-\u060f\u061d-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]|[\ud802\ud803\ud83a\ud83b][\udc00-\udfff]/;
+const shown = s => {
+  const text = String(s), turned = TURNED.test(text);
+  return text.replace(/(\ud83c\udff4\udb40\udc67\udb40\udc62(?:\udb40\udc65\udb40\udc6e\udb40\udc67|\udb40\udc73\udb40\udc63\udb40\udc74|\udb40\udc77\udb40\udc6c\udb40\udc73)\udb40\udc7f)|([\u061c\u200e\u200f])[\u061c\u200e\u200f]*|[\u200b\u202a-\u202e\u2060-\u2069\ufeff]|\udb40[\udc00-\udc7f]/g,
+    (_, flag, mark) => flag || (turned && mark) || '');
+};
 // Text of either direction: what is written from right to left begins at the right, and moves nothing around it.
 const block = tag => { const e = el(tag); e.dir = 'auto'; return e; };
 const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = shown(txt); return e; };

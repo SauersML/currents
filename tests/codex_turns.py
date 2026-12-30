@@ -283,12 +283,12 @@ def main():
         time.sleep(3)
         letter("fern", "a plover")
         out = watch.communicate(timeout=60)[0]
+        w = another(w)  # one that could give a notice within these seconds
         time.sleep(5)
         server.now("idle")
         time.sleep(5)
         check("what `watch --mine` has shown makes no notice and no wake", "a plover" in out and not server.lines and not server.turns,
               (out, server.lines, server.turns))
-        w = another(w)
         for how in ("get", "wait", "read"):
             begin()
             waits = None
@@ -373,8 +373,9 @@ def main():
         w = another(w, CODEX_NOTICE_PAUSE=LONG, CODEX_STOPPED=LONG)
         letter("fern", "a patient teal")
         got(server.lines, 1)
+        t = time.time()
         server.esc()
-        time.sleep(5)
+        wait_for(lambda: server.times("thread/turns/list", t), timeout=60)  # the waiter has seen it: else this turn is the same one to it
         server.now("active", activeFlags=[])
         check("a turn that somebody begins after Esc gets the line", got(server.lines, 2) and not server.turns, (server.lines, server.turns))
         tool("read", "--batch", batch(server.lines[-1]))

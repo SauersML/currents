@@ -4724,7 +4724,7 @@ def still_starting():
         def reached(*a, **k):
             raise im.Fail("asked the node to join")
         im.DIR, im.owner_step = d, reached
-        im.node_exe = lambda a: "currents-node"
+        im.node_exe = lambda a: os.path.join(d, "currents-node")   # a file that is there, as always: a start looks
 
         def no_second(exe, c):
             raise AssertionError("a second node, while the first %s: %r, %r" % (
@@ -4758,7 +4758,7 @@ def still_starting():
         im.REFUSED_WAIT, t = 30, time.monotonic()
         with contextlib.redirect_stderr(io.StringIO()):
             said = join()
-        assert said == "asked the node to join" and started == [("currents-node", config)] and time.monotonic() - t < 15, (said, started)  # at once
+        assert said == "asked the node to join" and started == [(os.path.join(d, "currents-node"), config)] and time.monotonic() - t < 15, (said, started)  # at once
         im.REFUSED_WAIT, im.service_file = 1, lambda c: ("file", "name")
         said = join()
         assert "is not running" in said and len(started) == 1, (said, started)

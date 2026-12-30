@@ -109,6 +109,18 @@ def main():
         rc, out = cl("invite", "revoke", "sage", "--config", config["c"])
         check("a config that is named counts", rc == 0 and "revoked 1" in out, out)
 
+        # `stop` there.
+        up = lambda h: cl("invite", "list", "--config", config[h])[0] == 0
+        rc, out = cl("stop")
+        check("stop where CURRENTS_URL names another node: it stops neither", rc == 1 and "CURRENTS_URL names the node" in out and "--config" in out
+              and not os.path.exists(os.path.join(os.path.dirname(usual), "stopped")) and up("a") and up("c"), out)
+        with open(usual, "w"):
+            pass
+        for args in (("allow", "birch."), ("allow", "--guests")):
+            rc, out = cl(*args)
+            check("an empty config in the usual place: %s says so, and how to name the right one" % " ".join(args), rc == 1 and "is empty" in out and "--config" in out
+                  and "currents check" in out, out)
+
         # And then its own.
         shutil.copyfile(config["a"], usual)
         rc, out = cl("allow", "birch.", url=False)
@@ -134,6 +146,23 @@ def main():
         rc, out = cl("join", line, "--bin", a.bin, "--api", at, "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM), "--no-notify", "--no-autostart",
                      CURRENTS_DIR=reed, ISLANDMAIL_DIR=reed, CURRENTS_URL="http://" + at, ISLANDMAIL_URL="http://" + at)
         check("an empty config doesn't keep a join from setting the node up", rc == 0 and "joined as reed" in out, out)
+        # A restart is what an update ends with: it goes on, and says which node it is for when CURRENTS_URL names another one that answers.
+        there = dict(CURRENTS_DIR=reed, ISLANDMAIL_DIR=reed)
+
+        def number():
+            with open(os.path.join(reed, "node", "node.pid")) as f:
+                return int(f.read())
+        for url, what in ((off, "where nothing runs"), ("http://127.0.0.1:%d" % net.api["a"], "of another node")):
+            old, more = number(), dict(there, CURRENTS_URL=url, ISLANDMAIL_URL=url)
+            rc, out = cl("restart", "--bin", a.bin, **more)
+            check("restart with the address %s in CURRENTS_URL: the usual node runs again" % what, rc == 0 and "the node runs again" in out and number() != old, out)
+            check("  and it says which one that is" if url != off else "  and nothing is said of it", ("CURRENTS_URL names another one, at " + url in out) == (url != off), out)
+        old = number()
+        rc, out = cl("stop", **more)
+        check("stop with another node's: refused, and it runs on", rc == 1 and "none was stopped" in out and number() == old and up("a")
+              and cl("invite", "list", url=False, **there)[0] == 0, out)
+        rc, out = cl("stop", **dict(more, CURRENTS_URL=off, ISLANDMAIL_URL=off))
+        check("stop with the address where nothing runs: the usual node stops", rc == 0 and "the node is stopped" in out, out)
         net.nodes["a"].stop()
         for what, args in {"allow --config": ("allow", "birch.", "--config", config["a"]), "allow": ("allow", "birch."),
                            "allow --to": ("allow", "fern", "--to", "heron"), "allow --guests": ("allow", "--guests"), "remove": ("remove", "birch")}.items():

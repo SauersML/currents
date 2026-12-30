@@ -1152,7 +1152,7 @@ def prefix_free(prefix):
 def no_trust_file(config=None):
     # Why _trust_file has none, as far as this computer's own files tell; else that the node's files are elsewhere, and how to name them.
     one_node(config)
-    if config or env_var("URL") is None or os.path.exists(default_config()):
+    if config or env_var("URL") is None or has_config(default_config()):
         path = node_config(config)[3]
         try:
             whole = isinstance(json.loads(read_held(path)).get("nodes"), list)
@@ -1167,6 +1167,9 @@ def no_trust_file(config=None):
     if config or at_own_address(default_config()):
         node_info()  # it may be off, or another program is in its place: then this says so
         return Fail("%s is not the config of the node at %s, so nothing was changed" % (config or default_config(), MAIL))
+    if os.path.exists(default_config()):
+        return Fail("the config in the usual place (%s) is empty, so nothing was changed. If the node at %s has its config elsewhere, name that with "
+                    "--config. If not, what helps: currents check" % (default_config(), MAIL))
     return Fail("this node's trust file is not in the usual place (%s); name the node's config with --config" % default_config())
 
 
@@ -1606,7 +1609,7 @@ def allow_to(name, to, config=None):
 
 def allow_guests(a):
     # The same for everybody who joined with an invite: first the list, then with --yes the change.
-    if not os.path.exists(default_config()) if not a.config else env_var("URL") is not None and not at_own_address(a.config):
+    if not has_config(default_config()) if not a.config else env_var("URL") is not None and not at_own_address(a.config):
         raise no_trust_file(a.config)
     got = owner_step("widen", a.config, "allow" if a.yes else "list", {"do": "allow" if a.yes else "list"}, path="invites/widen")["guests"]
     can = [g["name"] for g in got if g["state"] == "can"]
@@ -4207,6 +4210,25 @@ def one_node(config):
         MAIL = saved
 
 
+def another_answers(config):
+    # The address in CURRENTS_URL, if a node answers there that is another than that of the config in the usual place, and no CONFIG was
+    # named; else "". Whatever can't be told for sure is no other node: an old address there never holds up a restart.
+    global MAIL
+    url, usual = env_var("URL"), default_config()
+    if config or url is None or not has_config(usual):
+        return ""
+    saved = MAIL
+    try:
+        MAIL = checked_node_url(url.rstrip("/"))
+        if at_own_address(usual) or not node_up(5) or node_key() == "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(None)[2]))):
+            return ""
+        return MAIL
+    except (Fail, OSError, ValueError):
+        return ""
+    finally:
+        MAIL = saved
+
+
 def read_node_seed(path):
     fd = os.open(path, _IDENT_OPEN)
     with os.fdopen(fd) as f:
@@ -5746,6 +5768,10 @@ def clear_old_environment():
 def cmd_restart(a):
     # The node of this computer, started again with the program that is installed now: by launchd or systemd if one of them runs it.
     clear_old_environment()
+    other = another_answers(a.config)
+    if other:  # said, not refused: an update, also one by an older version, ends with this command and must get through
+        sys.stderr.write("currents: this is for the node of this computer's usual config (%s). CURRENTS_URL names another one, at %s, which stays as it is; "
+                         "for that one, name its config with --config\n" % (default_config(), other))
     by_hand = getattr(a, "bring_over", False)
     if by_hand and a.config:
         raise Fail("--bring-over is for the folder of this user, not for a --config")
@@ -5801,6 +5827,10 @@ def comes_back(config, service):
 def cmd_stop(a):
     # Off until somebody starts it, or the system does: no command, mail tool or hook does that by itself.
     config = os.path.abspath(a.config or default_config())
+    other = another_answers(a.config)
+    if other:
+        raise Fail("CURRENTS_URL names the node at %s, and the config in the usual place (%s) is another node's, so none was stopped. For the "
+                   "first, name its config with --config; for the other, run this without CURRENTS_URL" % (other, config))
     use_node(node_config(config)[1])
     with setting_up(config):
         try:

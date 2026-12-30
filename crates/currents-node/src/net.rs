@@ -1584,6 +1584,8 @@ pub struct Net {
     sync: SyncProto,
     #[cfg(test)]
     dialling: Arc<std::sync::Mutex<HashMap<EndpointId, std::time::Instant>>>,
+    #[cfg(test)]
+    asking: Asking,
 }
 
 /// When a network was last being closed, in milliseconds since `BORN`; 0: never.
@@ -3632,7 +3634,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
     }));
 
     Ok(Net { endpoint, router, tasks, node: node.clone(), gate: ctx.gate.clone(), turns, every,
-             #[cfg(test)] sync: ctx.sync.clone(), #[cfg(test)] dialling: ctx.dialling.clone() })
+             #[cfg(test)] sync: ctx.sync.clone(), #[cfg(test)] dialling: ctx.dialling.clone(), #[cfg(test)] asking: ctx.asking.clone() })
 }
 
 #[cfg(test)]
@@ -6071,17 +6073,26 @@ mod tests {
         let within = Duration::from_secs(60);
         let done = sync_now(&nc, Duration::from_secs(60), true).await;
         assert_eq!((&done["peers"], &done["fetched"], &done["gave"]), (&1.into(), &1.into(), &1.into()), "{done}");
-        // The inviting node must still have the old one: a sync that began meanwhile may have brought it another, and then nothing is left
-        // that the letter has to get past.
+        // The guest ends while no sync runs, and the inviting node must still have the old connection and not be asking on it: a sync that began
+        // meanwhile may have brought it another, and then nothing is left that the letter has to get past, or it is about to find out by itself.
+        let busy = |net: &Net| !net.asking.lock().unwrap().is_empty() || !net.dialling.lock().unwrap().is_empty();
+        let idle = async || {
+            let mut since = std::time::Instant::now();
+            while since.elapsed() < Duration::from_secs(1) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if busy(&net_a) || busy(&net_c) { since = std::time::Instant::now(); }
+            }
+        };
         let left = async |ended: &mut Vec<Connection>| {
             for _ in 0..20 {
                 let [there, old] = tokio::time::timeout(within, kept(ended)).await.expect("one connection is kept");
+                tokio::time::timeout(within, idle()).await.expect("the syncs come to an end");
                 lost(&old).await;
-                let still = net_a.sync.lines.get(&net_c.endpoint.id()).is_some_and(|l| l.stable_id() == there.stable_id());
+                let still = !busy(&net_a) && net_a.sync.lines.get(&net_c.endpoint.id()).is_some_and(|l| l.stable_id() == there.stable_id());
                 ended.extend([there, old]);
                 if still { return; }
             }
-            panic!("the inviting node never kept its old connection");
+            panic!("the inviting node never kept its old connection without asking on it");
         };
         let mut ended = Vec::new();
         for n in 0..3 {

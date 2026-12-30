@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Somebody new, on a computer where things are in the way: the usual port is another program's or another person's node, the port that they
 name is taken, the invite was taken back. Their own node gets a free port by itself and every command finds it, a line to paste is whole and
-works, and a refused join leaves nothing behind but what was there before.
+works, and a refused join leaves nothing behind but its key and what was there before.
 
   python3 tests/taken_port.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
@@ -18,6 +18,28 @@ import sys
 from two_nodes import check, client_module, free_port, report, suite_args, wait_for
 
 
+# A join that is refused, on a computer where another one is let in while the first takes its node away: moss's computer is in the trust file
+# once the node has stopped.
+LET_IN = '''
+import importlib.util, json, sys
+s = importlib.util.spec_from_file_location("im", sys.argv[1]); im = importlib.util.module_from_spec(s); s.loader.exec_module(im)
+stop, theirs = im.stop_for_good, sys.argv[2]
+def stop_for_good(config):
+    done = stop(config)
+    path = im.node_config(config)[3]
+    with open(path) as f, open(theirs) as g:
+        trust, moss = json.load(f), json.load(g)["nodes"][0]
+    trust["nodes"].append(moss)
+    trust["seq"] += 1
+    im.write_private(path, json.dumps(trust))
+    print("let in; held by this command: %d" % im._SettingUp.mine)
+    return done
+im.stop_for_good = stop_for_good
+sys.argv[1:] = sys.argv[3:]
+im.main()
+'''
+
+
 def main():
     a, work = suite_args("currents")
     # The usual port may be a real node's on this machine: this copy of the client has another one in its place.
@@ -31,7 +53,7 @@ def main():
     def path(who, *names):
         return os.path.join(work, who, *names)
 
-    def cl(who, *args, **more):
+    def cl(who, *args, by=(client,), **more):
         # As a person has it: no CURRENTS_URL. The folder is named, so that nothing but this suite's own is ever touched.
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CURRENTS_", "ISLANDMAIL_"))}
         env.update(HOME=path(who), USERPROFILE=path(who), CURRENTS_DIR=path(who, "c"), CLAUDE_CONFIG_DIR=path(who, "claude"), CODEX_HOME=path(who, "codex"), **more)
@@ -39,7 +61,7 @@ def main():
         if args[0] in ("join", "start") and "--bin" not in args:
             udp.setdefault(who, free_port(socket.SOCK_DGRAM))
             args += "--no-notify", "--no-autostart", "--bin", a.bin, "--listen", "127.0.0.1:%d" % udp[who]
-        p = subprocess.run([sys.executable, client, *args], env=env, cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=200)
+        p = subprocess.run([sys.executable, *by, *args], env=env, cwd=work, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=200)
         seen.append(p.stdout + p.stderr)
         return p.returncode, (p.stdout + p.stderr).strip()
 
@@ -116,11 +138,18 @@ def main():
         port = int((re.findall(r"your node answers at 127\.0\.0\.1:(\d+)", out) or [0])[0])
         left = lambda who: sorted(n for n in os.listdir(path(who, "c", "node")) if n != "setup.lock")
         check("the join is refused, with the reason", rc == 1 and "was revoked" in out and port, out)
-        check("no program and no file of it is left", port and not answers(port) and left("wren") == [], left("wren"))
+        check("no program and no file of it is left but its key", port and not answers(port) and left("wren") == ["node.seed"], left("wren"))
+        key = cl("wren", "nodekey", "--bin", a.bin)[1]
         with open(path("wren", "c", "nodes.json"), encoding="utf-8") as f:
             check("nor is its address taken for a node's", not any(u.endswith(":%d" % port) for u in json.load(f)))
         rc, out = cl("wren", "join", invite("wren"))
-        check("a good invite then joins", rc == 0 and "joined as wren" in out, out)
+        check("a good invite then joins, with that same key", rc == 0 and "joined as wren" in out and cl("wren", "nodekey", "--bin", a.bin)[1] == key, (key, out))
+
+        rc, out = cl("comet", "join", revoked("comet"), by=("-c", LET_IN, client, path("moss", "c", "node", "members.json")))
+        check("refused, while another join on the same computer is let in: it ends with its own reason", rc == 1 and "was revoked" in out and "does no harm" not in out, out)
+        check("  the other's node stays, with its key and its list, and runs", {"config.json", "data", "members.json", "node.seed"} <= set(left("comet")) and answers(at("comet")),
+              (left("comet"), out))
+        check("  and from the first look to the last nothing else could start it", "held by this command: 1" in out, out)
 
         rc, key = cl("heron", "nodekey", "--bin", a.bin)
         with open(path("heron", "c", "node", "note.txt"), "w") as f:
@@ -133,7 +162,7 @@ def main():
         rc, out = cl("birch", "join", revoked("elm"))
         check("a node that was there before stays with all it has", rc == 1 and cl("birch", "read", "--peek")[0] == 0 and answers(at("birch")), out)
     finally:
-        for who in ("moss", "olive", "birch", "clove", "fern", "sage", "wren", "heron"):
+        for who in ("moss", "olive", "birch", "clove", "fern", "sage", "wren", "heron", "comet"):
             try:
                 with open(path(who, "c", "node", "node.pid")) as f:
                     p = int(f.read())

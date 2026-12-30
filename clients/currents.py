@@ -7921,29 +7921,39 @@ def ends_when_asked(config, gone):
     return True
 
 
-def undo_first_run(config, had):
-    # The invite was refused, and this join has set up the node of CONFIG a moment ago: that goes again, all but what was there before (HAD:
-    # a node key by `nodekey`, a log). Nobody was let in, so no letter and no key of an agent is in it. Where that fails, it is said what stays.
+def undo_first_run(config, had, a):
+    # The invite was refused, and this join has set up the node of CONFIG a moment ago: that goes again, all but its key and what was there
+    # before (HAD: a log). The key stays in any case, and the next join uses it: another join on this computer, or an invite, may have been let in
+    # with it before anything here says so. Where the rest can't go, it is said what stays.
     folder = os.path.dirname(config)
     try:
-        if not never_joined(config) or service_file(config):
-            raise Fail("it is in use")
-        stop_for_good(config)
-        for n in network_files(folder)[::-1]:  # the config first: without it nothing starts this node again
-            path = os.path.join(folder, n)
-            if n in had or not os.path.lexists(path):
-                continue
-            if os.path.isdir(path) and not os.path.islink(path):
-                _while_open_elsewhere(shutil.rmtree, path)
-            else:
-                _while_open_elsewhere(os.unlink, path)
-        known = known_nodes()  # it wasn't in there before (no_node_at), and the next try would take it for a node that is only restarting
-        if known.pop(MAIL, None):
-            write_private(known_nodes_path(), json.dumps(known, indent=1))
-        _node_info.clear()
+        with setting_up(config):  # nothing else sets it up or starts it, from the look at who is in it to the last file
+            if not never_joined(config) or service_file(config):
+                return
+            stop_for_good(config)
+            if not never_joined(config):  # that takes a while, and somebody was let in meanwhile; now that it is off, nobody is any more
+                if not bring_up(config, a):
+                    raise Fail("it doesn't answer")
+                return
+            for n in network_files(folder)[::-1]:  # the config first: without it nothing starts this node again
+                path = os.path.join(folder, n)
+                if n == "node.seed" or n in had or not os.path.lexists(path):
+                    continue
+                if os.path.isdir(path) and not os.path.islink(path):
+                    _while_open_elsewhere(shutil.rmtree, path)
+                else:
+                    _while_open_elsewhere(os.unlink, path)
+            known = known_nodes()  # it wasn't in there before (no_node_at), and the next try would take it for a node that is only restarting
+            if known.pop(MAIL, None):
+                write_private(known_nodes_path(), json.dumps(known, indent=1))
+            _node_info.clear()
     except (Fail, OSError) as e:
-        sys.stderr.write("currents: what this join set up is still in %s (%s). It does no harm: the next join or start clears it away\n"
-                         % (folder, _one_line(str(e))))
+        unused = not has_config(config)
+        with contextlib.suppress(Fail, OSError):
+            unused = unused or bool(never_joined(config))
+        sys.stderr.write("currents: what this join set up is still in %s (%s). %s\n" % (
+            folder, _one_line(str(e)), "It does no harm: the next join or start clears it away" if unused else
+            "Leave it there: another join on this computer may have been let in with it. If the node is off, start it with: " + start_line(config)))
 
 
 def stop_for_good(config):
@@ -8320,7 +8330,7 @@ def join_network(a, config, inv):
             out = ask()
     except Fail as e:
         if had is not None and str(e).startswith("409 /api/joins: the inviting node refused") and "try again" not in str(e):
-            undo_first_run(config, had)
+            undo_first_run(config, had, a)
         said = join_refusal(str(e).removeprefix("503 /api/joins: "))
         if "has removed this computer" in said:
             said = said.removeprefix("409 /api/joins: ")

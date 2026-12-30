@@ -5,6 +5,8 @@ server here stands for GitHub, and relays are addresses where nobody answers.
 
   python3 tests/check.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
+import ast
+import collections
 import email.utils
 import getpass
 import http.server
@@ -149,8 +151,27 @@ def lost_links(path):
                     yield to
 
 
+def named_twice(source):
+    # At the top level or in one class the later of two definitions takes the place of the first, and nobody is told.
+    twice = []
+    for of in [n for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.Module, ast.ClassDef))]:
+        names = [n.name for n in of.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and not n.decorator_list]
+        names += [t.id for n in of.body if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)]
+        twice += [name for name, times in collections.Counter(names).items() if times > 1]
+    return twice
+
+
+def once():
+    check("a name that is given twice is seen", named_twice("def a(): pass\nclass B:\n  c = 1\n  def c(self): pass\ndef a(b): pass\n") == ["a", "c"])
+    for path in ("clients/currents.py", "tests/client.py"):
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            twice = named_twice(f.read())
+        check("%s gives each name once" % path, not twice, str(twice))
+
+
 def main():
     pages()
+    once()
     a, work = suite_args("currents")
     im = client_module()
     with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:

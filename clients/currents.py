@@ -3836,7 +3836,6 @@ def legacy_post_refusal(e):
 
 
 _FORMAT = re.compile("[­؜ᅟᅠ឴឵᠎​-‏‪-‮⁠-⁯ㅤ︀-️﻿ﾠ]")
-_BIDI = re.compile("[؜‎‏‪-‮⁦-⁩]")
 _CTRL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 

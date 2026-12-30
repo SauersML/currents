@@ -2422,6 +2422,16 @@ def second_tries():
             os.utime(note, (time.time() - 500,) * 2)
             assert put(im.Unreached("no answer"))[0] == first and time.time() - os.path.getmtime(note) < 60
             put()
+            # The file can be read, but its time can't be set: still the same number.
+            first, real = put(im.Unreached("no answer"))[0], os.utime
+
+            def no_time(*a, **k):
+                raise PermissionError(13, "in use")
+            os.utime = no_time
+            try:
+                assert put()[0] == first
+            finally:
+                os.utime = real
             # The number is another letter's: a new one, and nobody hears of it.
             before = len(sent)
             last, said = put(im.Fail("409 " + im.OTHER_LETTER))

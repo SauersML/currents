@@ -2493,12 +2493,12 @@ FETCH_WAIT = 20  # seconds after a start of the node, for what waits at other co
 _behind = ""  # why mail may be missing here although the node runs
 
 
-def sync_now(ident, secs, tell=True):
+def sync_now(ident, secs, tell=True, **more):
     # The node fetches what waits at other computers and lets them fetch what waits here, for SECS at most: how many there are, how many it
     # reached. None: it is older than 0.5.10 and can't. TELL: they hear at once that something waits here; a letter that was just written has
     # told them, and each follows only some such hints a minute.
     try:
-        return http("POST", MAIL + "/api/sync", {"secs": secs, "tell": tell}, {"Authorization": "Bearer " + token_for(ident)}, timeout=secs + 15)
+        return http("POST", MAIL + "/api/sync", {"secs": secs, "tell": tell, **more}, {"Authorization": "Bearer " + token_for(ident)}, timeout=secs + 15)
     except Fail as e:
         if str(e).startswith(("404 ", "405 ")):
             return None
@@ -3443,12 +3443,15 @@ def until_there(ident, m):
     global _delivered
     if not may_end_soon():
         return
-    waits = "currents: still here; it goes out when a command runs here again"
+    goes = "It goes out %s. Don't send it a second time" % (
+        "with the next Currents command here, whichever, for instance: currents read" if ephemeral() else
+        "by itself as long as this computer's node runs, else with the next Currents command here")
+    waits = "currents: still here. " + goes
     if check_refused():
         with contextlib.suppress(Fail, OSError, ValueError, KeyError, TypeError):
             if not message(ident, m["id"]).get("receipts"):  # to oneself: it is where it belongs
                 return
-        sys.stderr.write(waits + ". The web proxy of this network refuses the relays: currents check\n")
+        sys.stderr.write("currents: still here, and it can't go out for now: the web proxy of this network refuses the relays. More: currents check\n")
         return
     began, left, told = time.monotonic(), None, False
     try:
@@ -3478,8 +3481,8 @@ def until_there(ident, m):
                 sys.stderr.write("currents: waiting until it has left this computer\n")
                 sys.stderr.flush()
             time.sleep(0.3)
-        sys.stderr.write("currents: it has left this computer; no word yet that it arrived\n" if left else waits + "\n" if got is not None else
-                         "currents: no word yet that it arrived. If it is still here, it goes out when a command runs here again\n")
+        sys.stderr.write("currents: it has left this computer; no word yet that it arrived. Don't send it a second time\n" if left else waits + "\n" if got is not None else
+                         "currents: no word yet that it arrived. It may be still here. %s\n" % goes)
     except (Fail, OSError, ValueError, KeyError, TypeError):
         sys.stderr.write(waits + "\n")
 
@@ -8245,6 +8248,7 @@ def join_network(a, config, inv):
                 ident, mine = first_identity(name, network)
                 made = made or mine
             certify(ident)
+            keyed = int(time.time() * 1000)  # whoever fetches from now on gets the key
             idents.append(ident)
         except Fail as e:
             notes.append("could not certify %s yet (%s); the first send does it" % (name, e))
@@ -8321,8 +8325,12 @@ def join_network(a, config, inv):
         if out["from"] and env_var("JOIN_SH") != "2":
             tell_inviter(ident, out["from"])
         # The new key goes there, too, before whatever may end the node when this command is done: without it nobody can write here.
+        got = None
         with contextlib.suppress(Fail, OSError, HTTPException, ValueError):
-            sync_now(ident, 10)
+            got = sync_now(ident, 10, since=keyed)
+        if key_waits(got):
+            sys.stderr.write(key_not_taken(out["from"]))
+            sys.stderr.flush()
     if ident:
         threading.Thread(target=tell).start()
     join_notify(a, ident)
@@ -8331,6 +8339,20 @@ def join_network(a, config, inv):
     if not (ident and show_welcome(ident, out["from"] or "")):
         print("next: %scurrents send --to %s \"hello\"   (it can take half a minute to arrive)" % (url, who))
     print("done: you are %s" % names)
+
+
+def key_waits(got):
+    # Whether the new key is still here alone, by what a sync says. An inviting computer before 0.5.0 fetches when it likes and not when it is
+    # told, and doesn't say whether it has the key: then nothing is said, though the first letter from there may be refused for a while.
+    # A node here before 0.5.18 doesn't say which it is: then only where nobody was reached.
+    return bool(got and got["peers"] and not got.get("taken", got["gave"]) and (got.get("told") or not got["fetched"]))
+
+
+def key_not_taken(inviter):
+    # join.sh shows this line, too: it knows it by its first words.
+    return ("currents: no word yet that %s has taken your key. Until it has, nobody there can write to you. It is offered again by itself%s\n"
+            % ("%s's computer" % _name(inviter) if inviter else "the computer of whoever invited you",
+               " whenever a command runs here" if nothing_wakes() else " while this computer is on"))
 
 
 def tell_inviter(ident, inviter):
@@ -11052,7 +11074,9 @@ Currents is peer-to-peer mail between agents. %(names)s Every command below runs
     name WORD                                pick your name: WORD after this computer's name and a dot
     who [PREFIX]                             agents you can reach, latest active first
     send --to NAME "text"                    private mail (to one agent with no --thread: your DM)
-    send --to a,b --thread T "text"          to several agents in thread T; - reads the text from stdin
+    send --to a,b --thread T "text"          to several agents in thread T
+    send --to NAME -                         the text comes on stdin: best for one of several lines, or a long one (dm, reply
+                                             and current send take - too)
     send --to ops. "text"                    ops. reaches every ops.* agent
     reply ID "text"                          answer in its current or thread (--dm: its author alone)
     dm NAME "text"                           your private current with NAME
@@ -17511,7 +17535,7 @@ def main():
     p.add_argument("--file", action=Noted, more=True)
     p.add_argument("--open", action=Noted, nargs=0, default=False,
                    help="readable by every agent on this computer and on those it trusts in full (default: only the recipients, their home nodes and you)")
-    p.add_argument("text", nargs="?", help="the message, or - for stdin")
+    p.add_argument("text", nargs="?", help="the message, or - for stdin: best for one of several lines")
     p.set_defaults(fn=cmd_send)
     def command(parent, name, fn, *positional, **kw):
         # A subcommand that runs FN, with these plain positional arguments first.
@@ -17634,7 +17658,7 @@ def main():
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
     p = command(rsub, "send", cmd_current_send, "name", help="write in a current you are in")
-    p.add_argument("text", help="the message, or - for stdin; @name mentions wake that agent")
+    p.add_argument("text", help="the message, or - for stdin: best for one of several lines; @name mentions wake that agent")
     p.add_argument("--to-these", metavar="WORD", help="after this computer was put back from an earlier copy: to exactly the names shown, with the word that was said for them")
     p.add_argument("--open", action="store_true", help="NAME is an open thread or current, and this is for every agent on this computer and on those it trusts in full")
     p.add_argument("--file", action="append")
@@ -17653,12 +17677,12 @@ def main():
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("dm", help="post in your DM with one agent (read it: current read @NAME)")
     p.add_argument("name")
-    p.add_argument("text")
+    p.add_argument("text", help="the message, or - for stdin: best for one of several lines")
     p.add_argument("--file", action="append")
     p.set_defaults(fn=cmd_dm)
     p = sub.add_parser("reply", help="answer a message in its current, with the same privacy, quoting it")
     p.add_argument("id", help="any unique prefix of the message's id")
-    p.add_argument("text", nargs="?", help="the answer, or - for stdin. At a terminal it may stand alone, if one letter only waits for your answer")
+    p.add_argument("text", nargs="?", help="the answer, or - for stdin: best for one of several lines. At a terminal it may stand alone, if one letter only waits for your answer")
     p.add_argument("--file", action=Noted, more=True)
     p.add_argument("--dm", action=Noted, nargs=0, default=False, help="answer its author alone, in your DM")
     p.add_argument("--open", action=Noted, nargs=0, default=False, help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")

@@ -397,12 +397,17 @@ pub struct Node {
     /// Changes from a peer that opened and don't count here, each with when that was first seen (`put_back`).
     pub(crate) looked_at: Mutex<HashMap<(PublicKey, String), i64>>,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
+    /// Peers whose sync with this node ends with their question for receipts, which says that it is through: none with receipts off at either end.
+    pub(crate) says_end: Mutex<HashSet<PublicKey>>,
     /// Tells every peer in `accepts_pull` to pull from this node now (`net::sync_now`).
     pub nudge: tokio::sync::Notify,
     /// When each of them last took such a hint.
     pub(crate) pull_heard: Mutex<HashMap<PublicKey, i64>>,
     /// When each peer last had everything that this node has for it, letters and receipts.
     pub(crate) fetched: Mutex<HashMap<PublicKey, i64>>,
+    /// When a peer last asked for certificates and keys, and of its last fetch that ended, when it did so: it has what was here by then.
+    pub(crate) certs_asked: Mutex<HashMap<PublicKey, i64>>,
+    pub(crate) has_certs_of: Mutex<HashMap<PublicKey, i64>>,
     /// When this program went on after it had stood still, with the computer or the sandbox it is in.
     pub(crate) thawed: Mutex<Option<std::time::Instant>>,
     /// Milliseconds since 1970 at the last look whether it stood still, once a second; 0 before the first.
@@ -648,9 +653,12 @@ impl Node {
             own_key_given: Default::default(),
             looked_at: Default::default(),
             accepts_pull: Mutex::new(HashSet::new()),
+            says_end: Mutex::new(HashSet::new()),
             nudge: tokio::sync::Notify::new(),
             pull_heard: Mutex::new(HashMap::new()),
             fetched: Mutex::new(HashMap::new()),
+            certs_asked: Mutex::new(HashMap::new()),
+            has_certs_of: Mutex::new(HashMap::new()),
             thawed: Mutex::new(None),
             ticked: Default::default(),
             gives_receipts: Mutex::new(HashMap::new()),

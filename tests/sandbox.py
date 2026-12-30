@@ -342,6 +342,9 @@ def main():
             check("one line installs and joins", got[0] == 0 and in_time(got) and got[1].rstrip().endswith("done: you are " + name), got[1])
             check("  it says that nothing wakes one here, and how each turn begins", "begin each turn with ~/.local/bin/currents read" in got[1]
                   and "What wakes you" not in got[1], got[1])
+            # Seldom the inviter's computer hasn't taken the new key when the join ends; then the first letter there is refused, and says why.
+            late = re.findall(r"no word yet that [^\n]*", got[1])
+            print("-- %s's key at the end of the join: %s" % (name, late[0] if late else "nothing said"), flush=True)
             check("  and promises nothing that would have to go on by itself", "goes out by itself" not in got[1] and "after a reboot" not in got[1]
                   and "each command starts the node" in got[1], got[1])
             wrong = []

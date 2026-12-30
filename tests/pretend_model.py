@@ -3,7 +3,8 @@
 Messages, OpenAI's Responses and chat completions, Google's generateContent), with or without streaming. No key, no account.
 
 To a user's text, a letter or a notice with a line `CALL TOOL {JSON}` it calls that tool of Currents once; to anything else it
-says ok. Every request is kept: Model.asked, a list of {"api", "text": all words the program sent, "tools": names}.
+says ok. Where Codex says that the call still runs, it calls `wait` until that is through, as a model does. Every request is kept:
+Model.asked, a list of {"api", "text": all words the program sent, "tools": names}.
 
   python3 tests/pretend_model.py PORT LOGFILE     by itself: each request as a JSON line in LOGFILE
 """
@@ -15,6 +16,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CALL = re.compile(r"(?:^|\n)(?:> )?CALL (\w+) (\{.*\})")
+# What Codex says of a call that isn't through. In `turns` the call's ID stands before it.
+RUNS = re.compile(r"(?:call_\w+\n)?Script running with cell ID (\S+)")
 
 
 def words(x):
@@ -44,6 +47,12 @@ def tool_names(q):
     return out
 
 
+def tool_places(q):
+    """The tools of Codex as [(the namespace it stands in or None, its name)]."""
+    return [(None, t.get("name")) for t in offered(q) if t.get("type") != "namespace"] + [
+        (t.get("name"), u.get("name")) for t in offered(q) if t.get("type") == "namespace" for u in t.get("tools") or []]
+
+
 def turns(q):
     """The conversation as [(who, text)], who: user, tool (a tool's answer), or model."""
     out = []
@@ -62,11 +71,26 @@ def turns(q):
     return out
 
 
+def outputs(q):
+    """What the tools gave back, in the way Codex asks: [(text, whether the tool `wait` gave it)]."""
+    items = [i for i in q["input"] if isinstance(i, dict)] if isinstance(q.get("input"), list) else []
+    waits = {i.get("call_id") for i in items if i.get("type") == "function_call" and i.get("name") == "wait"}
+    return [(words(i.get("output")), i.get("call_id") in waits) for i in items if str(i.get("type", "")).endswith("call_output")]
+
+
+def running(q):
+    """The cell of the script that Codex's newest tool output says is still running, or None. Codex hands a call back before its end when
+    it takes long, and at once when a letter comes in the middle of it; the letter then stands after that output."""
+    got = outputs(q)
+    m = RUNS.match(got[-1][0]) if got else None
+    return m and m[1]
+
+
 def wanted(q):
     """The tool the newest line CALL asks for, while no tool has answered since: (name, arguments) or None."""
-    call = None
+    call, given = None, iter(outputs(q))
     for who, text in turns(q):
-        if who == "tool":
+        if who == "tool" and not next(given, ("", False))[1]:  # what `wait` gives belongs to an earlier call
             call = None
         for m in CALL.finditer(text) if who == "user" else ():
             try:
@@ -106,6 +130,7 @@ def made_up(schema):
 class Model(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     asked, log, answer = [], None, None  # answer: a function(request) -> (tool, arguments), text or None, asked first
+    look = None  # so many milliseconds Codex waits for a call before it hands it back unfinished; None: as long as it does by itself
 
     def log_message(self, *a):
         pass
@@ -147,6 +172,10 @@ class Model(BaseHTTPRequestHandler):
         if not path.endswith(("count_tokens", ":countTokens")):
             self.note("messages" if path.endswith("/messages") else "responses" if path.endswith("/responses") else "chat" if path.endswith("/chat/completions")
                       else "google" if path.endswith((":generateContent", ":streamGenerateContent")) else "other", q)
+        cell, wait = running(q), [place for place, name in tool_places(q) if name == "wait"]
+        if path.endswith("/responses") and cell and wait:
+            item = {"type": "function_call", "name": "wait", "arguments": json.dumps({"cell_id": cell})}
+            return self.say_item(dict(item, namespace=wait[0]) if wait[0] else item, uuid.uuid4().hex)
         call = wanted(q)
         call = by_name(call, tools) if call else None
         say = "ok"
@@ -192,12 +221,18 @@ class Model(BaseHTTPRequestHandler):
         flat = tools + [u for t in tools for u in t.get("tools") or []]
         if call and any(t.get("type") == "custom" and t.get("name") == "exec" for t in flat):  # Codex: tools are called from JavaScript
             item = {"type": "custom_tool_call", "id": "ctc_" + new, "call_id": "call_" + new, "name": "exec", "namespace": "functions",
-                    "input": "const r = await tools.mcp__currents__%s(%s); text(r.content.map(c => c.text).join('\\n'))" % (call[0], json.dumps(call[1]))}
+                    "input": ("" if Model.look is None else '// @exec: {"yield_time_ms": %d}\n' % Model.look) +
+                    "const r = await tools.mcp__currents__%s(%s); text(r.content.map(c => c.text).join('\\n'))" % (call[0], json.dumps(call[1]))}
         elif call and flat:
-            item = {"type": "function_call", "id": "fc_" + new, "call_id": "call_" + new, "name": "mcp__currents__" + call[0], "arguments": json.dumps(call[1])}
+            item = {"type": "function_call", "name": "mcp__currents__" + call[0], "arguments": json.dumps(call[1])}
             for t in tools:
                 if "currents" in t.get("name", "") and any(u.get("name") == call[0] for u in t.get("tools") or []):
                     item.update(name=call[0], namespace=t["name"])
+        self.say_item(item, new)
+
+    def say_item(self, item, new):
+        if item["type"] == "function_call":
+            item = dict(item, id="fc_" + new, call_id="call_" + new)
         use = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
         parts = [("response.created", {"response": {"id": "resp_" + new}}), ("response.output_item.done", {"output_index": 0, "item": item}),
                  ("response.completed", {"response": {"id": "resp_" + new, "usage": use}})]

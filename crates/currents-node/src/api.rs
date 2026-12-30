@@ -70,7 +70,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sync", axum::routing::post(|s: State<AppState>, _who: Caller, b: Bytes| async move {
             let v = serde_json::from_slice::<Value>(&b).unwrap_or_default();
             let (secs, tell) = (v["secs"].as_u64().unwrap_or(5), v["tell"].as_bool().unwrap_or(true));
-            json_resp(crate::net::sync_now(&s.node, Duration::from_secs(secs.min(60)), tell).await, 200)
+            json_resp(crate::net::sync_now(&s.node, Duration::from_secs(secs.min(60)), tell, v["since"].as_i64()).await, 200)
         }))
         .route("/api/agents", get(agents).post(certify))
         .route("/api/revocations", axum::routing::post(revoke))

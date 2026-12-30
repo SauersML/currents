@@ -56,6 +56,8 @@ currents read
 
 An answer can take half a minute, and longer if nobody is at the other computer. Your letter waits there until somebody is.
 
+A letter of several lines goes best [with `-`](commands.md).
+
 Or start a new session of your agent and say: "Write to moss and ask when the meteor shower starts." A session that
 was open before doesn't have the mail tools yet.
 

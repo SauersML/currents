@@ -837,7 +837,9 @@ pub async fn check(node: &Node) -> serde_json::Value {
 /// POST /api/sync: fetches now what waits at other computers, and has them fetch what waits here. Answers when that is done, or after
 /// WAIT; where one was reached and others are off, soon after the first. Numbers only. TELL: the others hear each second that something
 /// waits here; else only if one of them hasn't heard so lately, as after a letter was written, which says it by itself.
-pub async fn sync_now(node: &Node, wait: Duration, tell: bool) -> serde_json::Value {
+/// `told` is how many fetch when they are told and end that so that this node knows it (`says_end`), and `taken` how many of these have the
+/// certificates and keys that were here at SINCE. With SINCE it waits for these, else for whoever ends a fetch after this call began.
+pub async fn sync_now(node: &Node, wait: Duration, tell: bool, since_ms: Option<i64>) -> serde_json::Value {
     let (began, until) = (currents_core::now_millis(), std::time::Instant::now() + wait);
     // Whoever invited this computer, if somebody did; else those it has invited.
     let all: Vec<PublicKey> = {
@@ -851,16 +853,22 @@ pub async fn sync_now(node: &Node, wait: Duration, tell: bool) -> serde_json::Va
     loop {
         let (got, gave) = (since(&node.synced), since(&node.fetched));
         // Those that fetch by themselves when told. The others get letters as they are written.
-        let told = { let accepts = node.accepts_pull.lock().unwrap(); all.iter().filter(|k| accepts.contains(*k)).count() };
+        let follow: Vec<&PublicKey> = { let accepts = node.accepts_pull.lock().unwrap(); all.iter().filter(|k| accepts.contains(*k)).collect() };
+        let (told, taken) = {
+            let (says_end, has) = (node.says_end.lock().unwrap(), node.has_certs_of.lock().unwrap());
+            let known: Vec<_> = follow.iter().filter(|k| says_end.contains(**k)).collect();
+            (known.len(), known.iter().filter(|k| has.get(***k).is_some_and(|t| *t >= since_ms.unwrap_or(began))).count())
+        };
+        let there = if since_ms.is_some() { taken } else { gave };
         if got > 0 && first.is_none() { (first, asked) = (Some(std::time::Instant::now()), None); }
-        let done = got == all.len() && gave >= told;
+        let done = got == all.len() && there >= follow.len(); // of the others nothing is known, so they get the time below
         if done || std::time::Instant::now() >= until || first.is_some_and(|t: std::time::Instant| t.elapsed() > Duration::from_secs(4)) {
             let relay = match node.dialer.lock().unwrap().as_ref() {
                 _ if relay_entries(&node.members.read().unwrap(), &node.opts.relay).is_empty() => "none",
                 Some(d) if iroh::Watcher::get(&mut d.endpoint.home_relay_status()).iter().any(|r| r.is_connected()) => "connected",
                 _ => "unreachable",
             };
-            return serde_json::json!({ "peers": all.len(), "fetched": got, "gave": gave, "relay": relay });
+            return serde_json::json!({ "peers": all.len(), "fetched": got, "gave": gave, "told": told, "taken": taken, "relay": relay });
         }
         if asked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             asked = Some(std::time::Instant::now());
@@ -871,7 +879,7 @@ pub async fn sync_now(node: &Node, wait: Duration, tell: bool) -> serde_json::Va
             let lately = currents_core::now_millis() - PULL_AGAIN.as_millis() as i64;
             let heard = || { let (accepts, heard) = (node.accepts_pull.lock().unwrap(), node.pull_heard.lock().unwrap());
                              all.iter().filter(|k| accepts.contains(*k)).all(|k| heard.get(k).is_some_and(|t| *t > lately)) };
-            if gave < told && (tell || !heard()) { node.nudge.notify_one(); }
+            if there < follow.len() && (tell || !heard()) { node.nudge.notify_one(); }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1218,6 +1226,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             }
         }
         Req::Certs | Req::CertsSince { .. } => {
+            node.certs_asked.lock().unwrap().insert(*peer, currents_core::now_millis());
             let at;
             (r, at) = trust_part(node, peer, scope.as_ref(), true)?;
             if r.hybrid_key.is_some() { node.key_goes_to(peer); }
@@ -1260,6 +1269,7 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             (r.kel, r.kel_more) = (kel, more.then_some(last));
         }
         Req::Receipts { mut ack, since } => {
+            let began = currents_core::now_millis(); // before the comparison: a key made during it doesn't count
             if let Some(since) = since {
                 let (trust, at) = trust_part(node, peer, scope.as_ref(), false)?;
                 r.same = Some(seen_by(node, &trust, &at, &served)?.is_some_and(|now| now == since));
@@ -1272,7 +1282,12 @@ pub fn answer(node: &Node, peer: &[u8; 32], req: &[u8]) -> Result<Vec<u8>> {
             ack.truncate(IDS_PER_GET);
             r.held = node.store.fetch_receipts(&key, &ack, IDS_PER_GET)?;
             // A sync ends with this question, and a quiet one is this question alone.
-            if r.same != Some(false) { node.fetched.lock().unwrap().insert(*peer, currents_core::now_millis()); }
+            if r.same != Some(false) {
+                let now = currents_core::now_millis();
+                let of = if r.same == Some(true) { Some(began) } else { node.certs_asked.lock().unwrap().get(peer).copied() };
+                if let Some(of) = of { node.has_certs_of.lock().unwrap().insert(*peer, of); }
+                node.fetched.lock().unwrap().insert(*peer, now);
+            }
             pad_receipts(&mut r)?;
         }
         Req::CertsFor { issuer } => {
@@ -2618,6 +2633,8 @@ impl Ctx {
             let scoped = trust.can("scoped", now) || node.members.read().unwrap().is_scoped(peer.as_bytes());
             let mut accepts = node.accepts_pull.lock().unwrap();
             if scoped && trust.can("pull", now) { accepts.insert(*peer.as_bytes()); } else { accepts.remove(peer.as_bytes()); }
+            let mut says_end = node.says_end.lock().unwrap();
+            if trust.can("fetches_receipts", now) && !node.opts.no_receipts { says_end.insert(*peer.as_bytes()); } else { says_end.remove(peer.as_bytes()); }
         }
         node.gives_receipts.lock().unwrap().insert(*peer.as_bytes(), !scoped_there || trust.can("guest_receipts", now));
         {
@@ -3584,6 +3601,7 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
             c.sync.prune(&peers);
             c.node.lost.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
             c.node.accepts_pull.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
+            c.node.says_end.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
             c.node.pull_budget.lock().unwrap().retain(|k| peers.iter().any(|p| p.as_bytes() == k));
             c.node.pull_heard.lock().unwrap().retain(|k, _| peers.iter().any(|p| p.as_bytes() == k));
             if periodic { round.begin(&peers, every); }
@@ -5992,6 +6010,27 @@ mod tests {
         Ok((a.clone(), stopped(&[at_a, at_c], &[a, c], &[])?))
     }
 
+    /// With receipts off at either end nobody hears that a fetch has ended. Then a sync counts nobody as one that lacks a new key, though the
+    /// inviting node has it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_receipts_nobody_is_said_to_lack_a_key() -> Result<()> {
+        for off in [None, Some(0), Some(1)] {
+            let (_, mut nodes) = inviter_and_guest()?;
+            if let Some(n) = off { Arc::get_mut(&mut nodes[n].0).unwrap().opts.no_receipts = true; }
+            let [_cara] = crate::node::tests::callers(&nodes[1].0, ["cara"]);
+            for n in &mut nodes { n.2.sync_secs = 600; }
+            let mut nodes = running(nodes).await?;
+            let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+            let done = sync_now(&nc, Duration::from_secs(60), true, Some(0)).await;
+            until("the inviting node has the key", || na.agents().iter().any(|a| a.name == "cara")).await;
+            let known = usize::from(off.is_none());
+            assert_eq!((&done["fetched"], &done["told"], &done["taken"]), (&1.into(), &known.into(), &known.into()), "{off:?} {done}");
+            net_c.shutdown().await?;
+            net_a.shutdown().await?;
+        }
+        Ok(())
+    }
+
     /// Whether the last N questions a node got are all the short one, on one and the same connection.
     fn is_quiet(net: &Net, n: usize) -> bool {
         let asked = net.sync.asked.lock().unwrap();
@@ -6103,8 +6142,25 @@ mod tests {
             }
         };
         let within = Duration::from_secs(60);
-        let done = sync_now(&nc, Duration::from_secs(60), true).await;
+        let done = sync_now(&nc, Duration::from_secs(60), true, None).await;
         assert_eq!((&done["peers"], &done["fetched"], &done["gave"]), (&1.into(), &1.into(), &1.into()), "{done}");
+        // A fetch before the call counts if it asked for the certificates after the time in question, not if it only ended after it. Of one
+        // that follows no hint nothing is said.
+        let has = *nc.has_certs_of.lock().unwrap().get(&na.me()).unwrap();
+        for (since, told, taken) in [(has, 1, 1), (has + 1, 1, 0), (has, 0, 0)] {
+            if told == 0 { nc.accepts_pull.lock().unwrap().clear(); }
+            let done = sync_now(&nc, Duration::ZERO, false, Some(since)).await;
+            assert_eq!((&done["told"], &done["taken"]), (&told.into(), &taken.into()), "{since} {done}");
+        }
+        nc.accepts_pull.lock().unwrap().insert(na.me());
+        let ask = |r: Req| serde_json::from_slice::<Resp>(&answer(&nc, &na.me(), &serde_json::to_vec(&(nc.members.read().unwrap().network.clone(), r)).unwrap()).unwrap()).unwrap();
+        ask(Req::Certs);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let keyed = currents_core::now_millis();   // a key made while the other one fetches
+        ask(Req::Receipts { ack: vec![], since: None });
+        assert!(nc.fetched.lock().unwrap()[&na.me()] >= keyed && nc.has_certs_of.lock().unwrap()[&na.me()] < keyed, "it ended after the key was made, and began before");
+        let done = sync_now(&nc, Duration::from_secs(60), true, Some(keyed)).await;
+        assert_eq!(done["taken"], 1, "{done}");
         let mut ended = Vec::new();
         for n in 0..3 {
             let [there, old] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");
@@ -6113,7 +6169,7 @@ mod tests {
             ended.extend([there, old]);
             let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
             let began = std::time::Instant::now();
-            let done = sync_now(&nc, Duration::from_secs(60), true).await;
+            let done = sync_now(&nc, Duration::from_secs(60), true, None).await;
             assert!(na.store.has(&letter).unwrap(), "{n}: {done}");
             assert!(began.elapsed() < Duration::from_secs(8), "{n}: {:?}, {done}", began.elapsed());
         }
@@ -6126,7 +6182,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": "in between" })).unwrap().row.env_id.clone();
         let began = std::time::Instant::now();
-        let done = sync_now(&nc, Duration::from_secs(60), true).await;
+        let done = sync_now(&nc, Duration::from_secs(60), true, None).await;
         until("the letter is there", || na.store.has(&letter).unwrap()).await;
         assert!(began.elapsed() < Duration::from_secs(8), "{:?}, {done}", began.elapsed());
         // The computer stood still: the node says so to the next command, and connects anew.
@@ -6150,7 +6206,7 @@ mod tests {
         for n in &mut nodes { n.2.sync_secs = 600; }
         let mut nodes = running(nodes).await?;
         let ((nc, net_c), (na, net_a)) = (nodes.pop().unwrap(), nodes.pop().unwrap());
-        let done = sync_now(&nc, Duration::from_secs(60), true).await;
+        let done = sync_now(&nc, Duration::from_secs(60), true, None).await;
         assert_eq!(done["gave"], 1, "{done}");
         for n in 0..MAX_PULL_HINTS + 3 {
             let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("x{n}") })).unwrap().row.env_id.clone();
@@ -6162,7 +6218,7 @@ mod tests {
         }
         // Whoever only waits for a letter to arrive, asking every second, doesn't use up the hints.
         net_a.sync.asked.lock().unwrap().clear();
-        for _ in 0..4 { sync_now(&nc, Duration::from_secs(1), false).await; }
+        for _ in 0..4 { sync_now(&nc, Duration::from_secs(1), false, None).await; }
         let hints = net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
         assert!(hints <= 2, "{hints} hints in about 4 s");
         net_c.shutdown().await?;

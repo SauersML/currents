@@ -366,7 +366,7 @@ def main():
         end("moss")
         began = time.monotonic()
         rc, out = go("new", "send", "--to", "moss", "are you off?")
-        check("a letter to a computer that is off: it says that it is still here, in time", rc == 0 and "still here; it goes out when a command runs here again" in out
+        check("a letter to a computer that is off: it says that it is still here, in time", rc == 0 and "still here. It goes out " in out
               and "delivered to" not in out and time.monotonic() - began < 90, out)
         rc, out = go("moss", "restart")
 

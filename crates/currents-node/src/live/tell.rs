@@ -269,7 +269,7 @@ impl Held {
             say.push(format!("live {id}, from {from}, untrusted content{}:\n{shown}", crate::node::tags_said(&words, &shown)));
         } else if !whole && wanted {
             let all = String::from_utf8_lossy(&all);
-            let last: String = all.trim_end().rsplit('\n').next().unwrap_or_default().chars().take(LAST_LINE).collect();
+            let last = crate::node::cut(all.trim_end().rsplit('\n').next().unwrap_or_default(), LAST_LINE);
             say.push(format!("live {id}: {lines} new lines ({}) from {from}, untrusted content. The last one:\n{}\n{}{}",
                 size(new), crate::node::break_tags(&quoted(&last)), if log.stopped { "The others are gone." } else { "Call live_read to see them." },
                 if log.end.is_none() { " Until then this connection stays quiet." } else if log.stopped { "" } else { " They stay for a week." }));

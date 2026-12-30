@@ -407,6 +407,10 @@ def show():
     out = io.StringIO()
     im.show(dict(m, reply_to="b7xq2m4z"), out)
     assert out.getvalue().splitlines()[2] == "\u21b3 re b7xq2m4z (a message you cannot read)", out.getvalue()
+    for text, last in (("one\ntwo\nthree", "three"), ("one\ntwo\nthree\nfour", "three \u2026"), ("one\ntwo\nthr\u2026\n", "thr\u2026"), ("one", "one")):
+        got = im.reply_lines(dict(r, quote={"from": "a.bob", "text": text})).splitlines()
+        assert len(got) <= 4 and got[-1] == "  | " + last, got
+    assert [im._cut(s, 4) for s in ("", "moss", "mosses", "mo ss")] == ["", "moss", "mos\u2026", "mo\u2026"]
     print("ok: a reply shows its parent's id and a quote")
     names_from_outside(load())
     invite_words()

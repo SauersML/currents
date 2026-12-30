@@ -90,9 +90,7 @@ fn text(r: &Value, found: &Found, inviter: &str) -> String {
 }
 
 fn short(words: &str) -> String {
-    let words = one_line(words);
-    if words.chars().count() <= WORDS { return words }
-    words.chars().take(WORDS - 1).collect::<String>().trim_end().to_string() + "…"
+    crate::node::cut(&one_line(words), WORDS)
 }
 
 #[cfg(test)]

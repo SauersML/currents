@@ -2549,7 +2549,7 @@ async fn enter(node: &Arc<Node>, who: &Caller, current: &str) -> Result<(), ApiE
     }).await?;
     let Some((id, home)) = from else { return Ok(()) };
     news(node, &id, home, Duration::from_secs(10)).await.map_err(|e| bad(502, format!("the list of this current could not be fetched from the computer of whoever made it: {}",
-        crate::node::one_line(&e).chars().take(200).collect::<String>())))
+        crate::node::cut(&crate::node::one_line(&e), 200))))
 }
 
 fn show_me(node: &Node, who: &Caller, words: Option<&str>, open: bool, current: &str) -> Result<Value, ApiError> {

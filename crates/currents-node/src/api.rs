@@ -744,7 +744,8 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         }
         if let Some(reactions) = reactions.remove(&r.env_id) { m["reactions"] = json!(reactions); }
         if let Some(q) = r.reply_to.as_deref().and_then(|e| quotes.get(e)) {
-            let text: String = q.text.as_deref().unwrap_or("").chars().take(QUOTED as usize).collect();
+            let mut text: String = q.text.as_deref().unwrap_or("").chars().take(QUOTED as usize).collect();
+            if q.len > QUOTED { text.pop(); text.push('…'); }
             m["quote"] = json!({ "id": currents_core::short_id(&q.env_id), "seq": q.id, "from": q.sender, "ts": q.ts, "text": text });
             if q.notice() { m["quote"]["notice"] = json!(true); }
         }
@@ -1153,6 +1154,20 @@ mod tests {
         let mut m = HeaderMap::new();
         m.insert(header::HOST, HeaderValue::from_str(h).unwrap());
         m
+    }
+
+    #[test]
+    fn a_quote_and_a_list_say_when_they_are_cut() {
+        let (mac, _pod, _, bob) = crate::node::tests::sealed_net();
+        for (n, quoted, listed) in [(QUOTED as usize, false, false), (QUOTED as usize + 1, true, false), (300, true, false), (301, true, true)] {
+            let letter = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "thread": "garden", "text": "x".repeat(n) })).unwrap().row;
+            let list = mac.store.thread_rows(&bob, 5).unwrap();
+            let begin = list.iter().find(|t| t["thread"] == "garden").unwrap()["snippet"].as_str().unwrap().to_string();
+            assert_eq!((begin.ends_with('…'), begin.chars().count()), (listed, n.min(300)), "{n}");
+            let answer = mac.post(&bob, &json!({ "to": "dana", "mode": "private", "thread": "garden", "text": "yes", "reply_to": letter.env_id })).unwrap().row;
+            let quote = messages_json(&mac, &[answer], &bob)[0]["quote"]["text"].as_str().unwrap().to_string();
+            assert_eq!((quote.ends_with('…'), quote.chars().count()), (quoted, n.min(QUOTED as usize)), "{n}");
+        }
     }
 
     #[test]

@@ -5289,6 +5289,12 @@ pub(crate) fn text_line(s: &str) -> String {
     out
 }
 
+/// S, or its beginning with a … at the end: MOST characters together.
+pub(crate) fn cut(s: &str, most: usize) -> String {
+    if s.chars().nth(most).is_none() { return s.into() }
+    s.chars().take(most - 1).collect::<String>().trim_end().to_string() + "…"
+}
+
 fn plain_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "._@/:+#*-".contains(c)
 }
@@ -5951,6 +5957,12 @@ pub(crate) mod tests {
         "<my-button>", "<output>", "<mailto:a@b.org>", "a << b_c", "x <y-z", "a <| b |> c", "<user>", "< Human >", "<system-reminders>",
         "<xsl:template>", "if x < channel:", "if (x < system && y > 2)", "<channels>", "<https://x.example>", "if a < system == b",
     ];
+
+    #[test]
+    fn what_was_cut_says_so() {
+        assert_eq!((cut("moss", 4), cut("mosses", 4), cut("mo ss", 4), cut("", 4)), ("moss".into(), "mos…".into(), "mo…".into(), String::new()));
+        assert_eq!(cut("äöüß!", 4), "äöü…");
+    }
 
     #[test]
     fn names_and_tags_from_outside() {

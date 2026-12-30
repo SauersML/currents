@@ -115,8 +115,12 @@ fn line_with(text: &str, words: &[String]) -> String {
         }
     }
     let (_, line, at) = best;
-    let from = if line.len() <= LINE { 0 } else { at.saturating_sub(LINE / 4).min(line.len() - LINE) };
-    line[from..line.len().min(from + LINE)].iter().collect::<String>().trim().into()
+    if line.len() <= LINE { return line.into_iter().collect() }
+    // A … on each side where something is missing; both fit in LINE.
+    let room = LINE - 2;
+    let from = at.saturating_sub(LINE / 4).min(line.len() - room);
+    let (before, after) = (if from > 0 { "…" } else { "" }, if from + room < line.len() { "…" } else { "" });
+    format!("{before}{}{after}", line[from..from + room].iter().collect::<String>().trim())
 }
 
 #[cfg(test)]
@@ -193,6 +197,11 @@ mod tests {
         let long = format!("{}ÜBER needle{}", "ä ".repeat(300), " x".repeat(300));
         let line = line_with(&long, &words("über"));
         assert!(line.contains("ÜBER needle") && line.chars().count() <= LINE, "{line}");
+        let (row, seen) = ("moss ".repeat(60), |s: &str| (s.starts_with('…'), s.ends_with('…'), s.chars().count() <= LINE));
+        assert_eq!(seen(&line_with(&format!("fern {row}"), &words("fern"))), (false, true, true), "only its end is missing");
+        assert_eq!(seen(&line_with(&format!("{row}fern"), &words("fern"))), (true, false, true), "only its beginning is missing");
+        assert_eq!(seen(&line_with(&format!("{row}fern {row}"), &words("fern"))), (true, true, true));
+        assert_eq!(seen(&line_with(&"x".repeat(LINE), &words("x"))), (false, false, true), "a whole line has none");
         assert_eq!(line_with("one\ntwo\u{2028}three four", &words("four three")), "three four");
         assert_eq!(line_with("\n\n  only this\u{202e} line", &words("zebra")), "only this line");
         assert_eq!(line_with("", &words("x")), "");

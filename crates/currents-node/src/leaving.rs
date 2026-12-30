@@ -399,7 +399,7 @@ fn read_in(mut pipe: impl Read + Send + 'static, done: mpsc::Sender<()>) -> Out 
 
 /// A line for the sender: no control characters, no more than REASON characters.
 fn shown(line: &str) -> String {
-    one_line(line).trim().chars().take(REASON).collect()
+    crate::node::cut(one_line(line).trim(), REASON)
 }
 
 impl Guard {

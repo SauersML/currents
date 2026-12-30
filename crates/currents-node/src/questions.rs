@@ -205,7 +205,7 @@ impl Node {
 
 /// The line that asks, on one line, its first 160 characters.
 fn shown_line(r: &Row) -> String {
-    one_line(asking(r.text.as_deref().unwrap_or("")).unwrap_or("")).trim().chars().take(160).collect()
+    crate::node::cut(one_line(asking(r.text.as_deref().unwrap_or("")).unwrap_or("")).trim(), 160)
 }
 
 #[cfg(test)]

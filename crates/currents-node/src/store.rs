@@ -1015,13 +1015,18 @@ impl Served {
     }
 }
 
+/// The beginning of a letter for a list, of a text read to one character more than it shows.
+fn snippet(text: Option<String>) -> String {
+    crate::node::cut(&text.unwrap_or_default(), 300)
+}
+
 /// A `current_rows` row as JSON (both readings select the same columns).
 fn current_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
     Ok(json!({
         "room": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "seq": r.get::<_, i64>(2)?,
         "id": currents_core::short_id(&r.get::<_, String>(10)?),
         "ts": r.get::<_, String>(3)?, "sender": r.get::<_, String>(4)?,
-        "snippet": r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        "snippet": snippet(r.get(5)?),
         "senders": serde_json::from_str::<serde_json::Value>(&r.get::<_, String>(6)?).unwrap_or(json!([])),
         "unread": r.get::<_, i64>(7)?, "unread_mentions": r.get::<_, i64>(8)?, "read_upto": r.get::<_, i64>(13)?,
         "last_kind": r.get::<_, String>(9)?, "to": r.get::<_, String>(11)?,
@@ -2024,7 +2029,7 @@ impl Store {
         };
         let db = self.read();
         let mut st = db.prepare(&format!(
-            "SELECT t.shown, t.n, m.id, m.ts, m.sender, m.recipient, substr(m.text, 1, 300) AS snippet, m.env_id
+            "SELECT t.shown, t.n, m.id, m.ts, m.sender, m.recipient, substr(m.text, 1, 301) AS snippet, m.env_id
              FROM (SELECT shown, COUNT(*) AS n, MAX(id) AS last FROM {seen} GROUP BY shown) t
              JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?4"
         ))?;
@@ -2034,7 +2039,7 @@ impl Store {
                     "thread": r.get::<_, String>(0)?, "n": r.get::<_, i64>(1)?, "seq": r.get::<_, i64>(2)?,
                     "id": currents_core::short_id(&r.get::<_, String>(7)?),
                     "ts": r.get::<_, String>(3)?, "sender": r.get::<_, String>(4)?,
-                    "recipient": r.get::<_, String>(5)?, "snippet": r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    "recipient": r.get::<_, String>(5)?, "snippet": snippet(r.get(6)?),
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3163,7 +3168,7 @@ impl Store {
                                COUNT(CASE WHEN id > COALESCE(r.last_id, 0) AND sender_sub != ?4 AND kind != 'event' AND instr(mentions, ?2) > 0 THEN 1 END)
                                  AS unread_mentions, COALESCE(MAX(r.last_id), 0) AS read_upto
                         FROM v LEFT JOIN r USING (thread) GROUP BY thread)
-             SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
+             SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 301), t.senders, t.unread, t.unread_mentions,
                     m.kind, m.env_id, m.recipient, m.mentions, t.read_upto
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?5"))?;
         let rows = st.query_map(params![keys, name, viewer.key, viewer.sub, limit], current_row)?
@@ -3195,7 +3200,7 @@ impl Store {
                                  AS unread_mentions, COALESCE(MAX(r.last_id), 0) AS read_upto
                         FROM (SELECT {SHOWN_IN} AS thread, id, kind, sender, sender_sub, mentions FROM messages WHERE {})
                              LEFT JOIN r USING (thread) GROUP BY thread)
-             SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 300), t.senders, t.unread, t.unread_mentions,
+             SELECT t.thread, t.n, m.id, m.ts, m.sender, substr(m.text, 1, 301), t.senders, t.unread, t.unread_mentions,
                     m.kind, m.env_id, m.recipient, m.mentions, t.read_upto
              FROM t JOIN messages m ON m.id = t.last ORDER BY m.id DESC LIMIT ?", visible_sql(viewer)))?;
         let k = &viewer.key;

@@ -967,7 +967,7 @@ fn join_finish_for(node: &Node, plan: JoinPlan, outcome: Outcome, most: Duration
     let (joined, why) = match outcome {
         Outcome::Answered(v) if v["ok"] == true => (true, None),
         Outcome::Answered(v) => return Err(ApiError::new(409, format!("the inviting node refused:\n> {}",
-            crate::node::one_line(v["error"].as_str().unwrap_or("no reason given")).chars().take(300).collect::<String>()))),
+            crate::node::cut(&crate::node::one_line(v["error"].as_str().unwrap_or("no reason given")), 300)))),
         Outcome::Busy(s) => return Err(ApiError::new(503, format!(
             "the computer of whoever invited you is on, but busy: it did not get to you within {s} s, perhaps because many \
              people are joining at once. This hasn't used up your invite: run the same command again in a minute"))),

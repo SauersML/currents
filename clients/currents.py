@@ -3089,6 +3089,11 @@ _HARNESS = _harness()
 TAGS_SHOWN = ' "[<]" in it stands for "<".'
 
 
+def _cut(s, most):
+    # S, or its beginning with a … at the end: MOST characters together (node.rs cut).
+    return s if len(s) <= most else s[:most - 1].rstrip() + "\u2026"
+
+
 def _notice_line(s):
     return _HARNESS.sub("[<]", _text_line(s))
 
@@ -3154,7 +3159,7 @@ def event_summary(msgs):
         return ""
     last = ev[-1]
     return "membership: %d change%s here, latest by %s %s (--all lists them):\n> %s" % (
-        len(ev), "" if len(ev) == 1 else "s", _who(last["from"]), ago(last["ts"]), _one_line(last["text"])[:80])
+        len(ev), "" if len(ev) == 1 else "s", _who(last["from"]), ago(last["ts"]), _cut(_one_line(last["text"]), 80))
 
 
 def late_note(m):
@@ -3375,7 +3380,10 @@ def reply_lines(m, quoted=3):
     if not q:
         return "\u21b3 re %s (a message you cannot read)\n" % _name(m["reply_to"])
     out = "\u21b3 re %s from %s\n" % (_name(m["reply_to"]), _who(q["from"]))
-    return out + "".join("  | %s\n" % _text_line(l) for l in _BREAKS.split(q["text"])[:quoted])
+    lines = [_text_line(l) for l in _BREAKS.split(q["text"])]
+    if len(lines) > quoted and not lines[quoted - 1].endswith("\u2026"):
+        lines[quoted - 1] += " \u2026"
+    return out + "".join("  | %s\n" % l for l in lines[:quoted])
 
 
 def cmd_whoami(a):
@@ -7908,7 +7916,7 @@ def cmd_check(a):
 def join_refusal(said):
     # The inviting node's words stand on a quoted line. An older node of ours puts them in its own line.
     ours, refused, why = said.partition("the inviting node refused: ")
-    return ours + refused.rstrip() + "\n> " + _one_line(why)[:300] if refused else said
+    return ours + refused.rstrip() + "\n> " + _cut(_one_line(why), 300) if refused else said
 
 
 NO_RELAY = "this computer reaches none of its relays"  # as the node says it (net.rs)
@@ -8960,7 +8968,7 @@ def cmd_currents(a):
                                           unread, ago(last["ts"]), said))
         if not own:
             print("> current: " + _one_line(label))
-        print("> " + _one_line(last["snippet"])[:60])
+        print("> " + _cut(_one_line(last["snippet"]), 60))
         if r.get("accepted") is False:
             print("  " + not_accepted(r))
         if r["kind"] == "private" and r.get("member") is False:
@@ -8986,7 +8994,7 @@ def last_letters(ident, n=3):
     if not got:
         return "There is no letter to you yet that you could answer."
     return "The last to you, newest first:\n" + "\n".join("  %s from %s, %s:\n  > %s" % (
-        _name(m["id"]), _name(m["from"]), clock(m["ts"]), _one_line(m.get("text") or "")[:70]) for m in reversed(got))
+        _name(m["id"]), _name(m["from"]), clock(m["ts"]), _cut(_one_line(m.get("text") or ""), 70)) for m in reversed(got))
 
 
 def which_letter(ident, a):
@@ -9786,7 +9794,7 @@ def cmd_sent(a):
         where, title = titled("thread", m["thread"])
         if for_a_person():
             head, title = person_head(m, ident["name"])
-            print("%s\n%s> %s" % (head, title, _one_line(m.get("text") or "")[:70]))
+            print("%s\n%s> %s" % (head, title, _cut(_one_line(m.get("text") or ""), 70)))
             title = ""
         else:
             print("%s %sZ to %s, %s%s" % (_name(m["id"]), _name(m["ts"][:16]), _names(m["to"]), where,

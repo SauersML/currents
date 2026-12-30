@@ -6473,6 +6473,9 @@ def moved_program():
         assert row[0] == "wrong" and "still runs 0.5.20" in row[1] and "--bin" in row[2] and d not in str(row), row
         noted({"env": {}})
         assert im.check_program(now, older)[2] == "currents restart"
+        if os.name == "nt":  # the installer's own program, noted with the ending as PATHEXT has it: that is no file of this person's
+            noted({"bin": im.installed_node()[:-4] + ".EXE"})
+            assert im.own_program(config) is None and im.check_program(now, older)[2] == "currents restart", noted()
         # `start --bin` and `join --bin` for a node that is there and off do the same.
         noted(was)
         im = fresh()

@@ -5757,17 +5757,17 @@ def powershell():
 
 
 def windows_nodes(config):
-    # The same on Windows, by the command lines of what runs.
+    # The same on Windows, by the command lines of what runs. As in is_node_of, the program may still have the name of its file in a release.
     try:
         said = subprocess.run([powershell(), "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
-                               "Get-CimInstance Win32_Process -Filter \"Name LIKE '%-node.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"],
+                               "Get-CimInstance Win32_Process -Filter \"Name LIKE '%-node%.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.CommandLine)\" }"],
                               capture_output=True, timeout=30).stdout.decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return []
     wanted = {os.path.normcase(os.path.abspath(c)) for c in config_names(config) + [os.path.realpath(config)]}
     found = []
     for line in said.splitlines():
-        m = re.match(r'(\d+) .*\b(?:currents|islandmail)-node(?:\.exe)?"? run "?([^"]+?)"?\s*$', line.strip(), re.I)
+        m = re.match(r'(\d+) .*\b(?:currents|islandmail)-node[\w.-]*"? run "?([^"]+?)"?\s*$', line.strip(), re.I)
         if m and os.path.normcase(os.path.abspath(m[2])) in wanted:
             found.append(int(m[1]))
     return found
@@ -5796,7 +5796,7 @@ def node_processes(config):
                                   ).stdout.decode("ascii", "replace") if pid and pid > 0 else ""
         except (OSError, subprocess.SubprocessError):
             return []
-        if pid and pid > 0 and re.match(r'(?i)"(currents|islandmail)-node\.exe","%s"' % pid, said.strip()):
+        if pid and pid > 0 and re.match(r'(?i)"(currents|islandmail)-node[\w.-]*\.exe","%s"' % pid, said.strip()):
             return [pid]
         return windows_nodes(config)  # there is no note of one that was started by hand
     return [pid for pid, line in command_lines().items() if is_node_of(line, config)]

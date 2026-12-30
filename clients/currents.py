@@ -1512,7 +1512,7 @@ def set_name(word, key, pid=None, mine=False):
     if t and key == "%s:%s" % (t["harness"], t["id"]):  # what wakes this thread goes with it to the new name
         def move(state):
             state["attached"].pop(old, None)
-            state["attached"][name] = t
+            state["attached"][name] = {k: v for k, v in t.items() if k != "begun"}  # that was the old name's waiter
         change_notify_state(move)
         start_cursor(ident, "notify")
         start_push(name)
@@ -3994,7 +3994,7 @@ def not_woken(name, book):
     if key.startswith("claude-code:") and not session_runs(book, key):
         return "its session has ended"
     wakes, why, _ = wake_state(key, name, book)
-    return why if wakes is False else ""
+    return why if wakes is False and why != WAITER_YET else ""
 
 
 def reader_notes(ident, names):
@@ -7880,7 +7880,7 @@ def check_waking(book, key):
         if taken_out():
             return TAKEN_OUT
         return "wrong", "new mail doesn't wake this session", "currents notify on" if "notify " in do else "currents notify status"
-    rows = [(wakes, do) for name, k, wakes, _, do in wake_rows(book) if not (wakes is False and (notify_is_off(name) or not do))]
+    rows = [(wakes or why == WAITER_YET, do) for name, k, wakes, why, do in wake_rows(book) if not (wakes is False and (notify_is_off(name) or not do))]
     asleep = sum(wakes is False for wakes, _ in rows)
     if asleep and taken_out():
         return TAKEN_OUT
@@ -15561,16 +15561,6 @@ def attach_session(ident, target):
             del state["agents"][name]
     change_notify_state(attach)
     p = start_push(name)
-    begun = {"pid": p.pid, "start": proc_start(p.pid), "at": time.time()}
-
-    def note(state):
-        t = state.get("attached", {}).get(name)
-        if isinstance(t, dict) and t.get("id") == target["id"]:
-            t["begun"] = begun
-    try:
-        change_notify_state(note)
-    except (Fail, OSError) as e:  # only waiter_begins reads it
-        notify_log("%s: when its waiter was started: %s" % (name, e))
     try:
         kept = install_notify_job()
     except (OSError, subprocess.SubprocessError, Fail) as e:
@@ -15619,9 +15609,10 @@ def wake_thread(ident, key):
             target.update({"home": codex_home()} if codex_home() else {})
             if not hasattr(socket, "AF_UNIX"):
                 target["via"] = "queue"
+    if t is target and waiter_begins(name) is not None:
+        return True  # it was started a moment ago: not once more for each call, and none waits for it again
     try:
-        if t is not target or waiter_begins(name) is None:  # else it was started a moment ago: not once more for each call
-            attach_session(ident, target)
+        attach_session(ident, target)
     except (Fail, OSError, subprocess.SubprocessError) as e:
         notify_log("%s: could not attach %s %s: %s" % (name, program, thread, e))
         return False
@@ -15635,16 +15626,27 @@ def queue_waiters_anew():
     # On Windows Codex takes a window's waiter down with the window, and the job (notify keep) too if it was started from there.
     # So the next window's tool server starts the waiter: a thread opened anew is woken before its agent has used a tool.
     for name, t in attached_targets().items():
-        if t.get("harness") == "codex" and t.get("via") == "queue" and not waiter_pid(name, "push") and not notify_is_off(name):
+        if t.get("harness") == "codex" and t.get("via") == "queue" and not waiter_pid(name, "push") and waiter_begins(name) is None and not notify_is_off(name):
             start_push(name)
 
 
 def start_push(name):
+    # Starts NAME's waiter, and notes that with its target: waiter_begins reads it until the waiter has taken its place.
     detach = {"creationflags": 0x8 | 0x200} if os.name == "nt" else {"start_new_session": True}
     p = subprocess.Popen([sys.executable, *isolation(), os.path.abspath(__file__), "--as", name, "notify", "push"],
                          env=dict(os.environ, CURRENTS_URL=MAIL, CURRENTS_DIR=DIR), stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **detach)
+    begun = {"pid": p.pid, "start": proc_start(p.pid), "at": time.time()}
     threading.Thread(target=p.wait, daemon=True).start()  # so that its end is noticed while this process runs on
+
+    def note(state):
+        t = state.get("attached", {}).get(name)
+        if isinstance(t, dict):
+            t["begun"] = begun
+    try:
+        change_notify_state(note)
+    except (Fail, OSError) as e:
+        notify_log("%s: when its waiter was started: %s" % (name, e))
     return p
 
 

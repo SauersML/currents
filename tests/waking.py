@@ -272,7 +272,27 @@ def main():
             "was started a moment ago and hasn't answered" in x and "isn't running" not in x for x in said), said)
         check("and status says so, too", "was started a moment ago" in status("alice.slow") and "isn't running" not in status("alice.slow"), status("alice.slow"))
         check("no call starts another meanwhile", wait_for(begun)[0] and len(begun()) == 1, begun())
-        text = call("send", T1, to="alice.slow", text="a patient plover")
+        said = [later("set_name", name="late")]
+        check("a new name gets a waiter of its own", wait_for(lambda: len(begun()) == 2)[0], begun())
+        os.kill(int(begun()[0]), signal.SIGKILL)   # the old name's, which this test held up and which would end by itself now
+        wait_for(lambda: im.proc_start(int(begun()[0])) == "")
+        said += [later("whoami"), later("whoami")]
+        check("after a new name, too, the thread hears that its waiter begins", all(
+            "was started a moment ago and hasn't answered" in x and "isn't running" not in x for x in said), said)
+        # The job looks every 10 s. When it has started another one that died just now, it has looked at this one as often.
+        os.kill(waiter("alice.review"), signal.SIGKILL)
+        keep = subprocess.Popen([sys.executable, a.currents, "notify", "keep"], env=env)
+        running.append(keep)
+        back = wait_for(lambda: waiter("alice.review"), timeout=90)[0]
+        keep.kill()
+        keep.wait()
+        with open(os.path.join(folder, "notify.log")) as f:
+            log = f.read()
+        check("the job starts one that died, and leaves the one that begins alone", back and "alice.review: its waiter was not running" in log
+              and "alice.late: its waiter was not running" not in log, log[-600:])
+        check("and by all that no further one was started", len(begun()) == 2, begun())
+        text = call("send", T1, to="alice.late", text="a patient plover")
+        check("who writes to it isn't told that nothing wakes it", "alice.late" in text and "doesn't wake" not in text, text)
         with open(held + ".go", "w"):
             pass
         check("once it has begun, the letter from before wakes the thread", got(T5, "a patient plover"), (text, server.turns[-3:]))
@@ -280,10 +300,10 @@ def main():
         check("and the thread hears that new mail wakes it", text, later("whoami"))
         check("one turn for one letter", len(got(T5, "a patient plover") or []) == 1, server.turns[-3:])
         os.unlink(held + ".go")
-        os.kill(waiter("alice.slow"), signal.SIGKILL)
-        check("its waiter has ended", wait_for(lambda: not waiter("alice.slow"))[0])
-        check("with none and none begun, status says that none runs", "isn't running" in status("alice.slow"), status("alice.slow"))
-        cl("--as", "alice.slow", "notify", "off")
+        os.kill(waiter("alice.late"), signal.SIGKILL)
+        check("its waiter has ended", wait_for(lambda: not waiter("alice.late"))[0])
+        check("with none and none begun, status says that none runs", "isn't running" in status("alice.late"), status("alice.late"))
+        cl("--as", "alice.late", "notify", "off")
         with open(held + ".go", "w"):   # for one that the job may have started
             pass
 

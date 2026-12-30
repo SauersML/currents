@@ -363,6 +363,65 @@ concurrency:
             echo "part ${part#*:}: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
           done
 
+=== build.yml, job apple-watch
+    needs: apple-start
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      actions: write   # to start one again
+      checks: read     # what GitHub says about a job
+      contents: read
+    outputs:
+      node: ${{ steps.sums.outputs.node }}
+      differ: ${{ steps.sums.outputs.differ }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ONE: ${{ needs.apple-start.outputs.one }}
+      TWO: ${{ needs.apple-start.outputs.two }}
+    steps:
+      -
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/apple.py watch "$ONE" "$TWO"
+      - id: sums
+        run: python3 .github/apple.py sums "$ONE" "$TWO"
+
+=== build.yml, job apple-more
+    needs: [apple-start, apple-watch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      actions: write   # to start one again
+      checks: read     # what GitHub says about a job
+      contents: read
+    outputs:
+      again: ${{ steps.start.outputs.again }}
+    steps:
+      - id: start
+        if: needs.apple-watch.outputs.differ != 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ONE: ${{ needs.apple-start.outputs.one }}
+          NODE: ${{ needs.apple-watch.outputs.node }}
+        run: |
+          id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/apple.yml/dispatches" -f "ref=$GITHUB_REF_NAME" -F return_run_details=true \
+            -f "inputs[commit]=$GITHUB_SHA" -f "inputs[build]=$GITHUB_RUN_ID" -f "inputs[part]=2" \
+            -f "inputs[node_run]=$ONE" -f "inputs[node_sha256]=$NODE" --jq .workflow_run_id)
+          grep -qxE '[0-9]+' <<< "$id"
+          echo "again=$id" >> "$GITHUB_OUTPUT"
+          echo "part 2 again: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+      -
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: steps.start.outputs.again != ''
+        run: python3 .github/apple.py watch "$AGAIN"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGAIN: ${{ steps.start.outputs.again }}
+
 === build.yml, job apple
     name: aarch64-macos / apple
     needs: [apple-start, apple-watch, apple-more]
@@ -401,6 +460,45 @@ concurrency:
           name: apple-notes
           path: ${{ runner.temp }}/apple/notes/
           overwrite: true
+
+=== build.yml, job apple-codex
+    needs: apple-start
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      actions: write   # to start one again
+      checks: read     # what GitHub says about a job
+      contents: read
+    steps:
+      -
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/apple.py watch "$CODEX"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEX: ${{ needs.apple-start.outputs.codex }}
+
+=== build.yml, job apple-stop
+    needs: [changes, apple-start, apple-watch, apple-more, apple, apple-codex]
+    if: cancelled() && needs.changes.outputs.apple == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      -
+        name: Stop this build's runs on Apple Silicon
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/apple.yml/runs?event=workflow_dispatch&head_sha=$GITHUB_SHA&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed" and (.display_title | endswith(" of build " + env.GITHUB_RUN_ID))) | .id' |
+          while read -r id; do
+            echo "run $id is stopped"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" > /dev/null || echo "it had ended already"
+          done
 
 === build.yml, job pack
     if: startsWith(github.ref, 'refs/tags/v') || inputs.pack

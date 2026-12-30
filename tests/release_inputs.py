@@ -12,7 +12,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, ".github"))
 import agent_programs  # noqa: E402
-from release_inputs import HERE, STEPS, WITHOUT, moving, newest_apart, not_allowed, wrong_in, wrong_sums  # noqa: E402
+from release_inputs import HERE, LEADS, RIGHTS, STEPS, WITHOUT, moving, newest_apart, not_allowed, wrong_in, wrong_sums  # noqa: E402
 
 failed = 0
 
@@ -106,6 +106,8 @@ with open(STEPS, encoding="utf-8") as f:
     allowed = f.read()
 check("the way to a published program is what is allowed", not_allowed(every, allowed) == [], not_allowed(every, allowed))
 BUILD, NODE, MAC = "      - &build\n", "    outputs:\n      x86_64-macos: ${{ steps", "      - *build\n      - *package\n      - *sum\n      - *upload\n"
+WATCH, CODEX = "      - run: python3 .github/apple.py watch \"$ONE\" \"$TWO\"\n", "      - run: python3 .github/apple.py watch \"$CODEX\"\n"
+MORE, STOP = "      - if: steps.start.outputs.again != ''\n", "    steps:\n      - *stop_apple\n"
 SHA = "@249970729cb0ef3589644e2896645e5dc5ba9c38"
 for what, file, old, new in (
         ("a cache by an alias of another name", "system.yml", BUILD, "      - *other_cache\n" + BUILD),
@@ -131,9 +133,17 @@ for what, file, old, new in (
         ("pack without the look at the workflows", "build.yml", "      - name: The workflows keep to the rules for a release\n        run: python3 .github/release_inputs.py\n", ""),
         ("a draft without the look at the signed files", "build.yml", "          sha256sum -c SHA256SUMS\n", ""),
         ("a line of a script behind a # in quotes", "system.yml", "          mkdir -p out\n", "          mkdir -p out; bash -c 'echo \" # \"; ./x'\n"),
+        ("a program from outside in the job that waits for the Macs", "build.yml", WATCH, "      - run: npx something\n" + WATCH),
+        ("our own code there", "build.yml", WATCH, "      - run: python3 tests/run.py\n" + WATCH),
+        ("a file handed over there", "build.yml", WATCH, "      - uses: ./.github/actions/hand-over\n        with: {name: currents-node-aarch64-apple-darwin, path: x}\n" + WATCH),
+        ("a program from outside in the job that waits for Codex", "build.yml", CODEX, "      - run: npx something\n" + CODEX),
+        ("the same where part 2 plays once more", "build.yml", MORE, "      - run: npx something\n" + MORE),
+        ("the same in the job that stops the runs", "build.yml", STOP, STOP + "      - run: npx something\n"),
         ("a changed hand-over", "hand-over", "    - id: first\n", "    - shell: bash\n      run: curl -fsSL https://example.org/x -o out/x\n    - id: first\n")):
     got = not_allowed(dict(every, **{file: every[file].replace(old, new, 1)}), allowed)
     check("not allowed: %s" % what, old in every[file] and got, "not in the file" if old not in every[file] else "not noticed")
+held = {(file, job) for file, job, last in LEADS if not last}
+check("every job of the build that may write is held to its steps", all(x in held for x in RIGHTS if x[0] == "build.yml"), sorted(set(RIGHTS) - held))
 check("a comment changes nothing", not_allowed(dict(every, **{"system.yml": every["system.yml"].replace(BUILD, "      # a word\n" + BUILD, 1)}), allowed) == [])
 check("an action in a composite one, by a name that can move", moving(every["hand-over"]) == [] and moving(every["hand-over"].replace("cf430e030ddbb5b0abf93d22962f4752f3646cd9", "v7")))
 check("an action by such a name on one line", moving("steps: [{uses: actions/checkout@v7}]"))

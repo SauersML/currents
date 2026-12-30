@@ -12,7 +12,7 @@
 5. The agent programs that walk.yml and codex.yml open, and what those take from PyPI, are at versions whose sums are here. One exception:
    agents.yml opens the newest ones, as long as it has no cache, no secrets and only the right to read, and nothing takes a file from it.
 6. What leads to a published program does just what is written in .github/release-steps.txt: every step that builds, hands over, compares, signs
-   and drafts it, and what holds for them all. Anything else is red.
+   and drafts it, every job of the build that may write anything, and what holds for them all. Anything else is red.
 7. Only the jobs in RIGHTS may write anything, and only what stands there. What holds for a whole workflow stands above its jobs.
 """
 import difflib
@@ -37,7 +37,8 @@ STEPS = os.path.join(HERE, "release-steps.txt")
 # What leads to a published program: (file, job, the last step that matters). No job: what stands above all jobs.
 LEADS = (("system.yml", "", ""), ("system.yml", "node", ""), ("system.yml", "mac", "*upload"),
          ("apple.yml", "", ""), ("apple.yml", "part", ""),
-         ("build.yml", "", ""), ("build.yml", "changes", ""), ("build.yml", "build", ""), ("build.yml", "apple-start", ""), ("build.yml", "apple", ""),
+         ("build.yml", "", ""), ("build.yml", "changes", ""), ("build.yml", "build", ""), ("build.yml", "apple-start", ""),
+         ("build.yml", "apple-watch", ""), ("build.yml", "apple-more", ""), ("build.yml", "apple", ""), ("build.yml", "apple-codex", ""), ("build.yml", "apple-stop", ""),
          ("build.yml", "pack", ""), ("build.yml", "release", ""))
 NO_SUM = re.compile(r"\bnpm (?:install|i|exec)\b|\bnpx |\| *(?:ba)?sh\b|\biex\b|pip install(?![^\n]*--require-hashes)")
 

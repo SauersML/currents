@@ -1,0 +1,581 @@
+=== system.yml, above the jobs
+name: system
+on:
+  workflow_call:
+    inputs:
+      os: {type: string, required: true}
+      target: {type: string, required: true}
+      asset: {type: string, required: true}   # the end of its file's name in a release
+      exe: {type: string, default: ""}
+      release: {type: boolean, default: false}   # the program is published: it is built without a cache
+      part: {type: string, default: ""}          # 1 or 2
+      commit: {type: string, default: ""}        # what the build is of
+      build: {type: string, default: ""}         # the number of its run
+      node_run: {type: string, default: ""}      # part 2 once more, with the node that part 1 built in this run
+      node_sha256: {type: string, default: ""}
+    outputs:
+      x86_64-macos: {value: "${{ jobs.node.outputs.x86_64-macos }}"}
+      x86_64-linux: {value: "${{ jobs.node.outputs.x86_64-linux }}"}
+      aarch64-linux: {value: "${{ jobs.node.outputs.aarch64-linux }}"}
+      x86_64-windows: {value: "${{ jobs.node.outputs.x86_64-windows }}"}
+permissions:
+  contents: read
+cache-mode: read
+env:
+  CURRENTS_REPO: ${{ github.repository }}
+
+=== system.yml, job node
+    outputs:
+      x86_64-macos: ${{ steps.sum.outputs.x86_64-macos }}
+      x86_64-linux: ${{ steps.sum.outputs.x86_64-linux }}
+      aarch64-linux: ${{ steps.sum.outputs.aarch64-linux }}
+      x86_64-windows: ${{ steps.sum.outputs.x86_64-windows }}
+    if: ${{ inputs.os != 'macos-15' }}   # there the jobs mac and mac-two do everything
+    runs-on: ${{ inputs.os }}
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ inputs.exe }}
+      PYTHONUTF8: "1"
+    steps:
+      -
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      -
+        name: Rust, and what this machine has
+        run: |
+          rustup default 1.100.1 && rustup target add ${{ inputs.target }}
+          rustc -Vv
+          echo "image $ImageOS $ImageVersion"
+      -
+        if: ${{ !(inputs.release || startsWith(github.ref, 'refs/tags/')) }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ${{ github.event_name == 'pull_request' && 'rust' || inputs.os == 'macos-15' && 'apple' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true   # what was built is as good when a test fails later
+      - name: Perl for OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        run: echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
+      -
+        name: Build
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo build --locked -p currents-node --target ${{ inputs.target }}
+            echo "NODE_DIR=target/${{ inputs.target }}/debug" >> "$GITHUB_ENV"
+          else
+            cargo build --locked --release -p currents-node --target ${{ inputs.target }}
+            echo "NODE_DIR=target/${{ inputs.target }}/release" >> "$GITHUB_ENV"
+          fi
+      -
+        name: Package
+        run: |
+          mkdir -p out
+          cp "$NODE_DIR/currents-node$EXE" out/
+          case ${{ inputs.target }} in
+            aarch64-apple-darwin) oldest="minos 11.0" ;;
+            x86_64-apple-darwin) oldest="version 10.12" ;;
+            *) oldest= ;;
+          esac
+          if [ -n "$oldest" ]; then
+            otool -l "out/currents-node" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' | tee "$RUNNER_TEMP/oldest"
+            grep -qx " *$oldest" "$RUNNER_TEMP/oldest"
+          fi
+          cd out
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "currents-node$EXE" > "currents-node$EXE.sha256"
+      -
+        name: Its SHA-256, for the job that signs
+        id: sum
+        run: |
+          asset=${{ inputs.asset }}
+          sum=$(cut -d ' ' -f 1 "out/currents-node$EXE.sha256")
+          grep -qxE '[0-9a-f]{64}' <<< "$sum"
+          echo "${asset%.exe}=$sum" >> "$GITHUB_OUTPUT"
+      -
+        uses: ./.github/actions/hand-over
+        with:
+          name: currents-node-${{ inputs.target }}
+          path: out/
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}   # 0: as long as the repository keeps them
+
+=== system.yml, job mac up to *upload
+    if: inputs.os == 'macos-15' && inputs.part == '1'
+    runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ""
+      PYTHONUTF8: "1"
+      SOURCE_DATE_EPOCH: "1767225600"
+    steps:
+      -
+        name: The commit of the build
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          echo "the build is of $COMMIT, this run of $GITHUB_SHA"
+          [ "$COMMIT" = "$GITHUB_SHA" ]
+      -
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      -
+        name: Rust, and what this machine has
+        run: |
+          rustup default 1.100.1 && rustup target add ${{ inputs.target }}
+          rustc -Vv
+          echo "image $ImageOS $ImageVersion"
+      -
+        if: ${{ !(inputs.release || startsWith(github.ref, 'refs/tags/')) }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: ${{ github.event_name == 'pull_request' && 'rust' || inputs.os == 'macos-15' && 'apple' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true   # what was built is as good when a test fails later
+      -
+        name: Build
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            cargo build --locked -p currents-node --target ${{ inputs.target }}
+            echo "NODE_DIR=target/${{ inputs.target }}/debug" >> "$GITHUB_ENV"
+          else
+            cargo build --locked --release -p currents-node --target ${{ inputs.target }}
+            echo "NODE_DIR=target/${{ inputs.target }}/release" >> "$GITHUB_ENV"
+          fi
+      -
+        name: Package
+        run: |
+          mkdir -p out
+          cp "$NODE_DIR/currents-node$EXE" out/
+          case ${{ inputs.target }} in
+            aarch64-apple-darwin) oldest="minos 11.0" ;;
+            x86_64-apple-darwin) oldest="version 10.12" ;;
+            *) oldest= ;;
+          esac
+          if [ -n "$oldest" ]; then
+            otool -l "out/currents-node" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' | tee "$RUNNER_TEMP/oldest"
+            grep -qx " *$oldest" "$RUNNER_TEMP/oldest"
+          fi
+          cd out
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "currents-node$EXE" > "currents-node$EXE.sha256"
+      -
+        name: Its SHA-256, for the job that signs
+        id: sum
+        run: |
+          asset=${{ inputs.asset }}
+          sum=$(cut -d ' ' -f 1 "out/currents-node$EXE.sha256")
+          grep -qxE '[0-9a-f]{64}' <<< "$sum"
+          echo "${asset%.exe}=$sum" >> "$GITHUB_OUTPUT"
+      -
+        uses: ./.github/actions/hand-over
+        with:
+          name: currents-node-${{ inputs.target }}
+          path: out/
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}   # 0: as long as the repository keeps them
+
+=== apple.yml, above the jobs
+name: apple
+run-name: apple ${{ inputs.node_run && '2 again' || inputs.part }} of build ${{ inputs.build }}
+on:
+  workflow_dispatch:
+    inputs:
+      commit: {description: The commit of the build, type: string, required: true}
+      build: {description: The number of the build's run, type: string, required: true}
+      part: {description: What is played, type: choice, options: ["1", "2", codex], required: true}
+      release: {description: "The program is published: built without a cache", type: boolean, default: false}
+      node_run: {description: "Part 2 with the node of part 1: the run that built it", type: string, default: ""}
+      node_sha256: {description: Its SHA-256, type: string, default: ""}
+permissions:
+  actions: read
+  contents: read
+cache-mode: read
+
+=== apple.yml, job part
+    if: inputs.part != 'codex'
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
+    uses: ./.github/workflows/system.yml
+    with:
+      os: macos-15
+      target: aarch64-apple-darwin
+      asset: aarch64-macos
+      part: ${{ inputs.part }}
+      commit: ${{ inputs.commit }}
+      build: ${{ inputs.build }}
+      release: ${{ inputs.release }}
+      node_run: ${{ inputs.node_run }}
+      node_sha256: ${{ inputs.node_sha256 }}
+
+=== build.yml, above the jobs
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['v*']  # a tag always runs: the paths below count only for branches
+    paths-ignore: ["**.md", "docs/**", "LICENSE*", "**.png", "**.webp"]
+  pull_request:
+  schedule:
+    - cron: "23 8 * * *"
+  workflow_dispatch:
+    inputs:
+      pack:
+        description: "Also pack and sign the files as for a release, as a trial: kept as an artifact of this run, no release"
+        type: boolean
+        default: false
+      systems:
+        description: "Which systems. linux: both kinds of Linux, whose machines are many; the Macs are few and shared"
+        type: choice
+        options: [all, linux, linux and windows]
+        default: all
+permissions:
+  contents: read
+cache-mode: read
+env:
+  CURRENTS_REPO: ${{ github.repository }}
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+=== build.yml, job changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.f.outputs.code }}
+      systems: ${{ steps.f.outputs.systems }}
+      matrix: ${{ steps.f.outputs.matrix }}
+      codex: ${{ steps.f.outputs.codex }}
+      apple: ${{ steps.f.outputs.apple }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'schedule'
+        with:
+          persist-credentials: false
+      - id: f
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SYSTEMS: ${{ inputs.systems }}
+        run: |
+          code=true
+          all='[
+            {"os": "macos-15", "target": "aarch64-apple-darwin", "asset": "aarch64-macos"},
+            {"os": "macos-15-intel", "target": "x86_64-apple-darwin", "asset": "x86_64-macos"},
+            {"os": "ubuntu-22.04", "target": "x86_64-unknown-linux-gnu", "asset": "x86_64-linux"},
+            {"os": "ubuntu-22.04-arm", "target": "aarch64-unknown-linux-gnu", "asset": "aarch64-linux"},
+            {"os": "windows-2025-vs2026", "target": "x86_64-pc-windows-msvc", "exe": ".exe", "asset": "x86_64-windows.exe"}
+          ]'
+          case "$GITHUB_EVENT_NAME $GITHUB_REF" in
+            pull_request\ * | push\ refs/heads/*) all=$(jq -c 'map(select(.asset == "x86_64-linux"))' <<< "$all") ;;
+          esac
+          case "$SYSTEMS" in
+            linux) all=$(jq -c 'map(select(.asset | endswith("linux")))' <<< "$all") ;;
+            "linux and windows") all=$(jq -c 'map(select(.asset | endswith("macos") | not))' <<< "$all") ;;
+          esac
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            if python3 .github/built_already.py "$GITHUB_SHA" $(jq -r '.[].asset' <<< "$all"); then code=false; fi
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            if files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename'); then
+              code=false
+              while IFS= read -r f; do
+                case "$f" in
+                  *.md | docs/* | LICENSE* | .github/release-notes/*) ;;
+                  *) code=true ;;
+                esac
+              done <<< "$files"
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "apple=$(jq 'any(.asset == "aarch64-macos")' <<< "$all")" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -c 'map(select(.asset != "aarch64-macos"))' <<< "$all")" >> "$GITHUB_OUTPUT"
+          echo "systems=$(jq -r 'map(.asset) | join(" ")' <<< "$all")" >> "$GITHUB_OUTPUT"
+          echo "codex=$(jq -c 'map(select(.asset | IN("x86_64-linux", "x86_64-windows.exe")))' <<< "$all")" >> "$GITHUB_OUTPUT"
+          echo "code=$code"; jq -r '.[].os' <<< "$all"
+
+=== build.yml, job build
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    name: ${{ matrix.asset }}
+    permissions:
+      actions: read   # only Apple Silicon needs it (mac-again), but whoever calls that file has to have it
+      contents: read
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
+    uses: ./.github/workflows/system.yml
+    with:
+      release: ${{ startsWith(github.ref, 'refs/tags/') || inputs.pack == true }}
+      os: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+      asset: ${{ matrix.asset }}
+      exe: ${{ matrix.exe || '' }}
+
+=== build.yml, job apple-start
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.apple == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+    outputs:
+      one: ${{ steps.start.outputs.one }}
+      two: ${{ steps.start.outputs.two }}
+      codex: ${{ steps.start.outputs.codex }}
+    steps:
+      -
+        name: Stop this build's runs on Apple Silicon
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/apple.yml/runs?event=workflow_dispatch&head_sha=$GITHUB_SHA&per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed" and (.display_title | endswith(" of build " + env.GITHUB_RUN_ID))) | .id' |
+          while read -r id; do
+            echo "run $id is stopped"
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$id/cancel" > /dev/null || echo "it had ended already"
+          done
+      - id: start
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ startsWith(github.ref, 'refs/tags/') || inputs.pack == true }}
+        run: |
+          for part in one:1 two:2 codex:codex; do
+            id=$(gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/apple.yml/dispatches" -f "ref=$GITHUB_REF_NAME" -F return_run_details=true \
+              -f "inputs[commit]=$GITHUB_SHA" -f "inputs[build]=$GITHUB_RUN_ID" -f "inputs[part]=${part#*:}" \
+              -f "inputs[release]=$RELEASE" --jq .workflow_run_id)
+            grep -qxE '[0-9]+' <<< "$id"
+            echo "${part%:*}=$id" >> "$GITHUB_OUTPUT"
+            echo "part ${part#*:}: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+          done
+
+=== build.yml, job apple
+    name: aarch64-macos / apple
+    needs: [apple-start, apple-watch, apple-more]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    outputs:
+      node: ${{ steps.take.outputs.node }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ONE: ${{ needs.apple-start.outputs.one }}
+      TWO: ${{ needs.apple-start.outputs.two }}
+      AGAIN: ${{ needs.apple-more.outputs.again }}
+    steps:
+      -
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: env.AGAIN != ''
+        run: python3 .github/apple.py watch "$AGAIN"
+      - id: take
+        run: python3 .github/apple.py take "$RUNNER_TEMP/apple" "$ONE" "$TWO" "$AGAIN"
+      - uses: ./.github/actions/hand-over
+        with:
+          name: currents-node-aarch64-apple-darwin
+          path: ${{ runner.temp }}/apple/node/
+          overwrite: true
+      - uses: ./.github/actions/hand-over
+        with:
+          name: suites-passed-aarch64-macos
+          path: ${{ runner.temp }}/apple/passed/
+          overwrite: true
+      - uses: ./.github/actions/hand-over
+        with:
+          name: apple-notes
+          path: ${{ runner.temp }}/apple/notes/
+          overwrite: true
+
+=== build.yml, job pack
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.pack
+    needs: [build, signature, apple, taken-out]
+    runs-on: ubuntu-24.04
+    cache-mode: none
+    outputs:
+      files: ${{ steps.hand.outputs.files }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          pattern: currents-node-*
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: passed
+          pattern: suites-passed-*
+          merge-multiple: true
+      - name: Every suite and every Rust test passed on every system, once
+        run: python3 tests/run.py --complete passed aarch64-macos x86_64-macos x86_64-linux aarch64-linux x86_64-windows.exe
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: apple-notes
+          path: apple-notes
+      - name: Assemble
+        run: |
+          mkdir dist
+          cp install.sh install.ps1 join.sh dist/
+          tag="${GITHUB_REF_NAME//\//-}"   # a trial by hand may be from a branch
+          sed -i "s|^RELEASE=\"\"$|RELEASE=\"$tag\"|" dist/install.sh
+          sed -i "s|^\$Release = \"\"|\$Release = \"$tag\"|" dist/install.ps1
+          grep -qFx "RELEASE=\"$tag\"" dist/install.sh
+          tr -d '\r' < dist/install.ps1 | grep -qFx "\$Release = \"$tag\""
+          python3 .github/stamp_join.py "$tag" dist
+          grep -E '^RELEASE="[^"]+" INSTALL_SHA256="[0-9a-f]{64}"$' dist/join.sh
+          bash -n dist/join.sh
+          cp artifacts/currents-node-x86_64-unknown-linux-gnu/currents-node dist/currents-node-x86_64-linux
+          cp artifacts/currents-node-aarch64-unknown-linux-gnu/currents-node dist/currents-node-aarch64-linux
+          cp artifacts/currents-node-aarch64-apple-darwin/currents-node dist/currents-node-aarch64-macos
+          cp artifacts/currents-node-x86_64-apple-darwin/currents-node dist/currents-node-x86_64-macos
+          cp artifacts/currents-node-x86_64-pc-windows-msvc/currents-node.exe dist/currents-node-x86_64-windows.exe
+          cp clients/currents.py clients/pi-currents.ts clients/requirements.txt dist/
+          cp clients/opencode-currents/index.js dist/opencode-currents.js
+          ls dist/currents-node-* | xargs -P 4 -n 1 xz -9e -k
+          (cd dist && ls -l && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+      - name: The node for Apple Silicon is the one that all its suites have played
+        run: python3 .github/apple.py check apple-notes dist/currents-node-aarch64-macos
+      - name: Each program is the one that its job has built
+        env:
+          SUMS: |
+            ${{ needs.apple.outputs.node }}  currents-node-aarch64-macos
+            ${{ needs.build.outputs.x86_64-macos }}  currents-node-x86_64-macos
+            ${{ needs.build.outputs.x86_64-linux }}  currents-node-x86_64-linux
+            ${{ needs.build.outputs.aarch64-linux }}  currents-node-aarch64-linux
+            ${{ needs.build.outputs.x86_64-windows }}  currents-node-x86_64-windows.exe
+        run: python3 .github/release_inputs.py --sums dist
+      - name: The workflows keep to the rules for a release
+        run: python3 .github/release_inputs.py
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
+        with: {subject-path: 'dist/*'}
+      - name: The installers take it
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=$(ls dist)
+          cp "$BUNDLE" dist/release.sigstore.json
+          for f in $files; do
+            gh attestation verify "dist/$f" --bundle dist/release.sigstore.json --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml" --source-ref "$GITHUB_REF"
+          done
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          rc=0
+          said=$("$RUNNER_TEMP/venv/bin/python" clients/check_release.py --repo "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME" dist $files) || rc=$?
+          echo "$said"
+          export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+          export HOME="$RUNNER_TEMP/home"
+          mkdir "$HOME"
+          case "$GITHUB_REF" in
+            refs/tags/*)
+              [ "$rc" = 0 ]
+              bash install.sh --from dist --tag "$GITHUB_REF_NAME" ;;
+            *)
+              [ "$rc" = 1 ] && [ "$said" = "it was built from $GITHUB_REF, which is not a release's tag" ]
+              if bash install.sh --from dist; then exit 1; fi
+              [ -z "$(ls -A "$HOME")" ] ;;
+          esac
+      - id: hand
+        run: echo "files=$(cat dist/SHA256SUMS dist/release.sigstore.json | sha256sum | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/hand-over
+        with:
+          name: release-files
+          path: dist/
+
+=== build.yml, job release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [pack]
+    runs-on: ubuntu-24.04
+    cache-mode: none
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - name: The files are those that were signed
+        env:
+          FILES: ${{ needs.pack.outputs.files }}
+        run: |
+          cd dist
+          [ "$(cat SHA256SUMS release.sigstore.json | sha256sum | cut -d ' ' -f 1)" = "$FILES" ]
+          sha256sum -c SHA256SUMS
+          [ "$(ls | grep -vxE 'SHA256SUMS|release.sigstore.json' | sort)" = "$(sed 's/^[0-9a-f]*  //' SHA256SUMS | sort)" ]
+      - name: Draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: python3 .github/draft_release.py "$TAG" "$(git rev-parse HEAD)" dist --notes ".github/release-notes/$TAG.md"
+
+=== hand-over
+name: hand over
+description: Stores files for the jobs after this one, with three tries. What was built and tested for an hour isn't lost because GitHub doesn't answer for a moment.
+inputs:
+  name: {description: What it is called, required: true}
+  path: {description: The files, required: true}
+  retention-days: {description: "How long they are kept; 0: as long as the repository keeps them", default: "0"}
+  overwrite: {description: Whether one of that name may be there already, default: "false"}
+runs:
+  using: composite
+  steps:
+    - id: first
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: ${{ inputs.overwrite }}
+    - if: steps.first.outcome == 'failure'
+      shell: bash
+      run: sleep 20
+    - id: second
+      if: steps.first.outcome == 'failure'
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: true
+    - if: steps.second.outcome == 'failure'
+      shell: bash
+      run: sleep 60
+    - if: steps.second.outcome == 'failure'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ inputs.path }}
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}
+        overwrite: true

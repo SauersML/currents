@@ -9,9 +9,24 @@ on:
       target: {type: string, required: true}
       asset: {type: string, required: true}   # the end of its file's name in a release
       exe: {type: string, default: ""}
+      release: {type: boolean, default: false}   # the program is published: it is built without a cache
+      # Apple Silicon alone (apple.yml):
+      part: {type: string, default: ""}          # 1 or 2
+      commit: {type: string, default: ""}        # what the build is of
+      build: {type: string, default: ""}         # the number of its run
+      node_run: {type: string, default: ""}      # part 2 once more, with the node that part 1 built in this run
+      node_sha256: {type: string, default: ""}
+    # The SHA-256 of the program, for each system by itself: of several systems at once GitHub keeps one value of a name. The
+    # job that signs compares the file with it.
+    outputs:
+      x86_64-macos: {value: "${{ jobs.node.outputs.x86_64-macos }}"}
+      x86_64-linux: {value: "${{ jobs.node.outputs.x86_64-linux }}"}
+      aarch64-linux: {value: "${{ jobs.node.outputs.aarch64-linux }}"}
+      x86_64-windows: {value: "${{ jobs.node.outputs.x86_64-windows }}"}
 
 permissions:
   contents: read
+cache-mode: read
 
 # The installers download from this repository, whatever it is called.
 env:
@@ -19,9 +34,15 @@ env:
 
 jobs:
   node:
+    outputs:
+      x86_64-macos: ${{ steps.sum.outputs.x86_64-macos }}
+      x86_64-linux: ${{ steps.sum.outputs.x86_64-linux }}
+      aarch64-linux: ${{ steps.sum.outputs.aarch64-linux }}
+      x86_64-windows: ${{ steps.sum.outputs.x86_64-windows }}
     # Linux binaries link the runner's glibc: they build on 22.04 so they run on 22.04 and newer.
-    if: ${{ inputs.os != 'macos-15' }}   # there the job mac does everything
+    if: ${{ inputs.os != 'macos-15' }}   # there the jobs mac and mac-two do everything
     runs-on: ${{ inputs.os }}
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
     timeout-minutes: 60
     defaults:
       run:
@@ -35,14 +56,21 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # One version for all, so that a tag is built with the compiler that the rounds before it had. A new one comes in by a commit.
       - &rust
-        run: rustup default stable && rustup target add ${{ inputs.target }}
+        name: Rust, and what this machine has
+        run: |
+          rustup default 1.100.1 && rustup target add ${{ inputs.target }}
+          rustc -Vv
+          echo "image $ImageOS $ImageVersion"
       # Only main saves the cache; pull requests and branches restore main's. Many pull requests saving their own
       # copies evict each other (and main's) from the 10 GB cache, and the save itself costs 1-2 minutes on macOS.
+      # What we publish is built anew, without a cache (.github/release_inputs.py).
       - &cache
+        if: ${{ !(inputs.release || startsWith(github.ref, 'refs/tags/')) }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: ${{ github.event_name == 'pull_request' && 'rust' || inputs.os == 'macos-15' && 'all' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
+          shared-key: ${{ github.event_name == 'pull_request' && 'rust' || inputs.os == 'macos-15' && 'apple' || 'node' }}-${{ inputs.os }}-${{ inputs.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true   # what was built is as good when a test fails later
       # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on
@@ -80,6 +108,14 @@ jobs:
           cd out
           host_python=$(command -v python3 || command -v python)
           "$host_python" -c 'import hashlib, sys; n = sys.argv[1]; print(hashlib.sha256(open(n, "rb").read()).hexdigest() + "  " + n)' "currents-node$EXE" > "currents-node$EXE.sha256"
+      - &sum
+        name: Its SHA-256, for the job that signs
+        id: sum
+        run: |
+          asset=${{ inputs.asset }}
+          sum=$(cut -d ' ' -f 1 "out/currents-node$EXE.sha256")
+          grep -qxE '[0-9a-f]{64}' <<< "$sum"
+          echo "${asset%.exe}=$sum" >> "$GITHUB_OUTPUT"
       - &upload
         uses: ./.github/actions/hand-over
         with:
@@ -95,6 +131,7 @@ jobs:
       matrix:
         part: ${{ fromJSON(startsWith(inputs.os, 'windows') && '[1, 2, 3]' || '[1]') }}
     runs-on: ${{ inputs.os }}
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
     timeout-minutes: 60
     defaults:
       run:
@@ -107,13 +144,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup default stable && rustup target add ${{ inputs.target }}
+      - run: rustup default 1.100.1 && rustup target add ${{ inputs.target }}
       # Only main saves the cache; pull requests and branches restore main's. Many pull requests saving their own
       # copies evict each other (and main's) from the 10 GB cache, and the save itself costs 1-2 minutes on macOS.
       - &rust_cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: rust-${{ inputs.os }}-${{ inputs.target }}
+          shared-key: ${{ inputs.os == 'macos-15' && 'apple-tests' || 'rust' }}-${{ inputs.os }}-${{ inputs.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true   # what was built is as good when a test fails later
       # The store's SQLCipher builds OpenSSL from source; its configure script needs a full Perl, which Git's on
@@ -183,7 +220,7 @@ jobs:
           "$host_python" -m venv "$RUNNER_TEMP/mail-test"
           if [ -d "$RUNNER_TEMP/mail-test/Scripts" ]; then py="$RUNNER_TEMP/mail-test/Scripts/python"; else py="$RUNNER_TEMP/mail-test/bin/python"; fi
           "$py" -m pip install -r clients/requirements.txt
-          "$py" -m pip install 'websockets>=12,<17'
+          "$py" -m pip install --require-hashes -r tests/requirements.txt
           "$py" tests/release_signature.py
           # Nobody can move the clock of what we publish (tests/lives.py moves that of debug builds).
           if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$RUNNER_OS" != Windows ]; then
@@ -191,16 +228,16 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/mail-tests"
           TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
-            --part ${{ matrix.part || 1 }}/${{ strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE" \
-            --passed "$RUNNER_TEMP/${{ inputs.asset }}.part${{ matrix.part || 1 }}" --logs "$RUNNER_TEMP/test-logs"
+            --part ${{ matrix.part || inputs.part || 1 }}/${{ inputs.part && 2 || strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE" \
+            --passed "$RUNNER_TEMP/${{ inputs.asset }}.part${{ matrix.part || inputs.part || 1 }}" --logs "$RUNNER_TEMP/test-logs"
       # Which suites passed here: build.yml packs a release only when that is every suite, once, on every system.
       - &passed
         name: Note of the suites that passed
         if: github.event_name != 'pull_request'
         uses: ./.github/actions/hand-over
         with:
-          name: suites-passed-${{ inputs.asset }}-${{ matrix.part || 1 }}
-          path: ${{ runner.temp }}/${{ inputs.asset }}.part${{ matrix.part || 1 }}
+          name: suites-passed-${{ inputs.asset }}-${{ matrix.part || inputs.part || 1 }}
+          path: ${{ runner.temp }}/${{ inputs.asset }}.part${{ matrix.part || inputs.part || 1 }}
           overwrite: true
       # A failed suite keeps its folder: its nodes' logs say why (a node that stopped, a dial that hung), which the
       # suite's own output does not.
@@ -209,7 +246,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-logs-${{ inputs.target }}-${{ matrix.part || 1 }}
+          name: test-logs-${{ inputs.target }}-${{ matrix.part || inputs.part || 1 }}
           path: ${{ runner.temp }}/test-logs
           if-no-files-found: ignore
           retention-days: 14
@@ -460,24 +497,38 @@ jobs:
         if: matrix.part != 'update' && !startsWith(matrix.part, 'after ')
         run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
-  # Apple Silicon: two jobs that don't wait for each other. GitHub often has no such machine for a quarter of an hour and then
-  # drops the job. Then again.yml starts it once more, and from the second try on it asks for macOS 26, of which there are others.
+  # Apple Silicon, each part in a run of its own (apple.yml). GitHub often has no such machine for a quarter of an hour and then drops the
+  # job. Then again.yml starts it once more, and from the second try on it asks for macOS 26, of which there are others.
+  # Part 1 builds the node that is published.
   mac:
-    if: inputs.os == 'macos-15'
-    runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
+    if: inputs.os == 'macos-15' && inputs.part == '1'
+    runs-on: &apple ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
     timeout-minutes: 90
     defaults:
       run:
         shell: bash
-    env:
+    env: &apple_env
       EXE: ""
       PYTHONUTF8: "1"
+      # OpenSSL writes the time of its build into the program. A fixed one, so that both parts can come to the same bytes. The caches' names
+      # are new with it (apple, apple-tests): what is in the older ones has another time in it.
+      SOURCE_DATE_EPOCH: "1767225600"
     steps:
+      # A run is started for a branch, and that may have moved on.
+      - &same_commit
+        name: The commit of the build
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          echo "the build is of $COMMIT, this run of $GITHUB_SHA"
+          [ "$COMMIT" = "$GITHUB_SHA" ]
       - *checkout
       - *rust
       - *cache
       - *build
       - *package
+      - *sum
       - *upload
       - *suites
       - *passed
@@ -486,25 +537,90 @@ jobs:
       - *upgrade_sh
       - *back
       - *time
+      # What was played here, for the build that takes it over (.github/apple.py).
+      - &note
+        name: Note of this part
+        env:
+          COMMIT: ${{ inputs.commit }}
+          BUILD: ${{ inputs.build }}
+          PART: ${{ inputs.part }}
+          NODE_RUN: ${{ inputs.node_run }}
+          SHA256: ${{ steps.sum.outputs.aarch64-macos }}   # from before the suites
+        run: |
+          python3 .github/apple.py note "$PART" "$NODE_DIR/currents-node" --of "$NODE_RUN"
+          cat "apple$PART.json"
+      - &hand_note
+        uses: ./.github/actions/hand-over
+        with:
+          name: apple-note-${{ inputs.part }}
+          path: apple${{ inputs.part }}.json
+          overwrite: true
 
-  # With them what needs no program of this build.
-  mac-rust:
-    if: inputs.os == 'macos-15'
-    runs-on: ${{ github.run_attempt == 1 && 'macos-15' || 'macos-26' }}
-    timeout-minutes: 60
+  # Part 2 builds the node for itself, so that it doesn't wait for the other's machine.
+  mac-two:
+    if: inputs.os == 'macos-15' && inputs.part == '2' && !inputs.node_run
+    runs-on: *apple
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
-    env:
-      EXE: ""
-      PYTHONUTF8: "1"
+    env: *apple_env
     steps:
+      - *same_commit
       - *checkout
       - *rust
       - *rust_cache
       - *rust_build
       - *rust_test
       - *rust_passed
+      - *build
+      - *package
+      - *sum
+      - *suites
+      - *passed
+      - *logs
       - *signed
       - *pi
       - *opencode
+      - *note
+      - *hand_note
+
+  # Its suites once more, with the node of part 1, where the two builds are not the same bytes.
+  mac-again:
+    if: inputs.os == 'macos-15' && inputs.part == '2' && inputs.node_run
+    runs-on: *apple
+    timeout-minutes: 60
+    permissions:
+      actions: read   # a file of another run
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ""
+      NODE_DIR: node
+      PYTHONUTF8: "1"
+    steps:
+      - *same_commit
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: currents-node-${{ inputs.target }}
+          path: node
+          run-id: ${{ inputs.node_run }}
+          github-token: ${{ github.token }}
+      - name: The node of part 1
+        id: sum
+        env:
+          SHA256: ${{ inputs.node_sha256 }}
+        run: |
+          echo "$SHA256  node/currents-node" | shasum -a 256 -c -
+          chmod 755 node/currents-node
+          node/currents-node --version
+          echo "aarch64-macos=$SHA256" >> "$GITHUB_OUTPUT"
+      - *suites
+      - *passed
+      - *logs
+      - *note
+      - *hand_note

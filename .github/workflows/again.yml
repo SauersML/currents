@@ -1,18 +1,21 @@
 name: again
 
 # A tag's or a night's build for which GitHub had no Mac: the jobs that never began are started again, without anybody waiting for it.
+# So is a build's run on Apple Silicon (apple.yml), whichever build it is of.
 on:
   workflow_run:
-    workflows: [build]
+    workflows: [build, apple]
     types: [completed]
 
 permissions: {}
+cache-mode: none
 
 jobs:
   again:
     if: >-
       github.event.workflow_run.conclusion != 'success' &&
-      (github.event.workflow_run.event == 'schedule' ||
+      (github.event.workflow_run.name == 'apple' && github.event.workflow_run.actor.login == 'github-actions[bot]' ||
+       github.event.workflow_run.event == 'schedule' ||
        github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -25,8 +28,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 .github/again.py "$RUN" --do
+      - run: python3 .github/again.py "$RUN" --tries "$TRIES" --do
         env:
           GH_TOKEN: ${{ github.token }}
           CURRENTS_REPO: ${{ github.repository }}
           RUN: ${{ github.event.workflow_run.id }}
+          TRIES: ${{ github.event.workflow_run.name == 'apple' && 8 || 5 }}   # ASKS in .github/apple.py

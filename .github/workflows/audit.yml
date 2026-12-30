@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+cache-mode: read
 
 # A newer push to a pull request cancels its older run; main, schedules and manual runs are never cancelled.
 concurrency:
@@ -46,6 +47,7 @@ jobs:
 
   audit:
     runs-on: ubuntu-24.04
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

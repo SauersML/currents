@@ -10,10 +10,12 @@ on:
 
 permissions:
   contents: read
+cache-mode: read
 
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
+    cache-mode: write   # none of the jobs that may do this runs programs from outside (.github/release_inputs.py)
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

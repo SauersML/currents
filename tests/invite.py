@@ -292,10 +292,13 @@ def main():
         got = [m for m in (js("b", "current", "read", "alice/town") or {}).get("messages", []) if m.get("text") == "before anyone"]
         check("bob does not get the open current's earlier posts (only its membership events)", not got)
 
-        # Refused by the inviting node; the joining node changes nothing.
+        # Refused by the inviting node; of the joining one nothing is left but its key, which was there before.
+        rc, c_key, err = cl("c", "nodekey", "--config", fresh["c"][0], "--bin", a.bin)
         rc, out, err = join("c", inv)
         check("an invite cannot be used twice", rc != 0 and "already used" in err, err[-200:])
-        check("and the refused node trusts nothing new", len(trust_of("c")["nodes"]) == 1 and trust_of("c")["seq"] == 1)
+        folder = os.path.dirname(fresh["c"][0])
+        check("and of the refused node only its key is left", sorted(n for n in os.listdir(folder) if n != "setup.lock") == ["node.seed"]
+              and cl("c", "nodekey", "--config", fresh["c"][0], "--bin", a.bin)[1] == c_key, os.listdir(folder))
         rc, dave, err = cl("a", "invite", "--name", "dave", "--config", a_cfg)
         rc, out, err = join("c", forge(dave, a_seed, name="eve"))
         check("a join for another name than the invited one is refused", rc != 0 and "not \"eve\"" in err, err[-200:])

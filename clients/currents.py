@@ -690,13 +690,15 @@ def canon_ts():
 
 
 def certify(ident):
-    # Proof of key for this node; the node answers 201 (new) or 200 (already certified with this key).
-    key, ts = node_key(), canon_ts()
-    seed = bytes.fromhex(ident["seed"])
-    kid = "ed25519:" + b64u(ed25519_public(seed))
-    st = statement(CERTIFY, bound_network(node_info()), ident["name"], kid, key, ts)
-    body = {"name": ident["name"], "key": kid, "ts": ts, "sig": b64u(agent_sign(ident, st))}
-    return http("POST", MAIL + "/api/agents", body)["cert"]
+    # Proof of key for this node; the node answers 201 (new) or 200 (already certified with this key). So a second one does no harm, and
+    # if the node ends in the middle, as when join.sh hands it over, it is asked again, as for something that only reads.
+    kid = "ed25519:" + b64u(ed25519_public(bytes.fromhex(ident["seed"])))
+
+    def ask():  # signed anew each time: for the node that answers now, at this time
+        key, ts = node_key(), canon_ts()
+        st = statement(CERTIFY, bound_network(node_info()), ident["name"], kid, key, ts)
+        return http("POST", MAIL + "/api/agents", {"name": ident["name"], "key": kid, "ts": ts, "sig": b64u(agent_sign(ident, st))})
+    return when_back(ask, reads=True)["cert"]
 
 
 # ---- sessions and their names (docs/names.md) ----

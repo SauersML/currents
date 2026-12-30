@@ -4951,7 +4951,7 @@ def restarting():
                 return
             if state["refuse"]:
                 return self.reply({"error": "no"}, state["refuse"])
-            self.reply({"ok": True})
+            self.reply({"cert": "a cert"} if self.path == "/api/agents" else {"ok": True})
 
         def reply(self, obj, status=200):
             body = json.dumps(obj).encode()
@@ -5089,8 +5089,24 @@ def restarting():
         state.update(cut=2)
         try:
             assert im.api(ident, "POST", "/api/messages", {"text": "hi"}) == {"ok": True} and len(posts) == before + 3, posts
+            # So is a new name's key, signed anew each time: else the program that gets the name is not set up.
+            state.update(cut=2)
+            assert im.certify(ident) == "a cert" and len({json.loads(p)["ts"] for p in posts[before + 3:]}) == 3 == len(posts) - before - 3, posts
         finally:
             im._handover = False
+        # Without a hand-over, too, as it does no harm twice; what the node refuses is asked once.
+        im._node_info.clear()
+        del posts[before:]
+        state.update(cut=1)
+        assert im.certify(ident) == "a cert" and len(posts) == before + 2, posts
+        state.update(refuse=409)
+        try:
+            im.certify(ident)
+            raise AssertionError("no failure")
+        except im.Fail as e:
+            assert str(e).startswith("409 ") and len(posts) == before + 3, (e, posts)
+        finally:
+            state.update(refuse=0)
         del posts[before:]
         # A proxy in the environment is for other addresses: nothing for the node goes there.
         proxied = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY", "all_proxy", "no_proxy", "NO_PROXY")}

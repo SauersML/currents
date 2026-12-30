@@ -1239,7 +1239,10 @@ try {
         }
         $left = @($moved | Where-Object { $_[1] -and (Test-Path -LiteralPath $_[1]) } | ForEach-Object { "$($_[1]) (it was $($_[0]))" }) + @(Undo-Venv $newVenv $venv)
         if ($left) { Write-Host "currents install: these could not be put back, so Currents may not start until you run the same line again: $($left -join ', ')" -ForegroundColor Red }
-        else { Clear-Old $venv; Write-Host "currents install: nothing was changed, the installed version goes on" -ForegroundColor Red }
+        else {
+            Clear-Old $venv
+            Write-Host "currents install: $(if (Test-Path -LiteralPath (Join-Path $Share "currents.py")) { "nothing was changed, the installed version goes on" } else { "nothing was installed" })" -ForegroundColor Red
+        }
         throw
     }
     foreach ($m in $moved) { if ($m[1]) { Remove-Item -Force -LiteralPath $m[1] -ErrorAction SilentlyContinue } }   # nothing stays of a program that doesn't run

@@ -4087,13 +4087,22 @@ def one_node(config):
     # said that it is meant.
     global MAIL
     url, usual = env_var("URL"), default_config()
-    if config or url is None or not os.path.exists(usual):
+    if config or url is None or not has_config(usual):
         return
     saved, MAIL = MAIL, checked_node_url(url.rstrip("/"))
     try:
         if at_own_address(usual):
             return
-        there = known_nodes().get(MAIL) or node_key()  # it may be the same one, by another address
+        there = known_nodes().get(MAIL)  # it may be the same one, by another address
+        if not there:
+            try:
+                there = node_key()
+            except Barred:
+                raise
+            except (Fail, OSError) as e:
+                raise Fail("CURRENTS_URL names the node at %s, and it can't be asked whether it is the one with the config in the usual place (%s), so "
+                           "nothing was changed: %s. For the one in the usual place, run this without CURRENTS_URL"
+                           % (MAIL, usual, for_the_person(e).partition(". It may be ")[0].rstrip("."))) from None
         if there != "ed25519:" + b64u(ed25519_public(read_node_seed(node_config(None)[2]))):
             raise Fail("CURRENTS_URL names the node at %s, and the config in the usual place (%s) is another node's, so nothing was changed. For "
                        "the first, name its config with --config; for the other, run this without CURRENTS_URL" % (MAIL, usual))

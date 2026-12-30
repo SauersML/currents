@@ -5,10 +5,13 @@ nothing missing there.
 
   python3 tests/by_hand.py --bin target/debug/currents-node --currents clients/currents.py [--workdir DIR]
 """
+import contextlib
 import json
 import os
 import re
 import shutil
+import signal
+import socket
 
 from two_nodes import Network, check, free_port, open_again, report, run_client, suite_args, wait_for
 
@@ -27,12 +30,13 @@ def main():
     path = os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if not any(shutil.which(n, path=d) for n in ("currents-node", "islandmail-node")))
     config = {h: os.path.join(work, h + ".json") for h in net.nodes}
 
-    def cl(*args, url=True):
+    def cl(*args, url=True, **more):
         env = net.env("a", HOME=home, USERPROFILE=home, CLAUDE_CONFIG_DIR=os.path.join(home, "claude"), CODEX_HOME=os.path.join(home, "codex"), PATH=path)
         if not url:
             for k in ("CURRENTS_URL", "ISLANDMAIL_URL"):
                 env.pop(k, None)
-        return run_client(client, env, *args)
+        env.update(more)
+        return run_client(client, env, *args, timeout=150)
 
     def trust(h):
         with open_again(os.path.join(work, "trust-%s.json" % h)) as f:
@@ -109,12 +113,35 @@ def main():
         shutil.copyfile(config["a"], usual)
         rc, out = cl("allow", "birch.", url=False)
         check("in the usual place it needs no --config", rc == 0 and out.startswith("already allowed"), out)
+        nodes = os.path.join(net.dir("a"), "nodes.json")
+        with open_again(nodes) as f:
+            known = json.load(f)
+        with open(nodes, "w", encoding="utf-8") as f:
+            json.dump(dict(known, **{"https://moss.example": net.pub["a"]}), f)
+        rc, out = cl("invite", "list", CURRENTS_URL="https://moss.example", ISLANDMAIL_URL="https://moss.example")
+        check("the same node by another address of its own is the same node", rc == 0, out)
+        off = "http://127.0.0.1:%d" % free_port()
+        for args in (("invite", "--name", "zoe"), ("invite", "list"), ("allow", "--guests"), ("join", invite, "--bin", a.bin, "--no-notify")):
+            rc, out = cl(*args, CURRENTS_URL=off, ISLANDMAIL_URL=off)
+            check("CURRENTS_URL where nothing runs: %s refuses, and says whose address that is" % args[0], rc == 1 and "CURRENTS_URL names the node at " + off in out
+                  and "without CURRENTS_URL" in out and "currents restart" not in out, out)
+        # What a full disk leaves of a config is none: a join sets the node up, at the address that CURRENTS_URL names.
+        reed, at = os.path.join(work, "reed"), "127.0.0.1:%d" % free_port()
+        os.makedirs(os.path.join(reed, "node"), mode=0o700)
+        with open(os.path.join(reed, "node", "config.json"), "w"):
+            pass
+        line = re.search(r"im1[\w-]+", cl("invite", "--name", "reed")[1])[0]
+        rc, out = cl("join", line, "--bin", a.bin, "--api", at, "--listen", "127.0.0.1:%d" % free_port(socket.SOCK_DGRAM), "--no-notify", "--no-autostart",
+                     CURRENTS_DIR=reed, ISLANDMAIL_DIR=reed, CURRENTS_URL="http://" + at, ISLANDMAIL_URL="http://" + at)
+        check("an empty config doesn't keep a join from setting the node up", rc == 0 and "joined as reed" in out, out)
         net.nodes["a"].stop()
         for what, args in {"allow --config": ("allow", "birch.", "--config", config["a"]), "allow": ("allow", "birch."),
                            "allow --to": ("allow", "fern", "--to", "heron"), "allow --guests": ("allow", "--guests"), "remove": ("remove", "birch")}.items():
             rc, out = cl(*args, url=False)
             check("with the node off, that is what it says: " + what, rc == 1 and "cannot reach" in out and "--config" not in out and "is not the config" not in out, out)
     finally:
+        with contextlib.suppress(OSError, ValueError), open(os.path.join(work, "reed", "node", "node.pid")) as f:
+            os.kill(int(f.read()), signal.SIGTERM)
         net.stop()
     report(work)
 

@@ -6446,15 +6446,15 @@ def moved_program():
             os.unlink(note) if left is None else noted(left)
             assert restart(fresh(), works) is None and noted() == left, noted()
         # macOS and Linux: the file of the service names the program, and restart --bin doesn't change that file.
-        unit = os.path.join(d, "currents-node.service")
-        with open(unit, "w") as f:
-            f.write("[Service]\nExecStart=%s run %s\n" % (os.path.join(d, "old", "currents-node"), config))
-        im = fresh(windows=False, service=unit)
-        im.sys = SimpleNamespace(**dict({n: getattr(sys, n) for n in dir(sys)}, platform="linux"))
-        im.shutil = SimpleNamespace(**dict({n: getattr(shutil, n) for n in dir(shutil)}, which=lambda *a, **k: "/bin/systemctl"))
-        im._quiet = lambda *a: SimpleNamespace(returncode=0, stdout="0")
-        said = restart(im) or ""
         if os.name != "nt":
+            unit = os.path.join(d, "currents-node.service")
+            with open(unit, "w") as f:
+                f.write("[Service]\nExecStart=%s run %s\n" % (os.path.join(d, "old", "currents-node"), config))
+            im = fresh(windows=False, service=unit)
+            im.sys = SimpleNamespace(**dict({n: getattr(sys, n) for n in dir(sys)}, platform="linux"))
+            im.shutil = SimpleNamespace(**dict({n: getattr(shutil, n) for n in dir(shutil)}, which=lambda *a, **k: "/bin/systemctl"))
+            im._quiet = lambda *a: SimpleNamespace(returncode=0, stdout="0")
+            said = restart(im) or ""
             assert "isn't at %s any more" % os.path.join(d, "old", "currents-node") in said and "put it back there: " + unit in said and "--bin" not in said, said
     print("ok: a node's program that was renamed or moved is named once, and the start at login goes with it")
 

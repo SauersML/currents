@@ -222,14 +222,23 @@ def main():
         with open(trust, encoding="utf-8") as f:
             names = [e for n in json.load(f)["nodes"] for e in n["names"]]
         check("nobody who was just let in is lost", "pickle" in names and "extra." in names and "biscuit" in names, names)
-        ts = [threading.Thread(target=im.change_trust, args=(trust, lambda t, me, i=i: me.__setitem__("names", me["names"] + ["n%d." % i]))) for i in range(4)]
+        said = [None] * 4
+
+        def add(i):   # as change_trust asks for it, and as the client's own changes are: a file that has the name is left alone
+            try:
+                im.change_trust(trust, lambda t, me: "n%d." % i in me["names"] or me["names"].append("n%d." % i))
+                said[i] = "done"
+            except im.Fail as e:
+                said[i] = str(e)
+        ts = [threading.Thread(target=add, args=(i,)) for i in range(4)]
         for t in ts:
             t.start()
         for t in ts:
             t.join()
+        check("four at once: each is told that it's done", said == ["done"] * 4, said)
         with open(trust, encoding="utf-8") as f:
             names = [e for n in json.load(f)["nodes"] for e in n["names"]]
-        check("four at once: all four count", all("n%d." % i in names for i in range(4)), names)
+        check("four at once: all four count, once each", all(names.count("n%d." % i) == 1 for i in range(4)), names)
 
         # A name that a running session holds.
         one, two = (Tools(a.currents, dict(envs["a"], CURRENTS_SESSION="other:" + s), work, client="other") for s in "12")

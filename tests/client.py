@@ -6423,10 +6423,40 @@ def moved_program():
         im = fresh()
         said = restart(im) or ""
         assert "isn't at %s any more" % gone in said and "currents restart" in said and "--bin PATH" in said and im.INSTALL in said, said
+        # The installer doesn't change the note, so the command after it is said, too, and alone when its program is there already.
+        there = os.path.join(d, "bin of mine", "currents-node.exe")
+        for is_there in False, True:
+            im = fresh()
+            im.installed_node = lambda: there
+            if is_there:
+                os.makedirs(os.path.dirname(there))
+                open(there, "w").close()
+            said = restart(im) or ""
+            assert said.endswith('--bin "%s"' % there) and (im.INSTALL in said) is not is_there, said
         assert not im.started and noted() == was, (im.started, noted())
         # With its place it starts, with the proxy as before, and from then on without it. The start at login itself isn't touched (_run_key).
         assert restart(im, works) is None and noted() == dict(was, bin=works), noted()
         assert restart(im) is None and im.started == [(works, "http://proxy.work:3128")] * 2, im.started
+        # Without its .exe, as Windows takes it, too: the file that runs is noted, and an older note like that goes on working.
+        short = os.path.join(d, "short")
+        with open(short + ".exe", "w") as f:
+            f.write("#!/bin/sh\n")
+        for before in was, dict(was, bin=short):
+            noted(before)
+            im = fresh()
+            im.run_exe = lambda exe, *words: ("currents-node", None)
+            assert (restart(im, short) if before is was else restart(im)) is None and im.started[0][0] == short + ".exe", (before, im.started)
+            assert before is not was or noted() == dict(was, bin=short + ".exe"), noted()
+        # check, with an own file noted and an older node: the command that takes the installed one, without this person's path.
+        noted(was)
+        im = fresh()
+        im.default_config, im.VERSION, im.node_exe = lambda: config, "0.5.21", lambda a: "x"
+        im._quiet = lambda *a: SimpleNamespace(stdout="currents-node 0.5.21")
+        now, older = (0, 5, 21, 10 ** 6), (0, 5, 20, 10 ** 6)
+        row = im.check_program(now, older)
+        assert row[0] == "wrong" and "still runs 0.5.20" in row[1] and "--bin" in row[2] and d not in str(row), row
+        noted({"env": {}})
+        assert im.check_program(now, older)[2] == "currents restart"
         # `start --bin` and `join --bin` for a node that is there and off do the same.
         noted(was)
         im = fresh()
@@ -6455,7 +6485,7 @@ def moved_program():
             im.shutil = SimpleNamespace(**dict({n: getattr(shutil, n) for n in dir(shutil)}, which=lambda *a, **k: "/bin/systemctl"))
             im._quiet = lambda *a: SimpleNamespace(returncode=0, stdout="0")
             said = restart(im) or ""
-            assert "isn't at %s any more" % os.path.join(d, "old", "currents-node") in said and "put it back there: " + unit in said and "--bin" not in said, said
+            assert "isn't at %s any more" % os.path.join(d, "old", "currents-node") in said and "put it back there: " + unit in said and "--bin" not in said and "Then copy" in said, said
     print("ok: a node's program that was renamed or moved is named once, and the start at login goes with it")
 
 

@@ -147,6 +147,17 @@ def windows(a, work):
             check("%s: then without it" % what, rc == 0 and up(), out)
             rc, out = cl("stop")
             check("%s: and the next login starts it" % what, rc == 0 and login() and wait_for(up, timeout=40)[0], out)
+        rc, out = cl("restart", "--bin", mine[2][:-4])
+        check("a path without .exe: the file that runs is noted", rc == 0 and noted()["bin"] == mine[2], (out, noted()))
+        rc, out = cl("restart")
+        check("  and a plain restart goes on", rc == 0 and up(), out)
+        with open(os.path.join(folder, "node", "autostart.json"), "w") as f:
+            json.dump({"env": {"HTTPS_PROXY": ODD}, "bin": mine[2][:-4]}, f)
+        rc, out = cl("restart")
+        check("  also with an older note like that", rc == 0 and up(), out)
+        rc, out = cl("stop")
+        check("  and the next login", rc == 0 and login() and wait_for(up, timeout=40)[0], out)
+        cl("restart", "--bin", mine[2])
         broken = os.path.join(work, "broken.exe")
         with open(broken, "w") as f:
             f.write("no program")

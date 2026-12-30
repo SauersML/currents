@@ -152,7 +152,8 @@ currents restart --bin C:\PATH\currents-node.exe
 ```
 
 From then on a plain `currents restart` and the start at login take that file. If you have turned the start at login off, nothing is noted:
-then give `--bin PATH` with each restart. If you start the file yourself with
+then give `--bin PATH` with each restart. The installer and `currents update` don't change what is noted. To go over to
+the program that they install, once: `currents restart --bin "$HOME\.local\bin\currents-node.exe"`. If you start the file yourself with
 `Start-Process`, Windows may ask first whether to open it, because it was downloaded.
 
 A node that is gone for good, its folder deleted, say, still has its address noted here, and a new one is not set up in its

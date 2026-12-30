@@ -5671,6 +5671,23 @@ def login_file(config):
         return path, {}
 
 
+def real_program(exe):
+    # Windows also starts x.exe by the name x. Noted and looked for is the file that runs.
+    return exe + ".exe" if os.name == "nt" and exe and not os.path.isfile(exe) and os.path.isfile(exe + ".exe") else exe
+
+
+def take_installed(config):
+    # The command that has the node of CONFIG run from the installer's program, also where another one is noted for it.
+    usual = os.path.normcase(os.path.abspath(config)) == os.path.normcase(os.path.abspath(default_config()))
+    return as_typed("currents", "restart", *([] if usual else ["--config", config]), "--bin", installed_node(), windows=os.name == "nt")
+
+
+def own_program(config):
+    # Windows: the program that is noted for the node, where that isn't the installer's; else None.
+    noted = login_file(config)[1].get("bin") if os.name == "nt" else None
+    return noted if noted and os.path.normcase(noted) != os.path.normcase(installed_node()) else None
+
+
 def keep_program(config, exe):
     # Windows: the node was started with EXE, which somebody named. Where a program is noted for its start at login, that is this one from
     # now on, so a file that was renamed or moved is named once. Without such a note nothing is written: whoever turned that start off
@@ -5678,7 +5695,7 @@ def keep_program(config, exe):
     if os.name != "nt" or not exe:
         return
     file, kept = login_file(config)
-    exe = os.path.abspath(exe)
+    exe = real_program(os.path.abspath(exe))
     if not kept.get("bin") or kept["bin"] == exe:
         return
     try:
@@ -5688,14 +5705,19 @@ def keep_program(config, exe):
 
 
 def program_gone(exe, config, by=None):
-    # What to say when the node's program isn't where our note, or BY, the file of a service, has it; "" when it is there.
+    # What to say when the node's program isn't where our note, or BY, the file of a service, has it; "" when it is there. The installer
+    # changes neither, so what comes after it is said, too.
     try:
-        os.stat(exe)
+        os.stat(real_program(exe))
     except (FileNotFoundError, NotADirectoryError):
-        again = start_line(config)
-        return "the node's program isn't at %s any more. %s. To get it anew: %s" % (
-            exe, "If you moved or renamed it, put it back there: %s starts it from that place" % by if by
-            else "If you moved or renamed it: %s --bin PATH, with the path where it is now" % again, INSTALL)
+        there = installed_node()
+        if by:
+            moved_, then = "put it back there: %s starts it from that place" % by, "" if exe == there else ". Then copy %s to %s" % (there, exe)
+        else:
+            moved_, then = "%s --bin PATH, with the path where it is now" % start_line(config), ". Then: " + take_installed(config)
+            if os.path.exists(there):
+                return "the node's program isn't at %s any more. If you moved or renamed it: %s. To take the installed one: %s" % (exe, moved_, take_installed(config))
+        return "the node's program isn't at %s any more. If you moved or renamed it%s %s. To get it anew: %s%s" % (exe, "," if by else ":", moved_, INSTALL, then)
     except OSError:
         pass
     return ""
@@ -5715,7 +5737,7 @@ def set_autostart(config, keep_password=False, exe=None):
     if secret and not keep_password and want != old.get("env"):
         return ("the node does not start by itself at login yet: %s holds a password, and it would have to be written into a file. "
                 "If that is fine (only you can read the file): currents autostart --keep-proxy-password" % ", ".join(secret))
-    exe = os.path.abspath(exe) if exe else old.get("bin") or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
+    exe = real_program(os.path.abspath(exe)) if exe else old.get("bin") or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
     try:
         if want or exe:
             write_private(file, json.dumps(dict({"env": want} if want else {}, **({"bin": exe} if exe else {}))))
@@ -5761,7 +5783,7 @@ def cmd_run_node(a):
     if node_up():
         return
     kept = login_file(config)[1]
-    exe = kept.get("bin") or installed_node()
+    exe = real_program(kept.get("bin")) or installed_node()
     with open(os.path.join(folder, "node.log"), "ab") as log:
         try:
             p = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -6022,7 +6044,7 @@ def restart_node(a, config):
             raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (exe, why))
 
     def program():
-        exe = a.bin or kept.get("bin") or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        exe = real_program(a.bin or kept.get("bin")) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
         runs(exe, noted=not a.bin)
         return exe
     # While the node still runs: one that can't be started again isn't stopped.
@@ -7538,7 +7560,7 @@ def cmd_update(a):
     if newest <= ours:
         print("%s is installed, the newest" % version_text(ours))
         if running and running != ours:
-            print("but the node still runs %s: currents restart" % version_text(running))
+            print("but the node still runs %s: %s" % (version_text(running), take_installed(config) if own_program(config) else "currents restart"))
         return
     if newest[3] < 10 ** 6:  # GitHub never names a trial as the latest release
         raise Fail("the newest release is said to be %s, a trial. Those are installed only with --tag. Nothing was changed" % version_text(newest))
@@ -7671,6 +7693,9 @@ def check_program(newest, running, asked=True, by_hand=False):
         return "wrong", "its two parts are of different versions, %s and %s" % (version_text(ours), version_text(there)), INSTALL
     if newest and ours < newest:
         return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if by_installer() else INSTALL
+    if running and running != ours and not by_hand and own_program(default_config()):  # the path as PowerShell has it, as this output is passed on
+        return "wrong", "%s is installed, but the node still runs %s, from a file of your own. To take the installed one" % (
+            version_text(ours), version_text(running)), r'currents restart --bin "$HOME\.local\bin\currents-node.exe"'
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)) + (
             ". It was set up by hand: end it and start it as before" if by_hand else ""), None if by_hand else "currents restart"

@@ -76,7 +76,7 @@ class Disk:
             subprocess.run(["sudo", "-n", "mount", "-o", "loop", self.image, self.at], check=True)
             subprocess.run(["sudo", "-n", "chown", "%d:%d" % (os.getuid(), os.getgid()), self.at], check=True)
         self.fill, self.data = os.path.join(self.at, "fill"), os.path.join(self.at, "data")
-        self.probe = os.path.join(self.at, "probe")
+        self.probe, self.filling = os.path.join(self.at, "probe"), None
         for path in (self.fill, self.probe):   # their names have their place in the folder from now on
             open(path, "w").close()
 
@@ -91,6 +91,9 @@ class Disk:
         return shutil.disk_usage(self.at).free
 
     def make_room(self):
+        if self.filling:
+            self.filling.close()
+            self.filling = None
         os.truncate(self.fill, 0)
 
     def fits(self, size):
@@ -113,19 +116,27 @@ class Disk:
 
     def leave(self, room):
         """Fills it up to ROOM bytes. None, or why it can't be left with just that."""
-        with open(self.fill, "ab", buffering=0) as f:
-            for _ in range(2000):
-                free = self.free()
-                if free == room:
-                    break
-                try:
-                    if free > room:
-                        f.write(b"x" * min(free - room, 1 << 20))
-                    else:
-                        f.truncate(max(0, os.path.getsize(self.fill) - (room - free)))
-                    os.fsync(f.fileno())
-                except OSError:
-                    f.truncate(max(0, os.path.getsize(self.fill) - BLOCK))
+        why = None
+        for _ in range(6):   # the look itself can give a block back or take one, as on NTFS
+            why = self.leave_once(room)
+            if why is None:
+                break
+        return why
+
+    def leave_once(self, room):
+        f = self.filling = self.filling or open(self.fill, "ab", buffering=0)   # stays open: closing it may change what is free
+        for _ in range(2000):
+            free = self.free()
+            if free == room:
+                break
+            try:
+                if free > room:
+                    f.write(b"x" * min(free - room, 1 << 20))
+                else:
+                    f.truncate(max(0, os.path.getsize(self.fill) - (room - free)))
+                os.fsync(f.fileno())
+            except OSError:
+                f.truncate(max(0, os.path.getsize(self.fill) - BLOCK))
         for size, right in ((room, True), (room + BLOCK, False)):
             if size and self.fits(size) != right:
                 return "%d bytes free, and a file of %d %s" % (self.free(), size, "fits" if not right else "doesn't fit")
@@ -133,6 +144,8 @@ class Disk:
         return None if self.free() == room else "%d bytes free after the look, not %d" % (self.free(), room)
 
     def away(self):
+        if self.filling:
+            self.filling.close()
         if WINDOWS:
             self.diskpart('select vdisk file="%s"' % self.image, "detach vdisk", must=False)
         else:

@@ -530,12 +530,19 @@ pub(crate) mod tests {
         let there = || mac.store.conn().prepare("SELECT 1 FROM sqlite_schema WHERE name = 'messages_writer'").unwrap().exists([]).unwrap();
         assert!(there());
         let db = mac.store.conn();
-        db.execute_batch("DROP INDEX messages_writer; VACUUM").unwrap();
+        // So many letters that a part of the index is in the log before there is no more room.
+        db.execute("WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000)
+                    INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, parents, node, received)
+                    SELECT 'made up ' || i, day, ts, sender, sender_sub, recipient, thread, mode, '[]', node || i, received
+                    FROM n, messages WHERE id = (SELECT max(id) FROM messages)", []).unwrap();
+        db.execute_batch("DROP INDEX messages_writer; VACUUM; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA cache_size = 5").unwrap();
         let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
-        db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        db.query_row(&format!("PRAGMA max_page_count = {}", pages + 40), [], |_| Ok(())).unwrap();
+        let log = || std::fs::metadata(format!("{}-wal", db.path().unwrap())).unwrap().len();
         assert!(db.execute_batch(super::WRITERS).is_err(), "there is no room for it");
+        assert!(log() > 0, "a part of it was written");
         super::init(&db).unwrap();
-        assert_eq!(std::fs::metadata(format!("{}-wal", db.path().unwrap())).unwrap().len(), 0, "what was written of it is given back");
+        assert_eq!(log(), 0, "what was written of it is given back");
         drop(db);
         assert!(!there());
         mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap();

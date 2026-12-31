@@ -1,0 +1,34 @@
+name: codex-gap
+
+# A gap that is known and not mended, brought about on purpose with a real Codex and a stand-in for the model (tests/codex_gap.py).
+# Only by hand: it holds up no release, and shows a mend once there is one. Nothing takes a file from it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+cache-mode: none
+
+jobs:
+  gap:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default 1.100.1
+      - name: Build
+        run: cargo build --locked --release -p currents-node
+      - name: Lay the files out as a release
+        run: |
+          mkdir dist
+          cp target/release/currents-node dist/currents-node-x86_64-linux
+          cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
+          (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
+      - name: Codex, at its fixed version (.github/agent-programs)
+        run: python3 .github/agent_programs.py codex
+      - name: The known gap
+        run: python3 tests/codex_gap.py dist

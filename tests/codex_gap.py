@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""A KNOWN GAP, brought about on purpose: a letter comes in the very moment in which the user sends Codex a line. Our waiter has just heard that the
+thread is idle, and starts a turn with the letter; but by then a turn of the user's runs, so the letter goes into that one, and Codex hands the
+command that runs there back before it has ended. The model waits for it and goes on. No letter is lost.
+
+  python3 tests/codex_gap.py DIST
+
+Only for a throwaway machine, like tests/codex_wakes.py, whose windows and stand-in for the model it uses (not on Windows, where letters go another
+way). By chance it was seen in 1 of 32 Linux jobs, so this uses a client in which one line is changed: while the file FORCE is there, a thread in which
+a turn runs is first taken for idle. What the client asks or hears after that is true, so a mend can be shown here.
+
+KNOWN says what is expected. As long as it is True, this is green if the gap shows each time, and red if it doesn't: whoever mends it sets it to
+False, and then it is green only if no command is handed back. The letter has to come in either case, and once.
+"""
+import hashlib
+import os
+import shutil
+import sys
+import tempfile
+import time
+import uuid
+
+import codex_wakes as w
+
+KNOWN = True
+TURNS = 3   # with the gap, and as many without
+FORCE = "/tmp/currents-codex-gap"
+IDLE = '        if thread.status != "active":\n            told.update('   # in codex_give
+
+
+def changed(dist):
+    """A copy of DIST whose client has the changed line, with its sums."""
+    to = os.path.join(tempfile.mkdtemp(prefix="codex-gap-"), "dist")
+    shutil.copytree(dist, to)
+    path = os.path.join(to, "currents.py")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    if text.count(IDLE) != 1:
+        raise SystemExit("codex_give looks different now: this play has to be adapted (IDLE)")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text.replace(IDLE, IDLE.replace('!= "active":', '!= "active" or os.path.exists("%s"):' % FORCE)))
+    names = sorted(n for n in os.listdir(to) if n != "SHA256SUMS")
+    with open(os.path.join(to, "SHA256SUMS"), "w") as f:
+        for n in names:
+            with open(os.path.join(to, n), "rb") as g:
+                f.write("%s  %s\n" % (hashlib.sha256(g.read()).hexdigest(), n))
+    return to
+
+
+def window():
+    """A window without Codex's sandbox, as in codex_wakes.in_a_turn, its thread and its name, once the first letter has come and its turn is over."""
+    path = os.path.join(w.CODEX, "config.toml")
+    with open(path) as f:
+        had = f.read()
+    with open(path, "w") as f:
+        f.write('sandbox_mode = "danger-full-access"\n' + had)
+    try:
+        one = w.Window(os.path.join(w.HOME, "work-one"))
+        heard = one.say("CALL whoami {}")
+    finally:
+        with open(path, "w") as f:
+            f.write(had)
+    name = heard and w.re.findall(r"You are (\S+) in Currents", heard["text"])
+    if not w.check("a window to run a command in", name, one.shown()[-900:]):
+        return None
+    thread = heard["thread"]
+    if not w.check("the letter that says how mail works has come first",
+                   w.until(lambda: any(a["thread"] == thread and w.WELCOME in a["text"] for a in list(w.asked)), 60), one.shown()[-900:]):
+        return None
+    time.sleep(3)
+    return one, thread, name[-1]
+
+
+def turn(one, thread, name, gap):
+    """A letter while a command runs, with the GAP or without. Whether Codex handed the command back."""
+    end, word, n = "end-" + uuid.uuid4().hex[:12], "letter" + uuid.uuid4().hex[:12], len(w.asked)
+    what = "with the gap" if gap else "without it"
+    one.write(('CALL shell {"cmd": "sleep 12; echo %s", "yield_time_ms": 25000}' % end.replace("-", "''-")).encode())
+    time.sleep(0.5)
+    one.write(b"\r")
+    w.until(lambda: len(w.asked) > n, 30)
+    time.sleep(3)
+    try:
+        if gap:
+            open(FORCE, "w").close()
+        rc, out = w.run(w.CURRENTS, "--as", "alice.writer", "send", "--to", name, word)
+        w.check(what + ": a letter is sent", rc == 0, out)
+        mine = lambda: [a["text"] for a in list(w.asked)[n:] if a["thread"] == thread]
+        ended = w.until(lambda: next((t for t in mine() if end in t), None), 60)
+    finally:
+        if gap:
+            os.unlink(FORCE)
+    w.check(what + ": the command runs to its end", ended, one.shown()[-900:])
+    w.check(what + ": the letter comes", w.until(lambda: any(word in t for t in mine()), 60), one.shown()[-900:])
+    time.sleep(10)
+    last = (mine() or [""])[-1]
+    w.check(what + ": and once", last.count("> " + word) == 1, last[-900:])
+    return any("Script running with cell ID" in t.rsplit("CALL shell", 1)[-1] for t in mine())
+
+
+def play(dist):
+    model = w.ThreadingHTTPServer(("127.0.0.1", 0), w.Model)
+    w.threading.Thread(target=model.serve_forever, daemon=True).start()
+    places = [os.path.join(w.HOME, "work-one"), os.path.join(w.HOME, "work-two")]
+    if not w.set_up(changed(dist), places, model.server_port):
+        return
+    first = w.Window(places[1])   # starts Codex's background server
+    if not w.check("the first window has the mail tools", first.say("CALL whoami {}"), first.shown()[-900:]):
+        return
+    rc, out = w.run(w.CURRENTS, "name", "writer")
+    w.check("a name to write from", rc == 0, out)
+    back = {True: 0, False: 0}
+    for i in range(2 * TURNS):
+        gap, got = i % 2 == 0, window()
+        if not got:
+            return
+        back[gap] += turn(*got, gap)
+        got[0].end()
+        time.sleep(1)
+    print("handed back: %d of %d with the gap, %d of %d without it" % (back[True], TURNS, back[False], TURNS), flush=True)
+    w.check("without the gap no command is handed back", back[False] == 0, back)
+    if KNOWN:
+        w.check("KNOWN GAP, not mended: each command is handed back early (if not, look whether it is mended, and set KNOWN)", back[True] == TURNS, back)
+    else:
+        w.check("with the gap no command is handed back either", back[True] == 0, back)
+
+
+def main():
+    if os.environ.get("GITHUB_ACTIONS") != "true" or w.WINDOWS:
+        sys.exit("only for a throwaway machine such as GitHub's runners, with Linux or macOS")
+    if os.path.exists(os.path.join(w.CODEX, "config.toml")) or os.path.exists(os.path.join(w.HOME, ".currents")):
+        sys.exit("there is a Codex or Currents folder here already: this needs a machine of its own")
+    print(w.run("codex", "--version")[1].strip(), flush=True)
+    try:
+        play(os.path.abspath(sys.argv[1]))
+    finally:
+        if w.failed or sys.exc_info()[0]:
+            w.details()
+        for one in w.windows:
+            one.end()
+    print("%d checks failed" % len(w.failed) if w.failed else "all passed")
+    sys.exit(1 if w.failed else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -6213,8 +6213,11 @@ mod tests {
         let file = dir.join("room.tmp");
         room_for(&dir, 2 * ROOM + 7).unwrap();
         assert!(!file.exists());
+        let store = dir.join("mail.sqlite");
+        drop(Store::open(&store).unwrap());
         std::fs::write(&file, "of a program that was killed meanwhile").unwrap();
-        drop(Store::open(&dir.join("mail.sqlite")).unwrap());
+        // This start makes no index, so it doesn't look for room itself.
+        drop(Store::open(&store).unwrap());
         assert!(!file.exists(), "it gives that room back");
         std::fs::remove_dir_all(dir).unwrap();
     }

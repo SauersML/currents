@@ -112,7 +112,7 @@ def main():
         began = im.proc_start(p)
         if p > 1 and began:
             os.kill(p, signal.SIGTERM)
-        return has_ended(im, p, began, 30)
+        return bool(began) and has_ended(im, p, began, 30)
 
     def reads(host, text):
         return wait_for(lambda: "> " + text in cl(host, "read", "--peek", "--latest", "20")[1].splitlines(), timeout=60, every=1)[0]

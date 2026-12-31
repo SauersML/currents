@@ -14,8 +14,10 @@ story is played anew. Seven stories, each on a network of its own:
   between    den is put out before it uses an invite into yard: it gets into yard alone.
   old        as fetch, but moss's node is of an older release (OLD_BIN, OLD_CLIENT) until den is put out. Only where those are given.
 """
+import datetime
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -24,12 +26,17 @@ import time
 
 from two_nodes import check, client_env, free_port, open_again, report, run_client, suite_args, wait_for
 
-TRIES = 4  # so often a story is played whose premise isn't met; after that it is red
+TRIES = 3  # so often a story is played whose premise isn't met; after that it is red
 SECRET = {"plan": "a secret of the plan", "yard": "a secret of the yard"}
 
 
 class TooLate(Exception):
     """moss's computer heard of den's agent before den was off, so there is no add that waits."""
+
+
+def excused(made, added, knows, figs):
+    """Whether fig in plan before the premise was looked at only shows that den was off too late."""
+    return bool(made and added and made < added and knows and figs == 1)
 
 
 def play(a, work, story, last):
@@ -111,16 +118,34 @@ def play(a, work, story, last):
         t = threading.Thread(target=begin, args=("den", "join", word))
         t.start()
         there, _ = wait_for(lambda: any("fig" in n["names"] for n in trust("moss")["nodes"]), timeout=90, every=.01)
-        say("den is off as soon as its invite is used", off("den") and there)
+        ran = off("den")
+        ends = [time.time()] if ran else []
+        say("den is off as soon as its invite is used", ran and there)
         t.join()
-        off("den")
+        if off("den"):  # what den's own command began after that
+            ends.append(time.time())
         time.sleep(5)
-        # Until here den's is the only fig, the invited one, so an add before this is the right one and only came too early for this test.
-        # Whoever is in plan after this isn't excused by it.
+        # An add is right as soon as moss's computer has heard of fig's agent, and it can do that only from den while den runs. (The add itself can
+        # come up to 2 s later, when den is off.) So the premise isn't met only where moss knows that agent, den had certified it before the
+        # add, and den's is the only fig there. An add of the name alone is red, and so is whoever is in plan after this.
         inside, figs = members("plan"), [n for n in trust("moss")["nodes"] if "fig" in n["names"]]
-        if "fig" in inside and len(figs) == 1 and not last:
-            raise TooLate("%s: premise not met, moss's computer heard of den's agent before den was off: %s" % (story, inside))
-        say("the add waits", "fig" not in inside, inside)
+        made, added = logged("den", "certified fig ed25519:"), logged("moss", "added fig to moss/plan")
+        knows = bool(re.search(r"^fig +agent:fig\b", cl("moss", "who")[1], re.M))
+        clock = lambda t: datetime.datetime.fromtimestamp(t).strftime("%H:%M:%S.%f")[:-3] if t else "never"  # noqa: E731
+        more = "%s; den certified fig %s, den off %s, moss added fig %s, moss knows the agent: %s" % (
+            inside, clock(made), " and ".join(map(clock, ends)) or "never", clock(added), knows)
+        if "fig" in inside and excused(made, added, knows, len(figs)):
+            print("%s: premise not met, moss's computer heard of fig's agent before den was off: %s" % (story, more), flush=True)
+            if not last:
+                raise TooLate
+        say("the add waits", "fig" not in inside, more)
+
+    def logged(h, what):
+        # When the node of H first wrote WHAT into its log, or None.
+        with open(file(h, "node.log"), encoding="utf-8", errors="replace") as f:
+            line = next((x for x in f if what in x), "")
+        at = re.search(r"\d{4}-\d\d-\d\dT[\d:]+\.\d{6}", line)
+        return at and datetime.datetime.fromisoformat(at.group(0) + "+00:00").timestamp()
 
     def members(current):
         rc, out = cl("moss", "current", "info", "moss/" + current, "--json")
@@ -214,8 +239,8 @@ def main():
             try:
                 play(a, os.path.join(work, s if n == 1 else "%s-%d" % (s, n)), s, n == TRIES)
                 break
-            except TooLate as e:
-                print("%s; played anew, %d of %d" % (e, n + 1, TRIES), flush=True)
+            except TooLate:
+                print("%s: all of it is played anew, %d of %d" % (s, n + 1, TRIES), flush=True)
     report(work)
 
 

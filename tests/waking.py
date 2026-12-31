@@ -239,7 +239,7 @@ def main():
         time.sleep(3)
         old = waiter("alice.review")
         os.kill(old, signal.SIGKILL)
-        back, dt = wait_for(lambda: waiter("alice.review") not in (None, old), timeout=60)
+        back, dt = comes("alice.review", old)
         check("a waiter that died is started again", back, "%.0fs" % dt)
         call("send", T1, to="alice.review", text="after the waiter died")
         check("and announces what comes", got(T2, "> after the waiter died"))
@@ -431,11 +431,11 @@ def main():
                 if sys.platform == "darwin":
                     check("in the test's own folder", os.path.exists(path))
                 if sys.platform == "darwin" or shutil.which("systemctl") and os.path.exists(os.path.join(home, ".config", "systemd", "user", label + ".service")):
-                    wait_for(lambda: waiter("alice.review"))
+                    comes("alice.review")
                     time.sleep(3)
                     old = waiter("alice.review")
                     os.kill(old, signal.SIGKILL)
-                    back, dt = wait_for(lambda: waiter("alice.review") not in (None, old), timeout=90)
+                    back, dt = comes("alice.review", old)
                     check("the job starts a waiter that died", back, "%.0fs" % dt)
             finally:
                 for name in list(state().get("attached", {})):

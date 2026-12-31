@@ -163,7 +163,7 @@ def main():
 
     def one_waiter(what, before, new):
         """BEFORE: how many had been started till then; NEW: how many come in this part."""
-        check("%s: one waiter runs" % what, wait_for(lambda: waiter() and running() == [waiter()], timeout=60)[0], (waiter(), running()))
+        check("%s: one waiter runs" % what, wait_for(lambda: waiter() and running() == [waiter()], timeout=im.WAITER_BEGINS)[0], (waiter(), running()))
         n = starts() - before
         check("%s: %s" % (what, "one was started" if new else "none was started"), n == new, n)
 

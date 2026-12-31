@@ -453,7 +453,7 @@ pub(crate) mod tests {
     #[test]
     fn the_newest_letter_of_each_computer_counts_with_the_index_and_without() {
         let (mac, pod, _) = after(15);
-        let others: Vec<String> = (0..5).map(|_| fmt_key(&Seed::generate().public())).collect();
+        let others: Vec<String> = (0..5).map(|_| fmt_key(&currents_core::keys::Seed::generate().public())).collect();
         let now = now_millis();
         let id = mac.store.last_id().unwrap();
         for (n, (days, day, end)) in [(3, "", ""), (4, "", "="), (crate::store::RELAY_DAYS as i64 + 2, "", ""), (1, "local", ""), (-1, "", "")].into_iter().enumerate() {

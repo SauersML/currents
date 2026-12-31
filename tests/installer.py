@@ -127,6 +127,8 @@ def shell(base, work):
     one_environment(work, script)
     old_one_answers(work, script)
     programs_stay(work, script)
+    exchange_stops(work, script)
+    names_the_folder(work, script)
     # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
     check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
           and "get_signature" not in script)
@@ -356,6 +358,43 @@ def programs_stay(work, script):
         now = [open(os.path.join(d, f)).read() == "old" for d, f in ((bins, "currents-node"), (share, "currents.py"), (share, "requirements.txt"))]
         left = [f for d in (bins, share) for f in os.listdir(d) if "new" in f]
         check("%s: the installed one %s" % (name, want), (p.returncode != 0) == (want == "stays") and now == [want == "stays"] * 3 and not left, (p.returncode, p.stdout, now, left))
+
+
+def exchange_stops(work, script):
+    """The exchange of the programs is stopped, by an error or by a signal: all is as it was, and what is said fits a first installation, too."""
+    tidy = re.search(r"(?ms)^full_disk\(\) \{.*?^trap tidy EXIT\n", script)[0]
+    fails = "mv() { case \"$*\" in *new/two*) return 1 ;; esac; command mv \"$@\"; }\n"
+    # Stopped as soon as the old file is away. `ln` isn't there: as on a disk that knows no links.
+    ends = "ln() { return 1; }\nmv() { command mv \"$@\"; case \"$*\" in *two.was) kill -TERM $$ ;; esac; }\ntrap 'exit 143' TERM\n"
+    # And right before it goes.
+    early = "ln() { return 1; }\nmv() { case \"$*\" in *two.was) kill -TERM $$ ;; esac; command mv \"$@\"; }\ntrap 'exit 143' TERM\n"
+    for n, (name, here, how) in enumerate((("the second can't take its place", True, fails), ("the same in a first installation", False, fails), ("a signal while the old one is away", True, ends),
+                                           ("a signal before the old one goes", True, early))):
+        base = os.path.join(work, "stops %d" % n)
+        share, new, tmp = (os.path.join(base, x) for x in ("share", "new", "tmp"))
+        for d in (share, new, tmp):
+            os.makedirs(d)
+        for d, there, text in ((new, True, "new"), (share, here, "old")):
+            for file in ("one", "two", "currents.py") if there else ():
+                with open(os.path.join(d, file), "w") as f:
+                    f.write(text)
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\nSHARE='%s' tmp='%s' venv='%s/venv'\n%s%schanging=programs\nfor f in one two currents.py; do replace '%s'/$f \"$SHARE/$f\" || exit 1; done\n"
+                            % (share, tmp, share, tidy, how, new)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        now = {f: open(os.path.join(share, f)).read() for f in sorted(os.listdir(share))}
+        said, other = "nothing was changed, the installed version goes on", "nothing was installed"
+        if not here:
+            said, other = other, said
+        check("the programs' exchange stops, %s: all is as it was, and it says so" % name, p.returncode != 0 and said in p.stdout and other not in p.stdout
+              and now == (dict.fromkeys(("currents.py", "one", "two"), "old") if here else {}), (p.returncode, p.stdout, now))
+
+
+def names_the_folder(work, script):
+    """No folder for the downloads: the one that is named is the one where mktemp tried. A Mac's doesn't ask TMPDIR."""
+    line = re.search(r"(?m)^tmp=\$\(mktemp -d\).*$", script)[0]
+    for system, getconf, want in (("a Mac", "echo /var/folders/x/T/", "in /var/folders/x/T/;"), ("Linux", "echo 'Unrecognized variable' >&2; return 2", "in /my/own;")):
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\ndie() { echo \"error: $*\" >&2; exit 1; }\nmktemp() { return 1; }\ngetconf() { %s; }\n%s\necho goes on\n" % (getconf, line)],
+                           env=dict(os.environ, TMPDIR="/my/own"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        check("no folder for the downloads, on %s: the right one is named" % system, p.returncode == 1 and want in p.stdout and p.stdout.count("\n") == 1, p.stdout)
 
 
 def windows(base, work, exe):

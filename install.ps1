@@ -1239,7 +1239,10 @@ try {
         }
         $left = @($moved | Where-Object { $_[1] -and (Test-Path -LiteralPath $_[1]) } | ForEach-Object { "$($_[1]) (it was $($_[0]))" }) + @(Undo-Venv $newVenv $venv)
         if ($left) { Write-Host "currents install: these could not be put back, so Currents may not start until you run the same line again: $($left -join ', ')" -ForegroundColor Red }
-        else { Clear-Old $venv; Write-Host "currents install: nothing was changed, the installed version goes on" -ForegroundColor Red }
+        else {
+            Clear-Old $venv
+            Write-Host "currents install: $(if (Test-Path -LiteralPath (Join-Path $Share "currents.py")) { "nothing was changed, the installed version goes on" } else { "nothing was installed" })" -ForegroundColor Red
+        }
         throw
     }
     foreach ($m in $moved) { if ($m[1]) { Remove-Item -Force -LiteralPath $m[1] -ErrorAction SilentlyContinue } }   # nothing stays of a program that doesn't run
@@ -1253,6 +1256,14 @@ try {
             # `currents update` shows only the lines that begin so.
             Write-Host "currents: the programs under the old name could not be led to the new ones ($("$LastLine" -replace '^currents: ', '')). Once more: currents restart"
         }
+    }
+
+    $own = $false
+    # A node that went by a file of the person's own: what is installed now is the last word, and it says so. An older version (-Tag) has no such command.
+    if (Select-String -Quiet -SimpleMatch 'add_parser("installed")' (Join-Path $Share "currents.py")) {
+        if ((Quiet (Join-Path $Share "venv\Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "installed")) -ne 0) {
+            Write-Host "currents: the installed program could not be noted as your node's ($("$LastLine" -replace '^currents: ', ''))"
+        } elseif ($LastLine -like "currents: *") { Write-Host $LastLine; $own = $true }
     }
 
     $help = Start-Beside (Join-Path $venv "Scripts\python.exe") @("-I", (Join-Path $Share "currents.py"), "--help") "help"   # beside the next, which can take a second
@@ -1307,6 +1318,8 @@ try {
         } else {
             Write-Host "Restart it the way you started it."
         }
+    } elseif ($own) {
+        Write-Host "Installed currents-node and currents in $BinDir. A running node keeps its old version until you restart it."
     } else {
         Write-Host "Installed currents-node and currents in $BinDir. If your line has an invite in it, it goes on by itself now. If not, one of these:"
         Write-Host ""

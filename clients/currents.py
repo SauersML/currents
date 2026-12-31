@@ -2450,13 +2450,16 @@ def wake_own_node():
             raise Fail(NO_START + BY_ITSELF)
         return False
     try:
-        exe = node_exe(None)
+        exe = node_program(None, config)
     except Fail:
         return False  # then the refusal itself is said
     _tried, _no_start = time.monotonic(), None
     if _until is not None:
         start_for_later(exe, config)
         return False
+    _no_start = program_gone(exe, config) or None
+    if _no_start:
+        raise Fail(_no_start)
     with setting_up(config):  # two commands at once start one node
         if not node_up(5):
             if is_stopped(config) or half_moved(config) or not store_free(config, 5):
@@ -4417,12 +4420,40 @@ def invite_time(ts):
     return t.strftime("%d %b %H:%M").lstrip("0")
 
 
-def run_exe(exe, *words):
-    # What the node's program EXE answers to WORDS, and None or its own reason why not. Fail: it doesn't run here at all.
+def run_for(secs, *argv, env=None):
+    # What ARGV prints and how it ends, after SECS at most: then it is ended, with what it started, and this raises TimeoutExpired. It writes
+    # into files, as a pipe would be held open by a child that went away into a session of its own.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=env, start_new_session=os.name != "nt")
+        try:
+            code = p.wait(secs)
+        except BaseException:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                if os.name == "nt":
+                    subprocess.run([os.path.join(os.environ.get("SystemRoot") or r"C:\Windows", "System32", "taskkill.exe"), "/PID", str(p.pid), "/T", "/F"],
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                else:
+                    os.killpg(p.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                p.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(5)
+            raise
+        said = []
+        for f in out, err:
+            f.seek(0)
+            said.append(f.read().decode("utf-8", "replace"))
+        return subprocess.CompletedProcess(argv, code, *said)
+
+
+def run_exe(exe, *words, secs=None):
+    # What the node's program EXE answers to WORDS, and None or its own reason why not. Fail: it doesn't run here at all, or not within SECS.
     # No backtrace (RUST_BACKTRACE in an agent sandbox): the reason is the last line of the error, not a stack frame.
     env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
     try:
-        p = subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+        p = run_for(secs, exe, *words, env=env) if secs else subprocess.run([exe, *words], capture_output=True, encoding="utf-8", errors="replace", env=env)
+    except subprocess.TimeoutExpired:
+        raise Fail("currents-node doesn't run here (%s): it gave no answer to %s within %d seconds" % (exe, " ".join(words), secs)) from None
     except OSError as e:  # for another kind of processor, not a program, or not there
         raise Fail("currents-node doesn't run here (%s): %s%s. Get the one for this computer: %s" % (
             exe, e.strerror or e, why_barred(e), INSTALL)) from None
@@ -4853,7 +4884,7 @@ def bring_up(config, a):
     if runs_node(config) or started_pid(config) is None or service_file(config):
         return False
     try:
-        pid = start_node(node_exe(a), config)
+        pid = start_node(noted_and_there(a, config), config)
     except NodeStopped as e:
         raise Fail("this computer's node stopped at start: %s. Run this again when that is solved (config: %s, log: %s)"
                    % (e, config, os.path.join(os.path.dirname(config), "node.log")))
@@ -5701,6 +5732,22 @@ def login_file(config):
         return path, {}
 
 
+def program_file(config):
+    return os.path.join(os.path.dirname(config), "program.json")
+
+
+def noted_program(config):
+    # Windows: the node's program by the last word of a person, or None. `start`, `restart`, `join` and `autostart` with --bin note theirs,
+    # the installer the one it puts there. Apart from the start at login, which can be off. An older client has it only in autostart.json.
+    if os.name != "nt":
+        return None
+    try:
+        with open(program_file(config), encoding="utf-8") as f:
+            return real_program(json.load(f)["bin"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return real_program(login_file(config)[1].get("bin"))
+
+
 def real_program(exe):
     # Windows also starts x.exe by the name x. Noted and looked for is the file that runs.
     return exe + ".exe" if os.name == "nt" and exe and not os.path.isfile(exe) and os.path.isfile(exe + ".exe") else exe
@@ -5724,24 +5771,265 @@ def take_installed(config):
 
 def own_program(config):
     # Windows: the program that is noted for the node, where that isn't the installer's; else None.
-    noted = login_file(config)[1].get("bin") if os.name == "nt" else None
-    return noted if noted and os.path.normcase(noted) != os.path.normcase(installed_node()) else None
+    noted = noted_program(config)
+    return noted if noted and not same_file(noted, installed_node()) else None
 
 
 def keep_program(config, exe):
-    # Windows: the node was started with EXE, which somebody named. Where a program is noted for its start at login, that is this one from
-    # now on, so a file that was renamed or moved is named once. Without such a note nothing is written: whoever turned that start off
-    # (`autostart off` takes the note away) wants it so.
+    # EXE is the node's program from now on, as somebody named it. Never the Run key: whether the node starts at login is another matter.
     exe = named_program(exe) if os.name == "nt" and exe else None
     if not exe:
         return
     file, kept = login_file(config)
-    if not kept.get("bin") or kept["bin"] == exe:
-        return
     try:
-        write_private(file, json.dumps(dict(kept, bin=exe)))
+        if noted_program(config) != exe or not os.path.exists(program_file(config)):
+            write_private(program_file(config), json.dumps({"bin": exe}))
+        if kept.get("bin", exe) != exe:  # an older client looks there
+            write_private(file, json.dumps(dict(kept, bin=exe)))
     except OSError as e:
-        sys.stderr.write("currents: the node runs, but where its program is now could not be written into %s: %s\n" % (file, e.strerror or e))
+        sys.stderr.write("currents: where the node's program is now could not be written into %s: %s\n" % (os.path.dirname(config), e.strerror or e))
+
+
+def same_file(a, b):
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def node_program(a, config):
+    # The program that a start of the node takes: --bin, else the noted one, else the installer's, else the one on PATH.
+    if getattr(a, "bin", None):
+        return node_exe(a)
+    return noted_program(config) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(None))
+
+
+def noted_and_there(a, config):
+    # The same for a start that hasn't looked yet whether the noted one is still there.
+    exe = node_program(a, config)
+    gone = "" if getattr(a, "bin", None) else program_gone(exe, config)
+    if gone:
+        raise Fail(gone)
+    return exe
+
+
+def program_version(exe):
+    try:
+        return version_of(run_for(30, exe, "--version").stdout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def unit_words(line):
+    # The words of a command in a systemd unit, split as systemd does it (systemd.service, "Command lines"): quotes go, escapes and specifiers are put
+    # in. One that isn't known here stays as it is written.
+    simple = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34, "'": 39, "s": 32}
+    words, word, quote, i = [], None, "", 0
+    while i < len(line):
+        c = line[i]
+        i += 1
+        if c == "\\" and i < len(line):
+            word = b"" if word is None else word
+            m = re.compile(r"x[0-9a-fA-F]{2}|[0-3][0-7]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}").match(line, i)
+            if line[i] in simple:
+                word, i = word + bytes([simple[line[i]]]), i + 1
+            elif m:
+                said = m[0]
+                n, i = int(said, 8) if said[0].isdigit() else int(said[1:], 16), m.end()
+                word += bytes([n]) if said[0] == "x" or said[0].isdigit() else chr(min(n, 0x10ffff)).encode("utf-8", "replace")
+            else:
+                word += b"\\"
+        elif quote:
+            if c == quote:
+                quote = ""
+            else:
+                word += c.encode("utf-8", "surrogateescape")
+        elif c in "\"'":
+            quote, word = c, b"" if word is None else word
+        elif c in " \t":
+            if word is not None:
+                words.append(word)
+            word = None
+        else:
+            word = (word or b"") + c.encode("utf-8", "surrogateescape")
+    if word is not None:
+        words.append(word)
+    home = os.path.expanduser("~")
+    known = {"%": "%", "h": home, "E": os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "t": os.environ.get("XDG_RUNTIME_DIR"),
+             "U": str(os.getuid()) if os.name != "nt" else None}
+    return [re.sub("%(.)", lambda m: known.get(m[1]) or m[0], os.fsdecode(w) if os.name != "nt" else w.decode("utf-8", "replace")) for w in words]
+
+
+def unit_files(file):
+    # FILE, a unit of this user, and then its drop-ins in the order in which systemd reads them. One name counts once, from the first folder that has it.
+    name, home = os.path.basename(file), os.path.expanduser("~")
+    folders = [os.path.dirname(file), os.path.join(home, ".config", "systemd", "user.control"), os.path.join(home, ".config", "systemd", "user"), "/etc/systemd/user",
+               os.path.join(home, ".local", "share", "systemd", "user"), "/run/systemd/user", "/usr/local/lib/systemd/user", "/usr/lib/systemd/user"]
+    stem, whose = name[:-len(".service")], [name]
+    whose += [stem[:n + 1] + ".service" for n in range(len(stem) - 2, 0, -1) if stem[n] == "-"] + ["service"]  # currents-.service.d, service.d
+    found = {}
+    for of in whose:
+        for folder in folders:
+            with contextlib.suppress(OSError):
+                for x in os.listdir(os.path.join(folder, of + ".d")):
+                    if x.endswith(".conf"):
+                        found.setdefault(x, os.path.join(folder, of + ".d", x))
+    return [file] + [found[x] for x in sorted(found)]
+
+
+def service_words(file):
+    # macOS and Linux: the program that the system starts by FILE, and its words; [] when that can't be read.
+    if file.endswith(".plist"):
+        with open(file, "rb") as f:
+            data = f.read()
+        import plistlib
+        try:
+            its = plistlib.loads(data)
+        except Exception:  # what a broken file raises differs with Python's version
+            its = [html.unescape(x) for x in re.findall(r"<string>([^<]*)</string>", data.decode("utf-8", "replace"))]
+            at = next((n for n, x in enumerate(its) if x.startswith("/")), None)
+            return [] if at is None else its[at:]
+        words = (its.get("ProgramArguments") or []) if isinstance(its, dict) else its
+        words = [str(x) for x in words] if isinstance(words, list) else []
+        return [str(its["Program"]), *words[1:]] if isinstance(its, dict) and its.get("Program") else words
+    command = ""
+    for path in unit_files(file):
+        try:
+            with open(path, encoding="utf-8", errors="surrogateescape") as f:
+                lines, part = f.read().splitlines(), ""
+        except OSError:
+            if path == file:
+                raise
+            continue  # systemd of this user can't read that drop-in either
+        while lines:
+            line = lines.pop(0)
+            while line.endswith("\\") and lines:  # it goes on in the next one, past comments
+                more = lines.pop(0)
+                line = line if more.lstrip()[:1] in ("#", ";") else line[:-1] + " " + more
+            line = line.strip()
+            if line[:1] == "[":
+                part = line
+            key, eq, value = line.partition("=")
+            if part == "[Service]" and eq and key.rstrip() == "ExecStart" and line[0] not in "#;":
+                command = command or value.strip() if value.strip() else ""  # an empty one takes back what was said before
+    before = re.match(r"[@:+!|-]*", command)[0]
+    words = unit_words(command[len(before):])
+    return words[:1] + words[2:] if "@" in before else words  # then the second is only the name that it is shown with
+
+
+def service_program(file):
+    # The node's program that the system starts by FILE, as far as its own words say it: a whole path before the word "run", also after another program
+    # (env, caffeinate), or what 0.5.20 found, a word that is a path ending in -node or begins with one and "run", as after sh -c. Else None: what a
+    # shell or a script of the person's own does can't be read from outside, and guessing at it refuses services that work.
+    words = service_words(file)
+    name = r"/(?:.*/)?(?:[^/]*-node|(?:currents|islandmail)-node-(?:x86_64|aarch64|arm64)-(?:linux|macos|darwin))"
+    before = next((x for x, then in zip(words, words[1:]) if then == "run" and re.fullmatch(name, x, re.S)), None)
+    return before or next((m[1] for m in (re.match(r"(/[^<>\"\n]*?-node)(?:\Z|\"? run )", x) for x in words) if m), None)
+
+
+def is_script(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def try_service(file, config, anew):
+    # Before the running node is stopped: Fail where what the system starts by FILE can't start one again. ANEW: the command that starts it without this
+    # look, as a unit may set something that a try here doesn't have. Returns the node's program, or None where that can't be known.
+    words, its = service_words(file), service_program(file)
+    first = words[0] if words and os.path.isabs(words[0]) else None
+    try:
+        gone = its and program_gone(its, config, file)
+        if gone:
+            raise Fail("nothing was changed: " + gone)
+        if first and not (os.path.isfile(first) and os.access(first, os.X_OK)):
+            raise Fail("nothing was changed, as the node wouldn't start again: %s starts %s, and that %s" % (
+                file, first, "is no program that may be run" if os.path.exists(first) else "isn't there"))
+        if its:
+            why = run_exe(its, "--version", secs=30)[1]
+            if why is not None:
+                raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (its, why))
+    except Fail as e:
+        raise Fail("%s\nTo start it anew without this look: %s" % (e, anew)) from None
+    return its
+
+
+def running_program(config):
+    # The file that the node of CONFIG was started from, by its command line; None when that can't be seen, or has no whole path.
+    said = [re.match(r"(.*?-node[\w.-]*) run ", line, re.S)[1] for line in command_lines().values() if line.startswith("/") and is_node_of(line, config)]
+    return next((x for x in said if os.path.isfile(x)), None)  # caffeinate or a shell beside it has the same words after its own
+
+
+def take_by_service(exe):
+    # The system goes on with what it has read of its file, so not that file is changed but what lies at the place that it names: a link
+    # there leads to the installer's program, also after later updates. The old one gets a name that is free; should that be taken by then,
+    # mv leaves both, and ln stops at the first.
+    runs = program_version(exe)
+    aside = free = "%s%s.old" % (exe, "-" + version_text(runs) if runs else "")
+    n = 2
+    while os.path.lexists(free):
+        free, n = "%s-%d" % (aside, n), n + 1
+    return " && ".join((as_typed("mv", "-n", exe, free), as_typed("ln", "-s", installed_node(), exe), as_typed("currents", "restart")))
+
+
+def service_help(file):
+    # What has the system start the installer's program, by FILE.
+    try:
+        its = service_program(file)
+    except (OSError, ValueError):
+        its = None
+    if not its or is_script(its) or not program_version(its):
+        return "%s starts something of your own, and that has to start %s" % (file, installed_node())
+    return "currents stop && currents restart" if same_file(its, installed_node()) else take_by_service(its)
+
+
+def take_newest(config):
+    # What has the node of CONFIG run the installer's program, whatever starts it: a command, or for a script what it has to do.
+    there = installed_node()
+    if own_program(config):
+        return take_installed(config)
+    if os.name == "nt" or not os.path.exists(there):
+        return "currents restart"
+    file = service_file(config)
+    if file:
+        runs = running_program(config)
+        try:
+            runs = runs or service_program(file)
+        except (OSError, ValueError):
+            pass
+        return "currents restart" if runs and same_file(runs, there) else service_help(file)
+    with contextlib.suppress(Fail):  # started by hand or by cron: a plain restart takes the first one on PATH
+        if not same_file(node_exe(None), there):
+            return take_installed(config)
+    return "currents restart"
+
+
+def program_said(exe, service=None, runs=None):
+    # Which file the node runs from, and a newer one at the installer's place, if that is another. SERVICE: the file by which the system
+    # starts it; then EXE is None where it can't be seen, and RUNS is the version that the node says it is.
+    runs, there = exe and program_version(exe) or runs, installed_node()
+    say = "its program: %s%s" % (exe or "what %s starts" % service, ", " + version_text(runs) if runs else "")
+    if os.path.exists(there) and not (exe and same_file(exe, there)):
+        newer = program_version(there)
+        if newer and runs and newer > runs:
+            say += "\na newer one, %s, is at %s. To take it: %s" % (version_text(newer), there, service_help(service) if service else as_typed(
+                "currents", "restart", "--bin", there))
+    return say
+
+
+def cmd_installed(a):
+    # For the installer: what it has just put there is the last word. Says so only where a node of this user went by another file.
+    config, there = default_config(), installed_node()
+    noted = lambda: [x for x in (noted_program(config), real_program(login_file(config)[1].get("bin"))) if x]  # the second is an older client's
+    was = noted() if os.name == "nt" and has_config(config) else []
+    if not was:
+        return
+    keep_program(config, there)
+    theirs = next((x for x in was if not same_file(x, there)), None)
+    if any(not same_file(x, there) for x in noted()):
+        raise Fail("your node goes on with %s. To take the installed one: %s" % (theirs, take_installed(config)))
+    if theirs:
+        print("currents: your node's program was %s. From its next start on it is the installed one: currents restart.%s" % (
+            theirs, " To keep yours: " + as_typed("currents", "restart", "--bin", theirs) if os.path.exists(theirs) else ""))
 
 
 def program_gone(exe, config, by=None):
@@ -5779,7 +6067,8 @@ def set_autostart(config, keep_password=False, exe=None):
                 "If that is fine (only you can read the file): currents autostart --keep-proxy-password" % ", ".join(secret))
     if exe and not named_program(exe):
         return "nothing was changed about the start at login: there is no program at %s" % exe
-    exe = named_program(exe) if exe else old.get("bin") or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
+    keep_program(config, exe)
+    exe = named_program(exe) if exe else noted_program(config) or (None if os.path.exists(installed_node()) else os.path.abspath(node_exe(None)))
     try:
         if want or exe:
             write_private(file, json.dumps(dict({"env": want} if want else {}, **({"bin": exe} if exe else {}))))
@@ -5795,6 +6084,7 @@ def cmd_autostart(a):
         raise Fail("on macOS and Linux the join command sets this up: https://github.com/SauersML/currents#install")
     config = os.path.abspath(a.config or default_config())
     if a.off:
+        keep_program(config, noted_program(config))  # only the start at login goes
         for undo in (lambda: _run_key(lambda w, k: w.DeleteValue(k, at_login(config)[0])),
                      lambda: os.unlink(login_file(config)[0])):
             try:
@@ -5825,7 +6115,7 @@ def cmd_run_node(a):
     if node_up():
         return
     kept = login_file(config)[1]
-    exe = real_program(kept.get("bin")) or installed_node()
+    exe = noted_program(config) or installed_node()
     with open(os.path.join(folder, "node.log"), "ab") as log:
         try:
             p = subprocess.Popen([exe, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -5842,6 +6132,7 @@ def cmd_run_node(a):
 
 def autostart_after(a, config):
     # `join` and `start` on Windows, for a node they have just set up in the usual folder. (On macOS and Linux join.sh does it.)
+    keep_program(config, a.bin)
     if os.name == "nt" and not (a.no_autostart or a.config or env_var("DIR")):
         sys.stderr.write("currents: %s\n" % set_autostart(config, a.keep_proxy_password, a.bin))
 
@@ -6056,16 +6347,27 @@ def restart_node(a, config):
     left_without_room(config, pids)
     note_proxy(config)
     before = {p: proc_start(p) for p in pids}
-    by, held = None, None
+    by, held, anew = None, None, ""
     if service and sys.platform == "darwin":
         job = "gui/%d/%s" % (os.getuid(), service)
         held = re.search(r"^\s*pid = (\d+)", _quiet("launchctl", "print", job).stdout, re.M)
+        anew = as_typed("launchctl", "kickstart", "-k", job)
         by = lambda: (_quiet("launchctl", "kickstart", "-k", job).returncode == 0
                       or _quiet("launchctl", "bootstrap", "gui/%d" % os.getuid(), file).returncode == 0)
     elif service and shutil.which("systemctl"):
         held = re.search(r"(\d+)", _quiet("systemctl", "--user", "show", "-p", "MainPID", "--value", service).stdout)
+        anew = as_typed("systemctl", "--user", "restart", service)
         # Where it can't be asked it runs all the same, and starts its node again 10 s after that was ended: a second one would fight with it.
-        by = lambda: _quiet("systemctl", "--user", "restart", service).returncode == 0 or not systemd_answers() and comes_again(25)
+        def by():
+            _quiet("systemctl", "--user", "daemon-reload")
+            for again in "restart", None:
+                if _quiet("systemctl", "--user", "restart", service).returncode == 0:
+                    return True
+                if not systemd_answers():
+                    return comes_again(25)
+                if again:  # after five starts in ten seconds it refuses; this lets it begin to count anew
+                    _quiet("systemctl", "--user", "reset-failed", service)
+            return False
 
     def comes_again(secs):
         until = time.monotonic() + secs
@@ -6078,25 +6380,24 @@ def restart_node(a, config):
     kept = login_file(config)[1] if os.name == "nt" else {}
 
     def runs(exe, noted=True):
-        away = noted and program_gone(exe, config, file if by else None)
+        away = noted and program_gone(exe, config)
         if away:
             raise Fail("nothing was changed: " + away)
-        why = run_exe(exe, "--version")[1]
+        why = run_exe(exe, "--version", secs=30)[1]
         if why is not None:
             raise Fail("currents-node doesn't run here (%s): %s. The node was left as it is" % (exe, why))
 
     def program():
-        exe = (node_exe(a) if a.bin else real_program(kept.get("bin"))) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(a))
+        exe = node_program(a, config)
         runs(exe, noted=not a.bin)
         return exe
     # While the node still runs: one that can't be started again isn't stopped.
     exe = None if by else program()
     if by:
-        with open(file, encoding="utf-8") as f:
-            its = re.search(r"(?m)(?:<string>|^ExecStart=\"?)(/[^<>\"\n]*?-node)(?:</string>|\"? run )", f.read())
-        its = its and (html.unescape(its[1]) if file.endswith(".plist") else re.sub(r"\\(.)", r"\1", its[1]).replace("%%", "%"))
-        if its:  # else a script of the person's own starts it
-            runs(its)
+        its, ran = try_service(file, config, anew), running_program(config)
+        if not its:
+            sys.stderr.write("currents: %s starts something of your own; whether that starts the node again isn't known here\n" % file)
+            sys.stderr.flush()
     with contextlib.suppress(OSError):
         os.unlink(stopped_file(config))
 
@@ -6120,7 +6421,9 @@ def restart_node(a, config):
     if by and by_hand and gone(15, by_hand) and of_service not in pids:
         store_free(config, 15)
     log, started, before_it, told = os.path.join(os.path.dirname(config), "node.log"), None, waits_for_room(config), 0
-    if not (by and by()):
+    served = bool(by and by())
+    if not served:
+        exe = exe or by and not a.bin and its or program()  # before anything is stopped: what the service starts, if that is a program, as it was tried
         stop(pids)
         if not gone(15):  # one that hangs
             for p in pids:
@@ -6128,7 +6431,6 @@ def restart_node(a, config):
         if not gone(15):
             raise Fail("the node did not stop; try this again in a minute")
         store_free(config, 15)  # if it isn't, the new node says who has it
-        exe = exe or program()
         started = spawn_node(exe, config, dict(kept.get("env", {}), **os.environ))
     until = time.monotonic() + 60
     look = until - 55
@@ -6160,10 +6462,25 @@ def restart_node(a, config):
                 raise Fail(NO_START + BY_ITSELF)
         if time.monotonic() > until:
             other = others_node(config)
+            if by and not other and not node_processes(config):
+                raise Fail("the node did not answer within a minute, and it is down: look at what %s starts (log: %s). To start it by hand until then: %s" % (
+                    file, log, as_typed(its or ran or installed_node(), "run", config)))
             raise Fail("%s (log: %s)" % (other, log) if other else "the node did not answer within a minute; see %s" % log)
         time.sleep(0.2)
     keep_program(config, None if by else a.bin)
     print("the node runs again")
+    if by and not served:
+        sys.stderr.write("currents: but not by its service, %s: %s didn't start it, so nothing starts the node after a crash or at login. %s\n" % (
+            file, "launchd" if sys.platform == "darwin" else "systemd", "Once more: currents restart" if sys.platform == "darwin" else
+            "Why: systemctl --user status " + service))
+    if exe:
+        print(program_said(exe))
+    elif by:
+        try:
+            runs_ = version_of(http("GET", MAIL + "/api/node", timeout=5).get("build"))
+        except (Fail, OSError, AttributeError):
+            runs_ = None
+        print(program_said(running_program(config) or its, file, runs_))
     if whose_node(config)[1] is None:
         sys.stderr.write("currents: this node's own key can't be read here, so it could not be compared with the one of the node that answers\n")
 
@@ -6343,7 +6660,7 @@ def what_is_old():
     return {"old": old, "new": new, "folder": folder, "starts": starts}, by_hand
 
 
-def why_it_stays():
+def why_it_stays(here=None):
     # Why what_is_old has no plan for the old folder, though it is this installation's; None where there is nothing to say.
     old, new = old_and_new()
     if not os.path.isdir(old) or arrived(old, new) or os.path.realpath(DIR) != os.path.realpath(old):
@@ -6354,7 +6671,8 @@ def why_it_stays():
         import pwd
         with contextlib.suppress(KeyError):
             if os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir) != os.path.realpath(os.path.expanduser("~")):
-                return "HOME is %s here, which isn't your own home folder, and the node's start at login belongs to that one" % os.path.expanduser("~")
+                return "HOME %s, and the node's start at login belongs to that one" % (  # `check` shows no path
+                    "isn't your own home folder here" if here == "" else "is %s here, which isn't your own home folder" % os.path.expanduser("~"))
     return "what starts the node at login can't be asked from here"
 
 
@@ -6764,8 +7082,7 @@ def start_moved(m, exe, back=False):
     kept = login_file(config)[1] if os.name == "nt" else {}
 
     def start():
-        program = exe and node_exe(argparse.Namespace(bin=exe)) or real_program(kept.get("bin")) or (installed_node() if os.name == "nt" and os.path.exists(installed_node()) else node_exe(None))
-        return spawn_node(program, config, dict(kept.get("env", {}), **os.environ))
+        return spawn_node(node_program(argparse.Namespace(bin=exe), config), config, dict(kept.get("env", {}), **os.environ))
     if not by_service:
         proc = start()
     began, seen, told, all_, look = time.monotonic(), time.monotonic(), False, set(), 5
@@ -7290,7 +7607,7 @@ def check_old_name():
     if plan or renewals() or old_programs():
         return "note", "something here still has the name from before 0.5. To bring it over", "currents restart"
     if os.path.isdir(old) and not arrived(old, new):
-        why = why_it_stays()
+        why = why_it_stays(here="")
         return "note", "this installation is from before the new name. It goes on, but from here it can't be brought over" + (": " + why if why else ""), None
     return None
 
@@ -7542,7 +7859,7 @@ def cmd_forget(a):
     if by:
         raise Fail("that node isn't running now, but it is started again by itself: %s. Take that out first; nothing was changed" % by)
     folder = os.path.dirname(config) if mine else DIR
-    things = [n for n in (*(network_files(folder)[::-1] if mine else ()), "autostart.json") if mine and os.path.lexists(os.path.join(folder, n))]
+    things = [n for n in (*(network_files(folder)[::-1] if mine else ()), "autostart.json", "program.json") if mine and os.path.lexists(os.path.join(folder, n))]
     things.sort(key=lambda n: n.startswith("data"))
     say = "%s its entry in %s%s" % ("moved:" if a.yes else "this would go:", known_nodes_path(), "".join(", " + os.path.join(folder, n) for n in things))
     if not a.yes:
@@ -7602,7 +7919,12 @@ def cmd_update(a):
     if newest <= ours:
         print("%s is installed, the newest" % version_text(ours))
         if running and running != ours:
-            print("but the node still runs %s: %s" % (version_text(running), take_installed(config) if own_program(config) else "currents restart"))
+            help_ = take_newest(config)
+            if running > ours and help_ != "currents restart":
+                print("and the node runs %s, from a file of your own" % version_text(running))
+            else:
+                print("but the node still runs %s: %s" % (version_text(running), help_))
+                sys.exit(1)
         return
     if newest[3] < 10 ** 6:  # GitHub never names a trial as the latest release
         raise Fail("the newest release is said to be %s, a trial. Those are installed only with --tag. Nothing was changed" % version_text(newest))
@@ -7650,6 +7972,16 @@ def cmd_update(a):
         r = subprocess.run(me + ["restart"], stdin=subprocess.DEVNULL)
         if r.returncode:
             raise Fail("%s is installed, but the node did not start again. Once more: currents restart" % version_text(newest))
+        try:  # it can have started from another file than the one that was installed
+            now = version_of(http("GET", MAIL + "/api/node", timeout=5).get("build"))
+        except (Fail, OSError, AttributeError):
+            now = None
+        if now and now > newest:  # one that somebody built
+            print("%s is installed, and the node runs %s, from a file of your own" % (version_text(newest), version_text(now)))
+            return
+        if now != newest:
+            raise Fail("%s is installed, but %s. To take the installed one: %s" % (
+                version_text(newest), "the node still runs %s" % version_text(now) if now else "which version the node runs can't be seen", take_newest(config)))
     print("updated from %s to %s%s" % (version_text(ours), version_text(newest), "" if running else
                                        ". The node wasn't running, so it wasn't started" if has_config(config) else ""))
     print("Sessions of your agents that are open now keep the old mail tools until they start anew")
@@ -7716,6 +8048,13 @@ def not_asked(asked, what):
 
 
 def check_program(newest, running, asked=True, by_hand=False):
+    state, words, do = check_versions(newest, running, asked, by_hand)
+    if own_program(default_config()) and not by_hand and "file of your own" not in words:
+        words += "; the node runs from a file of your own"
+    return state, words, do
+
+
+def check_versions(newest, running, asked, by_hand):
     # BY_HAND: the node answers, and its config is not in the usual place. Then no command of ours starts it, and an installer changes nothing about it.
     ours = version_of(VERSION)
     try:
@@ -7735,9 +8074,16 @@ def check_program(newest, running, asked=True, by_hand=False):
         return "wrong", "its two parts are of different versions, %s and %s" % (version_text(ours), version_text(there)), INSTALL
     if newest and ours < newest:
         return "wrong", "%s is installed, and %s is out" % (version_text(ours), version_text(newest)), "currents update" if by_installer() else INSTALL
+    if running and running > ours and not by_hand and own_program(default_config()):
+        return "note", "%s is installed, and the node runs %s, from a file of your own" % (version_text(ours), version_text(running)), None
     if running and running != ours and not by_hand and own_program(default_config()):  # the path as PowerShell has it, as this output is passed on
         return "wrong", "%s is installed, but the node still runs %s, from a file of your own. To take the installed one" % (
             version_text(ours), version_text(running)), r'currents restart --bin "$HOME\.local\bin\currents-node.exe"'
+    if running and running != ours and not by_hand and os.name != "nt" and take_newest(default_config()) != "currents restart":  # no path in here
+        if running > ours:
+            return "note", "%s is installed, and the node runs %s, from a file of your own" % (version_text(ours), version_text(running)), None
+        return "wrong", "%s is installed, but the node still runs %s, as the system starts a program of your own. Which one it is and what helps, this says" % (
+            version_text(ours), version_text(running)), "currents restart"
     if running and running != ours:
         return "wrong", "%s is installed, but the node still runs %s" % (version_text(ours), version_text(running)) + (
             ". It was set up by hand: end it and start it as before" if by_hand else ""), None if by_hand else "currents restart"
@@ -17901,6 +18247,8 @@ def main():
     p.add_argument("--bring-over", action="store_true", help="also bring an installation from before 0.5 over to the new name where somebody "
                                                              "set it up by hand (their own launchd or systemd file stays as it is)")
     p.set_defaults(fn=cmd_restart)
+    p = sub.add_parser("installed")  # for the installer on Windows
+    p.set_defaults(fn=cmd_installed)
     p = sub.add_parser("old-paths")  # for the installers
     p.set_defaults(fn=cmd_old_paths)
     p = sub.add_parser("stop", help="stop this computer's node; it stays off until currents restart")
@@ -18389,7 +18737,7 @@ def main():
         words = words[1:] + ["--help"]
     asked = words[0] if words else ""
     if asked and not asked.startswith("-") and asked not in sub.names:
-        sys.stderr.write("currents: %s\n" % no_such_command(asked, [c for c in sub.names if c not in ("run-node", "service-proxy", "old-paths")]))
+        sys.stderr.write("currents: %s\n" % no_such_command(asked, [c for c in sub.names if c not in ("run-node", "service-proxy", "old-paths", "installed")]))
         sys.exit(2)
     if words in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")

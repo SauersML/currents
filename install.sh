@@ -54,7 +54,7 @@ case "$os/$arch" in
     *) die "no prebuilt binary for $os/$arch; build from source: cargo build --locked --release -p currents-node" ;;
 esac
 
-tmp=$(mktemp -d) || die "no folder for the downloads could be made in ${TMPDIR:-/tmp}; the line before this one says why. If that disk is full, make some room (200 MB are enough), then run the same again"
+tmp=$(mktemp -d) || die "no folder for the downloads could be made in $(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}"); the line before this one says why. If that disk is full, make some room (200 MB are enough), then run the same again"
 case "$tmp" in /*) ;; *) tmp="$PWD/$tmp" ;; esac
 full_disk() {   # the folder on whose disk there is no room for one more MB; false if there is
     local at no
@@ -70,12 +70,15 @@ full_disk() {   # the folder on whose disk there is no room for one more MB; fal
 }
 cut_off() { ! full_disk >/dev/null || exit 77; }   # what came is wrong only for want of room: tidy says that by the 77, also when what was cut off is gone again
 replace() {   # the new file $1 takes the place of $2. The old one is $2.was until all are in their places
+    local old=""
+    if [ -e "$2" ] || [ -L "$2" ]; then old=1; fi
     rm -rf "$2.was"
+    # Noted before anything moves: stopped at any point, take_back knows what belongs here.
+    places[placed + 1]=$2 olds[placed + 1]=$old
+    placed=$((placed + 1))
     if [ -L "$2" ] || ! ln "$2" "$2.was" 2>/dev/null; then
         if [ -e "$2" ] || [ -L "$2" ]; then mv -f "$2" "$2.was" || return 1; fi
     fi
-    placed=$((placed + 1))
-    places[placed]=$2
     mv -f "$1" "$2"
 }
 take_back() {   # an exchange that didn't come to its end: the programs and the client's environment as they were before
@@ -84,14 +87,16 @@ take_back() {   # an exchange that didn't come to its end: the programs and the 
         to=${places[placed]}
         if [ "$to" -ef "$to.was" ]; then rm -f "$to.was"   # it is still in its place
         elif [ -e "$to.was" ] || [ -L "$to.was" ]; then mv -f "$to.was" "$to" || kept="$kept $to.was"
-        else rm -f "$to"; fi
+        elif [ -z "${olds[placed]}" ]; then rm -f "$to"; fi   # there was none. Else the old one hasn't moved yet
     done
     [ "$changing" != programs ] || rm -rf "$SHARE/__pycache__"   # Python makes it again
     if [ -e "$tmp/exchanged" ] && [ -e "$venv.old" ]; then
         { mv "$venv.old" "$venv.new" && exchange "$venv.new" "$venv" && rm -rf "$venv.old"; } || kept="$kept $venv.old"
     fi
     if [ -n "$kept" ]; then printf 'currents install: not all of the old version could be put back, so Currents may not start until you run the same again. What is kept:%s\n' "$kept" >&2
-    elif [ "$changing" = programs ]; then printf 'currents install: nothing was changed, the installed version goes on\n' >&2; fi
+    elif [ "$changing" != programs ]; then :
+    elif [ -e "$SHARE/currents.py" ]; then printf 'currents install: nothing was changed, the installed version goes on\n' >&2
+    else printf 'currents install: nothing was installed\n' >&2; fi
 }
 tidy() {   # also what is still downloading, when another part has failed
     local rc=$? pid at
@@ -102,7 +107,7 @@ tidy() {   # also what is still downloading, when another part has failed
     rm -rf "$tmp" ${staged:+"$staged" "$new_node" "$new_command"}
 }
 staged="" new_node="" new_command=""   # where the new programs lie until all of them are whole; not the user's variables: tidy deletes these
-changing="" placed=0 places=()   # what tidy has to put back
+changing="" placed=0 places=() olds=()   # what tidy has to put back
 trap tidy EXIT
 
 # Python, pip and uv take modules and settings from the current folder, which may be anybody's repository: all is done in

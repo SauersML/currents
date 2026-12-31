@@ -100,7 +100,7 @@ def with_steps(text):
     text = once(text, '    rm -rf "$2.old"\n    [ ! -e "$2.old" ]', '    Step\n    rm -rf "$2.old"\n    [ ! -e "$2.old" ]')
     text = once(text, '    mv "$2" "$2.old" || return 1\n    mv "$1" "$2" ||', '    Step\n    mv "$2" "$2.old" || return 1\n    Step\n    mv "$1" "$2" ||')
     # The programs, one after the other, and what is cleared away then.
-    text = once(text, '    places[placed]=$2\n    mv -f', '    places[placed]=$2\n    [ -z "${TWO_STEPS:-}" ] || Step\n    mv -f')
+    text = once(text, '    mv -f "$1" "$2"\n}\ntake_back', '    [ -z "${TWO_STEPS:-}" ] || Step\n    mv -f "$1" "$2"\n}\ntake_back')
     return once(text, 'changing=""\nfor f in', 'changing=""\nStep\nfor f in')
 
 
@@ -193,6 +193,22 @@ def main():
             user.wait()
 
     failed, done, between = 0, {}, set()
+    # A first installation in which a program can't take its place: it speaks of no installed version, and what was there stays.
+    os.makedirs(bins)
+    way, theirs = script, os.path.join(bins, "currents.cmd")
+    if WINDOWS:
+        with open(theirs, "w") as f:
+            f.write("theirs")
+    else:
+        way = os.path.join(work, "first-" + name)
+        with open(way, "w", encoding="utf-8", newline="\n") as f:
+            f.write(once(text, 'replace "$new_command" "$BIN_DIR/currents" ||', 'false ||'))
+    with open(theirs if WINDOWS else os.devnull) as held:   # Python opens it so that nobody can move it
+        code, said = install(way, dist)
+    left = [f for f in os.listdir(bins) if f != "currents.cmd"]
+    good = code != 0 and "nothing was installed" in said and "installed version goes on" not in said and not left and (not WINDOWS or open(theirs).read() == "theirs")
+    failed += not good
+    print("%s a first installation that can't end: nothing was installed, and it says so%s" % ("PASS" if good else "FAIL", "" if good else "\n%s %s\n%s" % (code, left, said[-2500:])), flush=True)
     code, said = install(script, dist)
     assert code == 0 and whole(), said
     # At least so many steps. Windows renames a folder from which a program runs, but not one in which a file is open.

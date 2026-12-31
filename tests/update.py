@@ -115,7 +115,7 @@ def main():
 
         GitHub.newest = "0.4.9"
         rc, out = cl("update")
-        check("nothing newer: it says so, also that the node runs another version", rc == 0 and "0.4.9 is installed, the newest" in out
+        check("nothing newer: it says so, also that the node runs another version", rc == 1 and "0.4.9 is installed, the newest" in out
               and "the node still runs %s" % new in out and here() == was, out)
         GitHub.newest = new
         rc, out = cl("update", "--check")
@@ -153,6 +153,16 @@ def main():
         rc, out = cl("check", "--web")
         check("check names the update", "99.0.0 is out: currents update" in out, out)
         GitHub.newest = new
+
+        # "updated" is only said when the node runs the new version: here it goes on from a file that no installer changed.
+        installed()
+        GitHub.newest = "98.0.0"
+        release("v98.0.0")
+        rc, out = cl("update")
+        check("the node goes on with an older program: that is said, and not that it was updated", rc == 1 and "98.0.0 is installed, but the node still runs %s" % new in out
+              and "To take the installed one: " in out and "updated from" not in out, out)
+        GitHub.newest = new
+        release("v" + new)
 
         # A node that is off stays off.
         installed()

@@ -4211,7 +4211,7 @@ def every_command_in_help():
     named = re.findall(r"(?m)^  ([a-z-]+)", text)
     have = set(re.findall(r"[a-z-]+", re.search(r"choose from ([^)]*)", run("--", "no-such-command").stderr)[1]))
     assert len(named) == len(set(named)) and max(map(len, text.splitlines())) <= 110, max(text.splitlines(), key=len)
-    assert have - set(named) == {"currents", "run-node", "service-proxy", "old-paths", "after-join", "unmute", "unblock"}, have ^ set(named)
+    assert have - set(named) == {"currents", "run-node", "service-proxy", "old-paths", "installed", "after-join", "unmute", "unblock"}, have ^ set(named)
     assert set(named) <= have, set(named) - have
     assert run("send", "--help").stdout.startswith("usage: currents send "), run("send", "--help").stdout[:80]
     assert "SUPPRESS" not in run("notify", "--help").stdout, "a word of argparse's in the help"
@@ -4724,7 +4724,7 @@ def still_starting():
         def reached(*a, **k):
             raise im.Fail("asked the node to join")
         im.DIR, im.owner_step = d, reached
-        im.node_exe = lambda a: "currents-node"
+        im.node_exe = lambda a: os.path.join(d, "currents-node")   # a file that is there, as always: a start looks
 
         def no_second(exe, c):
             raise AssertionError("a second node, while the first %s: %r, %r" % (
@@ -4758,7 +4758,7 @@ def still_starting():
         im.REFUSED_WAIT, t = 30, time.monotonic()
         with contextlib.redirect_stderr(io.StringIO()):
             said = join()
-        assert said == "asked the node to join" and started == [("currents-node", config)] and time.monotonic() - t < 15, (said, started)  # at once
+        assert said == "asked the node to join" and started == [(os.path.join(d, "currents-node"), config)] and time.monotonic() - t < 15, (said, started)  # at once
         im.REFUSED_WAIT, im.service_file = 1, lambda c: ("file", "name")
         said = join()
         assert "is not running" in said and len(started) == 1, (said, started)
@@ -6469,7 +6469,9 @@ def moved_program():
                 return str(e)
 
         def noted(value=None):
-            if value is not None:
+            if value is not None:  # as an older version left it, without the note of its own
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(d, "program.json"))
                 with open(note, "w") as f:
                     json.dump(value, f)
             return json.load(open(note)) if os.path.exists(note) else None
@@ -6501,14 +6503,14 @@ def moved_program():
         for before in was, dict(was, bin=short):
             noted(before)
             im = fresh()
-            im.run_exe = lambda exe, *words: ("currents-node", None)
+            im.run_exe = lambda exe, *words, **more: ("currents-node", None)
             assert (restart(im, short) if before is was else restart(im)) is None and im.started[0][0] == short + ".exe", (before, im.started)
             assert before is not was or noted() == dict(was, bin=short + ".exe"), noted()
         # A name without a folder, typed elsewhere: the file on PATH is run and noted. One that nobody finds leaves the note, also at `autostart`.
         noted(was)
         im = fresh()
         im.program_on_path = lambda name: short + ".exe" if name == "currents-node" else None
-        im.run_exe = lambda exe, *words: ("currents-node", None)
+        im.run_exe = lambda exe, *words, **more: ("currents-node", None)
         assert restart(im, "currents-node") is None and im.started[0][0] == short + ".exe" and noted() == dict(was, bin=short + ".exe"), (im.started, noted())
         assert restart(im) is None and im.started[1][0] == short + ".exe", im.started
         im.keep_program(config, "nobody-has-this")
@@ -6561,6 +6563,316 @@ def moved_program():
             said = restart(im) or ""
             assert "isn't at %s any more" % os.path.join(d, "old", "currents-node") in said and "put it back there: " + unit in said and "--bin" not in said and "\nThen copy" in said, said
     print("ok: a node's program that was renamed or moved is named once, and the start at login goes with it")
+
+
+def service_files_are_read():
+    """What starts the node by a service's file is read as launchd and systemd read it."""
+    if os.name == "nt":
+        return
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        d, was = os.path.realpath(d), {k: os.environ.get(k) for k in ("HOME", "XDG_RUNTIME_DIR")}
+        unit, conf = os.path.join(d, "a-b.service"), "/c d/config.json"
+        os.environ.update(HOME="/home/m\u00f6ss", XDG_RUNTIME_DIR="/run/user/7")
+        try:
+            def words(command, before="", after=""):
+                with open(unit, "w", encoding="utf-8") as f:
+                    f.write("[Unit]\nDescription=x\n\n[Service]\n%sExecStart=%s\n%s\n[Install]\nWantedBy=default.target\n" % (before, command, after))
+                return im.service_words(unit)
+            node = "/my \u00f6wn/currents-node"
+            for command, want in (
+                    ("/x/currents-node run /y", ["/x/currents-node", "run", "/y"]),
+                    ('"%s" "run" "%s"' % (node, conf), [node, "run", conf]), ("'%s' run '%s'" % (node, conf), [node, "run", conf]),
+                    ("%s run %s" % (im.unit_word(node + '"\\%'), im.unit_word(conf)), [node + '"\\%', "run", conf]),
+                    (r"/my\x20\u00f6wn/currents-node   run\t/c\sd/config.json", ["/my \u00f6wn/currents-node", "run\t/c d/config.json"]),
+                    (r"/my\040\xc3\xb6wn/currents-node run /y", ["/my \u00f6wn/currents-node", "run", "/y"]),
+                    ("%h/bin/currents-node run %h/100%%/%t/%Z", ["/home/m\u00f6ss/bin/currents-node", "run", "/home/m\u00f6ss/100%//run/user/7/%Z"]),
+                    ("-/x/currents-node run /y", ["/x/currents-node", "run", "/y"]), ("+-/x/currents-node run /y", ["/x/currents-node", "run", "/y"]),
+                    ("@/x/currents-node shown run /y", ["/x/currents-node", "run", "/y"]), ("-@/x/currents-node shown run /y", ["/x/currents-node", "run", "/y"]),
+                    ("/x/currents-node \\\n  # why\n  run \\\n  /y", ["/x/currents-node", "run", "/y"]), ("", [])):
+                assert words(command) == want, (command, im.service_words(unit), want)
+            assert words("/x/currents-node run /y", 'Environment="A=ExecStart=/no/currents-node run"\n#ExecStart=/no/currents-node run /y\nExecStartPre=/bin/true\n')[0] == "/x/currents-node"
+            assert words("/a/currents-node run /y", after="ExecStart=\nExecStart=/b/currents-node run /y\n")[0] == "/b/currents-node"
+            # Drop-ins: read after the file, by name; one name counts once, from the folder that is nearer.
+            words("/a/currents-node run /y")
+            for folder, name, text in (("a-b.service.d", "20.conf", "[Service]\nExecStart=\nExecStart=/c/currents-node run /y\n"), ("a-b.service.d", "10.conf", "[Service]\nExecStart=\nExecStart=/b/currents-node run /y\n"),
+                                       ("a-.service.d", "20.conf", "[Service]\nExecStart=\n"), ("a-b.service.d", "30.txt", "[Service]\nExecStart=\n"), ("a-b.service.d", "40.conf", "[Unit]\nExecStart=\n")):
+                os.makedirs(os.path.join(d, folder), exist_ok=True)
+                with open(os.path.join(d, folder, name), "w") as f:
+                    f.write(text)
+            assert im.service_words(unit)[0] == "/c/currents-node", im.service_words(unit)
+        finally:
+            for k, v in was.items():
+                os.environ.pop(k)
+                if v is not None:
+                    os.environ[k] = v
+        plist = os.path.join(d, "x.plist")
+        import plistlib
+        for value, want in (({"ProgramArguments": [node, "run", conf]}, [node, "run", conf]), ({"Program": node, "ProgramArguments": ["shown", "run", conf]}, [node, "run", conf]), ({"Label": "x"}, [])):
+            with open(plist, "wb") as f:
+                plistlib.dump(value, f)
+            assert im.service_words(plist) == want, im.service_words(plist)
+        # caffeinate leaves a process that has the node's whole command line after its own words.
+        real, im.command_lines = os.path.join(d, "currents-node"), lambda pids=None: {1: "/usr/bin/caffeinate -i %s run %s" % (real, conf), 2: "%s run %s" % (real, conf)}
+        with open(real, "w"):
+            pass
+        assert im.running_program(conf) == real, im.running_program(conf)
+    print("ok: a service's file is read as launchd and systemd read it")
+
+
+def never_answers(im, note, *argv):
+    # A try of ARGV has to end, and with it what ARGV started, whose number is then in NOTE. On a slow computer that may not be written yet: then with
+    # more time. The time after the limit is only asked to be shorter than what ARGV would wait for.
+    for secs in 2, 10, 60:
+        began = time.monotonic()
+        try:
+            im.run_exe(*argv, secs=secs)
+            raise AssertionError("no end")
+        except im.Fail as e:
+            assert "it gave no answer to " in str(e) and str(e).endswith(" within %d seconds" % secs), e
+        took = time.monotonic() - began
+        assert took < secs + 60, (secs, took)
+        with contextlib.suppress(OSError, ValueError), open(note) as f:
+            pid = int(f.read())
+            break
+    else:
+        raise AssertionError("it started nothing within a minute")
+    until = time.monotonic() + 30
+    while im.proc_start(pid) and time.monotonic() < until:
+        time.sleep(0.1)
+    assert not im.proc_start(pid), "what it started goes on"
+
+
+def what_a_service_starts_is_tried():
+    """`currents restart` refuses before it stops the node where what the system starts can't start one again: wherever 0.5.20 did, and never a
+    service that works. The rows are service files that readers of this code thought of."""
+    if os.name == "nt":
+        return
+    im = load()
+    import html
+    import plistlib
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+
+        def file(name, text, mode=0o755):
+            path = os.path.join(d, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(text if isinstance(text, bytes) else text.encode())
+            os.chmod(path, mode)
+            return path
+        broken, good, ran = "#!/bin/sh\necho broken >&2\nexit 1\n", "#!/bin/sh\necho currents-node 0.5.22\n", os.path.join(d, "ran")
+        bad, fine, elf = file("bad/currents-node", broken), file("good/currents-node", good), file("elf/currents-node", b"\x7fELF" + b"\0" * 200)
+        run, conf, n = ["run", "/x/config.json"], "/x/config.json", 0
+
+        def plist(*argv, **more):
+            return file("%d.plist" % n, plistlib.dumps(dict({"Label": "x", "ProgramArguments": list(argv)}, **more)), 0o644)
+
+        def unit(command, more=b""):
+            return file("%d.service" % n, b"[Unit]\nDescription=x\n[Service]\n" + more + b"ExecStart=" + command.encode() + b"\n[Install]\n", 0o644)
+
+        def script(text, mode=0o755):
+            return file("%d.sh" % n, "#!/bin/sh\n" + text + "\n", mode)
+
+        def as_0520(path):
+            with open(path, encoding="utf-8", errors="replace") as f:
+                its = re.search(r"(?m)(?:<string>|^ExecStart=\"?)(/[^<>\"\n]*?-node)(?:</string>|\"? run )", f.read())
+            its = its and (html.unescape(its[1]) if path.endswith(".plist") else re.sub(r"\\(.)", r"\1", its[1]).replace("%%", "%"))
+            if its and " " in its:  # in a unit it took all words up to there for one path, and so refused good ones and broken ones alike
+                return False
+            try:
+                return bool(its) and im.run_exe(its, "--version")[1] is not None
+            except im.Fail:
+                return True
+        needs = file("lib/currents-node", '#!/bin/sh\n[ -n "$MY_LIB" ] || { echo "no library" >&2; exit 127; }\necho currents-node 0.5.22\n')
+        rows = [("%s %s" % (name, how), make, True) for name in ("currents-node", "islandmail-node", "my-node") for how, make in (
+            ("plist", lambda name=name: plist(file("bad/" + name, broken), *run)), ("unit", lambda name=name: unit("%s run %s" % (file("bad/" + name, broken), conf))),
+            ("sh -c", lambda name=name: plist("/bin/sh", "-c", "%s run %s" % (file("bad/" + name, broken), conf))))]
+        rows += [
+            ("for another processor, plist", lambda: plist(elf, *run), True), ("for another processor, unit", lambda: unit("%s run %s" % (elf, conf)), True),
+            ("under its name in a release", lambda: unit("%s run %s" % (file("bad/currents-node-x86_64-linux", broken), conf)), True),
+            # The program around the node, or the only one, is gone or is none.
+            ("env that is gone, plist", lambda: plist("/nowhere/env", fine, *run), True), ("env that is gone, unit", lambda: unit("/nowhere/env %s run %s" % (fine, conf)), True),
+            ("a folder", lambda: plist(os.path.join(d, "good"), "x"), True), ("a script that is gone", lambda: plist("/gone/start.sh"), True),
+            ("a script that may not be run", lambda: plist(script("", 0o644)), True), ("a node that is gone", lambda: unit("/gone/currents-node run " + conf), True),
+            # Words around it.
+            ("env", lambda: plist("/usr/bin/env", "A=b", bad, *run), True), ("env, unit", lambda: unit("/usr/bin/env A=b %s run %s" % (bad, conf)), True),
+            ("nice, quoted", lambda: unit('/usr/bin/nice -n 5 "%s" "run" "%s"' % (bad, conf)), True), ("a tab", lambda: unit("%s\trun %s" % (bad, conf)), True),
+            ("@", lambda: unit("@%s shown run %s" % (bad, conf)), True), ("Pre before it", lambda: unit("%s run %s" % (bad, conf), b"ExecStartPre=/bin/true\n"), True),
+            ("bytes that are no text", lambda: unit("%s run %s" % (bad, conf), b"# caf\xe9\n"), True), ("no run", lambda: plist(bad), True),
+            ("an option before run", lambda: plist(bad, "-v", *run), True), ("the key Program", lambda: plist("currents", *run, Program=bad), True),
+            # A shell's text that begins with it, wherever that stands.
+            ("sh -c --", lambda: plist("/bin/bash", "-c", "--", "%s run %s" % (bad, conf)), True), ("sh -c -l", lambda: plist("/bin/bash", "-c", "-l", "%s run %s" % (bad, conf)), True),
+            ("an apostrophe in a comment", lambda: plist("/bin/sh", "-c", "%s run %s\n# don't" % (bad, conf)), True), ("sh -c, unit", lambda: unit("/bin/sh -c '%s run %s'" % (bad, conf)), True),
+            # Here a broken one isn't seen. Of these 0.5.20 refused only the unit, and that one also with a good node.
+            ("sh -c exec", lambda: plist("/bin/sh", "-c", "exec %s run %s" % (bad, conf)), False), ("sh -c exec, unit", lambda: unit("/bin/sh -c 'exec %s run %s'" % (bad, conf)), False),
+            # These work, or nobody can know from outside: none of them is refused, and nothing that a script names is run.
+            ("a good one", lambda: plist(fine, *run), False), ("a good one through env", lambda: unit("/usr/bin/env %s run %s" % (fine, conf)), False),
+            ("cd &&", lambda: plist("/bin/sh", "-c", "cd /tmp&&%s run %s" % (fine, conf)), False), ("cd ;", lambda: plist("/bin/sh", "-c", "cd /tmp;%s run %s" % (fine, conf)), False),
+            ("( )", lambda: plist("/bin/sh", "-c", "(%s run %s)" % (fine, conf)), False), ("a relative path", lambda: plist("./currents-node", *run, WorkingDirectory=d), False),
+            ("a script with a broken one in a comment", lambda: plist(script("# before: %s\nexec currents-node run %s" % (bad, conf))), False),
+            ("a script with a log of our name", lambda: plist(script("exec currents-node run %s >> %s" % (conf, file("log/currents-node", "", 0o644)))), False),
+            ("a script that sets a library path", lambda: plist(script("export MY_LIB=/l\nexec %s run %s" % (needs, conf))), False),
+            ("a script that asks first", lambda: plist(script("%s --version && exec %s run %s\nexec currents-node run %s" % (bad, bad, conf, conf))), False),
+            ("a script that names start-node", lambda: plist(script("exec %s" % file("start-node", "#!/bin/sh\necho x >> '%s'\n" % ran))), False),
+        ]
+        for n, (what, make, refuses) in enumerate(rows):
+            path = make()
+            try:
+                its, why = im.try_service(path, conf, "ANEW"), ""
+            except im.Fail as e:
+                its, why = None, str(e)
+            assert bool(why) == refuses, (what, its, why)
+            assert refuses or not as_0520(path), "0.5.20 refused: " + what
+            assert not why or why.endswith("\nTo start it anew without this look: ANEW"), why
+        assert not os.path.exists(ran), "a script of a person's own was run"
+        # The working folder has a name like the program's. 0.5.20 took it for one.
+        n += 1
+        os.makedirs(os.path.join(d, "work", "my-node"))
+        assert im.try_service(plist(script("exec currents-node run " + conf), WorkingDirectory=os.path.join(d, "work", "my-node")), conf, "ANEW") is None
+        # A try has an end, also where a child went away into a session of its own and keeps what it was given.
+        away = file("away/currents-node", "#!/bin/sh\n'%s' -c 'import os, time; os.setsid(); time.sleep(200)' & echo $! > '%s.away'\nsleep 200 & echo $! > '%s'\nwait\n" % (sys.executable, ran, ran))
+        never_answers(im, ran, away, "--version")
+        with contextlib.suppress(OSError, ValueError), open(ran + ".away") as f:  # that one is out of reach of the try, and of no use any more
+            os.kill(int(f.read()), 9)
+    print("ok: what a service starts is tried before the node is stopped, wherever 0.5.20 did, and nothing that works is refused")
+
+
+def a_try_has_an_end():
+    """A program that never answers is ended with what it started, on Windows by taskkill; what it said in time counts."""
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        note = os.path.join(d, "child")
+        child = "import os, time; f = open(%r, 'w'); f.write(str(os.getpid())); f.close(); time.sleep(200)" % note
+        never_answers(im, note, sys.executable, "-c", "import subprocess, sys; subprocess.Popen([sys.executable, '-c', %r]).wait()" % child)
+    assert im.run_exe(sys.executable, "-c", "print('currents-node 0.5.22')", secs=30) == ("currents-node 0.5.22", None)
+    print("ok: a try of a program has an end, also for what it started")
+
+
+def last_word_names_the_program():
+    """Windows: the node's program is the one that was named last, by --bin or by the installer, also while the start at login is off.
+    restart says which one runs, and names a newer one at the installer's place; check does without a path."""
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        config, note, login = (os.path.join(d, n) for n in ("config.json", "program.json", "autostart.json"))
+        own, theirs = os.path.join(d, "own", "node.exe"), os.path.join(d, "bin", "currents-node.exe")
+        for path in own, theirs:
+            os.makedirs(os.path.dirname(path))
+            open(path, "w").close()
+        with open(config, "w") as f:
+            f.write("{}")
+        im = load()
+        im.os = SimpleNamespace(**dict({n: getattr(os, n) for n in dir(os)}, name="nt"))
+        im.restrict, im.installed_node, im.default_config = lambda *a, **k: None, lambda: theirs, lambda: config
+        im.at_login, taken = lambda c: ("org.currents.node", "line"), []
+        im._run_key = lambda do: taken.append(1)
+        im.VERSION, versions = "0.5.22", {own: (0, 5, 21, 10 ** 6), theirs: (0, 5, 22, 10 ** 6)}
+        im.program_version = versions.get
+
+        def said(fn, *a):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                fn(*a)
+            return out.getvalue()
+
+        def read(path):
+            return json.load(open(path)) if os.path.exists(path) else None
+        # No note: the installer says and writes nothing, as before.
+        assert said(im.cmd_installed, None) == "" and not os.path.exists(note), read(note)
+        # Noted by a version before this one, and the start at login turned off: the proxy goes, the program stays.
+        with open(login, "w") as f:
+            json.dump({"env": {"HTTPS_PROXY": "http://p:1"}, "bin": own}, f)
+        assert im.noted_program(config) == own
+        said(im.cmd_autostart, SimpleNamespace(config=config, off=True))
+        assert taken and not os.path.exists(login) and im.noted_program(config) == own, (read(login), read(note))
+        # restart names both; check names no path.
+        words = im.program_said(own)
+        assert own + ", 0.5.21" in words and "a newer one, 0.5.22, is at " + theirs in words and "restart --bin" in words, words
+        assert "newer" not in im.program_said(theirs)
+        im.node_exe, im._quiet = lambda a: theirs, lambda *a: SimpleNamespace(stdout="currents-node 0.5.22")
+        row = im.check_program((0, 5, 22, 10 ** 6), (0, 5, 21, 10 ** 6))
+        assert row[0] == "wrong" and "still runs 0.5.21, from a file of your own" in row[1] and "--bin" in row[2] and d not in str(row), row
+        assert im.check_program((0, 5, 22, 10 ** 6), (0, 5, 22, 10 ** 6))[:2] == ("good", "0.5.22, the newest; the node runs from a file of your own")
+        if os.name != "nt":  # with a service file of one's own: tests/own_service.py
+            unix = load()
+            unix.installed_node = lambda: theirs
+            # Without such a file a plain restart takes the first one on PATH: where that is another one, --bin is named.
+            unix.service_file, first = lambda c: None, os.path.join(d, "own", "first")
+            with open(first, "w") as f:
+                f.write("first")
+            unix.program_on_path = lambda name: first
+            assert unix.take_newest(config) == unix.take_installed(config) and unix.take_newest(config).endswith("--bin " + unix.as_typed(theirs)), unix.take_newest(config)
+            unix.program_on_path = lambda name: theirs
+            assert unix.take_newest(config) == "currents restart"
+            unix.program_on_path, unix.node_beside = lambda name: None, lambda: None
+            assert unix.take_newest(config) == "currents restart"
+        # The installer is the last word, also for a client before this one; then --bin is.
+        with open(login, "w") as f:
+            json.dump({"bin": own}, f)
+        words = said(im.cmd_installed, None)
+        assert im.noted_program(config) == theirs and read(login) == {"bin": theirs} and own in words and words.startswith("currents: ") and words.count("\n") == 1, words
+        assert said(im.cmd_installed, None) == ""
+        # An older client, put back in between, notes in its own place only. That one is named, too.
+        with open(login, "w") as f:
+            json.dump({"bin": own}, f)
+        words = said(im.cmd_installed, None)
+        assert own in words and "To keep yours" in words and read(login) == {"bin": theirs}, words
+        # One's own is gone: there is nothing to keep. And a note that can't be written isn't said to be.
+        with open(login, "w") as f:
+            json.dump({"bin": own + "-gone"}, f)
+        words = said(im.cmd_installed, None)
+        assert own + "-gone" in words and "To keep yours" not in words, words
+        im.keep_program(config, own)
+        assert im.noted_program(config) == own and read(login) == {"bin": own}, (read(note), read(login))
+        writes, im.write_private = im.write_private, lambda *a: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                words = said(im.cmd_installed, None)
+        except im.Fail as e:
+            words = str(e)
+        assert "goes on with " + own in words and "From its next start" not in words and im.noted_program(config) == own, words
+        im.write_private = writes
+        # A start that nobody typed --bin for takes the noted one, too: by any command, and by `start` or `join`.
+        im.node_exe, im.came_up, im.runs_node, im.started_pid, im.service_file = lambda a: theirs, lambda c: False, lambda c: False, lambda c: 1, lambda c: None
+        im.node_config, im.use_node, im.is_stopped, im.half_moved, im.store_free = lambda c: (c, None), lambda u: None, lambda c: False, lambda c: False, lambda *a: True
+        im.setting_up, im.node_up, im.env_var, im.STARTS_NODE = lambda c: contextlib.nullcontext(), lambda *a: False, lambda n: None, True
+        im.woken_file, starts = lambda c: os.path.join(d, "woken"), []
+        im.start_node = lambda exe, c: starts.append(exe) or 4711
+        im.start_for_later = lambda exe, c: starts.append(exe)
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert im.bring_up(config, SimpleNamespace(bin=None)) and starts == [own], starts
+            im._tried = None
+            assert im.wake_own_node() and starts == [own] * 2, starts
+            im._tried, im._until = None, 1
+            assert not im.wake_own_node() and starts == [own] * 3, starts
+            im._tried, im._until = None, None
+            os.rename(own, own + "-moved")
+            for start in (lambda: im.bring_up(config, SimpleNamespace(bin=None))), im.wake_own_node:
+                try:
+                    start()
+                    raise AssertionError("it starts another program than the noted one, without a word")
+                except im.Fail as e:
+                    assert "isn't at " + own in str(e), e
+            os.rename(own + "-moved", own)
+        assert im.check_program((0, 5, 22, 10 ** 6), (0, 5, 22, 10 ** 6))[0] == "good"
+    if os.name != "nt":  # an installation from before the new name, with HOME somewhere else: check says so without the path
+        with tempfile.TemporaryDirectory() as d:
+            im, home = load(), os.environ.get("HOME")
+            im.DIR = old = os.path.join(d, ".islandmail")
+            os.mkdir(old)
+            im.old_and_new, im.arrived, im.of_others = lambda: (old, os.path.join(d, ".currents")), lambda *a: False, lambda f: False
+            im.env_var, im.what_is_old, im.renewals, im.old_programs = lambda n: None, lambda: (None, False), lambda: [], lambda: []
+            im.moving_path = lambda: os.path.join(d, "none")
+            try:
+                os.environ["HOME"] = d
+                row, why = im.check_old_name(), im.why_it_stays()
+            finally:
+                os.environ.pop("HOME")
+                if home is not None:
+                    os.environ["HOME"] = home
+            assert "HOME isn't your own home folder here" in row[1] and d not in str(row) and "HOME is %s here" % d in why, (row, why)
+    print("ok: the node's program is the one named last, by a person or by the installer, and restart says which one runs")
 
 
 def helper_that_reads_nothing():
@@ -7915,6 +8227,10 @@ if __name__ == "__main__":
     a_held_current()
     windows_nodes_name()
     moved_program()
+    last_word_names_the_program()
+    service_files_are_read()
+    what_a_service_starts_is_tried()
+    a_try_has_an_end()
     helper_that_reads_nothing()
     only_the_asked_command_is_built()
     little_is_loaded()

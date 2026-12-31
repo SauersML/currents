@@ -602,7 +602,7 @@ def ordinary(h, what):
     check("%s: check says nothing of it any more" % what, h.old_line() is None, h.old_line())
     before = h.picture()
     rc, out = h.cl("restart")
-    check("%s: a second restart changes nothing more" % what, rc == 0 and out == "the node runs again" and h.picture() == before, out)
+    check("%s: a second restart changes nothing more" % what, rc == 0 and out.splitlines()[0] == "the node runs again" and h.picture() == before, out)
     h.whole("%s: and all of it is there still" % what)
 
 

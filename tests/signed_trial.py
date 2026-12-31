@@ -65,7 +65,7 @@ FAKE = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, 
         "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
         "if (([string]$uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $to; [Threading.Tasks.Task]::FromResult($true) } "
         "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } }; "
-        # From 0.5.24 on it asks for the stream and writes the file itself.
+        # From 0.5.25 on it asks for the stream and writes the file itself.
         "$c | Add-Member -MemberType ScriptMethod -Name OpenReadTaskAsync -Force -PassThru -Value { param($uri) "
         "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
         "if (([string]$uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { [Threading.Tasks.Task]::FromResult([IO.File]::OpenRead($f)) } "

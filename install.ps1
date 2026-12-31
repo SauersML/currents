@@ -65,7 +65,22 @@ function Again([scriptblock]$do) {
 function Start-Download([string]$url, [string]$to) {
     # Under a name of its own until it is whole: PowerShell 7 may keep the file of a try that was given up open.
     $client = New-Object Net.WebClient; $part = "$to.$([guid]::NewGuid().ToString('N'))"
-    @{ Url = $url; To = $to; Part = $part; Client = $client; Began = [Diagnostics.Stopwatch]::StartNew(); Task = $client.DownloadFileTaskAsync([Uri]$url, $part) }
+    @{ Url = $url; To = $to; Part = $part; Client = $client; Began = [Diagnostics.Stopwatch]::StartNew(); Task = $client.OpenReadTaskAsync([Uri]$url); In = $null; File = $null; Copy = $null; Failed = $null }
+}
+# Once the answer is there, it goes into the file. Not DownloadFileTaskAsync: on a full disk that can end Windows PowerShell without a word, as it
+# closes its file where nothing catches an error, and closing writes what is left in the file's buffer. This file has none (1).
+function Step-Download($d) {
+    if ($d.Here -or $d.Copy -or $d.Failed -or "$($d.Task.Status)" -ne "RanToCompletion") { return }
+    try {
+        $d.In = $d.Task.Result
+        $d.File = New-Object IO.FileStream($d.Part, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1)
+        $d.Copy = $d.In.CopyToAsync($d.File)
+    } catch { $d.Failed = $_.Exception }
+}
+# Ends it if it still runs, and closes its file: one that is open can't be moved or deleted.
+function Close-Download($d) {
+    foreach ($task in $d.Task, $d.Copy) { if ($task -and -not $task.IsCompleted) { $d.Client.CancelAsync(); try { [void]$task.Wait(2000) } catch { } } }
+    foreach ($open in $d.In, $d.File) { if ($open) { try { $open.Dispose() } catch { } } }
 }
 $Began = [Diagnostics.Stopwatch]::StartNew()
 $SaidAt = 0
@@ -81,7 +96,10 @@ function Wait-Download($d, [string]$what) {
         $why = $null
         $size, $grew = -1, [Diagnostics.Stopwatch]::StartNew()
         try {
-            while (-not $d.Task.Wait(200)) {
+            while ($true) {
+                foreach ($one in @($d) + @($coming.Values)) { if ($one.Client) { Step-Download $one } }   # the others go on meanwhile
+                if ($d.Failed) { throw $d.Failed }
+                if ($d.Copy) { if ($d.Copy.Wait(200)) { break } } elseif ($d.Task.Wait(200)) { continue }
                 $now = Get-Size $d.Part
                 if ($now -ne $size) { $size = $now; $grew.Restart() } elseif ($grew.Elapsed.TotalSeconds -ge $Quiet) { throw "nothing came for $Quiet seconds" }
                 if ($d.Began.Elapsed.TotalSeconds -ge 300) { $try = 3; throw "it took longer than five minutes" }
@@ -92,12 +110,13 @@ function Wait-Download($d, [string]$what) {
                     Write-Host "  still downloading $what after $s seconds$mb"
                 }
             }
+            Close-Download $d
             Move-Item -Force -LiteralPath $d.Part -Destination $d.To
             $d.Here = $true
             return $true
         } catch { $why = $_.Exception }
         $full = Full-Disk $why
-        if (-not $d.Task.IsCompleted) { $d.Client.CancelAsync(); try { [void]$d.Task.Wait(2000) } catch { } }
+        Close-Download $d
         while ($why.InnerException -and -not ($why -is [Net.WebException] -and $why.Response)) { $why = $why.InnerException }
         Remove-Item -Force -LiteralPath $d.Part -ErrorAction SilentlyContinue
         if ($why -is [Net.WebException] -and $why.Response -and [int]$why.Response.StatusCode -eq 404) { return $false }
@@ -1336,7 +1355,7 @@ try {
 } finally {
     # What still downloads when something else failed ends first: a file that is open can't be deleted.
     foreach ($d in $coming.Values) { if ($d.Client) { $d.Client.CancelAsync() } }
-    foreach ($d in $coming.Values) { if ($d.Client) { try { [void]$d.Task.Wait(2000) } catch { }; $d.Client.Dispose() } }
+    foreach ($d in $coming.Values) { if ($d.Client) { Close-Download $d; $d.Client.Dispose() } }
     foreach ($n in $kept.Keys) { [Environment]::SetEnvironmentVariable($n, $kept[$n]) }  # this may be the user's own session (irm | iex)
     Pop-Location
     foreach ($left in @($tmp, $newVenv) + @($ready)) { if ($left) { Remove-Item -Recurse -Force -LiteralPath $left -ErrorAction SilentlyContinue } }

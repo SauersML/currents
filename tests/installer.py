@@ -458,7 +458,7 @@ def windows(base, work, exe):
     # The downloads go on while Python gets ready: the file is whole before anybody waits for it.
     beside = re.search(r"(?m)^function Wait-Beside[^\n]*\n", script)[0]
     rc, out = run("m", beside + "$coming = @{}\n$coming['it'] = Start-Download '%s/meanwhile' '%s'\n$p = Start-Process '%s' '-NoProfile -Command Start-Sleep 4' -PassThru -NoNewWindow\n$null = $p.Handle\n"
-                  "[void](Wait-Beside $p)\nWrite-Host \"there: $((Get-Item -LiteralPath $coming['it'].Part).Length)\"\n$r = Wait-Download $coming['it'] 'it'; Write-Host \"got $r\"" % (base, at("meanwhile"), exe))
+                  "[void](Wait-Beside $p)\nWrite-Host \"there: $(Get-Size $coming['it'].Part)\"\n$r = Wait-Download $coming['it'] 'it'; Write-Host \"got $r\"" % (base, at("meanwhile"), exe))
     check("a download goes on while something else runs", rc == 0 and "there: %d" % len(WHOLE) in out and "got True" in out and whole(work, "meanwhile"), out)
 
     # New packages while a program of the environment runs that has the old ones open.

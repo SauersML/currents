@@ -706,7 +706,7 @@ pub enum Token { New, Used, /** From before a start with which used tokens were 
 /// So many tokens are kept in memory at most, some 30 MB. After that nobody gets in until there is room: none that may still count is forgotten.
 const TOKENS_IN_MEMORY: usize = if cfg!(test) { 40 } else { 100_000 };
 /// What has to fit on the disk before there is room again: the mail of a while, not a last crumb.
-const ROOM: usize = 1 << 20;
+pub(crate) const ROOM: usize = 1 << 20;
 
 /// Whether E says that nothing more can be written: the disk is full, or this user (a quota) or this program (`ulimit -f`) may not write
 /// more. The free space of the disk says nothing about the last two.
@@ -722,8 +722,16 @@ pub(crate) fn no_room(e: &anyhow::Error) -> bool {
 
 /// Writes a file of the size of ROOM in FOLDER and removes it: only that shows a quota or a limit, too.
 pub fn room_in(folder: &Path) -> std::io::Result<()> {
+    room_for(folder, ROOM)
+}
+
+/// The same with a file of so many BYTES.
+pub(crate) fn room_for(folder: &Path, bytes: usize) -> std::io::Result<()> {
     let path = folder.join("room.tmp");
-    let wrote = std::fs::write(&path, vec![1u8; ROOM]);
+    let wrote = std::fs::File::create(&path).and_then(|mut f| {
+        let some = vec![1u8; ROOM];
+        (0..bytes).step_by(ROOM).try_for_each(|at| std::io::Write::write_all(&mut f, &some[..ROOM.min(bytes - at)]))
+    });
     let _ = std::fs::remove_file(&path);
     wrote
 }

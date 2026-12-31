@@ -30,6 +30,8 @@ const TABLE: &str = "
     CREATE TABLE IF NOT EXISTS answered_unsure (node TEXT NOT NULL, current TEXT NOT NULL, PRIMARY KEY (node, current)) WITHOUT ROWID;";
 /// When each computer last wrote, for `note_exchange`. Not among the indexes of the store's SCHEMA, without which no node starts.
 const WRITERS: &str = "CREATE INDEX IF NOT EXISTS messages_writer ON messages (node, ts) WHERE day != 'local'";
+/// What a letter takes in it at most: some 100 were measured.
+const WRITER_BYTES: usize = 128;
 /// Instead of a current in `answered_unsure`: that computer has a version that doesn't say of which it is unsure.
 pub(crate) const SAYS_NOTHING: &str = "";
 /// Set once the table has its first rows.
@@ -44,11 +46,24 @@ const NOTE_EVERY: i64 = 600_000;
 pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(TABLE)?;
     // With no room for it the node runs without: noting a contact then reads every letter. The next start tries again.
-    if let Err(e) = db.execute_batch(WRITERS) {
+    if let Err(e) = index_writers(db) {
         tracing::warn!("no index of who wrote when, the next start tries again: {e}");
         // What it had written of it before the disk was full lies in the log beside the store: that room is given back.
         let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
     }
+    Ok(())
+}
+
+/// Makes the index if it isn't there. It takes its size twice, in the log and then in the store, and a start that has room for one of them only
+/// would make it and then fail for what else it writes. So that both fit is looked at first.
+fn index_writers(db: &rusqlite::Connection) -> Result<()> {
+    if db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'messages_writer'")?.exists([])? { return Ok(()); }
+    if let Some(folder) = db.path().and_then(|p| std::path::Path::new(p).parent()).filter(|f| f.is_dir()) {
+        let letters: i64 = db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
+        crate::store::room_for(folder, 2 * letters as usize * WRITER_BYTES + crate::store::ROOM)?;
+    }
+    db.execute_batch(WRITERS)?;
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
     Ok(())
 }
 
@@ -497,8 +512,10 @@ pub(crate) mod tests {
         let db = mac.store.conn();
         db.query_row("PRAGMA max_page_count = 1000000", [], |_| Ok(())).unwrap();
         super::init(&db).unwrap();
+        let log = std::fs::metadata(format!("{}-wal", db.path().unwrap())).unwrap().len();
         drop(db);
         assert!(there());
+        assert_eq!(log, 0, "what it wrote doesn't stay in the log as well");
     }
 
     /// The contact in between makes the second absence another one. Where that contact was lost, the first one stands, and it is settled.

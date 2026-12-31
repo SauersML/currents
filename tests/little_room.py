@@ -8,6 +8,9 @@ It makes the small disk itself: on Windows (NTFS) it has to be an administrator,
 nothing. For a computer that is thrown away afterwards (CI). Each time the room is looked at right before the start: a file of just that size
 fits, one block more doesn't. Where a disk doesn't keep to that, the size is not played, and the end says so. Not shown: APFS, which most Macs have,
 as it takes room of its own for each change.
+
+v0.5.24 didn't start on ext4 with 16 to 256 KB where v0.5.23 did, and there this test is red with it. On NTFS v0.5.24 started wherever v0.5.23 did,
+and the test is green with it: on Windows it guards against new faults only. With v0.5.24 it was not played on a Mac.
 """
 import alone  # noqa: F401 - first: a home folder of its own
 import hashlib

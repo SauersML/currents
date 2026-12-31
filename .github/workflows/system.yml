@@ -478,7 +478,7 @@ jobs:
         run: |
           host_python=$(command -v python3 || command -v python)
           "$host_python" tests/back_and_forth.py dist
-      # On a small disk of its own: NTFS, HFS+ and ext4. The last release starts there, too, with the same room.
+      # On a small disk of its own: NTFS, HFS+ and ext4. This build has to start wherever v0.5.23 did with the same room.
       - &little_room
         name: A start with a few KB of room on the disk
         if: matrix.part != 'update' && !startsWith(matrix.part, 'after ')

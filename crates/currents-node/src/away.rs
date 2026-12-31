@@ -473,10 +473,12 @@ pub(crate) mod tests {
         assert_eq!(held("h.bob/pear"), None, "nobody else takes out of what bob made");
         // An exchange alone doesn't end it: what is refused or not passed on isn't in it. The same process goes on, as after a sleep.
         let stands = mac.store.now();
-        let (all, ()) = mac.store.counts.of(|| mac.note_exchange(&pod.me(), now_millis()).unwrap());
+        let at = now_millis();
+        let (all, ()) = mac.store.counts.of(|| mac.note_exchange(&pod.me(), at).unwrap());
         // Two writes are in it: the sign, which is there already (it adds no row, but its table counts on, AUTOINCREMENT), and the contact.
         let (sign, new) = mac.store.counts.of(|| mac.store.away_sign("dana/plum", last, now_millis()).unwrap());
-        let (contact, ()) = mac.store.counts.of(|| mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap());
+        // A later time: the same one once more changes nothing in the store, and nothing is written.
+        let (contact, ()) = mac.store.counts.of(|| mac.store.note_exchange(&fmt_key(&pod.me()), at + 1, true).unwrap());
         assert_eq!((new, contact.flushes), (false, 1), "the contact waits for the disk");
         assert_eq!(all.flushes, sign.flushes + contact.flushes, "nothing else is written");
         assert_eq!(mac.store.now(), stands, "what is kept of the currents isn't made anew for a contact");

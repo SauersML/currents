@@ -860,7 +860,7 @@ mod tests {
         assert_eq!(mac.pass_on_own(&reef, &finn).map_err(|e| e.message).unwrap(), (false, 0), "once");
     }
 
-    /// A guard that takes its time for each attachment gets a long history in parts, and all of it.
+    /// A guard gets a long history in parts, none of them larger than it can read in its time, and all of it.
     #[test]
     fn a_long_history_is_shown_in_parts() {
         let (mac, [_, eve, _], dir) = with_folder();
@@ -869,12 +869,14 @@ mod tests {
         for i in 0..9 {
             mac.current_send(&eve, &reef, json!({ "text": format!("shells {i}"), "files": files }), None).unwrap();
         }
-        set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" > /dev/null || exit 1; sleep 0.25; done"#);
+        set(&dir, "h.eve", r#"printf '%s\n' "$L" >> asked; for p in $(printf %s "$L" | grep -o '"path":"[^"]*"' | cut -d'"' -f4); do cat "$p" > /dev/null || exit 1; done"#);
         let note = mac.current_add(&eve, &reef, &["h.finn".into()]).map_err(|e| e.message).unwrap();
         assert!(!note.contains("not passed on"), "{note}");
         let parts: Vec<Value> = asked(&dir).into_iter().filter(|v| v["kind"] == "history").collect();
-        let files: usize = parts.iter().map(|v| v["files"].as_array().unwrap().len()).sum();
-        assert!(parts.len() > 1 && files == 45, "{} parts, {files} files", parts.len());
+        let files = |v: &Value| v["files"].as_array().unwrap().len();
+        let sizes: Vec<_> = parts.iter().map(|v| (v["text"].as_str().unwrap().matches("shells ").count(), files(v))).collect();
+        assert!(sizes.len() > 1 && sizes.iter().all(|(posts, files)| posts + files <= PART), "{sizes:?}");
+        assert_eq!(sizes.iter().fold((0, 0), |n, s| (n.0 + s.0, n.1 + s.1)), (9, 45), "{sizes:?}");
         let all: String = parts.iter().map(|v| v["text"].as_str().unwrap()).collect::<Vec<_>>().join("\n");
         assert!((0..9).all(|i| all.contains(&format!("shells {i}"))), "{all}");
     }

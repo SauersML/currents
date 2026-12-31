@@ -133,6 +133,17 @@ def main():
     def waiter(name):
         return im.waiter_pid(name, "push")
 
+    def comes(name, other_than=None):
+        # A waiter is a program of its own. The client says that it begins for as long as WAITER_BEGINS, so on a slow computer it may take that long.
+        return wait_for(lambda: waiter(name) not in (None, other_than), timeout=im.WAITER_BEGINS)
+
+    def by_the_job(name):   # how often the job has started a waiter for NAME, because there was none
+        try:
+            with open(os.path.join(folder, "notify.log"), encoding="utf-8") as f:
+                return f.read().count(name + ": its waiter was not running")
+        except FileNotFoundError:
+            return 0
+
     def status(name):
         rc, out = cl("notify", "status")
         got = re.search(r"^%s, .*(?:\n    to do: .*)?" % re.escape(name), out, re.M)
@@ -209,7 +220,7 @@ def main():
         pid = waiter("alice.tests")
         began = im.proc_start(pid)
         text = call("set_name", T2, name="review")
-        check("a thread that takes another name is woken under that one", wait_for(lambda: waiter("alice.review"))[0]
+        check("a thread that takes another name is woken under that one", comes("alice.review")[0]
               and "alice.tests" not in state()["attached"], text)
         check("and the waiter of its earlier name ends", began and has_ended(im, pid, began, 40), pid)
 
@@ -241,8 +252,10 @@ def main():
         check("the others' waking goes on", waiter("alice") and hooked(usual))
         check("status says it was turned off, and how to turn it on", "it was turned off" in status("alice.review")
               and "notify on codex " + T2 in status("alice.review"), status("alice.review"))
+        times = by_the_job("alice.review")
         text = call("wake_me", T2)
-        check("until it wants to be woken again", wait_for(lambda: waiter("alice.review"))[0], text)
+        back, dt = comes("alice.review")
+        check("until it wants to be woken again", back and by_the_job("alice.review") == times, "%.0fs %s" % (dt, text))
 
         # A slow computer: the waiter that a call starts takes its place long after that call has answered.
         slow = os.path.join(work, "slow")
@@ -282,15 +295,16 @@ def main():
         check("after a new name, too, the thread hears that its waiter begins", all(
             "was started a moment ago and hasn't answered" in x and "isn't running" not in x for x in said), said)
         # The job looks every 10 s. When it has started another one that died just now, it has looked at this one as often.
-        os.kill(waiter("alice.review"), signal.SIGKILL)
+        old, times = waiter("alice.review"), by_the_job("alice.review")
+        os.kill(old, signal.SIGKILL)
         keep = subprocess.Popen([sys.executable, a.currents, "notify", "keep"], env=env)
         running.append(keep)
-        back = wait_for(lambda: waiter("alice.review"), timeout=90)[0]
+        back = comes("alice.review", old)[0]
         keep.kill()
         keep.wait()
         with open(os.path.join(folder, "notify.log")) as f:
             log = f.read()
-        check("the job starts one that died, and leaves the one that begins alone", back and "alice.review: its waiter was not running" in log
+        check("the job starts one that died, and leaves the one that begins alone", back and by_the_job("alice.review") > times
               and "alice.late: its waiter was not running" not in log, log[-600:])
         check("and by all that no further one was started", len(begun()) == 2, begun())
         text = call("send", T1, to="alice.late", text="a patient plover")
@@ -329,7 +343,7 @@ def main():
         # --queue by mistake, while the app-server runs.
         rc, out = cl("--as", "alice.review", "notify", "attach", "--queue", "codex", T2)
         check("--queue says that the app-server is there", rc == 0 and "--queue is only for when it doesn't" in out, out)
-        wait_for(lambda: waiter("alice.review"))
+        comes("alice.review")
         call("send", T1, to="alice.review", text="not only a line")
         check("and the thread gets the letter itself", got(T2, "> not only a line"))
 

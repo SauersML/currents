@@ -16,6 +16,7 @@ from two_nodes import check, report, suite_args
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = os.name == "nt"
+SPOTLIGHT = ("mdworker", "mdworker_shared", "mds", "mds_stores")   # macOS reads new files for its search, whenever it likes
 # A small suite: a node, a detached process with a file of the folder, and the kinds of files that suites leave.
 STORY = r'''
 import os, subprocess, sys, time
@@ -180,9 +181,21 @@ def main():
             f.write("mine")
         os.symlink(outside, os.path.join(gone[0], "in", "link"))
         os.symlink(leave("elsewhere"), os.path.join(temp, "currents-link"))
-    p, folder, *pids = begin("pass")
-    p.communicate(timeout=60)
-    ends("the later run", pids)
+
+    def only_spotlight(path):   # by what the run itself said of the folder
+        by = [line.rsplit("(", 1)[-1].split(" ")[0] for line in begin.said.splitlines() if line.startswith("still in use, so it stays: %s (" % os.path.realpath(path))]
+        return bool(by) and all(b in SPOTLIGHT for b in by)
+
+    until = time.time() + 60
+    while True:
+        p, folder, *pids = begin("pass")
+        p.communicate(timeout=60)
+        ends("the later run", pids)
+        left = [g for g in gone if os.path.exists(g)]
+        if not left or not all(map(only_spotlight, left)) or time.time() > until:
+            break
+        print("Spotlight reads in %s, so they stay, as they should; another run follows" % ", ".join(map(os.path.basename, left)), flush=True)
+        time.sleep(1)
     # Something else on the computer may look into a folder for a moment, and the next run gets it then.
     left, until = [g for g in gone if os.path.exists(g)], time.time() + 15
     by_it = len(left) < len(gone)

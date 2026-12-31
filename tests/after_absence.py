@@ -459,13 +459,18 @@ def wrong(name, told):
     return out + ["in the end %s has it so: %s" % (n, looks.get(n)) for n in ("moss", "dana") if n in looks and looks[n] != whole]
 
 
-# What the judge of lives.py finds, and what is as it should be in a play: where letters go through a fourth computer, no word comes back.
-EXPECTED = {how: ("a writer isn't told",) for how in HUB}
+def expected(name, kind, says):
+    """Whether the judge of lives.py finds only what is as it should be: a reader's computer gives its receipt to the writer's own and to no
+    other one, so none comes back for a letter among the three after they were cut from each other."""
+    if CASES[name][2] not in HUB or kind != "a writer isn't told":
+        return False
+    cut, m = max(s["id"] for s in story(name)["steps"] if s["do"] == "cut"), re.match(r"#(\d+) of (\w+): no word that (\w+) has it$", says)
+    return bool(m) and int(m.group(1)) > cut and {m.group(2), m.group(3)} <= {"moss", "fig", "dana"}
 
 
 def judged(name, falls):
     """All else that the judge finds makes the play red: a line that says "one too many reads it" is never to stand under a PASS."""
-    return ["the judge: %s: %s" % (kind, says) for kind, says in falls if kind not in EXPECTED.get(CASES[name][2], ())]
+    return ["the judge: %s: %s" % (kind, says) for kind, says in falls if not expected(name, kind, says)]
 
 
 def published(to):

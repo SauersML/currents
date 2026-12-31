@@ -230,7 +230,7 @@ jobs:
             "$py" tests/lives.py --release --bin "$PWD/$NODE_DIR/currents-node" --currents clients/currents.py
           fi
           mkdir -p "$RUNNER_TEMP/mail-tests"
-          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
+          TMPDIR="$RUNNER_TEMP/mail-tests" "$py" tests/run.py --limit 25 --jobs ${{ startsWith(inputs.os, 'ubuntu') && 12 || startsWith(inputs.os, 'macos') && 4 || 8 }} \
             --part ${{ matrix.part || inputs.part || 1 }}/${{ inputs.part && 2 || strategy.job-total || 1 }} --bin "$NODE_DIR/currents-node$EXE" \
             --passed "$RUNNER_TEMP/${{ inputs.asset }}.part${{ matrix.part || inputs.part || 1 }}" --logs "$RUNNER_TEMP/test-logs"
       # Which suites passed here: build.yml packs a release only when that is every suite, once, on every system.

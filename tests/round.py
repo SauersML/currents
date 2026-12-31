@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What tests/run.py says of suites that end in each way, played with small stand-ins: only one that came to its end and shows no FAIL is ok
-and noted as passed. No node is started.
+and noted as passed. With --limit, one that stands is ended and named, and the round goes on. No node is started.
 
   python3 tests/round.py --bin NODE --currents CLIENT [--workdir DIR]
 """
@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 from two_nodes import check, report, suite_args
 
@@ -35,6 +36,14 @@ BAD = {
     "falls_in_finally": (START + "try:\n    two_nodes.check('one', True)\n    raise ValueError('fell')\nfinally:\n    two_nodes.report(work)", "exit 1"),
 }
 
+# With a limit. Each has a program that goes on: it has the suite's output, too.
+GOES_ON = "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(100)', work])\nprint('it began', flush=True)\n"
+STAND = {
+    "stands": (START + LEAVES + GOES_ON + "time.sleep(90)", "not at its end after 0.2 minutes"),
+    "leaves_one": (START + LEAVES + GOES_ON + "two_nodes.check('one', True)\nimport suite_end\nsuite_end.reached()\nos._exit(0)",
+                   "exit 0, but after 0.2 minutes something it started still has its output"),
+}
+
 
 def main():
     a, work = suite_args("currents")
@@ -43,13 +52,13 @@ def main():
     os.mkdir(temp)
     for f in ("run.py", "suite_end.py", "work_folder.py", "two_nodes.py", "alone.py", "one_process.py"):
         shutil.copy(os.path.join(HERE, f), tests)
-    for name, text in [*GOOD.items(), *((n, t) for n, (t, _) in BAD.items() if t)]:
+    for name, text in [*GOOD.items(), *((n, t) for n, (t, _) in [*BAD.items(), *STAND.items()] if t)]:
         with open(os.path.join(tests, name + ".py"), "w", encoding="utf-8") as f:
             f.write(text + "\n")
 
-    def play(jobs, names):
+    def play(jobs, names, *more):
         note, logs = os.path.join(work, "note"), os.path.join(work, "logs-%d-%d" % (jobs, len(names)))
-        p = subprocess.run([sys.executable, os.path.join(tests, "run.py"), "--bin", a.bin, "--jobs", str(jobs), "--passed", note, "--logs", logs, *names],
+        p = subprocess.run([sys.executable, os.path.join(tests, "run.py"), "--bin", a.bin, "--jobs", str(jobs), "--passed", note, "--logs", logs, *more, *names],
                            env=dict(os.environ, TMPDIR=temp, TEMP=temp, TMP=temp), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
         with open(note) as f:
             kept = sorted(os.path.relpath(os.path.join(d, x), logs).replace(os.sep, "/") for d, _, files in os.walk(logs) for x in files)
@@ -70,6 +79,15 @@ def main():
         check("%d at once: of the red one the logs are kept, in no hidden folder, and nothing else" % jobs, kept == ["red/currents/node/node.log", "red/moss.log"], kept)
         rc, out, noted, kept = play(jobs, list(GOOD))
         shown("%d at once: only good ones, and the round is green" % jobs, rc == 0 and "%d suites, 0 failed" % len(GOOD) in out and noted == set(GOOD) and not kept, out)
+        began = time.time()
+        rc, out, noted, kept = play(jobs, [*STAND, "whole"], "--limit", "0.2")
+        took = time.time() - began
+        said = dict(re.findall(r"^== (\w+): (.*) in \d+ s$", out, re.M))
+        for name, (_, why) in STAND.items():
+            check("%s, %d at once: failed (%s)" % (name, jobs, why), said.get(name) == "FAILED (%s)" % why and name not in noted, said.get(name))
+            shown("%s, %d at once: what it said is there, and what still ran" % (name, jobs), re.search(r"it began\n(.*\n)*?\n%s: .* What ran then:\n(  .*\n)*?  .*time\.sleep\(100\)" % name, out), out)
+        check("%d at once: the round goes on after them, and doesn't wait for what they left" % jobs, rc == 1 and said.get("whole") == "ok" and noted == {"whole"} and took < 75, (rc, said, took))
+        check("%d at once: their logs are kept" % jobs, kept == ["%s/%s" % (n, f) for n in sorted(STAND) for f in ("currents/node/node.log", "moss.log")], kept)
     report(work)
 
 

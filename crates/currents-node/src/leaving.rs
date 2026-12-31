@@ -745,7 +745,8 @@ mod tests {
         // an invite, gossip of sealed letters and certificates, and empty datagrams (`gone`). relay_tls.rs: a look at a relay's certificate, with a key made for that
         // alone. port.rs: this node's own address on this computer, to see whether anybody listens there (one of the two writes nothing).
         // ways.rs: what iroh asks of this network's web proxy, the same with a relay's name written as lists of hosts have it.
-        // client.rs: currents.exe on Windows starts the client, with what was typed. The others write here (invite.rs: the trust file, and how its lock is opened).
+        // client.rs: currents.exe on Windows starts the client, with what was typed. The others write here (invite.rs: the trust file, and how its lock is opened; store.rs: a file of ones that shows
+        // whether there is room).
         let known = [
             ("client.rs", "Command::new(", 1),
             ("config.rs", ".write(", 1),
@@ -777,6 +778,7 @@ mod tests {
             ("restart.rs", "Command::new(", 1),
             ("store.rs", ".write(", 3),
             ("store.rs", "Command::new(", 1),
+            ("store.rs", "write_all(", 1),
             ("ways.rs", "TcpStream::connect", 1),
             ("ways.rs", "write_all(", 2),
         ];

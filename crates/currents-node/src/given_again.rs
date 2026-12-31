@@ -735,6 +735,32 @@ mod tests {
         }
     }
 
+    /// Whoever adds somebody is told to have dana taken out once more only where the new computer needs it: not if she has been added again since,
+    /// and not if the grant that goes out now brings the removal back, as it was written on this computer.
+    #[test]
+    fn whoever_adds_is_told_of_a_removal_only_if_it_is_missing_there() {
+        for what in ["on the pod", "on the pod, and dana was added again", "here"] {
+            let (mac, pod, ops, bob, there) = on_two();
+            if what == "here" { takes_out_dana(&mac, &bob); } else {
+                takes_out_dana(&pod, &there);
+                hand_on(&pod, &mac);
+            }
+            assert_eq!(members_at(&mac, PLAN), ["h.bob"], "{what}");
+            let bob = new_key(&mac, &pod, currents_core::now_millis() as u64, true);
+            let again = what.ends_with("again");
+            if again { mac.current_add(&bob, PLAN, &["dana".into()]).unwrap(); }
+            std::thread::sleep(Duration::from_millis(WINDOW + 100));
+            fern_comes(&mac, &pod, &ops);
+            assert!(keys(&mac, &ops), "{what}");
+            let said = mac.current_add(&bob, PLAN, &["ops.fern".into()]).unwrap();
+            for n in [&mac, &pod] { hand_on(n, &ops); }
+            let there: &[&str] = if what == "here" { &["h.bob", "ops.fern"] } else { &["dana", "h.bob", "ops.fern"] };
+            assert_eq!(members_at(&ops, PLAN), there, "{what}");
+            let missing = refused(&ops) == Some(vec!["dana".to_string()]);
+            assert_eq!((said.contains("currents current remove h.bob/plan @dana"), missing), (what == "on the pod", what == "on the pod"), "{what}: {said}");
+        }
+    }
+
     /// The letters that N wrote, in the order in which it did.
     fn sent(n: &Node) -> Vec<Envelope> {
         n.store.conn().prepare("SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id").unwrap()

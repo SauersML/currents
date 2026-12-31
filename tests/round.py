@@ -36,8 +36,8 @@ BAD = {
     "falls_in_finally": (START + "try:\n    two_nodes.check('one', True)\n    raise ValueError('fell')\nfinally:\n    two_nodes.report(work)", "exit 1"),
 }
 
-# With a limit. Each has a program that goes on: it has the suite's output, too.
-GOES_ON = "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(100)', work])\nprint('it began', flush=True)\n"
+# With a limit. Each has a program that goes on: it has the suite's output, too, which on Windows it gets only if it is given.
+GOES_ON = "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(100)', work], stdout=sys.stdout)\nprint('it began', flush=True)\n"
 STAND = {
     "stands": (START + LEAVES + GOES_ON + "time.sleep(90)", "not at its end after 0.2 minutes"),
     "leaves_one": (START + LEAVES + GOES_ON + "two_nodes.check('one', True)\nimport suite_end\nsuite_end.reached()\nos._exit(0)",

@@ -46,11 +46,7 @@ const NOTE_EVERY: i64 = 600_000;
 pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(TABLE)?;
     // With no room for it the node runs without, and asks as before there was one (`note_exchange`). The next start tries again.
-    if let Err(e) = index_writers(db) {
-        tracing::warn!("no index of who wrote when, the next start tries again: {e}");
-        // What it had written of it before the disk was full lies in the log beside the store: that room is given back.
-        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-    }
+    if let Err(e) = index_writers(db) { tracing::warn!("no index of who wrote when, the next start tries again: {e}"); }
     Ok(())
 }
 
@@ -60,16 +56,31 @@ fn has_index(db: &rusqlite::Connection) -> Result<bool> {
 }
 
 /// Makes the index if it isn't there. It takes its size twice, in the log and then in the store, and a start that has room for one of them only
-/// would make it and then fail for what else it writes. So that both fit is looked at first.
+/// would make it and then fail for what else it writes. So that both fit is looked at first, and all that the log holds already, as emptying it
+/// can make the store longer by as much. Without that room nothing of the store is touched: a nearly full disk may have just enough left for
+/// the start.
 fn index_writers(db: &rusqlite::Connection) -> Result<()> {
     if has_index(db)? { return Ok(()); }
-    if let Some(folder) = db.path().and_then(|p| std::path::Path::new(p).parent()).filter(|f| f.is_dir()) {
+    if let Some((store, folder)) = db.path().map(std::path::Path::new).and_then(|p| Some((p, p.parent()?))).filter(|(_, f)| f.is_dir()) {
         let letters: i64 = db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
-        crate::store::room_for(folder, 2 * letters as usize * WRITER_BYTES + crate::store::ROOM)?;
+        let mut log = store.as_os_str().to_owned();
+        log.push("-wal");
+        let log = std::fs::metadata(log).map_or(0, |m| m.len() as usize);
+        let needed = 2 * letters as usize * WRITER_BYTES + log + crate::store::ROOM;
+        // Asked first, so that a disk that has too little isn't filled to its end for a moment. A quota or a limit only the file shows.
+        if let Some(free) = crate::private_fs::free_space(folder).filter(|free| *free < needed as u64) {
+            anyhow::bail!("it needs {needed} bytes of room, and the disk has {free}");
+        }
+        crate::store::room_for(folder, needed)?;
     }
-    db.execute_batch(WRITERS)?;
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-    Ok(())
+    // Emptied before as well: if the disk gets full meanwhile, the log holds nothing but what was written of the index, and that is given back
+    // without making the store longer.
+    let empty = || db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    empty()?;
+    let made = db.execute_batch(WRITERS);
+    let emptied = empty();
+    made?;
+    Ok(emptied?)
 }
 
 impl Store {
@@ -524,6 +535,7 @@ pub(crate) mod tests {
         db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
         assert!(db.execute_batch(super::WRITERS).is_err(), "there is no room for it");
         super::init(&db).unwrap();
+        assert_eq!(std::fs::metadata(format!("{}-wal", db.path().unwrap())).unwrap().len(), 0, "what was written of it is given back");
         drop(db);
         assert!(!there());
         mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap();
@@ -534,6 +546,29 @@ pub(crate) mod tests {
         drop(db);
         assert!(there());
         assert_eq!(log, 0, "what it wrote doesn't stay in the log as well");
+    }
+
+    /// Emptying the log can make the store longer, and on a nearly full disk that takes what the start needs: v0.5.23 started there.
+    #[test]
+    fn a_start_with_no_room_for_the_index_leaves_the_store_and_its_log_as_they_are() {
+        let (mac, ..) = after(15);
+        let db = mac.store.conn();
+        let store = std::path::PathBuf::from(db.path().unwrap());
+        let looks = store.with_file_name("room.tmp");
+        db.execute_batch("DROP INDEX messages_writer; PRAGMA wal_checkpoint(TRUNCATE);
+                          CREATE TABLE more (b BLOB); INSERT INTO more VALUES (randomblob(100000))").unwrap();
+        let sizes = || (std::fs::metadata(&store).unwrap().len(), std::fs::metadata(format!("{}-wal", store.display())).unwrap().len());
+        let before = sizes();
+        assert!(before.1 > 100_000, "the log holds pages that the store doesn't have yet: {before:?}");
+        // With a folder in its place, the file that looks for room can't be written, as on a full disk.
+        std::fs::create_dir(&looks).unwrap();
+        super::init(&db).unwrap();
+        assert!(!super::has_index(&db).unwrap());
+        assert_eq!(sizes(), before);
+        std::fs::remove_dir(&looks).unwrap();
+        super::init(&db).unwrap();
+        assert!(super::has_index(&db).unwrap());
+        assert_eq!(sizes().1, 0);
     }
 
     /// The contact in between makes the second absence another one. Where that contact was lost, the first one stands, and it is settled.

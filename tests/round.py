@@ -40,7 +40,8 @@ BAD = {
 GOES_ON = "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(100)', work], stdout=sys.stdout)\nprint('it began', flush=True)\n"
 STAND = {
     "stands": (START + LEAVES + GOES_ON + "time.sleep(90)", "not at its end after 0.2 minutes"),
-    "leaves_one": (START + LEAVES + GOES_ON + "two_nodes.check('one', True)\nimport suite_end\nsuite_end.reached()\nos._exit(0)",
+    # Without two_nodes: on Windows what a suite with it leaves ended with the suite here (its job lies in that of the venv's python.exe).
+    "leaves_one": ("import os, sys, suite_end\nwork = sys.argv[sys.argv.index('--workdir') + 1]\n" + LEAVES + GOES_ON + "suite_end.reached()",
                    "exit 0, but 0.2 minutes later something it started still has its output"),
 }
 

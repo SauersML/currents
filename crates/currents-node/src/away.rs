@@ -28,6 +28,8 @@ const TABLE: &str = "
     CREATE TABLE IF NOT EXISTS last_exchange (node TEXT PRIMARY KEY, at INTEGER NOT NULL, stands INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
     -- Currents of which a computer has answered that it was out of touch there itself: that answer doesn't count for them (`Node::unsure_of`).
     CREATE TABLE IF NOT EXISTS answered_unsure (node TEXT NOT NULL, current TEXT NOT NULL, PRIMARY KEY (node, current)) WITHOUT ROWID;";
+/// When each computer last wrote, for `note_exchange`. Not among the indexes of the store's SCHEMA, without which no node starts.
+const WRITERS: &str = "CREATE INDEX IF NOT EXISTS messages_writer ON messages (node, ts) WHERE day != 'local'";
 /// Instead of a current in `answered_unsure`: that computer has a version that doesn't say of which it is unsure.
 pub(crate) const SAYS_NOTHING: &str = "";
 /// Set once the table has its first rows.
@@ -41,6 +43,12 @@ const NOTE_EVERY: i64 = 600_000;
 
 pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(TABLE)?;
+    // With no room for it the node runs without: noting a contact then reads every letter. The next start tries again.
+    if let Err(e) = db.execute_batch(WRITERS) {
+        tracing::warn!("no index of who wrote when, the next start tries again: {e}");
+        // What it had written of it before the disk was full lies in the log beside the store: that room is given back.
+        let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    }
     Ok(())
 }
 
@@ -104,11 +112,15 @@ impl Store {
             if letters {
                 let now = now_millis();
                 let first = currents_core::ts_from_millis(now - crate::store::RELAY_DAYS as i64 * 86_400_000);
-                let wrote: Vec<(String, String)> = tx.prepare_cached("SELECT node, max(ts) FROM messages WHERE day >= ? AND day != 'local' GROUP BY node")?
-                    .query_map([&first[..10]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-                for (of, ts) in wrote {
-                    let (Ok(of), Some(ts)) = (currents_core::keys::parse_key(&of), currents_core::parse_ts(&ts)) else { continue };
-                    tx.execute("UPDATE last_exchange SET at = max(at, ?) WHERE node = ?", params![ts.min(now), fmt_key(&of)])?;
+                let nodes: Vec<String> = tx.prepare_cached("SELECT node FROM last_exchange")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                let mut newest = tx.prepare_cached("SELECT max(ts) FROM messages WHERE node = ? AND day != 'local'")?;
+                for of in nodes {
+                    // A letter keeps its writer's key as it was written there: `parse_key` takes it with "=" at the end, too.
+                    for key in [&of, &format!("{of}=")] {
+                        let ts: Option<String> = newest.query_row([key], |r| r.get(0))?;
+                        let Some(ts) = ts.filter(|ts| ts.as_str() >= &first[..10]).and_then(|ts| currents_core::parse_ts(&ts)) else { continue };
+                        tx.execute("UPDATE last_exchange SET at = max(at, ?) WHERE node = ?", params![ts.min(now), of])?;
+                    }
                 }
             }
             Ok(())
@@ -434,6 +446,57 @@ pub(crate) mod tests {
         mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap();
         assert_eq!(held("dana/plum"), None);
         assert_eq!(mac.asks_for_changes(&pod.me()).unwrap(), None);
+    }
+
+    /// The newest letter of each computer counts, however its key is spelled, with the index and without it; not one from before the days that
+    /// are passed on, nor a notice of this computer's own.
+    #[test]
+    fn the_newest_letter_of_each_computer_counts_with_the_index_and_without() {
+        let (mac, pod, _) = after(15);
+        let others: Vec<String> = (0..5).map(|_| fmt_key(&Seed::generate().public())).collect();
+        let now = now_millis();
+        let id = mac.store.last_id().unwrap();
+        for (n, (days, day, end)) in [(3, "", ""), (4, "", "="), (crate::store::RELAY_DAYS as i64 + 2, "", ""), (1, "local", ""), (-1, "", "")].into_iter().enumerate() {
+            for older in [2, 0, 1] {
+                let ts = currents_core::ts_from_millis(now - days * DAY - older * 60_000);
+                mac.store.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, parents, node, received)
+                    SELECT ?1, ?2, ?3, sender, sender_sub, recipient, thread, mode, '[]', ?4, received FROM messages WHERE id = ?5",
+                    params![format!("made up {n} {older}"), if day.is_empty() { &ts[..10] } else { day }, ts, format!("{}{end}", others[n]), id]).unwrap();
+            }
+        }
+        let long_ago = now - 40 * DAY;
+        for index in [true, false] {
+            if !index { mac.store.conn().execute_batch("DROP INDEX messages_writer").unwrap(); }
+            for o in &others { mac.store.conn().execute("INSERT OR REPLACE INTO last_exchange (node, at, stands) VALUES (?, ?, 0)", params![o, long_ago]).unwrap(); }
+            let plan: String = mac.store.conn().query_row("EXPLAIN QUERY PLAN SELECT max(ts) FROM messages WHERE node = 'x' AND day != 'local'", [], |r| r.get(3)).unwrap();
+            assert_eq!(plan.contains("messages_writer"), index, "{plan}");
+            mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap();
+            let at: Vec<i64> = others.iter().map(|o| mac.store.last_exchange(o).unwrap().unwrap()).collect();
+            assert_eq!(at[..4], [now - 3 * DAY, now - 4 * DAY, long_ago, long_ago], "index: {index}");
+            assert!((now..=now_millis()).contains(&at[4]), "a clock ahead counts only up to now: {}", at[4]);
+        }
+    }
+
+    /// A store without room for the index opens and works, and the next start makes it.
+    #[test]
+    fn with_no_room_for_the_index_the_node_goes_on_and_makes_it_later() {
+        let (mac, pod, _) = after(15);
+        let there = || mac.store.conn().prepare("SELECT 1 FROM sqlite_schema WHERE name = 'messages_writer'").unwrap().exists([]).unwrap();
+        assert!(there());
+        let db = mac.store.conn();
+        db.execute_batch("DROP INDEX messages_writer; VACUUM").unwrap();
+        let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        assert!(db.execute_batch(super::WRITERS).is_err(), "there is no room for it");
+        super::init(&db).unwrap();
+        drop(db);
+        assert!(!there());
+        mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap();
+        let db = mac.store.conn();
+        db.query_row("PRAGMA max_page_count = 1000000", [], |_| Ok(())).unwrap();
+        super::init(&db).unwrap();
+        drop(db);
+        assert!(there());
     }
 
     /// The contact in between makes the second absence another one. Where that contact was lost, the first one stands, and it is settled.

@@ -24,7 +24,7 @@ import threading
 import time
 
 from names import Tools
-from two_nodes import check, client_env, client_module, free_port, not_played, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, has_ended, free_port, not_played, report, run_client, suite_args, wait_for
 
 T1, T2, T3, T4 = ("01a25dcd-a1e5-75c1-a484-ed97acb445f4", "01a25dec-d8cf-7db2-a084-a364f372f99e", "01a25ded-1111-7db2-a084-a364f372aaaa",
                   "01a25ded-2222-7db2-a084-a364f372bbbb")
@@ -207,10 +207,11 @@ def main():
         check("no name and no waiter was made for it", (sorted(state()["attached"]), sorted(im.identities_here())) == before, state())
 
         pid = waiter("alice.tests")
+        began = im.proc_start(pid)
         text = call("set_name", T2, name="review")
         check("a thread that takes another name is woken under that one", wait_for(lambda: waiter("alice.review"))[0]
               and "alice.tests" not in state()["attached"], text)
-        check("and the waiter of its earlier name ends", wait_for(lambda: not im.proc_start(pid), timeout=40)[0], pid)
+        check("and the waiter of its earlier name ends", has_ended(im, pid, began, 40), pid)
 
         server.stop()
         check("status names the app-server that is away, and how to start it", "app-server isn't running" in status("alice.review")
@@ -274,8 +275,9 @@ def main():
         check("no call starts another meanwhile", wait_for(begun)[0] and len(begun()) == 1, begun())
         said = [later("set_name", name="late")]
         check("a new name gets a waiter of its own", wait_for(lambda: len(begun()) == 2)[0], begun())
+        was = im.proc_start(int(begun()[0]))
         os.kill(int(begun()[0]), signal.SIGKILL)   # the old name's, which this test held up and which would end by itself now
-        wait_for(lambda: im.proc_start(int(begun()[0])) == "")
+        has_ended(im, int(begun()[0]), was)
         said += [later("whoami"), later("whoami")]
         check("after a new name, too, the thread hears that its waiter begins", all(
             "was started a moment ago and hasn't answered" in x and "isn't running" not in x for x in said), said)

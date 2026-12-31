@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from two_nodes import check, client_module, free_port, in_use, not_played, report, suite_args, wait_for
+from two_nodes import check, client_module, has_ended, free_port, in_use, not_played, report, suite_args, wait_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIVES = 90  # seconds an invite of the last part is good for: a slow computer has to have joined by then
@@ -109,9 +109,10 @@ def main():
 
     def stop(who):
         p = pid(who)
-        if p > 1 and im.proc_start(p):
+        began = im.proc_start(p)
+        if p > 1 and began:
             os.kill(p, signal.SIGTERM)
-            wait_for(lambda: not im.proc_start(p), timeout=30)
+            has_ended(im, p, began, 30)
 
     asked = []
 

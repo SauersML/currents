@@ -18,7 +18,7 @@ import stat
 import subprocess
 import sys
 
-from two_nodes import check, client_env, client_module, free_port, not_played, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, has_ended, free_port, not_played, report, run_client, suite_args, wait_for
 
 WINDOWS = os.name == "nt"
 
@@ -109,9 +109,10 @@ def main():
 
     def stop(host):
         p = pid(host)
-        if p > 1 and im.proc_start(p):
+        began = im.proc_start(p)
+        if p > 1 and began:
             os.kill(p, signal.SIGTERM)
-        return wait_for(lambda: not im.proc_start(p), timeout=30)[0]
+        return has_ended(im, p, began, 30)
 
     def reads(host, text):
         return wait_for(lambda: "> " + text in cl(host, "read", "--peek", "--latest", "20")[1].splitlines(), timeout=60, every=1)[0]

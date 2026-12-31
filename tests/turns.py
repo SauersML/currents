@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-from two_nodes import check, client_module, free_port, report, suite_args, wait_for
+from two_nodes import check, client_module, has_ended, free_port, report, suite_args
 
 TURNS, LIMIT = 10, 120
 # Without a config the client asks at the usual address, where the node of whoever runs this test may be: here nobody is at it.
@@ -74,9 +74,10 @@ def main():
 
     def end(who, sig=getattr(signal, "SIGKILL", signal.SIGTERM)):
         p = pid(who)
-        if p > 1 and im.proc_start(p):
+        began = im.proc_start(p)
+        if p > 1 and began:
             os.kill(p, sig)
-            return wait_for(lambda: not im.proc_start(p), timeout=30)[0]
+            return has_ended(im, p, began, 30)
 
     def turn(*words):  # one command in the sandbox; nothing of it is left afterwards
         rc, out, took = go("fern", *words)

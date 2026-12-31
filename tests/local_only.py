@@ -18,7 +18,7 @@ import time
 import http.server
 
 from check import GitHub, ROOT, WRAPPER
-from two_nodes import check, client_env, client_module, free_port, report, suite_args, wait_for
+from two_nodes import check, client_env, client_module, has_ended, free_port, report, suite_args, wait_for
 
 
 def udp_of(pid, port):
@@ -78,12 +78,13 @@ def main():
             return 0
 
     def stop(pid):
+        began = im.proc_start(pid)
         try:
             if pid > 0:
                 os.kill(pid, signal.SIGTERM)
         except OSError:
             return
-        wait_for(lambda: not im.proc_start(pid), timeout=20)
+        has_ended(im, pid, began)
 
     config, by_hand = path("a", "mail", "node", "config.json"), None
     try:

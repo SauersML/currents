@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 
-from two_nodes import check, client_env, client_module, free_port, report, suite_args, wait_for
+from two_nodes import check, client_env, client_module, has_ended, free_port, in_use, report, suite_args, wait_for
 
 CHECKER = '''import os, sys
 folder, names = sys.argv[-3], sys.argv[-2:]
@@ -167,11 +167,13 @@ def main():
         # A node that is off stays off.
         installed()
         p = pid()
-        began = im.proc_start(p)  # Windows soon gives the number to another program
+        began = im.proc_start(p)
+        check("the node runs", began and in_use(api), (p, began))
         os.kill(p, signal.SIGTERM)
-        wait_for(lambda: im.proc_start(p) != began, timeout=30)
+        has_ended(im, p, began, 30)
         rc, out = cl("update")
-        check("a node that is off isn't started", rc == 0 and "The node wasn't running" in out and not im.proc_start(p), out)
+        check("a node that is off isn't started", rc == 0 and "The node wasn't running" in out and im.proc_start(p) != began
+              and pid() == p and not in_use(api), (out, p, pid()))  # a start would write another number down, and its node would answer
 
         # A copy that the installer didn't put here, and a GitHub that can't be seen.
         installed()

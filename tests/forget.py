@@ -10,7 +10,7 @@ import signal
 import socket
 import threading
 
-from two_nodes import check, client_env, client_module, free_port, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, has_ended, free_port, report, run_client, suite_args, wait_for
 
 
 def main():
@@ -39,9 +39,10 @@ def main():
 
     def stop(folder=node):
         p = pid(folder)
-        if p > 1 and im.proc_start(p):
+        began = im.proc_start(p)
+        if p > 1 and began:
             os.kill(p, signal.SIGTERM)
-            wait_for(lambda: not im.proc_start(p), timeout=30)
+            has_ended(im, p, began, 30)
 
     def tried(step):  # Windows lets go of the port and the files of a node a little after it has ended
         def once():

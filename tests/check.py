@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 
-from two_nodes import check, client_env, client_module, free_port, report, suite_args, wait_for
+from two_nodes import check, client_env, client_module, has_ended, free_port, report, suite_args, wait_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The client itself, with another address for GitHub and another free space on the disk.
@@ -260,11 +260,12 @@ def main():
         p = pid(host)
         if p <= 0:
             return  # 0 would be every process of this group
+        began = im.proc_start(p)
         try:
             os.kill(p, signal.SIGTERM)
         except OSError:
             pass
-        wait_for(lambda: not im.proc_start(p), timeout=20)
+        has_ended(im, p, began)
 
     def invite(name, *more):
         return re.search("im1[A-Za-z0-9]{20,}", cl("a", "invite", "--name", name, *more)[1])[0]

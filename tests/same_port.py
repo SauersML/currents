@@ -13,7 +13,7 @@ import re
 import signal
 import socket
 
-from two_nodes import check, client_env, client_module, free_port, report, run, run_client, suite_args, wait_for
+from two_nodes import check, client_env, client_module, has_ended, free_port, report, run, run_client, suite_args, wait_for
 
 SOON = 30  # seconds within which a letter is there, from a node that has just started
 
@@ -36,8 +36,9 @@ def main():
     def kill(who):
         with open(folder(who, "node", "node.pid")) as f:
             pid = int(f.read())
+        began = im.proc_start(pid)
         os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        return wait_for(lambda: not im.proc_start(pid), timeout=30)[0]
+        return has_ended(im, pid, began, 30)
 
     def ports(who):
         """[IPv4, IPv6] as the node wrote them down, 0 for none."""

@@ -100,6 +100,12 @@ def in_use(port):
         return s.connect_ex(("127.0.0.1", int(port))) == 0
 
 
+def has_ended(im, pid, began, timeout=20):
+    """Whether process PID, which had started at BEGAN (im.proc_start, asked before it was ended), is gone within TIMEOUT. Not by its number
+    alone: Windows soon gives that to another program."""
+    return wait_for(lambda: not began or im.proc_start(pid) != began, timeout=timeout)[0]
+
+
 def free_port(kind=socket.SOCK_STREAM):
     # A port for a node to bind later, at the address the node uses (API: TCP on loopback; QUIC: UDP on all). Never a
     # port 0 number: those come from the OS's ephemeral range (Linux 32768+, macOS and Windows 49152+), which every

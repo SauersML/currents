@@ -300,11 +300,12 @@ def main():
         keep = subprocess.Popen([sys.executable, a.currents, "notify", "keep"], env=env)
         running.append(keep)
         back = comes("alice.review", old)[0]
+        logged = wait_for(lambda: by_the_job("alice.review") > times)[0]  # the job starts it first and writes that afterwards
         keep.kill()
         keep.wait()
         with open(os.path.join(folder, "notify.log")) as f:
             log = f.read()
-        check("the job starts one that died, and leaves the one that begins alone", back and by_the_job("alice.review") > times
+        check("the job starts one that died, and leaves the one that begins alone", back and logged
               and "alice.late: its waiter was not running" not in log, log[-600:])
         check("and by all that no further one was started", len(begun()) == 2, begun())
         text = call("send", T1, to="alice.late", text="a patient plover")

@@ -41,7 +41,7 @@ GOES_ON = "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c',
 STAND = {
     "stands": (START + LEAVES + GOES_ON + "time.sleep(90)", "not at its end after 0.2 minutes"),
     "leaves_one": (START + LEAVES + GOES_ON + "two_nodes.check('one', True)\nimport suite_end\nsuite_end.reached()\nos._exit(0)",
-                   "exit 0, but after 0.2 minutes something it started still has its output"),
+                   "exit 0, but 0.2 minutes later something it started still has its output"),
 }
 
 
@@ -86,8 +86,21 @@ def main():
         for name, (_, why) in STAND.items():
             check("%s, %d at once: failed (%s)" % (name, jobs, why), said.get(name) == "FAILED (%s)" % why and name not in noted, said.get(name))
             shown("%s, %d at once: what it said is there, and what still ran" % (name, jobs), re.search(r"it began\n(.*\n)*?\n%s: .* What ran then:\n(  .*\n)*?  .*time\.sleep\(100\)" % name, out), out)
-        check("%d at once: the round goes on after them, and doesn't wait for what they left" % jobs, rc == 1 and said.get("whole") == "ok" and noted == {"whole"} and took < 75, (rc, said, took))
+        check("%d at once: the round goes on after them, and doesn't wait for what they left" % jobs, rc == 1 and said.get("whole") == "ok" and noted == {"whole"} and took < 95, (rc, said, took))
         check("%d at once: their logs are kept" % jobs, kept == ["%s/%s" % (n, f) for n in sorted(STAND) for f in ("currents/node/node.log", "moss.log")], kept)
+    # Whoever reads run.py goes away while a suite says a lot: run.py ends, and doesn't leave the suite waiting for somebody who reads it.
+    with open(os.path.join(tests, "says_much.py"), "w", encoding="utf-8") as f:
+        f.write(START + "for n in range(3000):\n    print('x' * 79, flush=True)\nimport suite_end\nsuite_end.reached()\n")
+    p = subprocess.Popen([sys.executable, os.path.join(tests, "run.py"), "--bin", a.bin, "says_much"],
+                         env=dict(os.environ, TMPDIR=temp, TEMP=temp, TMP=temp), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p.stdout.read(1)
+    p.stdout.close()
+    try:
+        rc = p.wait(60)
+    except subprocess.TimeoutExpired:
+        rc = "still there after 60 seconds"
+        p.terminate()
+    check("nobody reads what it says any more: it ends, and not as if all was well", type(rc) is int and rc != 0, rc)
     report(work)
 
 

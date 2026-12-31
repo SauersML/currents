@@ -55,6 +55,7 @@ SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names
 # What measures how long a browser takes gets the machine for itself on a Mac: GitHub's have 4 processors, and four suites at once keep them busy.
 # On Windows, too, where eight at once run beside it.
 ALONE = {"page"} if sys.platform in ("darwin", "win32") else set()
+AFTER_ITS_END = 2   # minutes; with --limit, how long what a suite left may still have its output
 
 
 def longest_first(names):
@@ -193,7 +194,7 @@ def main():
         running.add(p)
         if over.is_set():
             p.terminate()
-        out, whole, began = [], threading.Event(), time.monotonic()
+        out, whole, wrong, began, ended = [], threading.Event(), [], time.monotonic(), None
 
         def read():
             try:
@@ -202,19 +203,29 @@ def main():
                     if not some:
                         break
                     out.append(some)
-                    if show:
+                    if show and p not in stood:
                         sys.stdout.buffer.write(some)
                         sys.stdout.buffer.flush()
+            except BaseException as e:
+                wrong.append(e)
             finally:
                 whole.set()
         threading.Thread(target=read, daemon=True).start()
         # Its output ends only when everybody who has it is gone, so also what the suite left running.
-        while p.poll() is None or not whole.is_set():
-            if a.limit and time.monotonic() - began > a.limit * 60:
+        while True:
+            if wrong:   # nobody reads on, so not all of it is known, and the suite would wait for ever
+                raise wrong[0]
+            if p.poll() is not None:
+                if whole.is_set():
+                    break
+                ended = ended or time.monotonic()
+            now = time.monotonic()
+            if a.limit and (now - began > a.limit * 60 or ended and now - ended > min(AFTER_ITS_END, a.limit) * 60):
                 return stands(name, p, out, whole, show)
-            if not whole.wait(0.2):
-                continue
-            time.sleep(0.02)
+            if whole.wait(0.2):
+                time.sleep(0.02)
+        if wrong:
+            raise wrong[0]
         p.stdout.close()
         running.discard(p)
         out, there = b"".join(out), os.path.exists(end)
@@ -232,7 +243,7 @@ def main():
 
     def stands(name, p, out, whole, show):
         """The suite P took too long: it is ended, and what still has its output is not waited for."""
-        why = "not at its end after %g minutes" % a.limit if p.poll() is None else "exit %d, but after %g minutes something it started still has its output" % (p.returncode, a.limit)
+        why = "not at its end after %g minutes" % a.limit if p.poll() is None else "exit %d, but %g minutes later something it started still has its output" % (p.returncode, min(AFTER_ITS_END, a.limit))
         there = still_there(p.pid, os.path.join(root, name.replace(":", "-")))
         if p.poll() is None:
             p.terminate()   # it ends its nodes
@@ -244,7 +255,7 @@ def main():
         whole.wait(5)
         running.discard(p)
         stood.append(p)   # kept: if its pipe were closed here, the thread that still reads could get another suite's
-        said = ("\n%s: %s. What ran then:\n%s\n" % (name, why, "\n".join("  " + x for x in there) or "  nothing")).encode(errors="replace")
+        said = ("\n%s: %s. What ran then:\n%s\n" % (name, why, "\n".join("  " + x for x in there) or "  nothing found that it started or that names its folder")).encode(errors="replace")
         if show:
             sys.stdout.buffer.write(said)
             sys.stdout.buffer.flush()

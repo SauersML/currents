@@ -1771,7 +1771,7 @@ mod tests {
         assert!(node.refusals_for(&b.public()).is_empty());
         // The store or a file can't be written: that says nothing of the letter, and it is fetched again next time.
         let failed = std::io::Error::from(std::io::ErrorKind::StorageFull);
-        node.note_refused(&two.id, "n1", 0, &anyhow::Error::from(failed).context("a file"));
+        node.note_refused(&two.id, "n1", *node.trust.borrow(), &anyhow::Error::from(failed).context("a file"));
         assert!(!node.refused_from("n1", &two.id));
         // A smaller one that fits brings nothing in a circle: what doesn't fit is put off once more, and then not asked for.
         let used = node.store.rooms().unwrap()[&fmt_key(&b.public())].0;

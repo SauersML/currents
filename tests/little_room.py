@@ -228,18 +228,25 @@ def main():
         shutil.rmtree(disk.data)
         shutil.copytree(keep, disk.data)
 
+    def left(room):
+        """The store as it was, on a disk with just that much room. None, or why that can't be had. Now and then ext4 has the bytes free, and a file of
+        that size doesn't fit all the same; with a new copy of the store it is tried again."""
+        for n in range(4):
+            back()
+            why = disk.leave(room * KB)
+            if not why:
+                return None
+            print("     %d KB, try %d: %s" % (room, n + 1, why), flush=True)
+        return why
+
     def many(room):
         """How often each program starts with that room, in MANY pairs; None if the disk can't be left with it so often."""
         began, starts = time.monotonic(), {"v" + BEFORE: [], "this build": []}
         both = [("v" + BEFORE, before), ("this build", a.bin)]
         for n in range(MANY):
             for word, program in both[::-1] if n % 2 else both:
-                for _ in range(4):
-                    back()
-                    why = disk.leave(room * KB)
-                    if not why:
-                        break
-                else:
+                why = left(room)
+                if why:
                     unmeasured[room] = "in play %d of %d: %s" % (n + 1, MANY, why)
                     print("NOT MEASURED %d KB: %s" % (room, unmeasured[room]), flush=True)
                     return None
@@ -286,8 +293,7 @@ def main():
         for room in ROOMS:
             got = {}
             for word, program in (("v" + BEFORE, before), ("this build", a.bin)):
-                back()
-                why = disk.leave(room * KB)
+                why = left(room)
                 if why:
                     unmeasured[room] = why
                     print("NOT MEASURED %d KB: %s" % (room, why), flush=True)

@@ -599,7 +599,7 @@ mod tests {
     struct Removed { mac: Node, pod: Node, ops: Node, old: Seed, second: Seed, rotation: Event, reveal: Seed, removal: Envelope }
 
     impl Removed {
-        /// `log`: whether the third computer has h.bob's log. `vouched`: whether h.bob vouches in another current for dana, who is at home on the pod.
+        /// `log`: whether the third computer has h.bob's log. `vouched`: whether h.bob vouches in another current for somebody at home on the pod whom nobody knows there.
         fn new(log: bool, vouched: bool) -> Removed {
             let (mac, pod, ops, _, there) = on_two();
             takes_out_dana(&pod, &there);
@@ -614,8 +614,8 @@ mod tests {
             ops.members.write().unwrap().nodes.retain(|n| n.key != fmt_key(&pod.me()));
             if log { assert!(keys(&mac, &ops)); } else { certificates(&mac, &ops); }
             if vouched {
-                mac.new_current(&bob, "tea", &["dana".into(), "ops.fern".into()], "", false).unwrap();
-                let members = mac.vouch_entries("h.bob/tea").unwrap();
+                mac.new_current(&bob, "tea", &["ops.fern".into()], "", false).unwrap();
+                let members = vec![currents_core::current::VouchEntry { name: "zed".into(), sub: "agent:zed".into(), key: fmt_key(&Seed::generate().public()), nodes: vec![fmt_key(&pod.me())] }];
                 mac.current_send(&bob, "h.bob/tea", json!({ "text": "vouched" }), Some(&Change::Vouch { members })).unwrap();
             }
             mac.current_add(&bob, PLAN, &["ops.fern".into()]).unwrap();

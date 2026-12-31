@@ -909,13 +909,12 @@ mod tests {
 {"ext":{"a":"b \" \\"}}"#);
     }
 
-    /// The command takes nine seconds. Meanwhile others write, their names are looked after, and letters come in.
+    /// The command isn't through before all the others are. Meanwhile they write, their names are looked after, and letters come in.
     #[test]
     fn a_slow_guard_holds_up_nobody_else() {
         let (mac, [dana, eve, finn], dir) = with_folder();
-        set(&dir, "h.eve", "touch begun; sleep 9");
+        set(&dir, "h.eve", "touch begun; while [ ! -e go ]; do sleep 0.05; done");
         std::thread::scope(|s| {
-            let t = Instant::now();
             let slow = s.spawn(|| why(mac.send(&eve, &json!({ "to": "dana", "text": "a shell" }))));
             while !dir.join("begun").exists() { std::thread::sleep(Duration::from_millis(10)); }
             let others: Vec<_> = (0..10).map(|i| {
@@ -928,7 +927,8 @@ mod tests {
             let (reef, _) = mac.new_current(&dana, "reef", &["h.eve".into()], "", false).unwrap();
             mac.current_add(&dana, &reef, &["h.finn".into()]).unwrap();
             mac.current_send(&finn, &reef, json!({ "text": "hello" }), None).unwrap();
-            assert!(t.elapsed() < Duration::from_secs(8) && !slow.is_finished(), "{:?}", t.elapsed());
+            assert!(!slow.is_finished(), "they waited for the guard");
+            std::fs::write(dir.join("go"), "").unwrap();
             assert_eq!(slow.join().unwrap(), "it went out");
         });
     }

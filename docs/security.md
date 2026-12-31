@@ -405,10 +405,10 @@ In full:
   answer is still missing. A trusted computer that still has a replaced key of the maker can cause such a hold, too;
   it ends in the same way. A computer that was itself out of touch in that current answers so, and its answer counts
   there only if it is the maker's; it isn't waited for, but then two others who were there must have answered.
-  Versions before 0.5.22 noted no absence: at the first start with a later one, 14 days or more without a letter from
+  Versions before 0.5.23 noted no absence: at the first start with a later one, 14 days or more without a letter from
   another computer count as one, if they ended at most 60 days earlier. So a removal missed longer ago can still be
   missing, and letters from another current that came meanwhile hide such a time. Nobody need have been away then: if
-  the maker's computer is gone, each post there takes the word. A computer with a version before 0.5.22 doesn't say
+  the maker's computer is gone, each post there takes the word. A computer with a version before 0.5.23 doesn't say
   whether it was away: after an absence its answer counts only as the maker's. Where nobody is left but the maker, as
   the computer of whoever was taken out has given the removal, posts go to the maker alone, and the maker's computer
   is still asked. Computers from before 0.5.17 give no such answer. A computer in between can hold back a removal, and
@@ -418,7 +418,7 @@ In full:
 - **Private currents whose computers reach each other only through another one.** That other one counts as contact,
   and so do letters that come through it from a computer that was once reached directly. But whoever writes nothing
   for 14 days, was once reached directly and since then only through another one, counts as out of touch. After a real
-  absence, or 14 days without a letter before the update to 0.5.22, no answer gets through there, as only a direct
+  absence, or 14 days without a letter before the update to 0.5.23, no answer gets through there, as only a direct
   connection carries one. Then each post is refused, with the names of who would get it and the word that sends it.
   What helps: that word; the maker's computer and this one connecting directly, if they can; or a new current with the
   right people. In a quiet current nobody need have been away for that: this computer can't tell. An answer that other

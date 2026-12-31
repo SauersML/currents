@@ -132,7 +132,8 @@ for everything older than two weeks.
 by the node that wrote it. That holds whether or not the serving node can read it. Newer envelopes are served by every
 node as before. With `"relay_days": 0` nothing is dropped, so everything is served.
 
-**Cost:** a node offline longer than `relay_days` catches up old mail only from its writer.
+**Cost:** a node offline longer than `relay_days` catches up old mail only from its writer. Only changes of who is in
+a private current are given longer, and only to computers they were sealed to: these know who is in it anyway.
 
 ### 4. `who` timed private mail
 

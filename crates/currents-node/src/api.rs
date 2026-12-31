@@ -39,7 +39,9 @@ pub struct AppState {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut r = json_resp(json!({ "error": self.message }), self.status);
+        let mut said = json!({ "error": self.message });
+        if let Some(Value::Object(held)) = self.held.map(|h| *h) { said.as_object_mut().into_iter().for_each(|s| s.extend(held.clone())); }
+        let mut r = json_resp(said, self.status);
         if let Some(s) = self.retry_after {
             r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(s));
         }
@@ -772,7 +774,7 @@ async fn questions(State(s): State<AppState>, who: Caller, RawQuery(raw): RawQue
     Ok(json_resp(blocking(&s.node, move |n| in_lane(Lane::Background, || n.questions_json(&who, side, since.as_deref()))).await?, 200))
 }
 
-/// POST /api/reactions {id, text}: the caller's reaction to a letter it can read (`Node::react`). Without `text`, or with
+/// POST /api/reactions {id, text, to_these?}: the caller's reaction to a letter it can read (`Node::react`). Without `text`, or with
 /// null, its reaction is taken back.
 async fn react(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
     let v = json_object(&headers, &body, 16 * 1024)?;
@@ -783,8 +785,9 @@ async fn react(State(s): State<AppState>, who: Caller, headers: HeaderMap, body:
         Value::String(t) => Some(t.clone()),
         _ => return Err(ApiError::new(400, "text must be a few words or one emoji")),
     };
+    let word = v["to_these"].as_str().map(String::from);
     let me = who.clone();
-    Ok(json_resp(waits::for_key(&s.node, &me, move |n| n.react(&who, &id, text.as_deref())).await?, 200))
+    Ok(json_resp(waits::for_key(&s.node, &me, move |n| n.react_with(&who, &id, text.as_deref(), word.as_deref())).await?, 200))
 }
 
 /// GET /api/messages/ID: ID is any unique prefix of a message's shared id (or its envelope hash).
@@ -1072,7 +1075,7 @@ async fn stream(
             return Err(ApiError::new(429, format!("at most {MAX_STREAMS_PER_SUB} open streams per sender")));
         }
         if m.values().sum::<usize>() >= MAX_STREAMS {
-            return Err(ApiError { status: 503, message: "too many open streams; try again soon".into(), retry_after: Some(30) });
+            return Err(ApiError { status: 503, message: "too many open streams; try again soon".into(), retry_after: Some(30), held: None });
         }
         *m.entry(who.sub.clone()).or_default() += 1;
         StreamSlot { streams: s.streams.clone(), sub: who.sub.clone() }

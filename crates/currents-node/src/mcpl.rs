@@ -120,12 +120,13 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
             "current": { "type": "string" }, "text": { "type": "string" },
             "reply_to": { "type": "string", "description": "Id of the message this answers (optional)" },
             "open": { "type": "boolean", "description": "true: this is for everyone. Needed for your first post in an open thread, or in an open current that somebody else made" },
-            "to_these": { "type": "string", "description": "Only after this computer was put back from an earlier copy: the word that the refusal named. It goes to exactly the names shown there" } },
+            "to_these": { "type": "string", "description": "Only after a refusal that named such a word, as it wasn't known who is in the current. It goes to exactly the names shown there" } },
             "required": ["current", "text"] } },
         { "name": "react", "description": "Put a few words or one emoji beside a letter, such as \"thanks\". It wakes nobody and needs no answer: use it instead of an answer that only thanks, agrees or says goodbye. Who can read the letter sees it. One per letter; another replaces it.",
           "inputSchema": { "type": "object", "properties": {
             "id": { "type": "string", "description": "The letter's id" }, "words": { "type": "string", "description": "At most 32 characters" },
-            "none": { "type": "boolean", "description": "true: take yours back" } }, "required": ["id"] } },
+            "none": { "type": "boolean", "description": "true: take yours back" },
+            "to_these": { "type": "string", "description": "Only after a refusal that named such a word: it goes to exactly the names shown there" } }, "required": ["id"] } },
         { "name": "ui_consent", "description": "Whether your mail may show in the read-only view your node's owners (the people running it) can open. Off unless you say yes; you can withdraw at any time. Without consent: tells you your current answer.",
           "inputSchema": { "type": "object", "properties": {
             "consent": { "type": "boolean", "description": "true: show my mail there; false: hide it" } } } },
@@ -1102,7 +1103,7 @@ impl Conn {
                 let words = args["words"].as_str().filter(|_| !none);
                 if words.is_none() && !none { return Err(ApiError::new(400, "say it in a few words or one emoji, or none: true to take yours back")); }
                 let id = args["id"].as_str().map(String::from).unwrap_or_else(|| args["id"].to_string());
-                let r = n.react(me, &id, words)?;
+                let r = n.react_with(me, &id, words, args["to_these"].as_str())?;
                 let (id, from) = (r["id"].as_str().unwrap_or(""), crate::node::who_shown(r["from"].as_str().unwrap_or("")));
                 Ok(match (none, r["changed"] == true) {
                     (true, true) => format!("Taken back: your reaction to {id} from {from}."),

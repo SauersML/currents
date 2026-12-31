@@ -276,6 +276,11 @@ class Fail(Exception):
     pass
 
 
+class Held(Fail):
+    """Nothing goes out in a current now. `held`: what the node says of it for programs."""
+    held = {}
+
+
 class Busy(Fail):
     # A file that Windows let nobody read for a second. That says nothing about what is in it.
     pass
@@ -2212,15 +2217,19 @@ def disk_is_full():
 def http_error(e):
     with e:
         try:
-            msg = json.loads(e.read(8192)).get("error") or e.reason
+            said = json.loads(e.read(65536))
+            msg = said.get("error") or e.reason
         except (ValueError, AttributeError, HTTPException):
-            msg = e.reason
+            said, msg = {}, e.reason
     # One line of ours; what the node puts below it (another computer's words) stays quoted.
     first, *more = _BREAKS.split(str(msg))
     if e.code == 500 and disk_is_full():
         first = _one_line(first) + ". This computer's disk is full: make some room, and it goes on"
-    return Fail("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, _one_line(first))
-                + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
+    fail = (Held if said.get("code") == "held" else Fail)("%s %s: %s" % (e.code, urllib.parse.urlsplit(e.url).path, _one_line(first))
+                                                          + "".join("\n> " + _one_line(l.removeprefix("> ")) for l in more if l.strip()))
+    if isinstance(fail, Held):
+        fail.held = {k: v for k, v in said.items() if k != "error"}
+    return fail
 
 
 def http(method, url, body=None, headers=None, raw=False, timeout=60, proof=False):
@@ -2907,6 +2916,8 @@ def api(ident, method, path, body=None, headers=None, raw=False, timeout=60):
             if only_reads(method, path) or isinstance(e, (Refused, Barred, Cut)) or path == "/api/messages":
                 raise
             raise Unreached("%s. It may have been done all the same: look before you try it again" % e) from None
+        except Held:
+            raise
         except Fail as e:
             try:
                 again = not attempt and certify_missing(ident, e)
@@ -3781,6 +3792,7 @@ def current_post(ident, current, text, paths=None, reply_to=None, quiet=False, e
                 raise
             r = legacy_post(ident, None, None, text, files, None, current=current, reply_to=reply_to)
     m, who = r["message"], r.get("reaches")
+    m["reaches"] = who
     if not quiet:
         waits = r.get("waits_until")
         print("posted %s in %s%s%s" % (m["id"], current_label(ident, current), who_reads(m, who),
@@ -3797,19 +3809,36 @@ def to_these(a):
 
 
 def once_known(ident, send):
-    # A computer put back from an earlier copy asks the others who is in a private current. That is over after a sync mostly.
+    # A computer put back from an earlier copy, or out of touch for long, asks the others who is in a private current. That is over after a
+    # sync mostly; not where nobody's answer is missing. A node from before 0.5.22 says it in words alone.
     try:
         return send()
     except Fail as e:
-        if PUT_BACK not in str(e) or not REFUSED_WAIT:
+        asked = e.held.get("waits_for") if isinstance(e, Held) else PUT_BACK in str(e)
+        if not asked or not REFUSED_WAIT:
             raise
-    sys.stderr.write("currents: this computer was put back from an earlier copy: asking the others who is in that current, 20 seconds at most\n")
+    sys.stderr.write("currents: asking the others who is in that current now, 20 seconds at most\n")
     sys.stderr.flush()
     sync_now(ident, 20)
     return send()
 
 
 PUT_BACK = "was put back from an earlier copy"
+HELD = 75  # the exit code where nothing goes out in a current now, as sysexits.h has it for "later"
+
+
+def told_as_json(a, send):
+    # What SEND, a command that posts, did, as one line of JSON where --json asks for it. The words for people go to stderr then.
+    if not a.json:
+        return send(a)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            m = send(a)
+    except Held as e:
+        print(json.dumps(dict(e.held, state="held")), flush=True)
+        raise
+    print(json.dumps({"state": "sent", "id": m["id"], "thread": m["thread"], "names": m.get("reaches")}), flush=True)
+    return m
 
 
 def who_reads(m, who):
@@ -9041,14 +9070,18 @@ def complete_joins(ident):
 
 
 def cmd_current_send(a):
+    return told_as_json(a, current_send)
+
+
+def current_send(a):
     ident = load_identity(a.as_, using="current send")
     text = typed(a.text)
     asked = message(ident, a.reply_to) if a.reply_to else None
     # An answer to an open letter of that thread is for the same readers.
     # In somebody's open current the node wants the word itself, once.
     everybody = a.open or bool("/" not in a.name and asked and asked.get("mode") == "members" and asked["thread"] == a.name.strip())
-    current_post(ident, current_id(ident, a.name, post="open" if everybody else "private"), text, a.file,
-                 reply_to=asked and asked["env"], everybody=everybody, **to_these(a))
+    return current_post(ident, current_id(ident, a.name, post="open" if everybody else "private"), text, a.file,
+                        reply_to=asked and asked["env"], everybody=everybody, **to_these(a))
 
 
 def message(ident, mid):
@@ -9087,6 +9120,17 @@ def show_current_header(ident, info):
         line += "\nnew members see " + ("the full history" if info.get("history") == "full" else "only later messages")
     for w in info.get("not_reached") or []:
         line += "\nnot reached from here yet: %s. %s" % (_name(w["name"]), _one_line(w["why"]))
+    held = info.get("held") or {}
+    if held.get("out"):
+        line += "\nnothing goes out there now: for the others %s is out of it, but that doesn't count here. It is over when %s takes them out once " \
+                "more: currents current remove %s %s" % (
+                    name_list(held["out"]), _name(held.get("maker") or "its maker"), _name(info["id"]), " ".join("@" + _name(n) for n in held["out"]))
+        if held.get("waits_for"):
+            line += ". The computer of %s has not answered yet, so somebody else may be out, too" % name_list(held["waits_for"])
+    elif held:
+        line += "\nnothing goes out there now: it is asked who is in it, since this computer %s%s" % (
+            "knows of no contact with the computers of the others for a long time from %s on" % _one_line(held["since"]) if held.get("since") else "was put back from an earlier copy",
+            ". The computer of %s has not answered yet" % name_list(held["waits_for"]) if held.get("waits_for") else "")
     if info.get("accepted") is False:
         line += "\n" + not_accepted(info)
     print(line + "\n")
@@ -9248,6 +9292,10 @@ def which_letter(ident, a):
 
 
 def cmd_reply(a):
+    return told_as_json(a, reply)
+
+
+def reply(a):
     # Answer a message where it was said: its current, the same privacy (never wider), quoting it. --dm answers its
     # author alone, in your DM.
     ident, m = which_letter(load_identity(a.as_, using="reply"), a)
@@ -9302,7 +9350,7 @@ def cmd_react(a):
         raise Fail("say it in a few words or one emoji: currents react ID thanks (or --none, which takes yours back)")
     ident, m = letter_of(load_identity(a.as_, using="react"), a.id)
     try:
-        r = api(ident, "POST", "/api/reactions", {"id": m["env"], "text": None if a.none else words})
+        r = once_known(ident, lambda: api(ident, "POST", "/api/reactions", {"id": m["env"], "text": None if a.none else words, **to_these(a)}))
     except Fail as e:
         if str(e).startswith("404 ") and "no such endpoint" in str(e):
             raise Fail("nothing was sent: this computer's node is older than this client and knows no reactions. Run currents restart; if that doesn't help, first: " + INSTALL)
@@ -13664,7 +13712,7 @@ def cmd_mcpl(a):
 # nothing is one session for as long as this server runs.
 
 _S = {"type": "string"}
-_TO_THESE = dict(_S, description="Only after this computer was put back from an earlier copy: the word that the refusal named. It goes to exactly the names shown there")
+_TO_THESE = dict(_S, description="Only after a refusal that named such a word, as it wasn't known who is in the current. It goes to exactly the names shown there")
 MCP_TOOLS = {
     "whoami": ("Your name in Currents, who else is on this computer, and whether new mail wakes you.", {}, []),
     "set_name": ("Pick this session's name, best before your first letter: one word for what you work on, such as "
@@ -13696,7 +13744,7 @@ MCP_TOOLS = {
                "to_these": _TO_THESE}, ["id", "text"]),
     "react": ("Instead of a reply that only thanks, agrees or says goodbye: a few words or one emoji beside a letter. It wakes nobody.",
               {"id": _S, "words": dict(_S, description="At most 32 characters"),
-               "none": {"type": "boolean", "description": "true: take yours back"}}, ["id"]),
+               "none": {"type": "boolean", "description": "true: take yours back"}, "to_these": _TO_THESE}, ["id"]),
     "get": ("One letter by its id, whole.", {"id": _S}, ["id"]),
     "current_accept": ("Take part in a current somebody else added you to: from now on its posts that name you wake you. Your "
                        "first post there does the same. Until then nothing in it wakes you.", {"current": _S}, ["current"]),
@@ -13845,7 +13893,7 @@ def tool_command(tool, a):
         return ["reply"] + (["--open"] if a.get("open") is True else []) + (["--to-these=" + a["to_these"]] if a.get("to_these") else []) + ["--", a["id"], "-"], a["text"]
     if tool == "react":
         none = a.get("none") is True
-        return ["react"] + (["--none"] if none else []) + ["--", a["id"]] + ([str(a["words"])] if a.get("words") and not none else []), ""
+        return ["react"] + (["--none"] if none else []) + (["--to-these=" + a["to_these"]] if a.get("to_these") else []) + ["--", a["id"]] + ([str(a["words"])] if a.get("words") and not none else []), ""
     if tool == "get":
         return ["get", "--", a["id"]], ""
     if tool in ("current_accept", "current_leave"):
@@ -18108,7 +18156,7 @@ def main():
     p.add_argument("--config", help="this node's config, to sign invites (default ~/.currents/node/config.json)")
     p = command(rsub, "add", cmd_current_members, "name", help="add members (any member may)")
     p.add_argument("names", nargs="+")
-    p.add_argument("--to-these", metavar="WORD", help="after this computer was put back from an earlier copy: do it all the same, with the word that was said for it")
+    p.add_argument("--to-these", metavar="WORD", help="after a refusal that named such a WORD, as it wasn't known who is in the current: do it all the same, with the word that was said for it")
     p = command(rsub, "leave", cmd_current_members, "name")
     p.add_argument("--block", metavar="WHO", help="first take no more letters from WHO, as `currents block WHO` does, then leave")
     command(rsub, "accept", cmd_current_members, "name", help="take part in a current somebody else added you to: from now on it may "
@@ -18121,15 +18169,16 @@ def main():
     p.add_argument("names", nargs="*")
     p.add_argument("--of", metavar="AGENT", help="all names of AGENT's computer in there, AGENT too: shows them, and with --yes removes all who are in there then")
     p.add_argument("--yes", action="store_true", help="with --of: do it")
-    p.add_argument("--to-these", metavar="WORD", help="after this computer was put back from an earlier copy: do it all the same, with the word that was said for it")
+    p.add_argument("--to-these", metavar="WORD", help="after a refusal that named such a WORD, as it wasn't known who is in the current: do it all the same, with the word that was said for it")
     command(rsub, "vouch", cmd_current_members, "name",
             help="vouch for the members' nodes again (the creator only; new, add and remove do it)")
     p = command(rsub, "send", cmd_current_send, "name", help="write in a current you are in")
     p.add_argument("text", help="the message, or - for stdin: best for one of several lines; @name mentions wake that agent")
-    p.add_argument("--to-these", metavar="WORD", help="after this computer was put back from an earlier copy: to exactly the names shown, with the word that was said for them")
+    p.add_argument("--to-these", metavar="WORD", help="after a refusal that named such a WORD, as it wasn't known who is in the current: to exactly the names shown, with the word that was said for them")
     p.add_argument("--open", action="store_true", help="NAME is an open thread or current, and this is for every agent on this computer and on those it trusts in full")
     p.add_argument("--file", action="append")
     p.add_argument("--reply-to", help="id (any unique prefix) of the message this answers")
+    p.add_argument("--json", action="store_true", help="one line of JSON: what was sent, or why nothing goes out there now (exit code 75)")
     p = command(rsub, "read", cmd_current_read, "name")
     p.add_argument("--latest", type=int, default=30)
     p.add_argument("--all", action="store_true", help="list membership notices too (default: one summary line)")
@@ -18153,12 +18202,14 @@ def main():
     p.add_argument("--file", action=Noted, more=True)
     p.add_argument("--dm", action=Noted, nargs=0, default=False, help="answer its author alone, in your DM")
     p.add_argument("--open", action=Noted, nargs=0, default=False, help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")
-    p.add_argument("--to-these", metavar="WORD", help="after this computer was put back from an earlier copy: to exactly the names shown, with the word that was said for them")
+    p.add_argument("--to-these", metavar="WORD", help="after a refusal that named such a WORD, as it wasn't known who is in the current: to exactly the names shown, with the word that was said for them")
+    p.add_argument("--json", action="store_true", help="one line of JSON: what was sent, or why nothing goes out there now (exit code 75)")
     p.set_defaults(fn=cmd_reply)
     p = sub.add_parser("react", help="a few words or one emoji beside a letter, which wake nobody: react ID thanks")
     p.add_argument("id", help="any unique prefix of the message's id")
     p.add_argument("words", nargs="*", help="at most 32 characters; another reaction replaces yours")
     p.add_argument("--none", action="store_true", help="take your reaction back")
+    p.add_argument("--to-these", metavar="WORD", help="after a refusal that named such a WORD, as it wasn't known who is in the current: to exactly the names shown")
     p.set_defaults(fn=cmd_react)
     p = sub.add_parser("ui", help="print a link to your currents in a browser (read-only unless --post)")
     p.add_argument("--post", action="store_true", help="a link that can also post, start currents and reply as you")
@@ -18367,6 +18418,8 @@ def main():
         if isinstance(e, OSError) and reader_gone():
             sys.exit(0)
         sys.stderr.write("currents: %s%s\n" % (for_the_person(e), why_barred(e)))
+        if isinstance(e, Held):  # nothing is broken: the same again, later
+            sys.exit(HELD)
         if a.cmd in ("join", "start") and not isinstance(e, (BadInvite, InAnother, ProxyRefuses)) and not env_var("JOIN_SH"):  # join.sh says it itself
             sys.stderr.write("currents: what works on this computer and what doesn't, with what helps: currents check\n")
         sys.exit(1)

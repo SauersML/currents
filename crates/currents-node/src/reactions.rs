@@ -260,6 +260,11 @@ impl Node {
 
     /// Reacts to the letter `id` as `who`; None takes the reaction back. The API's answer.
     pub fn react(&self, who: &Caller, id: &str, text: Option<&str>) -> Result<Value, ApiError> {
+        self.react_with(who, id, text, None)
+    }
+
+    /// The same, with the word that lets it go to exactly the names shown while its current is held (`put_back`).
+    pub fn react_with(&self, who: &Caller, id: &str, text: Option<&str>, word: Option<&str>) -> Result<Value, ApiError> {
         if !self.active(who) { return Err(ApiError::new(401, "session expired or membership changed")); }
         let words = match text.map(clean) {
             None => String::new(),
@@ -277,14 +282,14 @@ impl Node {
         if before.clone().unwrap_or_default() == words {
             return Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": false }));
         }
-        let mode = self.reaction_readers(who, &letter)?.1;
+        let mode = self.reaction_readers(who, &letter, word)?.1;
         self.rate_own(who, "reaction")?;
         let at = currents_core::now_ts();
         let meta = json!({ "receipt": { "of": NO_LETTER, "kind": "delivered", "at": at },
                            "ext": { EXT: { "of": letter.env_id, "text": words } } }).to_string();
         let body = json!({ "to": if mode == "members" { "all" } else { letter.sender.as_str() }, "thread": RECEIPTS_THREAD, "mode": mode,
                            "text": own_text(&letter.env_id, &at), "meta": meta, "delay_s": self.opts.send_delay_s });
-        self.post_to(who, &body, Some(&|| Ok(self.reaction_readers(who, &letter)?.0))).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
+        self.post_to(who, &body, Some(&|| Ok(self.reaction_readers(who, &letter, word)?.0))).inspect_err(|_| self.unrate(&who.sub, "reaction"))?;
         Ok(json!({ "id": short, "from": letter.sender, "text": words, "changed": true, "open": mode == "members" }))
     }
 
@@ -298,13 +303,12 @@ impl Node {
     }
 
     /// The keys of those who can read `letter` now, and the mode of what is sealed to them.
-    fn reaction_readers(&self, who: &Caller, letter: &Row) -> Result<(Vec<currents_core::keys::PublicKey>, &'static str), ApiError> {
+    fn reaction_readers(&self, who: &Caller, letter: &Row, word: Option<&str>) -> Result<(Vec<currents_core::keys::PublicKey>, &'static str), ApiError> {
         let (list, agents) = (self.members.read().unwrap().clone(), self.agents());
         let current = posted_in(letter);
         let plan = current.as_deref().map(|c| self.current_plan(c, &who.name, None, &list, &agents)).transpose()?;
         if let (Some(c), Some(p)) = (&current, &plan) {
-            self.may_seal_in(c, None, p.names.as_deref(), &p.keys, None, None)
-                .map_err(|e| ApiError::new(e.status, format!("{}. A reaction has no such word: an answer has (currents reply ID TEXT --to-these WORD)", e.message)))?;
+            self.may_seal_in(c, None, p.names.as_deref(), &p.keys, word, None).map_err(|e| self.was_refused(who, c, e))?;
         }
         if letter.mode != "private" {
             let keys = match plan {

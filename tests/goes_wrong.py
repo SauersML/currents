@@ -371,6 +371,8 @@ def start_without_room(net):
         with open(note) as f:
             left = f.read()
     check("it leaves word in its folder that it waits, for the client", left.split()[:1] == [str(node.proc.pid)], left)
+    enough = int((left.split() + ["0"] * 3)[2])
+    check("and how much room is enough: for the log beside its store, and some more", enough >= (1 << 20) and "%d MB are enough" % -(-enough // 10 ** 6) in words(), (left, words()[-900:]))
     time.sleep(12)  # it has looked for room once by then
     check("it waits, says it once, and answers nobody", node.proc.poll() is None and words().count("can't start") == 1 and not node._up(), words()[-1500:])
     if node.proc.poll() is None:

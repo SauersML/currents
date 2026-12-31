@@ -2447,7 +2447,7 @@ def wake_own_node():
         return False
     if runs_node(config) or service_file(config):
         if not room_to_start(config, 1 << 20):
-            raise Fail(NO_START + BY_ITSELF)
+            raise Fail(NO_START + by_itself(config))
         return False
     try:
         exe = node_program(None, config)
@@ -4590,7 +4590,7 @@ def came_up(config):
         if time.monotonic() - began >= (60 if runs_node(config) else REFUSED_WAIT if may else 0):
             return False
         if time.monotonic() - began > 5 and not room_to_start(config, 1 << 20):
-            raise Fail(NO_START + BY_ITSELF)
+            raise Fail(NO_START + by_itself(config))
         time.sleep(0.2)
     return True
 
@@ -4795,7 +4795,10 @@ def make_room(config):
 NO_START = "this computer's disk is full, or this user has no room left on it, and without room the node can't start. The mail that is here is left as it is"
 
 
-BY_ITSELF = ". Make some room, and it starts by itself, after some minutes at most. To try at once: currents restart"
+def by_itself(config):
+    enough = ((waits_for_room(config) or b"").split() + [b""] * 3)[2]  # not of a node from before v0.5.26
+    return ". Make some room, and it starts by itself, after some minutes at most.%s To try at once: currents restart" % (
+        " %d MB are enough." % -(-int(enough) // 10 ** 6) if enough.isdigit() and int(enough) else "")
 
 
 def room_to_start(config, size=64 << 10):
@@ -4840,7 +4843,7 @@ def left_without_room(config, pids):
     if room_to_start(config, 1 << 20 if answers else 64 << 10):  # with less than that the new one might have to wait
         return
     if pids and not answers:  # it waits for room
-        raise Fail(NO_START + BY_ITSELF)
+        raise Fail(NO_START + by_itself(config))
     raise Fail(NO_START + ". " + ("So the one that runs was left as it is, and what is here can be read. " if pids else "")
                + "Make some room, then: currents restart")
 
@@ -4852,7 +4855,7 @@ def start_node(exe, config):
         raise Fail(MOVING if moving() else CUT_OFF)
     if not room_to_start(config):  # nor one that waits for room at each command: its number couldn't be noted
         if node_processes(config):
-            raise Fail(NO_START + BY_ITSELF)
+            raise Fail(NO_START + by_itself(config))
         raise NodeStopped(NO_START + ". Make some room first")
     before_it = waits_for_room(config)
     proc = spawn_node(exe, config)
@@ -4863,7 +4866,7 @@ def start_node(exe, config):
         if proc.poll() is None and time.monotonic() > look:
             look += 10
             if found_no_room(config, before_it):  # what the node waits for
-                raise Fail(NO_START + BY_ITSELF)
+                raise Fail(NO_START + by_itself(config))
         if proc.poll() is not None:
             raise NodeStopped(why_ended(proc, config))
         if own_node_up(config):
@@ -6461,7 +6464,7 @@ def restart_node(a, config):
         if time.monotonic() > look:
             look += 10
             if found_no_room(config, before_it):
-                raise Fail(NO_START + BY_ITSELF)
+                raise Fail(NO_START + by_itself(config))
         if time.monotonic() > until:
             other = others_node(config)
             if by and not other and not node_processes(config):
@@ -7106,7 +7109,7 @@ def start_moved(m, exe, back=False):
         if now - began > look:
             look += 10
             if found_no_room(config, before_it):  # it waits for that
-                raise Fail(NO_START + BY_ITSELF)
+                raise Fail(NO_START + by_itself(config))
         if now - began > 60 and not told:
             told = True
             sys.stderr.write("currents: the node is still starting; with much mail this can take minutes\n")

@@ -58,11 +58,21 @@ const PAUSE: Duration = Duration::from_secs(30);
 pub async fn once_there_is_room(e: &anyhow::Error, folder: &std::path::Path) {
     // A failed start gives back what it took, so this mostly fits; with no room at all the client finds that out itself.
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let _ = std::fs::write(folder.join(WAITS), format!("{} {since}\n", std::process::id()));
+    // Said only where there was less: a start that failed all the same needs more than this knows of.
+    let enough = Some(crate::store::enough_to_start(folder)).filter(|n| !crate::store::surely_room(folder, *n));
+    let _ = std::fs::write(folder.join(WAITS), format!("{} {since} {}\n", std::process::id(), enough.unwrap_or(0)));
+    let said = enough.map_or(String::new(), |n| format!(" {} MB are enough.", n.div_ceil(1_000_000)));
     tracing::error!("this node can't start: the disk is full, or this user or program has reached its limit. The mail in {} is left as it is. \
-                     Make some room, and the node starts by itself, after some minutes at most. This tries at once, and helps if it is a limit on this program (ulimit -f): currents restart ({e:#})", folder.display());
+                     Make some room, and the node starts by itself, after some minutes at most.{said} This tries at once, and helps if it is a limit on this program (ulimit -f): currents restart ({e:#})", folder.display());
     let tried = std::env::var(TRIED).ok().and_then(|n| n.parse().ok()).unwrap_or(0);
-    tokio::time::sleep(before_next(tried)).await;
+    let next = tokio::time::Instant::now() + before_next(tried);
+    // With enough for all that a start can need, it need not wait for its next try.
+    let seems = |n: u64| crate::store::seems_room(folder, n);
+    let mut before = enough.is_none_or(seems);
+    loop {
+        tokio::time::sleep(LOOK).await;
+        if tokio::time::Instant::now() >= next || enough.is_some_and(|n| came(&mut before, || seems(n), || crate::store::surely_room(folder, n))) { break; }
+    }
     while crate::store::still_no_room(folder) { tokio::time::sleep(LOOK).await; }
     tracing::warn!("starting again, as the disk has some room now");
     again_after(count(), tried.saturating_add(1));
@@ -70,7 +80,14 @@ pub async fn once_there_is_room(e: &anyhow::Error, folder: &std::path::Path) {
 
 const LOOK: Duration = Duration::from_secs(10);
 
-/// In the data folder while the node waits for room: its process, and since when. Each wait writes another.
+/// Whether there is room that wasn't there BEFORE: it SEEMS so by a small look, and is SURE by a large trial. That one writes up to 32 MB: under a
+/// quota, which the free space doesn't show, it would take them all from the user's other programs at each look. So only when it begins to seem so.
+fn came(before: &mut bool, seems: impl Fn() -> bool, sure: impl Fn() -> bool) -> bool {
+    let was = std::mem::replace(before, seems());
+    *before && !was && sure()
+}
+
+/// In the data folder while the node waits for room: its process, since when, and how many bytes are enough (0: not known). Each wait writes another.
 const WAITS: &str = "waits-for-room";
 
 /// The store is open, so there was room.
@@ -141,6 +158,24 @@ mod tests {
     #[test]
     fn a_start_that_needs_much_room_is_tried_less_and_less_often() {
         assert_eq!([0, 1, 2, 5, 99].map(|n| before_next(n).as_secs()), [10, 20, 40, 320, 320]);
+    }
+
+    /// The large trial is made once when room seems to come, not at each look.
+    #[test]
+    fn a_large_trial_is_made_only_when_room_seems_to_come() {
+        let trials = std::cell::Cell::new(0);
+        let look = |before: &mut bool, seems: bool, sure: bool| { let c = came(before, || seems, || { trials.set(trials.get() + 1); sure }); (c, trials.get()) };
+        // A quota: the disk has enough all the time, and the trial at the beginning failed.
+        let mut before = true;
+        for _ in 0..30 { assert_eq!(look(&mut before, true, false), (false, 0)); }
+        // A full disk, on which somebody makes room.
+        let mut before = false;
+        for _ in 0..30 { assert_eq!(look(&mut before, false, true), (false, 0)); }
+        assert_eq!(look(&mut before, true, true), (true, 1));
+        // It seemed so, and a quota says no: not tried again until it has seemed otherwise.
+        let mut before = false;
+        for _ in 0..30 { assert_eq!(look(&mut before, true, false), (false, 2)); }
+        assert_eq!((look(&mut before, false, false), look(&mut before, true, true)), ((false, 2), (true, 3)));
     }
 
     /// This test starts itself again: that program reads and writes an encrypted store in eight threads and ends meanwhile. The

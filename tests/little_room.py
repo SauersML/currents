@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A node starts while its disk has a few KB of room, or some hundred. Its store lies on a small disk of its own, and there this build has to start
-wherever v0.5.23 did, from the same store and with the same room. Where it can't, it waits and says why, and no letter is lost.
+wherever v0.5.23 did, from the same store and with the same room. Where it can't, it waits and says why, and how much room is enough. With just that
+it starts by itself, and no letter is lost. The part with the named room is not played on Windows.
 
   python tests/little_room.py --bin NODE --currents clients/currents.py [--workdir DIR]
 
@@ -22,6 +23,7 @@ import json
 import lzma
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -150,6 +152,19 @@ class Disk:
                 return "%d bytes free, and a file of %d %s" % (self.free(), size, "fits" if not right else "doesn't fit")
         wait_for(lambda: self.free() == room, timeout=5)
         return None if self.free() == room else "%d bytes free after the look, not %d" % (self.free(), room)
+
+    def give(self, room):
+        """Leaves ROOM bytes, up to the next block, where there are fewer, while a node waits there. How many there are then, or None if it can't."""
+        free = 0
+        for _ in range(5):   # the node writes a file of its own for a moment, to look for room
+            free = max(free, self.free())
+            time.sleep(0.2)
+        more, filled = max(0, -(-room // BLOCK) * BLOCK - free), os.path.getsize(self.fill)
+        if more > filled:
+            return None
+        self.filling.truncate(filled - more)
+        os.fsync(self.filling.fileno())
+        return free + more
 
     def away(self):
         if self.filling:
@@ -285,11 +300,23 @@ def main():
                     if got[word] == "up":
                         check(what + ": every letter can be read", letters() == sent, letters())
                         check(what + ": the file that looks for room is gone", not os.path.exists(os.path.join(disk.data, "room.tmp")))
-                    elif got[word] == "waits" and not by_itself and not WINDOWS:   # there the next try is another process, which nobody here could end
-                        by_itself = True
+                    elif got[word] == "waits" and not WINDOWS:   # there the next try is another process, which nobody here could end
+                        named = re.search(r" (\d+) MB are enough\.", out)
+                        check(what + ": it says how much room is enough", named, "" if named else out[-1500:])
+                        if named and by_itself:
+                            given = disk.give(int(named[1]) * 10 ** 6)
+                            then = "then the %s MB that it named, %s bytes" % (named[1], given)
+                            if not check("%s, %s: the disk can give them" % (what, then), given):
+                                node.stop()
+                                continue
+                        else:
+                            by_itself, then = True, "then room"
+                            disk.make_room()
+                        began = time.monotonic()
+                        check("%s, %s: it starts by itself" % (what, then), wait_for(node._up, timeout=90)[0], said(0)[-1500:])
+                        print("     after %.0f s, and %d bytes are free" % (time.monotonic() - began, disk.free()), flush=True)
                         disk.make_room()
-                        check(what + ", then room: it starts by itself", wait_for(node._up, timeout=90)[0], out[-1500:])
-                        check(what + ", then room: every letter can be read", letters() == sent, letters())
+                        check("%s, %s: every letter can be read" % (what, then), letters() == sent, letters())
                 node.stop()
             if len(got) == 2:
                 if got["this build"] == "up" or got["v" + BEFORE] != "up":

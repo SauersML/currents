@@ -185,8 +185,9 @@ impl Node {
             how.push(format!("The letter to {} waits here: {why}", shown_name(name)));
         } else {
             let who = if how.is_empty() { "That node".to_string() } else { format!("The computer {}", self.hosts_of(&missing[0].1)) };
-            how.push(format!("{who} has not taken it: it may be down or unreachable. The message stays queued and goes \
-                              out when the node is back"));
+            // It may have come there by way of a third computer: only what is known here is said.
+            how.push(format!("{who} can't be reached directly from here right now, so it is not known whether it has the message: it may be down \
+                              or unreachable. The message stays queued, and if it lacks it, it gets it when it is back"));
         }
         format!("has no delivery receipt from {names}. {}; there is no further notice", how.join(". "))
     }

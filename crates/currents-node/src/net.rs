@@ -5576,6 +5576,22 @@ mod tests {
         Ok(())
     }
 
+    /// The letter came to dana's computer by way of a third one, and no receipt is back: the notice doesn't say that it isn't there.
+    #[test]
+    fn a_letter_that_came_by_a_third_computer_is_not_said_to_be_missing_there() {
+        let (moss, seeds, nodes) = moss_and_others(&["dana"], &["eve"]).unwrap();
+        let (mine, danas) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let who = mine.verify(&crate::node::tests::token(&moss, "moss", &mine)).unwrap();
+        let p = mine.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap();
+        let e: Envelope = serde_json::from_str(&mine.store.envelopes(std::slice::from_ref(&p.row.env_id)).unwrap()[0]).unwrap();
+        assert!(take(&danas, e, "a third computer").is_some() && danas.store.has(&p.row.env_id).unwrap());
+        assert!(!mine.synced.lock().unwrap().contains_key(&seeds[1].public()));
+        let told = told_undelivered(&mine);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("can't be reached directly from here right now, so it is not known whether it has the message"), "{told:?}");
+        assert!(!told[0].contains("has not taken") && !told[0].contains("goes out"), "{told:?}");
+    }
+
     /// A guest hears why a letter was refused only under its own names, by what it is when it asks, and nobody hears of a letter
     /// that another node wrote. Its writers read the same of a name that is here and of one that is not.
     #[test]

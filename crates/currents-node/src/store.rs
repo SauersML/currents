@@ -1521,6 +1521,16 @@ impl Store {
         Ok(out)
     }
 
+    /// Writes a note as `note` does, but waits for the disk: for what decides whether something is held.
+    pub(crate) fn note_for_sure<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut db = self.conn();
+        db.note = true;
+        let tx = db.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Where the store stands: how often it changed, and how often somebody read on in a current.
     pub(crate) fn now(&self) -> (u64, u64) {
         let at = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::SeqCst);
@@ -5626,6 +5636,13 @@ mod tests {
             Ok(db.execute_batch("INSERT INTO settings VALUES ('a', '1'); INSERT INTO settings VALUES ('b', '1')")?)
         }).unwrap());
         assert_eq!((work.flushes, level()), (0, 2));
+        // One for sure waits, and leaves what is kept as it is, too.
+        let stands = s.now();
+        let (work, ()) = s.counts.of(|| s.note_for_sure(|db| {
+            assert_eq!(db.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?, 2);
+            Ok(db.execute_batch("INSERT INTO settings VALUES ('sure', '1')")?)
+        }).unwrap());
+        assert_eq!((work.flushes, level(), s.now()), (1, 2, stands));
         assert!(s.note(|db| Ok(db.execute_batch("INSERT INTO settings VALUES ('c', '1'); INSERT INTO settings VALUES ('a', '1')")?)).is_err());
         assert!(s.has_setting("b")? && !s.has_setting("c")?);
         let (work, done) = s.counts.of(|| s.set_mark("d"));

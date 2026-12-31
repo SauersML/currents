@@ -103,6 +103,34 @@ struct Asked {
     alone: bool,
 }
 
+/// The computers of each agent known here, and the trust file, both as they were at one moment (`Node::known_homes`).
+pub(crate) struct Homes {
+    /// By the name as `norm` gives it. Several agents can have one: then the computers of all of them.
+    by_name: HashMap<String, HashSet<PublicKey>>,
+    list: currents_core::MemberList,
+}
+
+impl Homes {
+    /// The computers of the agents known here by this name.
+    pub(crate) fn at(&self, name: &str) -> Option<&HashSet<PublicKey>> {
+        self.by_name.get(name)
+    }
+
+    /// The computers of `name`, with those in `vouched`. None: there is no agent of that name.
+    fn of(&self, name: &str, vouched: &HashMap<String, HashSet<PublicKey>>) -> Option<HashSet<PublicKey>> {
+        match (self.by_name.get(name), vouched.get(name)) {
+            (Some(a), Some(b)) => Some(a | b),
+            (a, b) => a.or(b).cloned(),
+        }
+    }
+}
+
+fn by_name(agents: &[currents_core::Agent]) -> HashMap<String, HashSet<PublicKey>> {
+    let mut out: HashMap<String, HashSet<PublicKey>> = HashMap::new();
+    for a in agents { out.entry(norm(&a.name)).or_default().extend(a.homes.iter().copied()); }
+    out
+}
+
 impl Asked {
     fn held(hold: Option<Hold>) -> Asked { Asked { hold, ..Default::default() } }
 }
@@ -429,36 +457,56 @@ impl Node {
         Ok(())
     }
 
+    /// Who is at home where, taken once: a look at a current then takes as long as it has members, however many agents are known.
+    pub(crate) fn known_homes(&self) -> Homes {
+        Homes { by_name: self.by_agents(by_name), list: self.members.read().unwrap().clone() }
+    }
+
+    /// The same for `current`: with those whom its maker vouches for.
+    fn homes_with_vouched(&self, current: &str, known: &Homes) -> Result<HashMap<String, HashSet<PublicKey>>> {
+        Ok(by_name(&self.current_vouched(current, &known.list)?))
+    }
+
     /// The computers of whoever made `current`, this one among them if they are at home here, too: somebody is taken out of it from there alone.
     pub(crate) fn maker_homes(&self, current: &str) -> Result<HashSet<PublicKey>> {
+        self.maker_homes_by(current, &self.known_homes())
+    }
+
+    pub(crate) fn maker_homes_by(&self, current: &str, known: &Homes) -> Result<HashSet<PublicKey>> {
         let Some(maker) = creator_of(current).map(norm) else { return Ok(HashSet::new()) };
-        let mut agents = self.agents();
-        agents.extend(self.current_vouched(current, &self.members.read().unwrap().clone())?);
-        Ok(agents.iter().filter(|a| norm(&a.name) == maker).flat_map(|a| a.homes.iter().copied()).collect())
+        Ok(known.of(&maker, &self.homes_with_vouched(current, known)?).unwrap_or_default())
     }
 
     /// Those in `current`, as far as known here, each with the nodes that are their homes; none of those at home here. And those for whom
     /// there is no key here: nothing is sealed to them.
     #[allow(clippy::type_complexity)]
     pub(crate) fn homes_in(&self, current: &str) -> Result<(Vec<(String, HashSet<PublicKey>)>, HashSet<String>)> {
+        self.homes_in_by(current, &self.known_homes())
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn homes_in_by(&self, current: &str, known: &Homes) -> Result<(Vec<(String, HashSet<PublicKey>)>, HashSet<String>)> {
         let Some(state) = self.current_state(current)? else { return Ok(Default::default()) };
-        let list = self.members.read().unwrap().clone();
-        let mut agents = self.agents();
-        agents.extend(self.current_vouched(current, &list)?);
-        let me = self.me();
-        let keyless = state.members.keys().filter(|n| !agents.iter().any(|a| norm(&a.name) == **n)).cloned().collect();
-        let homes = state.members.keys().map(|n| {
-            let homes: HashSet<PublicKey> = agents.iter().filter(|a| norm(&a.name) == *n).flat_map(|a| a.homes.iter().copied()).collect();
-            (n.clone(), homes)
-        }).filter(|(_, homes)| !homes.contains(&me)).collect();
+        let (vouched, me) = (self.homes_with_vouched(current, known)?, self.me());
+        let (mut homes, mut keyless) = (Vec::new(), HashSet::new());
+        for n in state.members.keys() {
+            let of = known.of(n, &vouched);
+            if of.is_none() { keyless.insert(n.clone()); }
+            let of = of.unwrap_or_default();
+            if !of.contains(&me) { homes.push((n.clone(), of)); }
+        }
         Ok((homes, keyless))
     }
 
     /// Whether posts of an open current are sealed to anybody besides those whom this computer trusts in full: members on guests'
     /// computers, and those whom its maker vouches for (`current_plan`).
     pub(crate) fn has_guests(&self, current: &str, state: &currents_core::current::State) -> Result<bool> {
-        let (agents, list) = (self.agents(), self.members.read().unwrap().clone());
-        Ok(agents.iter().any(|a| state.is_member(&a.name) && a.homes.iter().any(|h| list.is_scoped(h))) || !self.current_vouched(current, &list)?.is_empty())
+        self.has_guests_by(current, state, &self.known_homes())
+    }
+
+    pub(crate) fn has_guests_by(&self, current: &str, state: &currents_core::current::State, known: &Homes) -> Result<bool> {
+        let scoped = |n: &String| known.by_name.get(n).is_some_and(|homes| homes.iter().any(|h| known.list.is_scoped(h)));
+        Ok(!known.list.scoped.is_empty() && state.members.keys().any(scoped) || !self.current_vouched(current, &known.list)?.is_empty())
     }
 
     /// Whether changes are still to be asked for.

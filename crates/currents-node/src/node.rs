@@ -1213,6 +1213,17 @@ impl Node {
         self.roster.read().unwrap().clone()
     }
 
+    /// What `f` makes of the agents known here, without a copy of all of them. Requests wait meanwhile.
+    pub(crate) fn by_agents<T>(&self, f: impl FnOnce(&[Agent]) -> T) -> T {
+        f(&self.roster.read().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn know_only(&self, agents: Vec<Agent>) {
+        *self.roster.write().unwrap() = agents;
+        self.trust.send_modify(|g| *g += 1);
+    }
+
     #[cfg(test)]
     pub(crate) fn caller_for_tests(&self, name: &str) -> Caller {
         let seed = self.held().into_iter().find(|(n, _)| n == name).unwrap().1;
@@ -4482,17 +4493,20 @@ impl Node {
     /// Whom the latest vouch names, without names that somebody here has (a known one, a pinned one, one under a trusted
     /// node's names), ids of agents known here, and agents homed at a trusted node (those come from the trust file and
     /// certificates as always).
-    fn vouched_there(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
-        let entries = self.latest_vouch(current, members)?;
+    pub(crate) fn vouched_there(&self, current: &str, members: &MemberList) -> Result<Vec<Agent>> {
+        let mut entries = self.latest_vouch(current, members)?;
         if entries.is_empty() { return Ok(vec![]) }
-        let known = self.agents();
-        let trusted = members.node_keys();
+        // Mostly all of them are known here, so that goes first. It is asked at every post and, after a long absence, for every current.
+        self.by_agents(|known| {
+            let names: HashSet<String> = known.iter().map(|a| norm(&a.name)).chain(members.members.iter().map(|m| norm(&m.name))).collect();
+            let subs: HashSet<&str> = known.iter().map(|a| a.sub.as_str()).collect();
+            entries.retain(|v| !subs.contains(v.sub.as_str()) && !names.contains(&norm(&v.name)));
+        });
+        if entries.is_empty() { return Ok(vec![]) }
+        // Reading a key takes long, and a trust file can have a thousand.
+        let trusted: HashSet<PublicKey> = members.node_keys().into_iter().collect();
         Ok(entries.into_iter().filter_map(|v| {
-            if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| currents_core::addr::same(n, &v.name))
-                || members.nodes.iter().any(|n| n.covers(&v.name))
-                || known.iter().any(|a| a.sub == v.sub) {
-                return None;
-            }
+            if members.nodes.iter().any(|n| n.covers(&v.name)) { return None; }
             let key = parse_key(&v.key).ok()?;
             let homes: Vec<PublicKey> = v.nodes.iter().filter_map(|n| parse_key(n).ok()).collect();
             if homes.is_empty() || homes.iter().any(|h| trusted.contains(h)) {

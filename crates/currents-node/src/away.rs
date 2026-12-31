@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use currents_core::addr::norm;
-use currents_core::current::{dm_pair, Event};
+use currents_core::current::{creator_of, dm_pair, Event};
 use currents_core::envelope::{Envelope, Opened};
 use currents_core::keys::{fmt_key, PublicKey};
 use currents_core::MemberList;
@@ -18,6 +18,7 @@ use currents_core::now_millis;
 use rusqlite::{params, OptionalExtension};
 
 use crate::node::Node;
+use crate::put_back::Homes;
 use crate::store::Store;
 
 const TABLE: &str = "
@@ -95,23 +96,23 @@ impl Store {
     /// `letters`: whether that computer is trusted in full, so that the letters it passes on count for those who wrote them. A computer
     /// that this one never reached itself gets no row by them.
     fn note_exchange(&self, node: &str, at: i64, letters: bool) -> Result<()> {
-        let mut db = self.conn();
-        let tx = db.transaction()?;
-        tx.execute("INSERT INTO last_exchange (node, at) VALUES (?, ?) ON CONFLICT DO UPDATE SET at = excluded.at, stands = 0", params![node, at])?;
-        // From here on what is noted counts. One that this computer never reaches itself, as others pass its letters on, would seem away for good.
-        tx.execute("DELETE FROM last_exchange WHERE stands", [])?;
-        if letters {
-            let now = now_millis();
-            let first = currents_core::ts_from_millis(now - crate::store::RELAY_DAYS as i64 * 86_400_000);
-            let wrote: Vec<(String, String)> = tx.prepare_cached("SELECT node, max(ts) FROM messages WHERE day >= ? AND day != 'local' GROUP BY node")?
-                .query_map([&first[..10]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            for (of, ts) in wrote {
-                let (Ok(of), Some(ts)) = (currents_core::keys::parse_key(&of), currents_core::parse_ts(&ts)) else { continue };
-                tx.execute("UPDATE last_exchange SET at = max(at, ?) WHERE node = ?", params![ts.min(now), fmt_key(&of)])?;
+        // It waits for the disk: without the last contact a second absence would look like the first, and that one can be settled.
+        self.note_for_sure(|tx| {
+            tx.execute("INSERT INTO last_exchange (node, at) VALUES (?, ?) ON CONFLICT DO UPDATE SET at = excluded.at, stands = 0", params![node, at])?;
+            // From here on what is noted counts. One that this computer never reaches itself, as others pass its letters on, would seem away for good.
+            tx.execute("DELETE FROM last_exchange WHERE stands", [])?;
+            if letters {
+                let now = now_millis();
+                let first = currents_core::ts_from_millis(now - crate::store::RELAY_DAYS as i64 * 86_400_000);
+                let wrote: Vec<(String, String)> = tx.prepare_cached("SELECT node, max(ts) FROM messages WHERE day >= ? AND day != 'local' GROUP BY node")?
+                    .query_map([&first[..10]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                for (of, ts) in wrote {
+                    let (Ok(of), Some(ts)) = (currents_core::keys::parse_key(&of), currents_core::parse_ts(&ts)) else { continue };
+                    tx.execute("UPDATE last_exchange SET at = max(at, ?) WHERE node = ?", params![ts.min(now), fmt_key(&of)])?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The last stretch of `long` ms or more in which no letter came from another computer than `me`, before one that did: its begin and its end.
@@ -163,7 +164,8 @@ impl Node {
         let last = self.store.last_exchange(&key)?;
         if last.is_some_and(|l| l <= now && at < l.saturating_add(NOTE_EVERY)) { return Ok(()); }
         if self.store.exchanges()?.1.is_some_and(|l| self.is_long(l, now)) {
-            for current in self.store.event_threads()? { self.look_if_away(&current)?; }
+            let known = self.known_homes();
+            for current in self.store.event_threads()? { self.keep_if_away(&current, self.out_of_touch_by(&current, || &known)?)?; }
         }
         let full = { let list = self.members.read().unwrap(); list.is_node(peer) && !list.is_scoped(peer) };
         self.store.note_exchange(&key, at.min(now), full)
@@ -190,18 +192,34 @@ impl Node {
 
     /// The computers of the others in `current` and of its maker, if somebody else than an agent here can take somebody out of it, and that matters.
     fn others_homes(&self, current: &str) -> Result<Option<HashSet<PublicKey>>> {
+        let known = self.known_homes();
+        let Some(maker) = self.maker_elsewhere(current, &known)? else { return Ok(None) };
+        let homes = self.homes_with(current, maker, &known)?;
+        Ok((!homes.is_empty()).then_some(homes))
+    }
+
+    /// The computers of the maker of `current` besides this one, none if they aren't known. None where nobody elsewhere can take somebody out of it, or where that doesn't matter.
+    fn maker_elsewhere(&self, current: &str, known: &Homes) -> Result<Option<HashSet<PublicKey>>> {
         if dm_pair(current).is_some() { return Ok(None); }
         let Some(state) = self.current_state(current)?.filter(|s| s.created) else { return Ok(None) };
-        if !state.private() && !self.has_guests(current, &state)? { return Ok(None); }
-        let (me, maker) = (self.me(), self.maker_homes(current)?);
-        if maker.contains(&me) && maker.len() == 1 { return Ok(None); }
-        let homes: HashSet<PublicKey> = self.homes_in(current)?.0.into_iter().flat_map(|(_, h)| h).chain(maker).filter(|h| *h != me).collect();
-        Ok((!homes.is_empty()).then_some(homes))
+        if !state.private() && !self.has_guests_by(current, &state, known)? { return Ok(None); }
+        let (me, mut maker) = (self.me(), self.maker_homes_by(current, known)?);
+        if maker.remove(&me) && maker.is_empty() { return Ok(None); }
+        Ok(Some(maker))
+    }
+
+    fn homes_with(&self, current: &str, maker: HashSet<PublicKey>, known: &Homes) -> Result<HashSet<PublicKey>> {
+        let me = self.me();
+        Ok(self.homes_in_by(current, known)?.0.into_iter().flat_map(|(_, h)| h).chain(maker).filter(|h| *h != me).collect())
     }
 
     /// Keeps the sign that `current` was out of touch, if it was.
     pub(crate) fn look_if_away(&self, current: &str) -> Result<()> {
-        if let Some(since) = self.out_of_touch(current)? {
+        self.keep_if_away(current, self.out_of_touch(current)?)
+    }
+
+    fn keep_if_away(&self, current: &str, since: Option<i64>) -> Result<()> {
+        if let Some(since) = since {
             if self.store.away_sign(current, since, now_millis())? {
                 tracing::warn!("no computer of the others in {current} was reached since {}: it is asked who is in it", currents_core::ts_from_millis(since));
             }
@@ -212,16 +230,35 @@ impl Node {
     /// Since when no computer of the others in `current` was reached and no letter of theirs came, if that is long ago. None where its maker is at home here alone: nobody
     /// else takes somebody out.
     pub(crate) fn out_of_touch(&self, current: &str) -> Result<Option<i64>> {
+        let known = std::cell::OnceCell::new();
+        self.out_of_touch_by(current, || known.get_or_init(|| self.known_homes()))
+    }
+
+    fn out_of_touch_by<'a>(&self, current: &str, known: impl FnOnce() -> &'a Homes) -> Result<Option<i64>> {
         let now = now_millis();
         let (Some(newest), Some(oldest)) = self.store.exchanges()? else { return Ok(None) };
         if !self.is_long(oldest, now) { return Ok(None); }
-        let Some(homes) = self.others_homes(current)? else { return Ok(None) };
+        let known = known();
+        // One that was never reached itself, as others pass its letters on: then whoever was reached last.
+        let reached = |h: &PublicKey| -> Result<i64> { Ok(self.store.last_exchange(&fmt_key(h))?.unwrap_or(newest)) };
+        // Mostly it takes no look at the current: its maker is an agent here alone, or was reached lately. Whatever else is so, the answer is None then.
+        // No word of theirs adds computers to a name that is known here (`vouched_there`).
+        let me = self.me();
+        if let Some(maker) = creator_of(current).and_then(|m| known.at(&norm(m))) {
+            if maker.len() == 1 && maker.contains(&me) { return Ok(None); }
+            for h in maker.iter().filter(|h| **h != me) { if !self.is_long(reached(h)?, now) { return Ok(None); } }
+        }
+        let Some(maker) = self.maker_elsewhere(current, known)? else { return Ok(None) };
+        // The latest of all of them decides, so one that was reached lately is enough. Mostly that is the maker's.
+        for h in &maker { if !self.is_long(reached(h)?, now) { return Ok(None); } }
+        let homes = self.homes_with(current, maker, known)?;
+        if homes.is_empty() { return Ok(None); }
         let mut last = i64::MIN;
         for h in &homes {
-            // One that was never reached itself, as others pass its letters on: then whoever was reached last.
-            last = last.max(self.store.last_exchange(&fmt_key(h))?.unwrap_or(newest));
+            last = last.max(reached(h)?);
+            if !self.is_long(last, now) { return Ok(None); }
         }
-        Ok(self.is_long(last, now).then_some(last))
+        Ok(Some(last))
     }
 
     /// Those of the changes `refused` that opened with a key of this computer and don't count, where no folder was put back: they were judged as
@@ -382,7 +419,14 @@ pub(crate) mod tests {
         assert_eq!(held("dana/plum"), Some((true, last, vec!["dana".to_string(), "ops.fig".to_string()])));
         assert_eq!(held("h.bob/pear"), None, "nobody else takes out of what bob made");
         // An exchange alone doesn't end it: what is refused or not passed on isn't in it. The same process goes on, as after a sleep.
-        mac.note_exchange(&pod.me(), now_millis()).unwrap();
+        let stands = mac.store.now();
+        let (all, ()) = mac.store.counts.of(|| mac.note_exchange(&pod.me(), now_millis()).unwrap());
+        // Two writes are in it: the sign, which is there already (it adds no row, but its table counts on, AUTOINCREMENT), and the contact.
+        let (sign, new) = mac.store.counts.of(|| mac.store.away_sign("dana/plum", last, now_millis()).unwrap());
+        let (contact, ()) = mac.store.counts.of(|| mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap());
+        assert_eq!((new, contact.flushes), (false, 1), "the contact waits for the disk");
+        assert_eq!(all.flushes, sign.flushes + contact.flushes, "nothing else is written");
+        assert_eq!(mac.store.now(), stands, "what is kept of the currents isn't made anew for a contact");
         assert!(held("dana/plum").is_some());
         let said = mac.may_seal_in("dana/plum", None, None, &[mac.me()], None, None).unwrap_err().message;
         assert!(said.contains("no contact with the computers of the others in dana/plum for a long time from") && !said.contains("earlier copy") && said.contains("--to-these"), "{said}");
@@ -390,6 +434,177 @@ pub(crate) mod tests {
         mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap();
         assert_eq!(held("dana/plum"), None);
         assert_eq!(mac.asks_for_changes(&pod.me()).unwrap(), None);
+    }
+
+    /// The contact in between makes the second absence another one. Where that contact was lost, the first one stands, and it is settled.
+    #[test]
+    fn a_second_absence_holds_again_after_the_first_was_settled() {
+        for lost in [false, true] {
+            let (mac, pod, first) = after(20);
+            let held = || mac.put_back_hold("dana/plum").unwrap().map(|h| (h.away, h.since));
+            assert_eq!(held(), Some((true, first)));
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("it is asked");
+            mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap();
+            mac.note_exchange(&pod.me(), now_millis()).unwrap();
+            assert_eq!(held(), None);
+            let second = if lost { first } else { now_millis() - 15 * DAY };
+            mac.store.conn().execute("UPDATE last_exchange SET at = ? WHERE node = ?", params![second, fmt_key(&pod.me())]).unwrap();
+            assert_eq!(held(), (!lost).then_some((true, second)), "the contact was lost: {lost}");
+        }
+    }
+
+    /// How it was reckoned up to v0.5.22: each member compared with every agent, and all of their computers looked at.
+    mod before {
+        use currents_core::addr::norm;
+        use currents_core::current::{creator_of, State};
+        use currents_core::keys::parse_key;
+
+        use super::*;
+
+        /// Name, id, key and computers of whom the maker's word brings in.
+        pub fn vouched_there(n: &Node, current: &str) -> Vec<(String, String, PublicKey, Vec<PublicKey>)> {
+            let members = n.members.read().unwrap().clone();
+            let (known, trusted) = (n.agents(), members.node_keys());
+            n.latest_vouch(current, &members).unwrap().into_iter().filter_map(|v| {
+                if known.iter().map(|a| &a.name).chain(members.members.iter().map(|m| &m.name)).any(|n| currents_core::addr::same(n, &v.name))
+                    || members.nodes.iter().any(|n| n.covers(&v.name))
+                    || known.iter().any(|a| a.sub == v.sub) { return None; }
+                let key = parse_key(&v.key).ok()?;
+                let homes: Vec<PublicKey> = v.nodes.iter().filter_map(|n| parse_key(n).ok()).collect();
+                (!homes.is_empty() && !homes.iter().any(|h| trusted.contains(h))).then_some((v.name, v.sub, key, homes))
+            }).collect()
+        }
+
+        pub fn maker_homes(n: &Node, current: &str) -> HashSet<PublicKey> {
+            let Some(maker) = creator_of(current).map(norm) else { return HashSet::new() };
+            let mut agents = n.agents();
+            agents.extend(n.current_vouched(current, &n.members.read().unwrap().clone()).unwrap());
+            agents.iter().filter(|a| norm(&a.name) == maker).flat_map(|a| a.homes.iter().copied()).collect()
+        }
+
+        pub fn homes_in(n: &Node, current: &str) -> (Vec<(String, HashSet<PublicKey>)>, HashSet<String>) {
+            let Some(state) = n.current_state(current).unwrap() else { return Default::default() };
+            let list = n.members.read().unwrap().clone();
+            let mut agents = n.agents();
+            agents.extend(n.current_vouched(current, &list).unwrap());
+            let me = n.me();
+            let keyless = state.members.keys().filter(|n| !agents.iter().any(|a| norm(&a.name) == **n)).cloned().collect();
+            let homes = state.members.keys().map(|n| {
+                let homes: HashSet<PublicKey> = agents.iter().filter(|a| norm(&a.name) == *n).flat_map(|a| a.homes.iter().copied()).collect();
+                (n.clone(), homes)
+            }).filter(|(_, homes)| !homes.contains(&me)).collect();
+            (homes, keyless)
+        }
+
+        pub fn has_guests(n: &Node, current: &str, state: &State) -> bool {
+            let (agents, list) = (n.agents(), n.members.read().unwrap().clone());
+            agents.iter().any(|a| state.is_member(&a.name) && a.homes.iter().any(|h| list.is_scoped(h))) || !n.current_vouched(current, &list).unwrap().is_empty()
+        }
+
+        pub fn others_homes(n: &Node, current: &str) -> Option<HashSet<PublicKey>> {
+            if dm_pair(current).is_some() { return None; }
+            let state = n.current_state(current).unwrap().filter(|s| s.created)?;
+            if !state.private() && !has_guests(n, current, &state) { return None; }
+            let (me, maker) = (n.me(), maker_homes(n, current));
+            if maker.contains(&me) && maker.len() == 1 { return None; }
+            let homes: HashSet<PublicKey> = homes_in(n, current).0.into_iter().flat_map(|(_, h)| h).chain(maker).filter(|h| *h != me).collect();
+            (!homes.is_empty()).then_some(homes)
+        }
+
+        pub fn out_of_touch(n: &Node, current: &str) -> Option<i64> {
+            let now = now_millis();
+            let (Some(newest), Some(oldest)) = n.store.exchanges().unwrap() else { return None };
+            if !n.is_long(oldest, now) { return None; }
+            let last = others_homes(n, current)?.iter().map(|h| n.store.last_exchange(&fmt_key(h)).unwrap().unwrap_or(newest)).max().unwrap();
+            n.is_long(last, now).then_some(last)
+        }
+    }
+
+    /// Who is at home where and which current was out of touch, reckoned in both ways for many states put together at random.
+    #[test]
+    fn the_quicker_way_gives_the_same_answers() {
+        use currents_core::current::{dm_id, VouchEntry};
+        use currents_core::keys::Seed;
+        let (mac, pod, _) = after(0);
+        let dana = pod.caller_for_tests("dana");
+        let comes = |row: crate::store::Row| { mac.ingest(serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()).unwrap(); };
+        let open = Event::Create { private: false, history: Default::default(), topic: String::new(), members: vec!["h.bob".into(), "ops.fig".into()] };
+        comes(pod.current_send(&dana, "dana/open", json!({ "text": "made" }), Some(&open)).unwrap().row);
+        comes(pod.current_send(&dana, "dana/vouched", json!({ "text": "made" }), Some(&create(&["h.bob", "ops.fig"]))).unwrap().row);
+        let keys: Vec<PublicKey> = (0..6).map(|_| Seed::generate().public()).collect();
+        let entry = |name: &str, homes: &[PublicKey]| VouchEntry { name: name.into(), sub: format!("agent:vouched-{name}"), key: fmt_key(&Seed::generate().public()), nodes: homes.iter().map(fmt_key).collect() };
+        for c in ["dana/open", "dana/vouched"] {
+            let members = vec![entry("ops.fig", &keys[4..5]), entry("dana", &keys[4..6])];
+            comes(pod.current_send(&dana, c, json!({ "text": "vouched" }), Some(&Event::Vouch { members })).unwrap().row);
+        }
+        let (list, known) = (mac.members.read().unwrap().clone(), mac.agents());
+        let ops = list.node_keys().into_iter().find(|k| *k != mac.me() && *k != pod.me()).unwrap();
+        // Always the same ones: a small generator with a fixed start.
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut any = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x % n as u64) as usize };
+        let currents = ["dana/plum".to_string(), "h.bob/pear".into(), "dana/open".into(), "dana/vouched".into(), dm_id("h.bob", "dana"), "dana/none".into()];
+        let mut brought = [0; 3];
+        let (mut held, mut free, mut twice, mut by_word, mut opened, mut missing) = (0, 0, 0, 0, 0, 0);
+        for case in 0..600 {
+            // The first four are in the trust file, the last two only in what dana says.
+            let places = [mac.me(), pod.me(), ops, keys[0], keys[1], keys[4]];
+            let mut agents = Vec::new();
+            // Now and then nobody here knows dana and ops.fig but by dana's word.
+            let by_word_alone = any(4) == 0;
+            for name in ["h.bob", "H.Bob", "dana", "Dana", "ops.fig", "OPS.fig", "ops.wren"] {
+                if any(5) < 2 || by_word_alone && !name.ends_with("ob") { continue; }
+                let mut a = known[any(known.len())].clone();
+                // Now and then one with the id that dana's word gives somebody else.
+                (a.name, a.sub) = (name.into(), if any(6) == 0 { "agent:vouched-ops.fig".into() } else { format!("agent:{name}") });
+                a.homes = (0..any(3)).map(|_| places[any(places.len())]).collect();
+                agents.push(a);
+            }
+            twice += agents.iter().any(|a| agents.iter().filter(|b| currents_core::addr::same(&a.name, &b.name)).count() > 1) as usize;
+            let mut l = list.clone();
+            if by_word_alone || any(2) == 0 { for n in &mut l.nodes { n.names.clear(); } }
+            for k in &places[2..5] { if any(4) == 0 { l.scoped.push(currents_core::ScopedNode { key: fmt_key(k), share: vec![] }); } }
+            // The computer that dana's word names is trusted here itself.
+            if any(5) == 0 { l.nodes.push(currents_core::NodeEntry { name: "fifth".into(), key: fmt_key(&keys[4]), addrs: vec![], names: vec![] }); }
+            *mac.members.write().unwrap() = l;
+            mac.know_only(agents);
+            // Most were long ago, so that both answers come often. keys[5] is known by dana's word alone, keys[2] is a computer that is gone.
+            mac.store.conn().execute_batch("DELETE FROM last_exchange; DELETE FROM put_back").unwrap();
+            let lately = any(3) == 0;
+            for k in places[1..].iter().chain([&keys[5], &keys[2]]) {
+                if any(4) == 0 { continue; }
+                let days = if lately && any(3) == 0 { [0, 1, 13][any(3)] } else { [15, 16, 20, 40][any(4)] };
+                mac.store.conn().execute("INSERT INTO last_exchange (node, at, stands) VALUES (?, ?, ?)", params![fmt_key(k), now_millis() - days * DAY - any(9) as i64 * 1000, any(2) as i64]).unwrap();
+            }
+            let mut want = HashSet::new();
+            for c in &currents {
+                let there: Vec<_> = mac.vouched_there(c, &mac.members.read().unwrap().clone()).unwrap().into_iter().map(|a| (a.name, a.sub, a.key, a.homes)).collect();
+                assert_eq!(there, before::vouched_there(&mac, c), "case {case}, {c}: whom dana's word brings in");
+                brought[there.len()] += 1;
+                let sorted = |(mut homes, keyless): (Vec<(String, HashSet<PublicKey>)>, HashSet<String>)| { homes.sort_by(|a, b| a.0.cmp(&b.0)); (homes, keyless) };
+                assert_eq!(sorted(mac.homes_in(c).unwrap()), sorted(before::homes_in(&mac, c)), "case {case}, {c}: who is at home where");
+                assert_eq!(mac.maker_homes(c).unwrap(), before::maker_homes(&mac, c), "case {case}, {c}: where the maker is at home");
+                assert_eq!(mac.others_homes(c).unwrap(), before::others_homes(&mac, c), "case {case}, {c}: the others' computers");
+                if let Some(state) = mac.current_state(c).unwrap() {
+                    let guests = before::has_guests(&mac, c, &state);
+                    assert_eq!(mac.has_guests(c, &state).unwrap(), guests, "case {case}, {c}: guests");
+                    opened += (!state.private() && guests) as usize;
+                }
+                let since = before::out_of_touch(&mac, c);
+                assert_eq!(mac.out_of_touch(c).unwrap(), since, "case {case}, {c}: out of touch since");
+                if let Some(since) = since {
+                    held += 1;
+                    missing += before::others_homes(&mac, c).unwrap().iter().any(|h| mac.store.last_exchange(&fmt_key(h)).unwrap().is_none()) as usize;
+                    by_word += before::maker_homes(&mac, c).contains(&keys[5]) as usize;
+                    want.insert(format!("{AWAY}{since}:{c}"));
+                } else { free += before::others_homes(&mac, c).is_some() as usize; }
+            }
+            // A contact keeps a sign for just these.
+            mac.note_exchange(&Seed::generate().public(), now_millis()).unwrap();
+            let signs: HashSet<String> = mac.store.conn().prepare("SELECT sign FROM put_back").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(signs, want, "case {case}");
+        }
+        let all = [held, free, twice, by_word, opened, missing, brought[0], brought[1], brought[2]];
+        assert!(all.iter().all(|n| *n >= 20), "each kind of state came often enough: {all:?}");
     }
 
     #[test]

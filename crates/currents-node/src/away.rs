@@ -551,10 +551,12 @@ pub(crate) mod tests {
     /// Emptying the log can make the store longer, and on a nearly full disk that takes what the start needs: v0.5.23 started there.
     #[test]
     fn a_start_with_no_room_for_the_index_leaves_the_store_and_its_log_as_they_are() {
-        let (mac, ..) = after(15);
-        let db = mac.store.conn();
-        let store = std::path::PathBuf::from(db.path().unwrap());
-        let looks = store.with_file_name("room.tmp");
+        // In a folder of its own: other tests look for room beside their stores at the same time.
+        let dir = std::env::temp_dir().join(format!("currents-left-as-it-is-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (store, looks) = (dir.join("mail.sqlite"), dir.join("room.tmp"));
+        let opened = Store::open(&store).unwrap();
+        let db = opened.conn();
         db.execute_batch("DROP INDEX messages_writer; PRAGMA wal_checkpoint(TRUNCATE);
                           CREATE TABLE more (b BLOB); INSERT INTO more VALUES (randomblob(100000))").unwrap();
         let sizes = || (std::fs::metadata(&store).unwrap().len(), std::fs::metadata(format!("{}-wal", store.display())).unwrap().len());
@@ -569,6 +571,9 @@ pub(crate) mod tests {
         super::init(&db).unwrap();
         assert!(super::has_index(&db).unwrap());
         assert_eq!(sizes().1, 0);
+        drop(db);
+        drop(opened);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The contact in between makes the second absence another one. Where that contact was lost, the first one stands, and it is settled.

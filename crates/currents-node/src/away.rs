@@ -479,6 +479,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same where the one that passes it on was reached all the time, and only dana's was not.
+    #[test]
+    fn a_letter_after_an_absence_through_one_reached_every_day_does_not_hide_it() {
+        let (mac, pod, last) = after(20);
+        let every_day = third(&mac, &pod);
+        mac.store.note_exchange(&fmt_key(&every_day), now_millis() - DAY, false).unwrap();
+        letter(&mac, &pod, 1);
+        mac.note_exchange(&every_day, now_millis()).unwrap();
+        assert_eq!(mac.put_back_hold("dana/plum").unwrap().map(|h| (h.away, h.since)), Some((true, last)));
+    }
+
     /// Reached itself once, and since then only through a third computer.
     #[test]
     fn letters_through_a_third_computer_are_contact() {

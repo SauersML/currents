@@ -9,7 +9,8 @@
 use std::collections::HashSet;
 
 use anyhow::Result;
-use currents_core::current::dm_pair;
+use currents_core::addr::norm;
+use currents_core::current::{dm_pair, Event};
 use currents_core::envelope::{Envelope, Opened};
 use currents_core::keys::{fmt_key, PublicKey};
 use currents_core::MemberList;
@@ -161,8 +162,7 @@ impl Node {
         let (key, now) = (fmt_key(peer), now_millis());
         let last = self.store.last_exchange(&key)?;
         if last.is_some_and(|l| l <= now && at < l.saturating_add(NOTE_EVERY)) { return Ok(()); }
-        // One never reached before says as little of the time until now as one reached long ago.
-        if last.is_none() || self.store.exchanges()?.1.is_some_and(|l| self.is_long(l, now)) {
+        if self.store.exchanges()?.1.is_some_and(|l| self.is_long(l, now)) {
             for current in self.store.event_threads()? { self.look_if_away(&current)?; }
         }
         let full = { let list = self.members.read().unwrap(); list.is_node(peer) && !list.is_scoped(peer) };
@@ -236,50 +236,106 @@ impl Node {
         Ok(out)
     }
 
-    /// What to say to whoever adds `names` to `current` and gives them `items`, where some of these can be missing on a computer that came into the
-    /// network after them: those by a key that was replaced longer ago than such letters count. "" if there are none.
-    pub(crate) fn lost_by_a_new_key(&self, current: &str, names: &[String], items: &[currents_core::current::GrantItem]) -> Result<String> {
-        let (view, now, relay) = (self.kel_view(), now_millis(), self.relay_ms() as i64);
+    /// What to say to whoever (`by`) adds `names` to `current` and gives them `items`, where some of these can be missing on a computer that came
+    /// into the network after them: those by a key that was replaced longer ago than such letters count, unless their writer's own computer gives
+    /// them again (`given_again`). "" if there are none.
+    pub(crate) fn lost_by_a_new_key(&self, current: &str, by: &str, names: &[String], items: &[currents_core::current::GrantItem]) -> Result<String> {
+        let (view, now, relay, me) = (self.kel_view(), now_millis(), self.relay_ms() as i64, fmt_key(&self.me()));
         // Nearly always nobody has had a new key: then no letter is looked at.
         let earlier: HashSet<PublicKey> = view.states.values().flat_map(|log| &log.eras).filter(|e| e.until.is_some()).map(|e| e.key.id()).collect();
         if earlier.is_empty() { return Ok(String::new()); }
-        // By name: from when on a computer that gets it first doesn't take it, and whether it is the making of the current.
-        let mut ended: Vec<(i64, bool, String)> = Vec::new();
+        // From when on a computer that gets it first doesn't take it, whether it is the making of the current, whether its writer's computer can
+        // give it again, and whether it does so now.
+        let mut ended: Vec<(i64, bool, bool, bool)> = Vec::new();
+        // Until when a removal, or the letter by which somebody left, counted at a computer that gets it first then, and whom it names.
+        let mut gone: Vec<(i64, &str, Vec<String>)> = Vec::new();
         for item in items {
             let Some(key) = self.store.signed_with(&item.env)?.and_then(|k| currents_core::keys::parse_key(&k).ok()).filter(|k| earlier.contains(k)) else { continue };
             let Some(row) = self.store.row_of(&item.env)? else { continue };
-            let Some((until, how)) = view.of(&row.sender).and_then(|log| log.era(&key)).and_then(|e| e.until) else { continue };
-            let end = (until as i64).saturating_add(if how == currents_core::kel::Ended::CosignedRotation { relay } else { 0 });
+            let Some(era) = view.of(&row.sender).and_then(|log| log.era(&key)) else { continue };
+            let Some((until, how)) = era.until else { continue };
+            let cosigned = how == currents_core::kel::Ended::CosignedRotation;
+            let end = (until as i64).saturating_add(if cosigned { relay } else { 0 });
             if end > now { continue; }
-            let made = row.meta.as_deref().and_then(|m| currents_core::current::Meta::stored(m).ok()).is_some_and(|m| matches!(m.event, Some(currents_core::current::Event::Create { .. })));
-            ended.push((end, made, row.sender.clone()));
+            let event = row.meta.as_deref().and_then(|m| currents_core::current::Meta::stored(m).ok()).and_then(|m| m.event);
+            let made = matches!(event, Some(Event::Create { .. }));
+            let can = cosigned && era.killed.is_none() && currents_core::parse_ts(&row.ts).is_some_and(|t| t < until as i64);
+            let now_given = can && currents_core::addr::same(&row.sender, by) && row.writer.trim_end_matches('=') == me;
+            ended.push((end, made, can, now_given));
+            match event {
+                _ if now_given => {}
+                Some(Event::Remove { members }) => gone.push((end, item.env.as_str(), members.iter().map(|m| norm(m)).collect())),
+                Some(Event::Leave {}) => gone.push((end, item.env.as_str(), vec![norm(&row.sender)])),
+                _ => {}
+            }
         }
         if ended.is_empty() { return Ok(String::new()); }
-        let (mut without, mut fewer) = (Vec::new(), Vec::new());
+        let (mut old, mut again, mut without, mut fewer) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut still_in = std::collections::BTreeSet::new();
         for n in names {
             // Since when their computer is known: its first certificate for them.
             let Some(since) = self.store.certs_at(Some(n), 0)?.iter().filter_map(|c| currents_core::parse_ts(&c.issued)).min() else { continue };
             let lost: Vec<_> = ended.iter().filter(|(end, ..)| *end <= since).collect();
-            if lost.iter().any(|(_, made, _)| *made) { without.push(n.clone()); } else if !lost.is_empty() { fewer.push(n.clone()); }
+            match lost.iter().find(|l| l.1) {
+                Some((_, _, _, true)) => old.push(n.clone()),
+                Some((_, _, true, _)) => again.push(n.clone()),
+                Some(_) => without.push(n.clone()),
+                None if lost.iter().any(|l| !l.3) => fewer.push(n.clone()),
+                None => {}
+            }
+            still_in.extend(self.out_only_by(current, &gone.iter().filter(|(end, ..)| *end <= since).map(|(_, env, names)| (*env, names.as_slice())).collect::<Vec<_>>())?);
         }
         let shown = |n: &[String]| crate::node::shown_names(&n.join(","));
+        let maker = crate::node::shown_names(currents_core::current::creator_of(current).unwrap_or_default());
+        let since = format!("{maker} has had a new key since this current was made, and a computer that came into the network later");
         let mut out = String::new();
+        if !old.is_empty() {
+            out += &format!(". But {}: {since} takes what was signed with the earlier one only with version 0.5.23 or later. If this current stays unknown there, \
+                             update that computer", shown(&old));
+        }
+        if !again.is_empty() {
+            out += &format!(". But {}: {since} doesn't take what was signed with the earlier one from others. If this current stays unknown there, {maker} adds them \
+                             once more, at the computer where it was made; the new one needs version 0.5.23 or later for that", shown(&again));
+        }
         if !without.is_empty() {
-            let maker = currents_core::current::creator_of(current).unwrap_or_default();
-            out += &format!(". But {}: {} has had a new key since this current was made, and a computer that came into the network later doesn't take what was signed with the \
-                             earlier one. So it may stay unknown there. If it does, make a new current with the same people", shown(&without), crate::node::shown_names(maker));
+            out += &format!(". But {}: {since} doesn't take what was signed with the earlier one. So it may stay unknown there. If it does, make a new current \
+                             with the same people", shown(&without));
         }
         if !fewer.is_empty() {
             out += &format!(". But {}: earlier messages can be missing there, as their writers have had a new key since, and that computer came into the network later", shown(&fewer));
         }
+        if !still_in.is_empty() {
+            let still_in: Vec<String> = still_in.into_iter().collect();
+            let all: Vec<String> = still_in.iter().map(|n| format!("@{}", crate::node::shown_names(n))).collect();
+            out += &format!(". {} went out of this current by a key that has been replaced since, and a computer that came into the network later doesn't count that. \
+                             So that nobody there writes to them, {maker} takes them out once more: currents current remove {} {}",
+                            shown(&still_in), crate::node::shown_names(current), all.join(" "));
+        }
         Ok(out)
+    }
+
+    /// Those of whom only the letters `gone` say that they are out of `current`: they aren't in it, and its maker hasn't taken them out again since.
+    fn out_only_by(&self, current: &str, gone: &[(&str, &[String])]) -> Result<Vec<String>> {
+        if gone.is_empty() { return Ok(vec![]); }
+        let Some(state) = self.current_state(current)? else { return Ok(vec![]) };
+        let (maker, steps) = (currents_core::current::creator_of(current).map(norm), self.store.event_steps(current)?);
+        let again = |name: &str| steps.iter().filter(|s| Some(norm(&s.2)) == maker && !gone.iter().any(|(env, _)| *env == s.0)).any(|s| {
+            let event = currents_core::current::Meta::stored(&s.3).ok().and_then(|m| m.event);
+            let after = gone.iter().filter(|(_, names)| names.iter().any(|n| n == name)).all(|(env, _)| steps.iter().any(|g| g.0 == *env && g.1 <= s.1));
+            after && matches!(event, Some(Event::Remove { members }) if members.iter().any(|m| norm(m) == name))
+        });
+        let mut names: Vec<String> = gone.iter().flat_map(|(_, names)| names.iter()).filter(|n| !state.is_member(n) && !again(n)).cloned().collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     /// `env` opened as `o` and doesn't count. Is it a removal, or the letter by which somebody left, that counted when it was written, so that
     /// only its key has ended since? Then those it names are out for the others, and nothing goes to them from here (`refused_removals`). Only
-    /// from a computer of whoever wrote it: else somebody with a key that was given up could hold up the others.
+    /// from a computer of whoever wrote it, or if whoever made the current names it: else somebody with a key that was given up could hold up the others.
     pub(crate) fn note_ended_removal(&self, env: &Envelope, o: &Opened, members: &MemberList) -> Result<()> {
         let Some(removal) = crate::put_back::removal_in(env, o) else { return Ok(()) };
+        if self.named_by_the_maker(env, o, &removal.current)? { return self.store.note_refused_removal(&env.id, &removal); }
         let (ts, from) = (env.ts_ms(), &o.header.from);
         let writer = currents_core::keys::parse_key(&env.node)?;
         let at_home = self.agents().iter().any(|a| currents_core::addr::same(&a.name, from) && a.homes.contains(&writer));
@@ -294,7 +350,6 @@ impl Node {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use currents_core::current::Event;
     use serde_json::json;
 
     use super::*;

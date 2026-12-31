@@ -262,6 +262,9 @@ pub struct Opts {
     /// Config "relay_days": envelopes this node cannot open are dropped this many days after they were written (and
     /// received); 0 keeps them.
     pub relay_days: u64,
+    /// `relay_ms` in a test that can't wait for days. 0: by `relay_days`.
+    #[cfg(test)]
+    pub relay_ms: u64,
     /// Config "send_delay_s": the default hold of the mail this node writes (`Node::post`, "delay_s").
     pub send_delay_s: u64,
     /// Config "envelope_v2_only" (or CURRENTS_ENVELOPE_V2_ONLY=1): never fall back to v1 for a reader with no
@@ -1181,6 +1184,7 @@ impl Node {
         let h = &o.header;
         let carried = h.attest.cert.as_ref().filter(|c| members.accepts(c) || self.kel_accepts_cert(members, c)).cloned();
         let ts = env.ts_ms();
+        let cut = self.given_again(env, o, cut)?;
         let mut certs = self.store.certs_at(Some(&h.from), cut)?;
         if let Some(c) = &carried {
             if self.store.revoked_at(&c.node, &c.key)?.is_none_or(|t| cut < t) {
@@ -2912,7 +2916,7 @@ impl Node {
                 note = format!(". Not everybody gets this current{earlier} at once. {hangs}{older}");
             }
             // Said besides, never instead: whether that computer had them in time is known there alone.
-            note += &self.lost_by_a_new_key(current, names, &all)?;
+            note += &self.lost_by_a_new_key(current, &who.name, names, &all)?;
             note += &kept_back.unwrap_or_default();
             let also = sealed_to().ok().and_then(|k| self.called_who_gets(&who.name, current, names, &k).ok()).map_or_else(String::new, |r| crate::called::words(&r.1));
             if !also.is_empty() { note += &format!("; {also}"); }
@@ -3094,13 +3098,14 @@ impl Node {
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;
         let bytes = sealed_bytes(&env);
-        self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members)?;
+        let known = members.is_node(&writer);
+        self.charge(&writer, [env.keys.len() as f64, bytes as f64], &members).inspect_err(|_| if !known { self.note_removal_from_elsewhere(&env) })?;
         self.room_for(&writer, bytes, &members)?;
-        let read = if members.is_node(&writer) {
+        let read = if known {
             self.open_trusted(&env, &members, revocation_cut(env.ts_ms(), now_millis(), standing), ck)?
         } else {
             // A node this host does not trust: only mail in a current whose creator vouched for it (`open_vouched`).
-            Some(self.open_vouched(&env, &members, ck)?)
+            Some(self.open_vouched(&env, &members, ck).inspect_err(|_| self.note_removal_from_elsewhere(&env))?)
         };
         if standing == Standing::Late {
             self.store.mark_late(env.day(), std::slice::from_ref(&env.id))?;
@@ -4830,7 +4835,7 @@ impl Node {
     /// Whether the key grant `g` is right for `env`, which opens as `o`: it has the letter's own key and is for its current. A
     /// private letter opens only by a private grant, and one of v2 only by one of v2, or the key would have travelled with less
     /// protection than the letter. A post in an open current opens only by a grant of the node that wrote it.
-    fn grant_fits(&self, env: &Envelope, o: &Opened, g: &Grant) -> Result<bool> {
+    pub(crate) fn grant_fits(&self, env: &Envelope, o: &Opened, g: &Grant) -> Result<bool> {
         let Some(source) = self.store.row_of(&g.source)? else { return Ok(false) };
         Ok(currents_core::b64u_decode(&g.ck).is_some_and(|k| k[..] == o.ck[..])
             && match grantable(o, &g.thread) {
@@ -4863,7 +4868,7 @@ impl Node {
     }
 
     /// `env` opened by a grant that waited for it. Those that don't open it are forgotten.
-    fn open_by_grant(&self, env: &Envelope) -> Result<Option<Opened>> {
+    pub(crate) fn open_by_grant(&self, env: &Envelope) -> Result<Option<Opened>> {
         for g in self.store.grants_due(&env.id)? {
             let key: Option<[u8; 32]> = currents_core::b64u_decode(&g.ck).and_then(|k| k.try_into().ok());
             if let Some(Ok(o)) = key.map(|k| env.open_with(&k)) {
@@ -5171,7 +5176,8 @@ impl Node {
             _ if listed => format!(
                 "{name} is a member of {id}, but this host hasn't received the current's keys yet; they come when {creator} \
                  next adds someone or vouches (or ask {creator} to run: currents current vouch {id}). If it still isn't here then, {creator} may have \
-                 had a new key since {id} was made, and this computer came into the network later: then a new current with the same people helps"),
+                 had a new key since {id} was made, and this computer came into the network later. Then {creator} runs, at the computer where it was made: \
+                 currents current add {id} @{name}. If that doesn't help either, a new current with the same people does"),
             _ => unknown,
         }
     }

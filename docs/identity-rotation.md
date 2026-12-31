@@ -353,7 +353,14 @@ store's `reads_as`), so an agent keeps its history across rotations and recoveri
 
 **Old keys after a rotation.** Mail and membership events signed by an earlier key are accepted if dated before the event
 that replaced it. With a co-signed rotation (P present) this holds for `relay_days` after the rotation, so mail
-written before the rotation by a host that was offline still lands. A key that was killed, replaced without P, or
+written before the rotation by a host that was offline still lands. After that it still counts at a computer that gets it
+first then, if the computer that wrote it gives its content key in a grant by the same agent, signed with a later key of
+the same log (`given_again.rs`): so somebody added to a current long after a rotation knows the current, and reads what
+that agent wrote there. A grant by anybody else doesn't do that. A removal written on another
+computer of whoever made the current doesn't count there again, but if a grant of the maker with a later key names it, nothing is
+sealed in that current until the maker has taken the same ones out once more; adding somebody prints the command. If `relay_days` is
+shorter at the agent's own computer than at the one that gets the letter, it stays refused: the certificate of the earlier key ends too soon. A log whose first key's certificate has ended is taken
+as a whole, if the key it signs with now is certified for the name. A key that was killed, replaced without P, or
 replaced by a recovery is presumed stolen: its mail is accepted only if this node already held it when it took the
 kill or the event, or if it is in a day a majority of nodes fixed before then (day anchors, docs/day-anchors.md),
 whatever date it carries, since whoever holds the key can choose the date. In every case tokens, certify proofs and new membership events by the old key are refused at once. This closes the

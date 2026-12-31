@@ -806,13 +806,13 @@ impl Node {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node::tests::{hold, sealed_net};
     use currents_core::current::Event;
     use currents_core::keys::Seed;
 
-    const PLAN: &str = "h.bob/plan";
+    pub(crate) const PLAN: &str = "h.bob/plan";
 
     /// h.bob at the mac, who made h.bob/plan with dana, and the pod has dana and the names under "dana.". The mac's trust in the
     /// "dana." names comes with `trusted`.
@@ -821,7 +821,7 @@ mod tests {
         (mac, pod, bob, dana)
     }
 
-    fn three() -> (Node, Node, Node, Caller, Caller) {
+    pub(crate) fn three() -> (Node, Node, Node, Caller, Caller) {
         let (mac, pod, ops, bob) = sealed_net();
         pod.members.write().unwrap().nodes[1].names.push("dana.".into());
         let (_, seed) = pod.held().into_iter().find(|(n, _)| n == "dana").unwrap();
@@ -834,7 +834,7 @@ mod tests {
         (mac, pod, ops, bob, dana)
     }
 
-    fn seed_at(n: &Node, name: &str) -> Seed {
+    pub(crate) fn seed_at(n: &Node, name: &str) -> Seed {
         n.held().into_iter().find(|(held, _)| held == name).unwrap().1
     }
 
@@ -851,7 +851,7 @@ mod tests {
         v
     }
 
-    fn hand_on(from: &Node, to: &Node) {
+    pub(crate) fn hand_on(from: &Node, to: &Node) {
         let raw: Vec<String> = from.store.conn()
             .prepare("SELECT e.env FROM messages m JOIN envelopes e ON e.id = m.id WHERE m.day != 'local' AND m.node = ? ORDER BY m.id").unwrap()
             .query_map([fmt_key(&from.me())], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
@@ -2344,7 +2344,12 @@ mod tests {
     }
 
     /// h.bob gets a new key that counts since the time SINCE. Both computers know it. What it wrote here after that is what `again` has to name.
-    fn new_key(mac: &Node, pod: &Node, since: u64, cosigned: bool) -> Caller {
+    pub(crate) fn new_key(mac: &Node, pod: &Node, since: u64, cosigned: bool) -> Caller {
+        new_key_with(mac, pod, since, cosigned).0
+    }
+
+    /// The same, with the rotation and the key that the next one has to show.
+    pub(crate) fn new_key_with(mac: &Node, pod: &Node, since: u64, cosigned: bool) -> (Caller, currents_core::kel::Event, Seed) {
         use currents_core::kel::{commitment, Event as KeyEvent, Witnesses, ROLE_KEY};
         use currents_core::sigs::KeyPair;
         let (old, r1, k1, r2) = (seed_at(mac, "h.bob"), Seed::generate(), Seed::generate(), Seed::generate());
@@ -2362,7 +2367,7 @@ mod tests {
         for r in mac.kem_records(None) { pod.store.put_identity_kem(&r, false).unwrap(); }
         let bob = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
         assert_eq!(bob.key, fmt_key(&k1.public()));
-        bob
+        (bob, rot, r2)
     }
 
     /// A moment that lies after all that was written so far and before what comes, however busy this computer is.
@@ -2373,7 +2378,7 @@ mod tests {
         at
     }
 
-    fn members_at(n: &Node, current: &str) -> Vec<String> {
+    pub(crate) fn members_at(n: &Node, current: &str) -> Vec<String> {
         n.current_state(current).unwrap().filter(|s| s.created).map_or(vec![], |s| s.members.keys().cloned().collect())
     }
 

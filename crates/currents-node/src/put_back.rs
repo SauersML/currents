@@ -1076,7 +1076,7 @@ pub(crate) fn change_with(env: &Envelope, ck: Option<&[u8; 32]>) -> Option<curre
 
 /// A removal by the maker of a current, or that somebody leaves it: the current, who goes, when it was written, and all that it says (`Meta`).
 pub(crate) struct Removal {
-    current: String,
+    pub current: String,
     names: Vec<String>,
     ts: String,
     meta: String,

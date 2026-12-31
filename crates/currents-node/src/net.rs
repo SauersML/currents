@@ -1945,7 +1945,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
                 tokio::select! {
                     _ = &mut stopped => { stop(chores).await; return; }
                     _ = rest(&node, &outbound, watch.look, &pulse) => {}
-                    _ = ended(&chores, watch.look) => { chores = again(chores, &cfg, &node).await; }
+                    _ = ended(&chores, watch.look) => if !again(&mut chores, &cfg, &node).await { return; }
                 }
                 if alone(&node).await { continue; }
                 tracing::info!("another node may come: opening the network");
@@ -1980,7 +1980,7 @@ async fn keep(mut net: Option<Net>, mut chores: Vec<tokio::task::JoinHandle<()>>
                     _ = &mut stopped => break Closed::Stopped,
                     f = &mut failed => break Closed::Failed(f),
                     _ = left_alone(&node, watch.look) => break Closed::Alone,
-                    _ = ended(&chores, watch.look) => { chores = again(chores, &cfg, &node).await; }
+                    _ = ended(&chores, watch.look) => if !again(&mut chores, &cfg, &node).await { break Closed::Stopped; }
                 }
             }
         };
@@ -2012,13 +2012,25 @@ enum Closed {
     Alone,
 }
 
-/// Begins the chores anew after one of them has ended, which only a fault does.
-async fn again(chores: Vec<tokio::task::JoinHandle<()>>, cfg: &Config, node: &Arc<Node>) -> Vec<tokio::task::JoinHandle<()>> {
-    tracing::error!("a background task has ended; beginning it again");
-    stop(chores).await;
+/// Begins the chores anew after one of them has ended by a fault. False: it was cancelled. Nothing here does that (`stop` takes them away first),
+/// so tokio itself is ending, and nothing is to be begun any more.
+async fn again(chores: &mut Vec<tokio::task::JoinHandle<()>>, cfg: &Config, node: &Arc<Node>) -> bool {
+    let (ended, left): (Vec<_>, Vec<_>) = std::mem::take(chores).into_iter().partition(|t| t.is_finished());
+    for task in ended {
+        match task.await {
+            Err(e) if e.is_cancelled() => {
+                tracing::warn!("a background task was cancelled; the network ends");
+                left.iter().for_each(|t| t.abort());
+                return false;
+            }
+            Err(e) => tracing::error!("a background task has ended; beginning it again: {e}"),
+            Ok(()) => tracing::error!("a background task has ended; beginning it again"),
+        }
+    }
+    stop(left).await;
     loop {
-        match self::chores(cfg, node) {
-            Ok(tasks) => return tasks,
+        match block_in_place(|| self::chores(cfg, node)) {
+            Ok(tasks) => { *chores = tasks; return true }
             Err(e) => tracing::error!("beginning it again failed, next try in 10 s: {e:#}"),
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
@@ -2908,21 +2920,28 @@ impl Ctx {
         let mut pages = 0;
         let mut resumed = false;
         let mut saved = resume.map_or(0, |l| l.after);
+        let mut refused: Vec<Vec<u8>> = Vec::new(); // looked at together, log by log
         loop {
             anyhow::ensure!(kel.len() <= crate::kel::SYNC_PAGE, "oversize key event log page");
             let n = node.clone();
-            tokio::task::spawn_blocking(move || {
+            refused = tokio::task::spawn_blocking(move || {
                 let mut new = false;
                 for raw in &kel {
-                    match currents_core::b64u_decode(raw).ok_or_else(|| anyhow::anyhow!("not base64url")).and_then(|b| n.store_kel(&b, false)) {
+                    let Some(b) = currents_core::b64u_decode(raw) else { tracing::debug!("sync: refused a key event log object: not base64url"); continue };
+                    match n.store_kel(&b, false) {
                         Ok(taken) => new |= taken,
-                        Err(e) => tracing::debug!("sync: refused a key event log object: {e:#}"),
+                        Err(e) => { tracing::debug!("sync: refused a key event log object: {e:#}"); refused.push(b); }
                     }
+                }
+                match n.take_whole_logs(&mut refused) {
+                    Ok(taken) => new |= taken,
+                    Err(e) => tracing::warn!("sync: key event logs looked at as a whole: {e:#}"),
                 }
                 if new {
                     n.refresh();
                     n.kel_duties();
                 }
+                refused
             }).await?;
             pages += 1;
             let Some(next_after) = more else {
@@ -6266,8 +6285,9 @@ mod tests {
         let mut one = stopped(&[list.clone(), list], &seeds, &[])?;
         one.truncate(1);
         one[0].2.proxy = Some(format!("http://{}", proxy.local_addr()?));
-        let _up = kept(one, CLOSELY).await?;
+        let (_, keeper) = kept(one, CLOSELY).await?.pop().unwrap();
         tokio::time::timeout(Duration::from_secs(120), proxy.accept()).await.context("nobody comes to the proxy")??;
+        keeper.shutdown().await;
         Ok(())
     }
 
@@ -6322,6 +6342,24 @@ mod tests {
     fn told() -> (Restart, std::sync::mpsc::Receiver<&'static str>) {
         let (tell, told) = std::sync::mpsc::channel();
         (Arc::new(move |why| { let _ = tell.send(why); }), told)
+    }
+
+    /// One that panicked is begun again, off the workers. One that was cancelled isn't: tokio cancels them all when it ends, while `keep` may still look.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_background_task_that_failed_is_begun_again() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let (node, _, cfg, _rx) = stopped(&[on_loopback(&[&seeds[0], &seeds[1]], "dana")], &seeds[..1], &[])?.pop().unwrap();
+        let failed = tokio::spawn(async { panic!("made up") });
+        until("it has ended", || failed.is_finished()).await;
+        let mut chores = vec![failed];
+        // As in `keep`: a task of its own.
+        let (c, n) = (cfg.clone(), node.clone());
+        let (begun, mut chores) = tokio::spawn(async move { (again(&mut chores, &c, &n).await, chores) }).await?;
+        assert!(begun && chores.len() > 1);
+        chores[0].abort();
+        until("it has been cancelled", || chores[0].is_finished()).await;
+        assert!(!again(&mut chores, &cfg, &node).await && chores.is_empty());
+        Ok(())
     }
 
     /// Every thread of tokio's is blocked on a lock, so its timers stand still and no task of it can tell. This test
@@ -6578,6 +6616,8 @@ mod tests {
                 lost(&old).await;
                 let still = !busy(&net_a) && net_a.sync.lines.get(&net_c.endpoint.id()).is_some_and(|l| l.stable_id() == there.stable_id());
                 ended.extend([there, old]);
+                // However many hints the steps before this one took, on a slow computer more: with none left the next one waits PULL_LATE.
+                *na.pull_budget.lock().unwrap() = PullBudget::default();
                 if still { return; }
             }
             panic!("the inviting node never kept its old connection without asking on it");
@@ -6591,15 +6631,22 @@ mod tests {
             assert!(na.store.has(&letter).unwrap(), "{n}: {done}");
             assert!(began.elapsed() < Duration::from_secs(8), "{n}: {:?}, {done}", began.elapsed());
         }
-        // The same while the inviting node is in the middle of a sync on the old connection.
-        left(&mut ended).await;
-        na.resync.notify_one();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": "in between" })).unwrap().row.env_id.clone();
-        let began = std::time::Instant::now();
-        let done = sync_now(&nc, Duration::from_secs(60), true, None).await;
-        until("the letter is there", || na.store.has(&letter).unwrap()).await;
-        assert!(began.elapsed() < Duration::from_secs(8), "{:?}, {done}", began.elapsed());
+        // The same while the inviting node is in the middle of a sync on the old connection. Where the guest has given as many hints as are
+        // followed at once, the next one waits PULL_LATE before anybody looks at that connection, and LINE_WAIT may end it first.
+        for (used_up, most) in [(false, Duration::from_secs(8)), (true, LINE_WAIT + Duration::from_secs(5))] {
+            left(&mut ended).await;
+            na.resync.notify_one();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if used_up { while na.pull_budget.lock().unwrap().allow(nc.me(), std::time::Instant::now()) {} }
+            let letter = nc.post(&cara, &serde_json::json!({ "to": "dana", "mode": "private", "text": format!("in between, {used_up}") })).unwrap().row.env_id.clone();
+            let began = std::time::Instant::now();
+            let done = sync_now(&nc, Duration::from_secs(60), true, None).await;
+            until("the letter is there", || na.store.has(&letter).unwrap()).await;
+            let (took, hints) = (began.elapsed(), format!("{:?}", na.pull_budget.lock().unwrap().0.get(&nc.me()).map(Vec::len)));
+            assert!(took < most, "used up: {used_up}, {took:?}, hints {hints}, looks {:?}, {done}", net_a.sync.found.lock().unwrap());
+            assert!(!used_up || took > PULL_LATE, "the hint did not wait: {took:?}, hints {hints}");
+        }
+        *na.pull_budget.lock().unwrap() = PullBudget::default();
         // The computer stood still: the node says so to the next command, and connects anew.
         assert!(!nc.stood_still());
         let [there, before] = tokio::time::timeout(within, kept(&ended)).await.expect("one connection is kept");

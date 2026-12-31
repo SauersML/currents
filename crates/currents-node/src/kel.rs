@@ -254,6 +254,8 @@ impl Node {
 
     /// The window in which mail by a key replaced through a co-signed rotation still lands (relay_days).
     pub(crate) fn relay_ms(&self) -> u64 {
+        #[cfg(test)]
+        if self.opts.relay_ms != 0 { return self.opts.relay_ms; }
         let days = if self.opts.relay_days == 0 { crate::store::RELAY_DAYS } else { self.opts.relay_days };
         days * 86_400_000
     }
@@ -351,6 +353,11 @@ impl Node {
 
     /// `take_kel` without settling (refresh and duties): sync takes a page, then settles once.
     pub fn store_kel(&self, raw: &[u8], announce: bool) -> Result<bool> {
+        self.store_kel_of(raw, announce, None)
+    }
+
+    /// `whole`: a log that was looked at as a whole (`take_whole_logs`), so its inception isn't asked about alone.
+    pub(crate) fn store_kel_of(&self, raw: &[u8], announce: bool, whole: Option<&kel::Digest>) -> Result<bool> {
         ensure!(raw.len() <= kel::MAX_EVENT, "KEL object over {} bytes", kel::MAX_EVENT);
         if self.store.kel_has(raw)? { return Ok(false); }
         let o = Object::decode(raw)?;
@@ -365,6 +372,7 @@ impl Node {
             _ => None,
         };
         match &icp {
+            Some(e) if whole == Some(&e.aid) => e.check_signatures()?,
             Some(e) => self.accept_inception(e)?,
             None => ensure!(self.accepts_aid(&aid)?, "an object of a key event log this host does not accept"),
         }

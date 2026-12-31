@@ -247,7 +247,7 @@ def in_words(s, story):
     host = lambda i: story["hosts"][i]["name"] + "'s computer"
     d, last = s["do"], ", for %d rounds" % s["last"] if s.get("last") else ""
     of = "#%s" % (s.get("of") or s.get("current"))
-    say = {"ask": lambda: "%s: %s" % (s["who"], " ".join(s["words"])), "hello": lambda: "%s writes %s a private letter" % (s["who"], s["name"]), "asked": lambda: "%s is refused, and the refusal names what %s has to run" % (s["who"], s["other"]), "ran": lambda: "%s runs what the refusal named" % s["other"], "mark": lambda: "the days are over", "older": lambda: "%s sends by the client of %s" % (s["who"], s["version"]), "notices": lambda: "what %s was told, and what lies where" % s["who"], "word": lambda: "%s sends, and again with the word of the refusal" % s["who"], "sealed": lambda: "whether %s's letters go to %s" % (s["who"], s["to"]), "wait": lambda: "nothing for %d s" % s["secs"], "show": lambda: "%s looks what is to be done again" % s["who"], "build": lambda: "%s builds a new key" % s["who"],
+    say = {"next key": lambda: "%s gets one more new key" % s["who"], "held": lambda: "what of the current lies on each computer", "ask": lambda: "%s: %s" % (s["who"], " ".join(s["words"])), "hello": lambda: "%s writes %s a private letter" % (s["who"], s["name"]), "asked": lambda: "%s is refused, and the refusal names what %s has to run" % (s["who"], s["other"]), "ran": lambda: "%s runs what the refusal named" % s["other"], "mark": lambda: "the days are over", "older": lambda: "%s sends by the client of %s" % (s["who"], s["version"]), "notices": lambda: "what %s was told, and what lies where" % s["who"], "word": lambda: "%s sends, and again with the word of the refusal" % s["who"], "sealed": lambda: "whether %s's letters go to %s" % (s["who"], s["to"]), "come": lambda: "%s joins the network now" % s["who"], "wait": lambda: "nothing for %d s" % s["secs"], "show": lambda: "%s looks what is to be done again" % s["who"], "build": lambda: "%s builds a new key" % s["who"],
            "stand": lambda: "the new key of %s is signed by its rotation key, and stands" % s["who"], "rotate": lambda: "%s gets a new key" % s["who"], "write": lambda: "%s writes to %s%s%s%s" % (s["who"], ", ".join(s["to"]), " openly" if s["open"] else "", " with a file" if s["file"] else "",
                                                        " in the thread " + s["thread"] if s["thread"] else ""),
            "answer": lambda: "%s answers %s" % (s["who"] or "a reader", of), "react": lambda: "a reader reacts to %s: %s" % (of, s["word"] or "takes it back"),
@@ -520,12 +520,13 @@ class World:
             hub.write("clock", "240000")
         if not self.set_up(hub, "start", hub.name, "--no-relay"):
             return False
-        for h in self.hosts[1:]:
+        here = [h for i, h in enumerate(self.hosts) if not self.story["hosts"][i].get("late")]
+        for h in here[1:]:
             if not self.join(h):
                 return False
-        for h in self.hosts:  # so that each is this process's own child, with the options from the start
+        for h in here:  # so that each is this process's own child, with the options from the start
             h.up()
-        self.each(self.hosts, self.get_names)
+        self.each(here, self.get_names)
         for w in self.story["wakers"]:
             self.wakes[w] = Waker(self, w)
         return not self.falls
@@ -957,10 +958,50 @@ class World:
         # A new key for this agent: its log is begun, and then goes on to the next key.
         self.note_keys()
         h, next_ = self.home[s["who"]], [self.home[s["who"]].file("next-%d-%d" % (s["id"], i)) for i in range(2)]
+        h.last_next = next_[1]
         for words in (("incept", "--next-out", next_[0], "--no-witnesses", "--bin", h.exe()), ("rotate", "--rotation-key", next_[0], "--next-out", next_[1], "--no-witnesses", "--bin", h.exe())):
             rc, out = self.command(s["who"], "identity", *words)
             if rc != 0:
                 self.fall("the test itself", "identity %s of %s: %s" % (words[0], s["who"], out[-400:]))
+
+    def do_come(self, s):
+        # A computer that joins only now.
+        h = self.home[s["who"]]
+        ok = self.join(h)
+        h.up()
+        self.get_names(h)
+        self.say("  COME %s: %s" % (s["who"], ok))
+
+    def do_next_key(self, s):
+        # One more ordinary rotation, after do_rotate.
+        self.note_keys()
+        h = self.home[s["who"]]
+        new = h.file("next-%d" % s["id"])
+        rc, out = self.command(s["who"], "identity", "rotate", "--rotation-key", h.last_next, "--next-out", new, "--no-witnesses", "--bin", h.exe())
+        h.last_next = new
+        if rc != 0:
+            self.fall("the test itself", "the second rotation of %s: %s" % (s["who"], out[-400:]))
+
+    def do_held(self, s):
+        # Of all that the maker's computer has of the current: what lies here, open or sealed, and what the log says of it.
+        c = self.currents_made[s["current"]]
+        maker = self.home[c["who"]]
+        ids = self.store(maker, "SELECT env_id, kind FROM messages WHERE thread = '%s' ORDER BY ts" % c["id"])
+        for h in self.hosts:
+            if not h.joined:
+                continue
+            log, here = h.log(), []
+            self.say("  KEL #%d %s: bound %s, objects %s, revocations %s" % (s["id"], h.name, self.store(h, "SELECT lname FROM kel_bind"),
+                     self.store(h, "SELECT sn, kind FROM kel_objects ORDER BY aid, sn"), self.store(h, "SELECT count(*) FROM revocations")))
+            for line in sorted({re.sub(r"^\S+ ", "", l)[:330] for l in log.splitlines() if "refused a key event log object" in l or "refused a certificate, revocation" in l})[:4]:
+                self.say("  KEL #%d %s says: %s" % (s["id"], h.name, line))
+            for i, kind in ids:
+                row = self.store(h, "SELECT text IS NOT NULL, thread FROM messages WHERE env_id = '%s'" % i)
+                due = self.store(h, "SELECT count(*) FROM grants_due WHERE env_id = '%s'" % i)
+                here.append("%s %s %s%s" % (i[:6], kind, "open" if row and row[0][0] else "SEALED" if row else "NOT HERE", " grant waits" if due and due[0][0] else ""))
+                for line in [l for l in log.splitlines() if i[:12] in l][:2]:
+                    self.say("  LOG #%d %s: %s" % (s["id"], h.name, line[-420:]))
+            self.say("  HELD #%d %s: %s" % (s["id"], h.name, "; ".join(here)))
 
     def do_ask(self, s):
         # A command of WHO about the current.

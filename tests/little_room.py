@@ -11,6 +11,10 @@ as it takes room of its own for each change.
 
 v0.5.24 didn't start on ext4 with 16 to 256 KB where v0.5.23 did, and there this test is red with it. On NTFS v0.5.24 started wherever v0.5.23 did,
 and the test is green with it: on Windows it guards against new faults only. With v0.5.24 it was not played on a Mac.
+
+At the edge a start is chance: on ext4 with 12 KB v0.5.23 started in 102 of 120 plays and v0.5.25 in 105 of 120, with 8 KB none did, with 16 KB all.
+Why the same store with the same room starts one time and not the next isn't known. So where the first pair differs, and only there, both play that
+size ten times more, by turns, and this build may start in at most four fewer of its ten. A build that is only a little worse isn't seen by that.
 """
 import alone  # noqa: F401 - first: a home folder of its own
 import hashlib
@@ -36,6 +40,7 @@ KB, BLOCK = 1024, 4096
 ROOMS = [*range(0, 68, 4), 96, 128, 256, 512, 1024, 1280, 1536, 2048, 3072]
 SMALL = [r for r in ROOMS if 0 < r <= 64]
 LETTERS, MORE = 300, 20
+MANY, FEWER = 10, 5   # plays of a size where the first pair differs, and so many fewer starts of this build are a red
 WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
 
 
@@ -208,6 +213,31 @@ def main():
         shutil.rmtree(disk.data)
         shutil.copytree(keep, disk.data)
 
+    def many(room):
+        """How often each program starts with that room, in MANY pairs; None if the disk can't be left with it so often."""
+        began, starts = time.monotonic(), {"v" + BEFORE: [], "this build": []}
+        both = [("v" + BEFORE, before), ("this build", a.bin)]
+        for n in range(MANY):
+            for word, program in both[::-1] if n % 2 else both:
+                for _ in range(4):
+                    back()
+                    why = disk.leave(room * KB)
+                    if not why:
+                        break
+                else:
+                    unmeasured[room] = "in play %d of %d: %s" % (n + 1, MANY, why)
+                    print("NOT MEASURED %d KB: %s" % (room, unmeasured[room]), flush=True)
+                    return None
+                state, out = begin(program)
+                node.stop()
+                if word == "this build" and state not in ("up", "waits"):
+                    check("%d KB free, this build, play %d of %d: it is up, or waits and says why" % (room, n + 1, MANY), False, (state, out[-1500:]))
+                starts[word].append(state == "up")
+        counts = {word: sum(s) for word, s in starts.items()}
+        print("     %d KB free, %d plays each in %.0f s: %s" % (room, MANY, time.monotonic() - began,
+                                                                ", ".join("%s starts in %d" % c for c in counts.items())), flush=True)
+        return counts
+
     unmeasured, seen, sent, wal = {}, {}, 0, os.path.join(disk.data, "mail.sqlite-wal")
     try:
         for name in ("moss", "fern"):
@@ -262,8 +292,15 @@ def main():
                         check(what + ", then room: every letter can be read", letters() == sent, letters())
                 node.stop()
             if len(got) == 2:
-                seen[room] = got
-                check("%d KB free: this build starts if v%s does" % (room, BEFORE), got["this build"] == "up" or got["v" + BEFORE] != "up", got)
+                if got["this build"] == "up" or got["v" + BEFORE] != "up":
+                    seen[room] = got
+                    check("%d KB free: this build starts if v%s does" % (room, BEFORE), True)
+                    continue
+                counts = many(room)
+                if counts:
+                    seen[room] = got
+                    check("%d KB free: in %d plays each this build starts less than %d times fewer than v%s" % (room, MANY, FEWER, BEFORE),
+                          counts["v" + BEFORE] - counts["this build"] < FEWER, counts)
         # That the sizes tell something: with the least of them v0.5.23 waits, with the most it starts.
         ups = [seen[r]["v" + BEFORE] == "up" for r in sorted(seen)]
         check("v%s waits with little room and starts with more" % BEFORE, ups and not ups[0] and ups[-1], seen)

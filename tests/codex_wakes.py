@@ -146,6 +146,7 @@ READ_WITH = re.compile(r"^\[Currents\] \d+ new messages? for \S+; not shown here
 IN_A_TURN = re.compile(r"^\[Currents\] \d+ new messages? for \S+, from [^;\n]+; not shown here\. No hurry\. Read \w+ with the tool read of the MCP server currents, "
                        r"batch ([0-9a-f]{16})\. Tell your user from whom\.$", re.M)
 READ_BY = re.compile(r"^\[Currents\] .* with: (.+ read --batch [0-9a-f]{16})$", re.M)
+WELCOME = "Whom to say hello to:"  # in the first letter of each name (crates/currents-node/src/welcome.rs)
 ids = {}  # of the letters sent here, by their word
 
 
@@ -339,6 +340,12 @@ def in_a_turn(letter):
     if not check("a window to run a command in", m, one.shown()[-900:]):
         return
     first = heard["thread"]
+    # The first letter of a new name comes as a turn of its own. If the command were typed in the moment in which that turn begins, the letter would
+    # go into the command's turn, and Codex would hand the command back: a gap that currents.py names at `codex_give`, and not what is asked here.
+    if not check("the letter that says how mail works has come first", until(lambda: any(a["thread"] == first and WELCOME in a["text"] for a in list(asked)), 60),
+                 one.shown()[-900:]):
+        return
+    time.sleep(3)  # that turn ends
     end = "end-" + uuid.uuid4().hex[:12]
     n = len(asked)
     one.write(('CALL shell {"cmd": "sleep 12; echo %s", "yield_time_ms": 25000}' % end.replace("-", "''-")).encode())

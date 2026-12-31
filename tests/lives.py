@@ -941,7 +941,7 @@ class World:
         h, by = self.home[s["name"]], self.home[s["who"]]
         self.links.append({"meet": s["name"], "host": h.i, "by": by.i, "out": "unknown", "round": self.round, "t": time.time()})
         mine = self.links[-1]
-        rc, out = self.command(s["who"], "invite", "--name", s["name"])
+        rc, out = self.command(s["who"], "invite", "--name", s["name"], *(["--full"] if s.get("full") else []))
         word = next((w for line in out.splitlines() for w in line.split() if w.startswith("im1")), "")
         ok = rc == 0 and word and self.set_up(h, "join", word)
         mine.update(out="yes" if ok else "unknown", t=time.time())

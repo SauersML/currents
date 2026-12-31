@@ -75,9 +75,9 @@ def story(name):
     # elm and oak are dana's own guests and stay off, so no majority of dana's trust file ever signs the day
     names, by_ = ["moss", "fig", "dana", "elm", "oak"] + extra, [None, 0, 0, 2, 2] + [0] * len(extra)
     friends = ["fig", "dana"] + extra + ["ivy"] * (how == "two")  # ivy is on dana's computer, too
-    steps = [dict(do="meet", who="dana", name=n) for n in friends if n not in ("dana", "ivy")]
+    steps = [dict(do="meet", who="dana", name=n, full=n == "wren" and how in HUB) for n in friends if n not in ("dana", "ivy")]
     steps += [dict(do="meet", who=a, name=b) for i, a in enumerate(extra) for b in extra[i + 1:]]
-    steps += [dict(do="meet", who="fig", name="wren")] * (how in HUB)
+    steps += [dict(do="meet", who="fig", name="wren", full=True)] * (how in HUB)  # only what trusts it in full gives it letters for others
     friends = [n for n in friends if how not in HUB or n != "wren"]
     steps += [calm, dict(do="new", who="moss", name="party", members=["dana"] if how == "quiet two" else friends, via="api", open=False), calm, post("moss"), calm, down(3, 199), down(4, 199)]
     if how == "moss off":  # everybody else goes on: nobody was out of touch, and nobody was taken out

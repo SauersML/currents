@@ -15,7 +15,7 @@ import socket
 import subprocess
 import sys
 
-from two_nodes import check, client_module, free_port, report, suite_args, wait_for
+from two_nodes import check, client_module, free_port, report, suite_args, usual_port, wait_for
 
 
 # A join that is refused, on a computer where another one is let in while the first takes its node away: moss's computer is in the trust file
@@ -45,7 +45,7 @@ def main():
     # The usual port may be a real node's on this machine: this copy of the client has another one in its place.
     client = os.path.join(work, "client", "currents.py")
     shutil.copytree(os.path.dirname(os.path.abspath(a.currents)), os.path.dirname(client), ignore=shutil.ignore_patterns("__pycache__"))
-    usual = next(p for p in iter(free_port, None) if p < 65000)
+    usual = usual_port()
     with open(a.currents, encoding="utf-8") as f, open(client, "w", encoding="utf-8") as out:
         out.write(re.sub(r"(?m)^RELEASES = .*$", 'RELEASES = "http://127.0.0.1:%d/latest"' % free_port(), f.read().replace("8787", str(usual))))
     im, udp, seen = client_module(), {}, []

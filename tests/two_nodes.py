@@ -128,6 +128,31 @@ def free_port(kind=socket.SOCK_STREAM):
         return p
 
 
+def usual_port(after=30):
+    """A port for a client's usual address, with the AFTER ports that follow it. Where the usual one is taken, the client gives its node the next
+    free one, and knows nothing of what other suites have claimed: so those numbers are claimed here, for as long as this process lives."""
+    while True:
+        first, held = free_port(), []
+        if first + after >= 32768:
+            continue
+        try:
+            for p in range(first + 1, first + 1 + after):
+                for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+                    s = socket.socket(socket.AF_INET, kind)
+                    held.append(s)
+                    s.bind(("" if kind == socket.SOCK_DGRAM else "127.0.0.1", p))
+        except OSError:
+            for s in held:
+                s.close()
+            continue
+        for s in held:
+            if s.type == socket.SOCK_STREAM:
+                s.close()  # the client's own nodes take these
+            else:
+                _CLAIMS.append(s)
+        return first
+
+
 def run(bin_, *args):
     return subprocess.run([bin_, *args], check=True, capture_output=True, text=True).stdout.strip()
 

@@ -707,6 +707,8 @@ pub enum Token { New, Used, /** From before a start with which used tokens were 
 const TOKENS_IN_MEMORY: usize = if cfg!(test) { 40 } else { 100_000 };
 /// What has to fit on the disk before there is room again: the mail of a while, not a last crumb.
 pub(crate) const ROOM: usize = 1 << 20;
+/// The file that `room_for` writes.
+const LOOKS_FOR_ROOM: &str = "room.tmp";
 
 /// Whether E says that nothing more can be written: the disk is full, or this user (a quota) or this program (`ulimit -f`) may not write
 /// more. The free space of the disk says nothing about the last two.
@@ -727,7 +729,7 @@ pub fn room_in(folder: &Path) -> std::io::Result<()> {
 
 /// The same with a file of so many BYTES.
 pub(crate) fn room_for(folder: &Path, bytes: usize) -> std::io::Result<()> {
-    let path = folder.join("room.tmp");
+    let path = folder.join(LOOKS_FOR_ROOM);
     let wrote = std::fs::File::create(&path).and_then(|mut f| {
         let some = vec![1u8; ROOM];
         (0..bytes).step_by(ROOM).try_for_each(|at| std::io::Write::write_all(&mut f, &some[..ROOM.min(bytes - at)]))
@@ -1245,6 +1247,8 @@ impl Store {
         let lock = options.clone().create(true).open(&lock_path).with_context(|| opening(Path::new(&lock_path)))?;
         secure(&lock, Path::new(&lock_path))?;
         lock_or_say_who(&lock, Path::new(&lock_path), wait)?;
+        // Of a program that was ended while it looked for room: it can be all the room there was.
+        if let Some(folder) = path.parent() { let _ = std::fs::remove_file(folder.join(LOOKS_FOR_ROOM)); }
         let file = options.clone().create(true).open(path).with_context(|| opening(path))?;
         secure(&file, path)?;
         drop(file);
@@ -6200,6 +6204,19 @@ mod tests {
         drop(open_keyed(&path, flags, &keys)?);
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn what_looked_for_room_is_gone_afterwards_and_with_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("currents-looked-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("room.tmp");
+        room_for(&dir, 2 * ROOM + 7).unwrap();
+        assert!(!file.exists());
+        std::fs::write(&file, "of a program that was killed meanwhile").unwrap();
+        drop(Store::open(&dir.join("mail.sqlite")).unwrap());
+        assert!(!file.exists(), "it gives that room back");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Else a node would wait for ever where its folder couldn't be made, or was taken away.

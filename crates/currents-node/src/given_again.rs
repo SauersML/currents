@@ -171,12 +171,18 @@ mod tests {
     /// h.bob made h.bob/plan with dana, wrote in it and had a new key after it, by a rotation that the old one signed (`cosigned`). That is
     /// longer ago than letters by the old one count. The third computer comes only now, with ops.fern.
     fn long_after(cosigned: bool) -> (Node, Node, Node, Caller, Caller, Seed) {
+        let (mac, pod, ops, bob, dana, old, ..) = long_after_with(cosigned);
+        (mac, pod, ops, bob, dana, old)
+    }
+
+    /// The same, with the rotation and the key that the next one has to show.
+    fn long_after_with(cosigned: bool) -> (Node, Node, Node, Caller, Caller, Seed, Event, Seed) {
         let (mut mac, mut pod, mut ops, bob, dana) = three();
         for n in [&mut mac, &mut pod, &mut ops] { n.opts.relay_ms = WINDOW; }
         mac.current_send(&bob, PLAN, json!({ "text": "by the first key" }), None).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         let old = seed_at(&mac, "h.bob");
-        let bob = new_key(&mac, &pod, currents_core::now_millis() as u64, cosigned);
+        let (bob, rotation, reveal) = new_key_with(&mac, &pod, currents_core::now_millis() as u64, cosigned);
         std::thread::sleep(Duration::from_millis(WINDOW + 100));
         hold(&ops, "ops.fern", &Seed::generate());
         ops.certify_identities();
@@ -184,7 +190,7 @@ mod tests {
             for c in ops.store.certs_at(Some("ops.fern"), i64::MAX).unwrap() { n.take_cert(&c).unwrap(); }
             for r in ops.kem_records(None) { n.store.put_identity_kem(&r, false).unwrap(); }
         }
-        (mac, pod, ops, bob, dana, old)
+        (mac, pod, ops, bob, dana, old, rotation, reveal)
     }
 
     fn certificates(from: &Node, to: &Node) {
@@ -304,6 +310,123 @@ mod tests {
             for e in own(false) { let _ = ops.ingest(e); }
             assert_eq!(!members_at(&ops, PLAN).is_empty(), sets.is_none(), "{what}");
             assert_eq!(reads_the_first(&ops), sets.is_none(), "{what}");
+        }
+    }
+
+    /// h.bob added ops.fern with its second key. The third computer has the log and that grant, and nothing else of the current yet.
+    struct Waiting { mac: Node, ops: Node, old: Seed, second: Seed, rotation: Event, reveal: Seed, letters: Vec<Envelope> }
+
+    impl Waiting {
+        fn new() -> Waiting {
+            let (mac, _pod, ops, bob, _, old, rotation, reveal) = long_after_with(true);
+            assert!(keys(&mac, &ops));
+            mac.current_add(&bob, PLAN, &["ops.fern".into()]).unwrap();
+            let is_grant = |e: &Envelope| mac.store.row_of(&e.id).unwrap().is_some_and(|r| r.kind == "grant");
+            let (grants, letters): (Vec<_>, Vec<_>) = sent(&mac).into_iter().partition(is_grant);
+            for e in grants { ops.ingest(e).unwrap(); }
+            Waiting { second: seed_at(&mac, "h.bob"), mac, ops, old, rotation, reveal, letters }
+        }
+
+        fn log(&self) -> kel::State { self.ops.kel_view().of("h.bob").unwrap().clone() }
+
+        fn first(&self) -> String {
+            self.mac.store.read().query_row("SELECT env_id FROM messages WHERE text = 'by the first key'", [], |r| r.get(0)).unwrap()
+        }
+
+        fn grant(&self) -> crate::store::Row {
+            let due = self.ops.store.grants_due(&self.first()).unwrap();
+            assert_eq!(due.len(), 1, "one grant waits for the letter");
+            self.ops.store.row_of(&due[0].source).unwrap().unwrap()
+        }
+
+        /// The letters come now. Whether those by the first key count: the making of the current, and what h.bob wrote in it.
+        fn counted(self) -> (bool, bool) {
+            let (first, grant) = (self.first(), self.grant());
+            assert_eq!(self.mac.store.signed_with(&first).unwrap(), Some(fmt_key(&self.old.public())));
+            assert!(same(&grant.sender, "h.bob") && !self.ops.store.has(&first).unwrap());
+            let one = &self.log().eras[0];
+            assert!(one.key.id() == self.old.public() && one.killed.is_none() && one.until.is_some_and(|(_, how)| how == Ended::CosignedRotation));
+            for e in self.letters { let _ = self.ops.ingest(e); }
+            (self.ops.current_state(PLAN).unwrap().is_some_and(|s| s.created), reads_the_first(&self.ops))
+        }
+    }
+
+    /// The grant is dated before the first key ended, as whoever has that key would date it: no revocation is as early. Signed with the
+    /// second key it counts all the same, with the first it doesn't.
+    #[test]
+    fn a_grant_by_the_ended_key_dated_back_counts_for_nothing() {
+        for by_the_first in [false, true] {
+            let w = Waiting::new();
+            let (end, _) = w.log().eras[0].until.unwrap();
+            let (at, grant) = (end as i64 - 1, w.grant());
+            let key = if by_the_first { &w.old } else { &w.second };
+            assert_eq!(w.ops.store.conn().execute("UPDATE messages SET agent_key = ?, ts = ? WHERE env_id = ?",
+                                                  rusqlite::params![fmt_key(&key.public()), currents_core::ts_from_millis(at), grant.env_id]).unwrap(), 1);
+            assert_eq!(currents_core::parse_ts(&w.grant().ts), Some(at));
+            assert_eq!(w.ops.store.signed_with(&grant.env_id).unwrap(), Some(fmt_key(&key.public())));
+            assert!(w.ops.store.revoked_at(&fmt_key(&w.mac.me()), &fmt_key(&key.public())).unwrap().is_none_or(|t| t > at));
+            assert_eq!(w.counted(), (!by_the_first, !by_the_first), "by the first key: {by_the_first}");
+        }
+    }
+
+    /// The key that signed the grant is killed before the letters come.
+    #[test]
+    fn a_grant_by_a_key_that_was_killed_since_counts_for_nothing() {
+        for killed in [false, true] {
+            let w = Waiting::new();
+            if killed {
+                let now = currents_core::now_millis() as u64;
+                w.ops.take_kel(&Kill::sign(&KeyPair::ed25519(w.second.clone()), &w.rotation, now, now).unwrap().encode(), true).unwrap();
+            }
+            let log = w.log();
+            assert_eq!((log.status, log.eras.len(), log.eras[1].key.id()), (Status::Live, 2, w.second.public()));
+            assert_eq!((log.eras[1].killed.is_some(), log.eras[1].until), (killed, None));
+            assert_eq!(w.counted(), (!killed, !killed), "killed: {killed}");
+        }
+    }
+
+    /// The key that signed the grant is replaced before the letters come: by a rotation that it signed too, or by one without it.
+    #[test]
+    fn a_grant_by_a_key_that_was_replaced_as_stolen_since_counts_for_nothing() {
+        for stolen in [false, true] {
+            let w = Waiting::new();
+            let now = currents_core::now_millis() as u64;
+            let next = crate::kel::tests::rotate(&w.rotation, Some(&w.second).filter(|_| !stolen), &w.reveal, &Seed::generate(), &Seed::generate(), Default::default(), now);
+            w.ops.take_kel(&next.encode(), true).unwrap();
+            let log = w.log();
+            assert_eq!((log.status, log.eras.len(), log.eras[1].key.id(), log.eras[1].killed), (Status::Live, 3, w.second.public(), None));
+            assert_eq!(log.eras[1].until, Some((now, if stolen { Ended::Rotation } else { Ended::CosignedRotation })));
+            assert_eq!(w.counted(), (!stolen, !stolen), "stolen: {stolen}");
+        }
+    }
+
+    /// Two rotations follow the key that signed the grant, so nobody can say which one is h.bob's.
+    #[test]
+    fn a_grant_in_a_frozen_log_counts_for_nothing() {
+        for frozen in [false, true] {
+            let w = Waiting::new();
+            for _ in 0..if frozen { 2 } else { 1 } {
+                let next = crate::kel::tests::rotate(&w.rotation, Some(&w.second), &w.reveal, &Seed::generate(), &Seed::generate(), Default::default(), currents_core::now_millis() as u64);
+                w.ops.take_kel(&next.encode(), true).unwrap();
+            }
+            let log = w.log();
+            assert_eq!((log.status, log.eras.len()), if frozen { (Status::Frozen, 2) } else { (Status::Live, 3) });
+            assert_eq!((log.eras[1].key.id(), log.eras[1].killed), (w.second.public(), None));
+            assert_eq!(w.counted(), (!frozen, !frozen), "frozen: {frozen}");
+        }
+    }
+
+    /// The certificate of the key that signed the grant is ended by hand, from a time after the grant or before it.
+    #[test]
+    fn a_grant_by_a_key_ended_by_hand_from_an_earlier_time_counts_for_nothing() {
+        for before in [false, true] {
+            let w = Waiting::new();
+            let written = currents_core::parse_ts(&w.grant().ts).unwrap();
+            let at = if before { written - 1 } else { written + 1 };
+            let (node, key) = (fmt_key(&w.mac.me()), w.second.public());
+            assert!(w.ops.take_revocation(&currents_core::cert::Revocation::sign(&w.mac.seed, None, "h.bob", &key, &currents_core::ts_from_millis(at))).unwrap());
+            assert_eq!(w.ops.store.revoked_at(&node, &fmt_key(&key)).unwrap(), Some(at));
+            assert_eq!(w.counted(), (!before, !before), "from before the grant: {before}");
         }
     }
 

@@ -211,7 +211,7 @@ def main():
         text = call("set_name", T2, name="review")
         check("a thread that takes another name is woken under that one", wait_for(lambda: waiter("alice.review"))[0]
               and "alice.tests" not in state()["attached"], text)
-        check("and the waiter of its earlier name ends", has_ended(im, pid, began, 40), pid)
+        check("and the waiter of its earlier name ends", began and has_ended(im, pid, began, 40), pid)
 
         server.stop()
         check("status names the app-server that is away, and how to start it", "app-server isn't running" in status("alice.review")

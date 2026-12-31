@@ -459,6 +459,15 @@ def wrong(name, told):
     return out + ["in the end %s has it so: %s" % (n, looks.get(n)) for n in ("moss", "dana") if n in looks and looks[n] != whole]
 
 
+# What the judge of lives.py finds, and what is as it should be in a play: where letters go through a fourth computer, no word comes back.
+EXPECTED = {how: ("a writer isn't told",) for how in HUB}
+
+
+def judged(name, falls):
+    """All else that the judge finds makes the play red: a line that says "one too many reads it" is never to stand under a PASS."""
+    return ["the judge: %s: %s" % (kind, says) for kind, says in falls if kind not in EXPECTED.get(CASES[name][2], ())]
+
+
 def published(to):
     """The published OLD, for x86_64 Linux: its program by its sum, and the client that lies packed beside this file."""
     d = os.path.join(to, OLD)
@@ -500,7 +509,7 @@ def main():
     try:
         for name, r in zip(cases, lives.pool_of(a, [dict(story(n), plant="absent-%d" % i) for i, n in enumerate(cases)], root)):
             told = [line[7:].strip() for line in r["told"]]
-            faults = wrong(name, told) + ["nothing can be cut here, so this shows nothing"] * (CASES[name][2] in HUB and not a.shim)
+            faults = wrong(name, told) + judged(name, r["falls"]) + ["nothing can be cut here, so this shows nothing"] * (CASES[name][2] in HUB and not a.shim)
             bad += bool(faults)
             print("%s %s" % ("FAIL" if faults else "PASS", name), flush=True)
             for t in ["WRONG: " + f for f in faults] + [t for t in told if re.match(r"#\d+: |members #|SEALED|WORD|JSON|HELLO|ASKS|RAN|OLDER|NOTICE|THERE|\w+\$ current ", t)] + ["%s: %s" % tuple(f) for f in r["falls"]]:

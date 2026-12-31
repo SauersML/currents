@@ -1027,6 +1027,9 @@ class World:
             if s.get("between"):  # who is in it changes after the word was given
                 # The word of the post is for its names only; the change is refused with a word of its own.
                 given = word[1].rstrip(".,")
+                kind, names = {"add": "add", "remove": "out"}[s["between"][1]], [w[1:] for w in s["between"] if w.startswith("@")]
+                self.event(c, kind, names, "unknown", s["who"])  # before it runs, as in change()
+                changed = self.member[c][-len(names):]
                 for step in ("between", "with its own"):
                     rc, out = self.command(s["who"], *[w.replace("CURRENT", c).replace("WORD", given) for w in s["between"]])
                     self.say("  WORD #%d %s: %s %s" % (s["id"], step, rc, " / ".join(out.splitlines())[:2500]))
@@ -1034,6 +1037,8 @@ class World:
                     if rc == 0 or not own:
                         break
                     given = own[1].rstrip(".,")
+                for e in changed:
+                    e.update(out="yes" if rc == 0 else "no" if rc == 75 else "unknown", t=time.time())
             rc, out = self.command(s["who"], "current", "send", c, "--to-these", word[1].rstrip(".,"), l["text"])
             self.say("  WORD #%d with it: %s %s" % (s["id"], rc, " / ".join(out.splitlines())[:2500]))
         self.said(l, rc, out)

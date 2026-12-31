@@ -69,6 +69,7 @@ def main():
             # moss's two letters from before the add, open at fern's in the end.
             there = [t for t in told if t.startswith("HELD") and " fern: " in t]
             good = good and bool(there) and len(re.findall(r"\bpost open\b", there[-1])) >= 2 and not re.search(r"\b(event|post) (SEALED|NOT HERE)", there[-1])
+            good = good and not r["falls"]  # nothing that the judge of lives.py finds is as it should be here
             bad += not good
             print("%s %s" % ("PASS" if good else "FAIL", name), flush=True)
             for t in ["first: %s" % (at[0] if at else "-"), "in the end: %s" % (at[1] if len(at) > 1 else "-")] + \

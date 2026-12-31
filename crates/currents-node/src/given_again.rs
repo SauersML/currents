@@ -677,6 +677,28 @@ mod tests {
         }
     }
 
+    /// Asked directly, as `open_by_grant` stops at the first grant that opens the removal: another one behind it is looked at only here.
+    #[test]
+    fn the_maker_names_a_removal_only_with_a_grant_for_that_current_and_with_its_key() {
+        let r = Removed::new(true, false);
+        let o = r.ops.open_by_grant(&r.removal).unwrap().unwrap();
+        let set = |column: &str, to: &str| {
+            let before: String = r.ops.store.read().query_row(&format!("SELECT {column} FROM grants_due WHERE env_id = ?"), [&r.removal.id], |row| row.get(0)).unwrap();
+            assert!(before != to && r.ops.store.conn().execute(&format!("UPDATE grants_due SET {column} = ? WHERE env_id = ?"), [to, r.removal.id.as_str()]).unwrap() == 1);
+            before
+        };
+        let named = || {
+            assert_eq!(r.ops.store.grants_due(&r.removal.id).unwrap().len(), 1);
+            r.ops.named_by_the_maker(&r.removal, &o, PLAN).unwrap()
+        };
+        let as_it_is = named();
+        let thread = set("thread", "h.bob/tea");
+        let elsewhere = named();
+        set("thread", &thread);
+        set("ck", &currents_core::b64u(&currents_core::random_bytes::<32>()));
+        assert_eq!([as_it_is, elsewhere, named()], [true, false, false], "as it is, for another current, with another key");
+    }
+
     /// Two rotations follow the key that signed the grant.
     #[test]
     fn a_removal_named_in_a_frozen_log_is_not_noted() {

@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from two_nodes import Network, check, client_env, free_port, report, req, run_client, suite_args, wait_for
+from two_nodes import Network, check, client_env, client_module, free_port, has_ended, report, req, run_client, suite_args, wait_for
 
 
 def patched(net, h, lines, *args, **env):
@@ -136,6 +136,8 @@ def own_node_that_is_silent(net, bin_):
         return
     with open(os.path.join(folder, "elsewhere", "node.pid")) as f:
         pid = int(f.read())
+    im = client_module()
+    began = im.proc_start(pid)
     try:
         run_client(net.currents, env, "whoami")
         os.kill(pid, signal.SIGSTOP)
@@ -145,7 +147,7 @@ def own_node_that_is_silent(net, bin_):
     finally:
         os.kill(pid, signal.SIGCONT)
         os.kill(pid, signal.SIGTERM)
-    check("the node has ended", wait_for(lambda: run_client(net.currents, env, "whoami")[0] != 0, timeout=20)[0])
+    check("the node has ended", began and has_ended(im, pid, began))  # not by a command: that one waits half a minute for it to come back
     class Other(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)

@@ -41,7 +41,7 @@ If it cannot start then, because its port or its config isn't in order, it tries
 
 The node logs at `info`; `RUST_LOG` adds to that (`RUST_LOG=iroh_gossip::net=debug` shows a quiet target again).
 `refused connection from non-member`, `kept sealed: no key here` and `refused envelope ... (skipped until trust
-changes)` are routine; look into other warnings and every `ERROR`. Kept at debug: gossip dials that fail because a
+changes; ...)` are routine; look into other warnings and every `ERROR`. Kept at debug: gossip dials that fail because a
 peer is offline or not in this node's trust file (gossip learns peers from its neighbours; "Connection was rejected
 locally" is this node refusing to dial one), and NAT probing ("IPv4 address detected by QAD varies by destination":
 the NAT, as in most containers, maps each destination to its own port, so direct paths are rarer and the relay

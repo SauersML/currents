@@ -5576,6 +5576,36 @@ mod tests {
         Ok(())
     }
 
+    /// dana's computer has no room for moss's letter: moss reads it beside the letter and in the notice. Once there is room, the letter
+    /// comes there without being sent again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_letter_waits_for_room_and_its_writer_reads_why() -> Result<()> {
+        let (moss, seeds, mut nodes) = moss_and_others(&["dana"], &["eve"])?;
+        nodes.pop();
+        let (node, there) = (nodes[0].0.clone(), nodes[1].0.clone());
+        let most = |bytes: i64| there.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET most = ?2",
+            rusqlite::params![fmt_key(&seeds[0].public()), bytes]).unwrap();
+        most(10);
+        let who = node.verify(&crate::node::tests::token(&moss, "moss", &node)).unwrap();
+        let p = node.post(&who, &serde_json::json!({ "to": "dana", "mode": "private", "text": "hello" })).unwrap();
+        assert!(node.receipts_json(&p.row)[0].get("no_room").is_none());
+        let up = running(nodes).await?;
+        let peer = seeds[1].public();
+        until("dana's node has said it", || node.refused_by(&peer, &p.row.env_id).is_some() && node.synced.lock().unwrap().contains_key(&peer)).await;
+        assert_eq!(node.receipts_json(&p.row)[0]["no_room"], true);
+        node.lost.lock().unwrap().clear();
+        let told = told_undelivered(&node);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("The computer n1 has no room for the message now") && told[0].contains("gets there by itself once there is room"), "{told:?}");
+        for wrong in ["refused", "may be down", "its log says"] { assert!(!told[0].contains(wrong), "{wrong}: {told:?}"); }
+        most(1 << 30);
+        there.ask_for_what_fits();
+        until("the letter is there", || there.store.has(&p.row.env_id).unwrap()).await;
+        until("and nothing is said of it any more", || node.receipts_json(&p.row)[0].get("no_room").is_none()).await;
+        for (_, net) in up { net.shutdown().await?; }
+        Ok(())
+    }
+
     /// The letter came to dana's computer by way of a third one, and no receipt is back: the notice doesn't say that it isn't there.
     #[test]
     fn a_letter_that_came_by_a_third_computer_is_not_said_to_be_missing_there() {

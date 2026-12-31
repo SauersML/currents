@@ -23,7 +23,8 @@ raises none for those posts: it shows as `was added later` until it reads them.
 
 The notice says what is known of the reader's computer. If that computer was reached and refused the letter because the
 sender's key does not count there (a new key since, or one it does not know), it says so, why, and whether sending it again
-helps. A computer with an older release does not say that it refused something: then the notice says that it was reached and
+helps. If it has no room for the letter, the notice and `currents sent` say that: the letter waits on your computer and gets
+there by itself once there is room. A computer with an older release does not say that it refused something: then the notice says that it was reached and
 has not confirmed the letter. Only if it was not reached does it say that the computer may be down,
 and that it is not known whether it has the letter: that may have come there by way of another computer.
 

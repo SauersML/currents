@@ -3414,6 +3414,8 @@ def receipt_line(m):
             parts.append(not_let_in(m["from"], r["to"], r["not_let_in"]))
         elif r.get("left"):
             parts.append("%s: their computer couldn't be reached; waiting with others, sealed" % who)
+        elif r.get("no_room"):
+            parts.append("%s: their computer has no room for it now; it waits here and gets there by itself once there is" % who)
         elif r.get("no_way"):
             parts.append("%s: waits here: %s" % (who, _one_line(r["no_way"])))
         elif r.get("no_receipts"):

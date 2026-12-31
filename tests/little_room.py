@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""A node starts while its disk has a few KB of room, or some hundred. Its store lies on a small disk of its own, and there this build has to start
+wherever v0.5.23 did, from the same store and with the same room. Where it can't, it waits and says why, and no letter is lost.
+
+  python tests/little_room.py --bin NODE --currents clients/currents.py [--workdir DIR]
+
+It makes the small disk itself: on Windows (NTFS) it has to be an administrator, on Linux (ext4) it needs sudo without a password, on a Mac (HFS+)
+nothing. For a computer that is thrown away afterwards (CI). Each time the room is looked at right before the start: a file of just that size
+fits, one block more doesn't. Where a disk doesn't keep to that, the size is not played, and the end says so. Not shown: APFS, which most Macs have,
+as it takes room of its own for each change.
+"""
+import alone  # noqa: F401 - first: a home folder of its own
+import hashlib
+import json
+import lzma
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+from two_nodes import Network, check, not_played, report, req, run, run_client, suite_args, wait_for
+
+BEFORE = "0.5.23"
+SUMS = {"x86_64-linux": "806edaced3fb7351cd74e052655450548e71f945ed4bbaee425571609414cd75",
+        "aarch64-linux": "e2fe840710068162c55fbca7f0337809e876ffbf1d14d9267283943e4cb3dce9",
+        "x86_64-windows.exe": "c4fd2293bef384276ae2dbd28b9c7482c2e5733a3938d515b102be5acd8e9d62",
+        "x86_64-macos": "197c0f638691dc25ec4b41f760576fcd58f1e5288b0b2bbcf6e7924452310a19",
+        "aarch64-macos": "6b2093c63bba84ba25ded703212d4ef4d348311168d60aba0b30cc88e0e0b1b8"}
+KB, BLOCK = 1024, 4096
+ROOMS = [*range(0, 68, 4), 96, 128, 256, 512, 1024, 1280, 1536, 2048, 3072]
+SMALL = [r for r in ROOMS if 0 < r <= 64]
+LETTERS, MORE = 300, 20
+WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+
+
+def published(to):
+    """The program of v0.5.23 for this system, by its sum."""
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(platform.machine().lower(), platform.machine().lower())
+    asset = machine + ("-windows.exe" if WINDOWS else "-macos" if MAC else "-linux")
+    with urllib.request.urlopen("https://github.com/SauersML/currents/releases/download/v%s/currents-node-%s.xz" % (BEFORE, asset), timeout=120) as r:
+        program = lzma.decompress(r.read())
+    if hashlib.sha256(program).hexdigest() != SUMS[asset]:
+        raise SystemExit("the published %s has another sum" % BEFORE)
+    path = os.path.join(to, "before.exe" if WINDOWS else "before")
+    with open(path, "wb") as f:
+        f.write(program)
+    os.chmod(path, 0o700)
+    return path
+
+
+class Disk:
+    """A disk of 100 MB in a file."""
+
+    def __init__(self, work):
+        self.work, self.image, self.at = work, os.path.join(work, "small.vhdx" if WINDOWS else "small.dmg" if MAC else "small.img"), os.path.join(work, "small")
+        if WINDOWS:
+            letter = next(c for c in "RSTUVW" if not os.path.exists(c + ":\\"))
+            self.at = letter + ":\\"
+            self.diskpart('create vdisk file="%s" maximum=100 type=fixed' % self.image, "attach vdisk", "create partition primary", "format fs=ntfs quick label=small",
+                          "assign letter=%s" % letter)
+        elif MAC:
+            subprocess.run(["hdiutil", "create", "-quiet", "-size", "100m", "-fs", "HFS+", "-volname", "small", self.image], check=True, stdin=subprocess.DEVNULL)
+            os.mkdir(self.at)
+            subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", self.at, self.image], check=True, stdin=subprocess.DEVNULL)
+            open(os.path.join(self.at, ".metadata_never_index"), "w").close()   # nobody else writes there
+            os.makedirs(os.path.join(self.at, ".fseventsd"), exist_ok=True)
+            open(os.path.join(self.at, ".fseventsd", "no_log"), "w").close()
+        else:
+            os.mkdir(self.at)
+            with open(self.image, "wb") as f:
+                f.truncate(100 << 20)
+            subprocess.run(["mkfs.ext4", "-q", "-F", "-m", "0", "-b", str(BLOCK), self.image], check=True)
+            subprocess.run(["sudo", "-n", "mount", "-o", "loop", self.image, self.at], check=True)
+            subprocess.run(["sudo", "-n", "chown", "%d:%d" % (os.getuid(), os.getgid()), self.at], check=True)
+        self.fill, self.data = os.path.join(self.at, "fill"), os.path.join(self.at, "data")
+        self.probe = os.path.join(self.at, "probe")
+        for path in (self.fill, self.probe):   # their names have their place in the folder from now on
+            open(path, "w").close()
+
+    def diskpart(self, *lines, must=True):
+        path = os.path.join(self.work, "diskpart.txt")
+        with open(path, "w") as f:
+            f.write("\n".join(lines) + "\n")
+        p = subprocess.run(["diskpart", "/s", path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=300)
+        assert p.returncode == 0 or not must, p.stdout
+
+    def free(self):
+        return shutil.disk_usage(self.at).free
+
+    def make_room(self):
+        os.truncate(self.fill, 0)
+
+    def fits(self, size):
+        """Whether a file of SIZE bytes finds room. Afterwards it is empty again."""
+        try:
+            with open(self.probe, "r+b", buffering=0) as f:
+                try:
+                    at = 0
+                    while at < size:
+                        at += f.write(b"x" * min(size - at, BLOCK))
+                    os.fsync(f.fileno())
+                    return True
+                except OSError:
+                    return False
+                finally:
+                    f.truncate(0)
+                    os.fsync(f.fileno())
+        except OSError:
+            return False
+
+    def leave(self, room):
+        """Fills it up to ROOM bytes. None, or why it can't be left with just that."""
+        with open(self.fill, "ab", buffering=0) as f:
+            for _ in range(2000):
+                free = self.free()
+                if free == room:
+                    break
+                try:
+                    if free > room:
+                        f.write(b"x" * min(free - room, 1 << 20))
+                    else:
+                        f.truncate(max(0, os.path.getsize(self.fill) - (room - free)))
+                    os.fsync(f.fileno())
+                except OSError:
+                    f.truncate(max(0, os.path.getsize(self.fill) - BLOCK))
+        for size, right in ((room, True), (room + BLOCK, False)):
+            if size and self.fits(size) != right:
+                return "%d bytes free, and a file of %d %s" % (self.free(), size, "fits" if not right else "doesn't fit")
+        wait_for(lambda: self.free() == room, timeout=5)
+        return None if self.free() == room else "%d bytes free after the look, not %d" % (self.free(), room)
+
+    def away(self):
+        if WINDOWS:
+            self.diskpart('select vdisk file="%s"' % self.image, "detach vdisk", must=False)
+        else:
+            wait_for(lambda: subprocess.run(["hdiutil", "detach", "-quiet", self.at] if MAC else ["sudo", "-n", "umount", self.at], stdin=subprocess.DEVNULL).returncode == 0,
+                     timeout=30, every=2)
+
+
+def main():
+    a, work = suite_args("currents")
+    if not (WINDOWS or MAC or sys.platform.startswith("linux")):
+        not_played("no such system", work)
+    before, disk = published(work), Disk(work)
+    keep = os.path.join(work, "keep")
+    net = Network(before, work, {"a": ["moss", "fern"]}, 2, a.currents, cfg={"a": {"data_dir": disk.data}})
+    node, config, log = net.nodes["a"], os.path.join(work, "a.json"), os.path.join(work, "a.log")
+
+    def said(since):
+        with open(log, encoding="utf-8", errors="replace") as f:
+            f.seek(since)
+            return f.read()
+
+    def begin(program):
+        """up, waits or what else became of it, and what it said. Not Node.start: that waits 30 s and prints the log."""
+        since = os.path.getsize(log)
+        with open(log, "a") as f:
+            node.proc = subprocess.Popen([program, "run", config], stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, RUST_LOG="currents_node=info,iroh=warn"))
+        until = time.monotonic() + 60
+        while time.monotonic() < until:
+            if node._up():
+                return "up", said(since)
+            if "can't start: the disk is full" in said(since):
+                return "waits", said(since)
+            if node.proc.poll() is not None:
+                return "ended with %s" % node.proc.returncode, said(since)
+            time.sleep(.05)
+        return "neither up nor a word in 60 s", said(since)
+
+    def letters():
+        """How many are in the store, if the newest can be read, too."""
+        rc, out = run_client(a.currents, net.env("a"), "--as", "moss", "read", "--peek", "--latest", "3", timeout=120, cwd=work)
+        if rc or "letter number %d." % (sent - 1) not in out:
+            return out[-600:]
+        return json.loads(run(before, "query", config, "SELECT count(*) FROM messages WHERE text LIKE 'letter number %'"))[0]
+
+    def send(many):
+        nonlocal sent
+        for _ in range(many):
+            st, out = req("POST", net.api["a"], "/api/messages", net.token("a", "fern"), {"to": "moss", "text": "letter number %d. %s" % (sent, "x" * 2000)})
+            if st != 201:
+                return check("letter %d goes out" % sent, False, (st, out))
+            sent += 1
+        return True
+
+    def back():
+        """The store as it was, on a disk with room."""
+        disk.make_room()
+        shutil.rmtree(disk.data)
+        shutil.copytree(keep, disk.data)
+
+    unmeasured, seen, sent, wal = {}, {}, 0, os.path.join(disk.data, "mail.sqlite-wal")
+    try:
+        for name in ("moss", "fern"):
+            net.agent("a", name)
+        if not check("v%s starts, with room" % BEFORE, node.start()):
+            return
+        for name in ("moss", "fern"):
+            check("%s is there" % name, net.client("a", "--as", name, "whoami")[0] == 0)
+        if not send(LETTERS):
+            return
+        check("%d letters are there" % sent, letters() == sent, letters())
+        # A copy of the store has no log beside it. Then come some letters, and the node is ended at once: their pages are in the log alone, and
+        # the store has yet to grow by them. In a log that had once been large the next start would write where older pages were.
+        node.stop()
+        run(before, "backup", config, os.path.join(work, "copy"))
+        for name in ("mail.sqlite-wal", "mail.sqlite-shm"):
+            if os.path.exists(os.path.join(disk.data, name)):
+                os.unlink(os.path.join(disk.data, name))
+        shutil.move(os.path.join(work, "copy"), os.path.join(disk.data, "mail.sqlite"))
+        if not check("v%s starts from the copy" % BEFORE, node.start()):
+            return
+        if not send(MORE):
+            return
+        node.proc.kill()
+        node.proc.wait()
+        # At 1000 pages SQLite puts them into the store and writes the log from its start again.
+        check("the log beside the store has some pages, and none was put into the store yet", 64 * KB < os.path.getsize(wal) < 1000 * BLOCK, os.path.getsize(wal))
+        shutil.copytree(disk.data, keep)
+        print("the store: %s" % ", ".join("%s %d" % (f, os.path.getsize(os.path.join(keep, f))) for f in sorted(os.listdir(keep)) if os.path.isfile(os.path.join(keep, f))), flush=True)
+        by_itself = False
+        for room in ROOMS:
+            got = {}
+            for word, program in (("v" + BEFORE, before), ("this build", a.bin)):
+                back()
+                why = disk.leave(room * KB)
+                if why:
+                    unmeasured[room] = why
+                    print("NOT MEASURED %d KB: %s" % (room, why), flush=True)
+                    break
+                got[word], out = begin(program)
+                what = "%d KB free, %s" % (room, word)
+                print("     %s: %s; the log beside the store %d bytes" % (what, got[word], os.path.getsize(wal) if os.path.exists(wal) else 0), flush=True)
+                if word == "this build":
+                    check(what + ": it is up, or waits and says why", got[word] in ("up", "waits"), out[-1500:])
+                    if got[word] == "up":
+                        check(what + ": every letter can be read", letters() == sent, letters())
+                        check(what + ": the file that looks for room is gone", not os.path.exists(os.path.join(disk.data, "room.tmp")))
+                    elif got[word] == "waits" and not by_itself and not WINDOWS:   # there the next try is another process, which nobody here could end
+                        by_itself = True
+                        disk.make_room()
+                        check(what + ", then room: it starts by itself", wait_for(node._up, timeout=90)[0], out[-1500:])
+                        check(what + ", then room: every letter can be read", letters() == sent, letters())
+                node.stop()
+            if len(got) == 2:
+                seen[room] = got
+                check("%d KB free: this build starts if v%s does" % (room, BEFORE), got["this build"] == "up" or got["v" + BEFORE] != "up", got)
+        # That the sizes tell something: with the least of them v0.5.23 waits, with the most it starts.
+        ups = [seen[r]["v" + BEFORE] == "up" for r in sorted(seen)]
+        check("v%s waits with little room and starts with more" % BEFORE, ups and not ups[0] and ups[-1], seen)
+        check("at least three quarters of the sizes up to 64 KB were measured to the block", sum(r in seen for r in SMALL) * 4 >= len(SMALL) * 3, unmeasured)
+        back()
+        check("with room this build starts from that store", begin(a.bin)[0] == "up")
+        check("with room every letter is there", letters() == sent, letters())
+    finally:
+        net.stop()
+        disk.away()
+        print("%d sizes played, %d not measured on this disk%s" % (len(seen), len(unmeasured), ": %s KB" % ", ".join(map(str, sorted(unmeasured))) if unmeasured else ""), flush=True)
+    report(work)
+
+
+if __name__ == "__main__":
+    main()

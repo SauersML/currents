@@ -478,6 +478,16 @@ jobs:
         run: |
           host_python=$(command -v python3 || command -v python)
           "$host_python" tests/back_and_forth.py dist
+      # On a small disk of its own: NTFS, HFS+ and ext4. The last release starts there, too, with the same room.
+      - &little_room
+        name: A start with a few KB of room on the disk
+        if: matrix.part != 'update' && !startsWith(matrix.part, 'after ')
+        run: |
+          host_python=$(command -v python3 || command -v python)
+          "$host_python" -m venv "$RUNNER_TEMP/little-room"
+          if [ -d "$RUNNER_TEMP/little-room/Scripts" ]; then py="$RUNNER_TEMP/little-room/Scripts/python"; else py="$RUNNER_TEMP/little-room/bin/python"; fi
+          "$py" -m pip install -q -r clients/requirements.txt
+          "$py" -u tests/little_room.py --bin "$NODE_DIR/currents-node$EXE" --currents clients/currents.py
       # The line that people paste, from nothing to "done", with this build's files. It prints how long each step took, and fails only
       # when three tries in a row take several times as long as they should on a computer of this speed.
       - &time
@@ -542,6 +552,7 @@ jobs:
       - *install_sh
       - *upgrade_sh
       - *back
+      - *little_room
       - *time
       # What was played here, for the build that takes it over (.github/apple.py).
       - &note

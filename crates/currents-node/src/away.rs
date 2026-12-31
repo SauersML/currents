@@ -453,10 +453,10 @@ pub(crate) mod tests {
     #[test]
     fn the_newest_letter_of_each_computer_counts_with_the_index_and_without() {
         let (mac, pod, _) = after(15);
-        let others: Vec<String> = (0..5).map(|_| fmt_key(&currents_core::keys::Seed::generate().public())).collect();
+        let others: Vec<String> = (0..6).map(|_| fmt_key(&currents_core::keys::Seed::generate().public())).collect();
         let now = now_millis();
         let id = mac.store.last_id().unwrap();
-        for (n, (days, day, end)) in [(3, "", ""), (4, "", "="), (crate::store::RELAY_DAYS as i64 + 2, "", ""), (1, "local", ""), (-1, "", "")].into_iter().enumerate() {
+        for (n, (days, day, end)) in [(3, "", ""), (4, "", "="), (3, "", ""), (crate::store::RELAY_DAYS as i64 + 2, "", ""), (1, "local", ""), (-1, "", "")].into_iter().enumerate() {
             for older in [2, 0, 1] {
                 let ts = currents_core::ts_from_millis(now - days * DAY - older * 60_000);
                 mac.store.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, parents, node, received)
@@ -470,10 +470,12 @@ pub(crate) mod tests {
             for o in &others { mac.store.conn().execute("INSERT OR REPLACE INTO last_exchange (node, at, stands) VALUES (?, ?, 0)", params![o, long_ago]).unwrap(); }
             let plan: String = mac.store.conn().query_row("EXPLAIN QUERY PLAN SELECT max(ts) FROM messages WHERE node = 'x' AND day != 'local'", [], |r| r.get(3)).unwrap();
             assert_eq!(plan.contains("messages_writer"), index, "{plan}");
+            // The first one was reached itself, after it wrote.
+            mac.store.conn().execute("UPDATE last_exchange SET at = ? WHERE node = ?", params![now - DAY, others[0]]).unwrap();
             mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap();
             let at: Vec<i64> = others.iter().map(|o| mac.store.last_exchange(o).unwrap().unwrap()).collect();
-            assert_eq!(at[..4], [now - 3 * DAY, now - 4 * DAY, long_ago, long_ago], "index: {index}");
-            assert!((now..=now_millis()).contains(&at[4]), "a clock ahead counts only up to now: {}", at[4]);
+            assert_eq!(at[..5], [now - DAY, now - 4 * DAY, now - 3 * DAY, long_ago, long_ago], "index: {index}");
+            assert!((now..=now_millis()).contains(&at[5]), "a clock ahead counts only up to now: {}", at[5]);
         }
     }
 

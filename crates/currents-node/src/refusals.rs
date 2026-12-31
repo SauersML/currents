@@ -57,6 +57,8 @@ pub(crate) type Missing = (String, Vec<String>);
 /// Why it has not.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Why {
+    /// By its sender's own end, perhaps: that, and the word of the other computer if it gave one.
+    Ended(String, Option<String>),
     Refused(String),
     NotLetIn,
     Silent,
@@ -79,6 +81,8 @@ fn reason(word: &str, from: &str, changed: bool) -> String {
         "key" | "unknown" if changed => format!("it is signed with the key {from} had before, which no longer counts there. Send it again: then it is signed with the key of now"),
         "key" => format!("the key it is signed with doesn't count as {from}'s there. {ask}"),
         "unknown" => format!("{from} is not known there, or no longer. {ask}"),
+        // Beside an end of the contact; alone it has a sentence of its own (NO_ROOM_THERE).
+        NO_ROOM => "it has no room for it now".into(),
         "early" => format!("it is older than the certificate of {from} there. Send it again"),
         _ => format!("the log of that computer says why. {ask}"),
     }
@@ -172,11 +176,18 @@ impl Node {
 
     fn why_missing(&self, row: &Row, (name, homes): &Missing, agents: &[Agent]) -> Why {
         if self.not_let_in(&row.sender, name, agents).is_some() { return Why::NotLetIn; }
+        let ended = crate::people::ended_here(self, &row.sender, name, homes).unwrap_or_default();
         let homes: Vec<PublicKey> = homes.iter().filter_map(|h| parse_key(h).ok()).collect();
-        if let Some(word) = homes.iter().find_map(|h| self.refused_by(h, &row.env_id)) { return Why::Refused(word); }
+        if let Some(word) = homes.iter().find_map(|h| self.refused_by(h, &row.env_id)) { return match ended { Some(e) => Why::Ended(e, Some(word)), None => Why::Refused(word) }; }
         let written = currents_core::parse_ts(&row.ts).unwrap_or(i64::MAX);
         let (synced, lost) = (self.synced.lock().unwrap(), self.lost.lock().unwrap());
-        if homes.iter().any(|h| !lost.contains_key(h) && synced.get(h).is_some_and(|at| *at >= written)) { Why::Silent } else { Why::Off }
+        if homes.iter().any(|h| !lost.contains_key(h) && synced.get(h).is_some_and(|at| *at >= written)) { ended.map_or(Why::Silent, |e| Why::Ended(e, None)) } else { Why::Off }
+    }
+
+    /// That the sender of ROW has ended the contact with the reader NAME itself, as the end of a sentence; empty if not.
+    fn own_end(&self, row: &Row, name: &str, missing: &[Missing]) -> String {
+        let homes = missing.iter().find(|m| m.0 == name).map(|m| m.1.as_slice()).unwrap_or_default();
+        crate::people::ended_here(self, &row.sender, name, homes).unwrap_or_default().map_or(String::new(), |e| format!(". Also, {e}"))
     }
 
     /// Whether the letter is signed with another key than its sender has now.
@@ -193,7 +204,7 @@ impl Node {
         if missing.is_empty() {
             // Said already.
         } else if !waits.is_empty() {
-            how.extend(waits.iter().map(|(n, names)| not_let_in_text(&row.sender, n, names)));
+            how.extend(waits.iter().map(|(n, names)| not_let_in_text(&row.sender, n, names) + &self.own_end(row, n, &missing)));
         } else if crate::people::carry::is_left(self, row, &off) {
             how.push("That computer can't be reached right now. The message waits, sealed, with others in a current you share until that \
                       computer gets it there; yours need not be on then. It waits there for 14 days".into());
@@ -216,6 +227,8 @@ impl Node {
             let text = match self.why_missing(row, &m, agents) {
                 Why::Refused(word) if word == NO_ROOM => format!("The computer {hosts} {NO_ROOM_THERE}"),
                 Why::Refused(word) => format!("The computer {hosts} was reached and refused the message: {}", reason(&word, &row.sender, self.key_changed(row, sender))),
+                Why::Ended(why, word) => format!("The computer {hosts} was reached and has not taken the message{}. Also, {why}",
+                    word.map_or(String::new(), |w| format!(": {}", reason(&w, &row.sender, self.key_changed(row, sender))))),
                 Why::Silent => format!("The computer {hosts} can be reached but has not confirmed the message. It may have refused it, or put it off because much \
                                         comes in at once: its log says which. The message stays here and is offered to it again"),
                 Why::NotLetIn | Why::Off => { others.push(m); continue }
@@ -237,7 +250,8 @@ impl Node {
     pub(crate) fn many_missing(&self, row: &Row, missing: &[Missing], all: usize, sender: &Agent, agents: &[Agent]) -> Option<(String, Named)> {
         let mut by: BTreeMap<Why, Vec<&Missing>> = BTreeMap::new();
         for m in missing { by.entry(self.why_missing(row, m, agents)).or_default().push(m); }
-        let now: Named = by.iter().flat_map(|(w, ms)| ms.iter().map(|m| (m.0.clone(), matches!(w, Why::Refused(word) if word != NO_ROOM)))).collect();
+        let refused = |w: &Why| match w { Why::Refused(word) => word != NO_ROOM, w => matches!(w, Why::Ended(..)) };
+        let now: Named = by.iter().flat_map(|(w, ms)| ms.iter().map(|m| (m.0.clone(), refused(w)))).collect();
         let mut mine = self.refusals.lock().unwrap();
         mine.said.retain(|_, (_, at)| at.elapsed() < SAID_FOR);
         if mine.said.get(&(row.sender.clone(), row.thread.clone())).is_some_and(|(said, _)| now.is_subset(said)) { return None; }
@@ -252,10 +266,12 @@ impl Node {
             match w {
                 Why::Refused(word) if word == NO_ROOM => format!("The computer of {who} {NO_ROOM_THERE}"),
                 Why::Refused(word) => format!("Refused at the computer of {who}: {}", reason(word, &row.sender, changed)),
+                Why::Ended(why, word) => format!("Not taken at the computer of {who}{}. Also, {why}",
+                    word.as_ref().map_or(String::new(), |w| format!(": {}", reason(w, &row.sender, changed)))),
                 Why::NotLetIn => {
                     let (to, lets) = (&ms[0].0, self.not_let_in(&row.sender, &ms[0].0, agents).unwrap_or_default());
                     let rest = if ms.len() > 1 { format!(". The same goes for {} more", ms.len() - 1) } else { String::new() };
-                    format!("{}{rest}", not_let_in_text(&row.sender, to, &lets))
+                    format!("{}{rest}{}", not_let_in_text(&row.sender, to, &lets), self.own_end(row, to, &[ms[0].clone()]))
                 }
                 Why::Silent => format!("Reached, but it has not confirmed the message: the computer of {who}. It may have refused it or put it off; its log says which"),
                 Why::Off => format!("Not reached, off perhaps: the computer of {who}. If it lacks the message, it gets it when it is back"),

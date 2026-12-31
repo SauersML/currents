@@ -1725,7 +1725,38 @@ def put_out(path, key, drop):
     raise Fail("the node goes on letting it in")
 
 
+def remove_only(a):
+    # One name off another computer's entry. The node works it out and does it. Nothing else is tried if it can't: what `remove` does
+    # without --only puts out the whole computer.
+    if a.name:
+        raise Fail("one name: currents remove --only %s   (without --only: the whole computer)" % shlex.quote(a.only))
+    if a.config:
+        use_node(node_config(a.config)[1])
+    want = _addr(a.only).lstrip("@")
+
+    def step(total):
+        try:
+            return owner_step("names", a.config, "%s %s" % (want, total), {"name": want, "sum": total}, path="names/remove")
+        except Fail as e:
+            if str(e).startswith(("404 ", "405 ")):
+                raise Fail("this computer's node is from before 0.5.26 and can't take off one name. Nothing was changed. Update it first: currents update") from None
+            raise
+    r = step(a.yes or "")
+    if a.yes == "":  # --yes alone: what goes is said below, after it
+        r = step(r["sum"])
+    for line in r["words"]:
+        print(_one_line(line))
+    if not r["done"]:
+        print("Nothing was changed. To do this: currents remove --only %s --yes %s" % (_name(r["name"]), _one_line(r["sum"])))
+
+
 def cmd_remove(a):
+    if a.only:
+        return remove_only(a)
+    if not a.name:
+        a.words_of.error("the following arguments are required: name")
+    if a.yes is not None:
+        raise Fail("usage: currents remove NAME, for its whole computer.   or: currents remove --only NAME [--yes]")
     # Puts another computer out: its names leave the currents that agents here made, then its entry leaves the trust file.
     # In this order, so that the creator's vouch no longer names it when the trust file stops doing so.
     want = _addr(a.name).lstrip("@")
@@ -3418,6 +3449,8 @@ def receipt_line(m):
             parts.append("%s: their computer has no room for it now; it waits here and gets there by itself once there is" % who)
         elif r.get("no_way"):
             parts.append("%s: waits here: %s" % (who, _one_line(r["no_way"])))
+        elif r.get("ended"):
+            parts.append("%s: %s" % (who, _one_line(r["ended"])))
         elif r.get("no_receipts"):
             parts.append("%s: no receipts from its node" % who)
         else:
@@ -10608,6 +10641,9 @@ def show_people(v, find=""):
             print("and %d more: currents people find WORD, or --all" % (len(hits) - PEOPLE_SHOWN))
     for name in v["blocked"]:
         print("blocked: %s" % _name(name))
+    for c in v.get("contacts", []):
+        if c.get("open"):
+            print("you agreed to write with %s. %s" % (_name(c["name"]), _one_line(c["open"])))
     if not v["currents"]:
         print("\nyou are in no current with a list yet. One comes with an invite into a current for finding people. For a private current you "
               "are in: currents people CURRENT. To make one for finding people: currents current new NAME --people-only")
@@ -10679,6 +10715,8 @@ def cmd_people(a):
         print("%s is told no" % name)
     elif do == "end":
         print("ended: neither of you can write to the other now")
+        if out.get("open"):
+            print(_one_line(out["open"]))
     elif do == "block":
         print("blocked: nothing from %s's computer reaches you now, and %s is not told" % (name, name))
     else:
@@ -18274,10 +18312,13 @@ def main():
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_allow)
     p = sub.add_parser("remove", description="Put another computer out, by a name it has here: no more letters from it or to it, and "
-                       "its names leave the currents made here. In currents that others made it stays until their makers take it out.")
-    p.add_argument("name")
+                       "its names leave the currents made here. In currents that others made it stays until their makers take it out. "
+                       "With --only: take off one of its names, and the computer stays.")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--only", metavar="NAME", help="instead: take off just this name of another computer, with its sessions. Shows what would go; with --yes does it")
+    p.add_argument("--yes", nargs="?", const="", metavar="SUM", help="with --only: do it; with the sum that was shown, only if it is still the same")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
-    p.set_defaults(fn=cmd_remove)
+    p.set_defaults(fn=cmd_remove, words_of=p)
     p = sub.add_parser("forget", help="a node of this computer that is gone for good: without --yes this shows what is left of it. It "
                                       "must not run, nor be started by the system. Nothing is deleted")
     p.add_argument("node", metavar="NAME-OR-PORT", nargs="?", help="a name that the node held, or its port; without it: the nodes seen here")

@@ -2888,7 +2888,7 @@ def trust_file_held():
              ("left_alone", 1, lambda im: im.left_alone(im.default_config(), im.argparse.Namespace(bin=None))), ("network_at", 1, lambda im: im.network_at(im.default_config())),
              ("placeholder", 1, lambda im: im.placeholder(["WHO"], None)),
              ("allow", 2, lambda im: im.cmd_allow(a(prefix="fern."))), ("allow --to", 2, lambda im: im.cmd_allow(a(prefix="fern", to=["moss"]))),
-             ("remove", 2, lambda im: im.cmd_remove(a(name="fern"))), ("forget", 2, lambda im: im.cmd_forget(a(node="moss"))),
+             ("remove", 2, lambda im: im.cmd_remove(a(name="fern", only=None, yes=None))), ("forget", 2, lambda im: im.cmd_forget(a(node="moss"))),
              ("change_trust", 2, lambda im: im.change_trust(os.path.join(im.DIR, "node", "members.json"), lambda trust, me: me["names"].append("moss.")))]
     wrong = []
     with tempfile.TemporaryDirectory() as d:
@@ -4352,7 +4352,7 @@ def remove_computer():
     def run(name):
         keep, sys.stdout = sys.stdout, io.StringIO()
         try:
-            im.cmd_remove(type("A", (), {"name": name, "config": None})())
+            im.cmd_remove(type("A", (), {"name": name, "config": None, "only": None, "yes": None})())
             return sys.stdout.getvalue()
         finally:
             sys.stdout = keep
@@ -6316,7 +6316,7 @@ def remove_with_config_port():
         im.owner_step = lambda *a, **k: {"invites": []}
         keep, sys.stdout = sys.stdout, io.StringIO()
         try:
-            im.cmd_remove(type("A", (), {"name": "gloom", "config": cfg})())
+            im.cmd_remove(type("A", (), {"name": "gloom", "config": cfg, "only": None, "yes": None})())
         finally:
             sys.stdout = keep
         assert im.MAIL == "http://127.0.0.1:9999", im.MAIL

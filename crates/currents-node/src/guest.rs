@@ -323,7 +323,7 @@ impl Node {
     }
 
     /// `node`: the computer that `guest` writes from.
-    fn may_write_to(&self, guest: &Scope, node: &PublicKey, a: &Agent) -> Result<bool> {
+    pub(crate) fn may_write_to(&self, guest: &Scope, node: &PublicKey, a: &Agent) -> Result<bool> {
         if invited(guest, &a.name) {
             return Ok(true);
         }
@@ -650,7 +650,7 @@ impl Node {
                 if !matches!(m.event, Some(Event::Create { .. } | Event::Add { .. } | Event::Topic { .. })) { continue }
                 let marked = is_marked(&marks, e);
                 // Whom two agents agreed on is a guest of the one here, also where its computer is trusted in full.
-                let narrowed = contacts.contains(&nodes[e]) && received[e] >= contacts_since;
+                let narrowed = contacts.contains(&nodes[e]) && received[e] >= contacts_since.max(crate::people::open_until(self, &nodes[e], from)?);
                 let guest = if narrowed && crate::people::known_by_contact(self, &nodes[e], from)? { Some(Scope { names: vec![], share: vec![] }) }
                     else { self.event_guest(from, marked, &list, &agents) };
                 let Some(mut guest) = guest else { continue };
@@ -893,10 +893,11 @@ impl Node {
             if !self.store.claim_receipt(id, "", TURNED_AWAY)? {
                 continue;
             }
-            let text = format!(
+            let ended = self.receipt_readers(&row).iter().find_map(|n| crate::people::ended_here(self, &row.sender, n, &[fmt_key(peer)]).ok().flatten());
+            let text = if let Some(why) = ended { format!("not taken: node {host} did not take your message {} to {}: {why}.", short_id(id), shown_names(&row.recipient)) } else { format!(
                 "not taken: node {host} did not take your message {} to {}. By its invite you can write to the \
                  agent there that invited you, and to those there that have written to you. It is not sent again; whoever \
-                 invited you can let you write to more agents.", short_id(id), shown_names(&row.recipient));
+                 invited you can let you write to more agents.", short_id(id), shown_names(&row.recipient)) };
             if let Some(n) = self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current())? {
                 let _ = self.events.send(n.id);
             }

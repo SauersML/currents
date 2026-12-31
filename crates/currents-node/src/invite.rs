@@ -349,7 +349,7 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
 }
 
 /// The domain of what the host owner signs with the node key to ask for one step (`currents_core::statement` over
-/// action, node key, ts, arg): action is invite, join, accept, invites, revoke or vouch.
+/// action, node key, ts, arg): action is invite, join, accept, invites, revoke, names or vouch.
 pub const OPERATOR: &str = currents_core::wire::OPERATOR;
 
 pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {

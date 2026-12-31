@@ -3808,11 +3808,13 @@ impl Node {
             })).collect();
             out.extend(missing.iter().zip(homes).map(|(n, (homes, sends))| {
                 let full = sends && self.no_room_at(&r.env_id, &homes);
+                let gone = homes.is_empty();
                 let left = !homes.is_empty() && homes.into_iter().all(|h| left.contains(&(h, r.env_id.clone())));
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
                 if later.contains(*n) { one["added_later"] = json!(true); }
                 if full { one["no_room"] = json!(true); }
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
+                if gone { if let Ok(Some(why)) = crate::people::ended_here(self, &r.sender, n, &[]) { one["ended"] = json!(why); } }
                 let why = ways.entry(*n).or_insert_with(|| self.no_way_to(n, &agents));
                 if let Some(why) = why.as_ref().filter(|_| !left) { one["no_way"] = json!(why); }
                 one
@@ -3852,16 +3854,23 @@ impl Node {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, n);
                 (sends && !(many && self.has_listed(&env_id, &homes))).then(|| (n.to_string(), homes))
             }).collect();
-            if missing.is_empty() {
+            // Of those who are known here no more, whoever's contact with the sender one of the two has ended.
+            let over: Vec<(String, String)> = readers.iter().filter(|n| !many && !got.contains(**n) && self.receipt_homes(&agents, &firsts, &row, n).0.is_empty())
+                .filter_map(|n| Some((shown_name(n), crate::people::ended_here(self, &row.sender, n, &[]).ok()??))).collect();
+            if missing.is_empty() && over.is_empty() {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
-            let names = missing.iter().map(|m| shown_name(&m.0)).collect::<Vec<_>>().join(", ");
+            let names = missing.iter().map(|m| shown_name(&m.0)).chain(over.iter().map(|o| o.0.clone())).collect::<Vec<_>>().join(", ");
+            let over = over.iter().map(|(n, why)| format!("has no delivery receipt from {n}: {why}")).collect::<Vec<_>>().join(". It also ");
             let many = if readers.len() > MAX_RECEIPT_READERS {
                 let Some(many) = self.many_missing(&row, &missing, readers.len(), sender, &agents) else { continue };
                 Some(many)
             } else { None };
-            let what = many.as_ref().map_or_else(|| self.few_missing(&row, missing, sender, &agents), |m| m.0.clone());
+            let what = if missing.is_empty() { format!("{over}; there is no further notice") } else {
+                let others = many.as_ref().map_or_else(|| self.few_missing(&row, missing, sender, &agents), |m| m.0.clone());
+                if over.is_empty() { others } else { format!("{over}. It also {others}") }
+            };
             let text = undelivered(&row, minutes, &what);
             match self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current()) {
                 Ok(Some(n)) => {

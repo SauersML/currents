@@ -701,6 +701,7 @@ mod tests {
             ("/api/invites/open", "signed by the owner"),
             ("/api/invites/widen", "signed by the owner"),
             ("/api/invites/revoke", "signed by the owner"),
+            ("/api/names/remove", "signed by the owner"),
             ("/api/accepts", "signed by the owner"),
             ("/api/joins", "signed by the owner"),
             ("/api/stop", "signed by the owner; the node ends"),

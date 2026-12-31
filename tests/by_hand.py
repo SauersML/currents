@@ -126,6 +126,32 @@ def main():
         rc, out = cl("invite", "revoke", "sage", "--config", config["c"])
         check("a config that is named counts", rc == 0 and "revoked 1" in out, out)
 
+        # One name off a computer that stays.
+        own = ("--config", config["a"])
+        shown = lambda: (json.loads(trust("a"))["nodes"], json.loads(trust("a"))["scoped"])
+        rc, out = cl("remove", "--only", "fern", *own)
+        check("remove --only: the only name of a computer stays, and it says what puts out the computer", rc == 1 and "currents remove fern" in out and "Nothing was changed" in out, out)
+        whole = json.loads(trust("a"))
+        next(n for n in whole["nodes"] if n["key"] == net.pub["b"])["names"].append("plum")
+        net.trust("a", [], change=lambda t: t.update(whole, seq=whole["seq"] + 1))
+        before = shown()
+        wait_for(lambda: cl("remove", "--only", "plum", *own)[0] == 0, timeout=30)
+        rc, out = cl("remove", "--only", "plum", *own)
+        total = re.search(r"--only plum --yes (\w+)", out)
+        check("  another one: it says what would go and what stays, and changes nothing",
+              rc == 0 and total and "computer of fern: plum." in out and "whoever runs it still has here: fern" in out and shown() == before, out)
+        rc, out = cl("remove", "--only", "plum", "--yes", "x" + total[1] if total else "x", *own)
+        check("  not with another sum than the one shown", rc == 1 and "not what was shown" in out and shown() == before, out)
+        rc, out = cl("remove", "--only", "plum", "--yes", *own)
+        left = json.loads(json.dumps(before))
+        next(n for n in left[0] if n["key"] == net.pub["b"])["names"].remove("plum")
+        check("  with --yes that name is off, and nothing else is changed", rc == 0 and "Taken off" in out and list(shown()) == left, out)
+        rc, out = cl("remove", "--only", "plum", *own)
+        check("  and once it is off it says so", rc == 1 and "no other computer has the name plum" in out, out)
+        for args in (("remove", "fern", "--yes"), ("remove", "fern", "--only", "plum")):
+            rc, out = cl(*args, *own)
+            check("  %s does nothing" % " ".join(args), rc == 1 and "remove --only" in out and list(shown()) == left, out)
+
         # `stop` there.
         up = lambda h: cl("invite", "list", "--config", config[h])[0] == 0
         rc, out = cl("stop")

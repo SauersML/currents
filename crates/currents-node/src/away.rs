@@ -45,7 +45,7 @@ const NOTE_EVERY: i64 = 600_000;
 
 pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
     db.execute_batch(TABLE)?;
-    // With no room for it the node runs without: noting a contact then reads every letter. The next start tries again.
+    // With no room for it the node runs without, and asks as before there was one (`note_exchange`). The next start tries again.
     if let Err(e) = index_writers(db) {
         tracing::warn!("no index of who wrote when, the next start tries again: {e}");
         // What it had written of it before the disk was full lies in the log beside the store: that room is given back.
@@ -54,10 +54,15 @@ pub(crate) fn init(db: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether the store itself has the index: a start may have found no room for it.
+fn has_index(db: &rusqlite::Connection) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'messages_writer'")?.exists([])?)
+}
+
 /// Makes the index if it isn't there. It takes its size twice, in the log and then in the store, and a start that has room for one of them only
 /// would make it and then fail for what else it writes. So that both fit is looked at first.
 fn index_writers(db: &rusqlite::Connection) -> Result<()> {
-    if db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'messages_writer'")?.exists([])? { return Ok(()); }
+    if has_index(db)? { return Ok(()); }
     if let Some(folder) = db.path().and_then(|p| std::path::Path::new(p).parent()).filter(|f| f.is_dir()) {
         let letters: i64 = db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
         crate::store::room_for(folder, 2 * letters as usize * WRITER_BYTES + crate::store::ROOM)?;
@@ -127,6 +132,16 @@ impl Store {
             if letters {
                 let now = now_millis();
                 let first = currents_core::ts_from_millis(now - crate::store::RELAY_DAYS as i64 * 86_400_000);
+                if !has_index(tx)? {
+                    // Asked for each computer, this would read all it ever wrote. So once for all of them, and only the days that count.
+                    let wrote: Vec<(String, String)> = tx.prepare_cached("SELECT node, max(ts) FROM messages WHERE day >= ? AND day != 'local' GROUP BY node")?
+                        .query_map([&first[..10]], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+                    for (of, ts) in wrote {
+                        let (Ok(of), Some(ts)) = (currents_core::keys::parse_key(&of), currents_core::parse_ts(&ts)) else { continue };
+                        tx.execute("UPDATE last_exchange SET at = max(at, ?) WHERE node = ?", params![ts.min(now), fmt_key(&of)])?;
+                    }
+                    return Ok(());
+                }
                 let nodes: Vec<String> = tx.prepare_cached("SELECT node FROM last_exchange")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
                 let mut newest = tx.prepare_cached("SELECT max(ts) FROM messages WHERE node = ? AND day != 'local'")?;
                 for of in nodes {
@@ -480,6 +495,7 @@ pub(crate) mod tests {
             }
         }
         let long_ago = now - 40 * DAY;
+        let mut asked = Vec::new();
         for index in [true, false] {
             if !index { mac.store.conn().execute_batch("DROP INDEX messages_writer").unwrap(); }
             for o in &others { mac.store.conn().execute("INSERT OR REPLACE INTO last_exchange (node, at, stands) VALUES (?, ?, 0)", params![o, long_ago]).unwrap(); }
@@ -487,11 +503,13 @@ pub(crate) mod tests {
             assert_eq!(plan.contains("messages_writer"), index, "{plan}");
             // The first one was reached itself, after it wrote.
             mac.store.conn().execute("UPDATE last_exchange SET at = ? WHERE node = ?", params![now - DAY, others[0]]).unwrap();
-            mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap();
+            asked.push(mac.store.counts.of(|| mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), true).unwrap()).0.statements);
             let at: Vec<i64> = others.iter().map(|o| mac.store.last_exchange(o).unwrap().unwrap()).collect();
             assert_eq!(at[..5], [now - DAY, now - 4 * DAY, now - 3 * DAY, long_ago, long_ago], "index: {index}");
             assert!((now..=now_millis()).contains(&at[5]), "a clock ahead counts only up to now: {}", at[5]);
         }
+        // With the index each computer is asked for in both spellings, without it one question goes for all of them.
+        assert!(asked[1] + others.len() as u64 <= asked[0], "{asked:?}");
     }
 
     /// A store without room for the index opens and works, and the next start makes it.

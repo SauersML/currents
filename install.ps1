@@ -74,12 +74,22 @@ function Step-Download($d) {
     try {
         $d.In = $d.Task.Result
         $d.File = New-Object IO.FileStream($d.Part, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1)
-        $d.Copy = $d.In.CopyToAsync($d.File)
+        $d.Copy = $d.In.CopyToAsync($d.File)   # from here on it goes on by itself
+        $d.Began.Restart()
     } catch { $d.Failed = $_.Exception }
+}
+# For all that are on their way. With $seconds it waits so long for their answers: before something during which nobody asks for them.
+function Step-Downloads([double]$seconds = 0) {
+    for ($since = [Diagnostics.Stopwatch]::StartNew(); ; Start-Sleep -Milliseconds 50) {
+        $open = @($coming.Values | Where-Object { $_.Client })
+        foreach ($one in $open) { Step-Download $one }
+        if ($since.Elapsed.TotalSeconds -ge $seconds -or -not @($open | Where-Object { -not $_.Task.IsCompleted }).Count) { return }
+    }
 }
 # Ends it if it still runs, and closes its file: one that is open can't be moved or deleted.
 function Close-Download($d) {
     foreach ($task in $d.Task, $d.Copy) { if ($task -and -not $task.IsCompleted) { $d.Client.CancelAsync(); try { [void]$task.Wait(2000) } catch { } } }
+    if (-not $d.In -and "$($d.Task.Status)" -eq "RanToCompletion") { $d.In = $d.Task.Result }   # an answer that nobody has taken
     foreach ($open in $d.In, $d.File) { if ($open) { try { $open.Dispose() } catch { } } }
 }
 $Began = [Diagnostics.Stopwatch]::StartNew()
@@ -97,7 +107,8 @@ function Wait-Download($d, [string]$what) {
         $size, $grew = -1, [Diagnostics.Stopwatch]::StartNew()
         try {
             while ($true) {
-                foreach ($one in @($d) + @($coming.Values)) { if ($one.Client) { Step-Download $one } }   # the others go on meanwhile
+                Step-Download $d
+                Step-Downloads   # the others go on meanwhile
                 if ($d.Failed) { throw $d.Failed }
                 if ($d.Copy) { if ($d.Copy.Wait(200)) { break } } elseif ($d.Task.Wait(200)) { continue }
                 $now = Get-Size $d.Part
@@ -203,7 +214,7 @@ function Start-Beside([string]$exe, [string[]]$rest, [string]$name) {
     $null = $p.Handle   # else it forgets the exit code
     $p
 }
-function Wait-Beside($p) { $p.WaitForExit(); $p.ExitCode }
+function Wait-Beside($p) { while (-not $p.WaitForExit(100)) { Step-Downloads }; $p.WaitForExit(); $p.ExitCode }   # the downloads go on meanwhile
 
 # True once $do has run; false when it failed for three seconds, as while a virus scanner has a new file open.
 function Try-Again([scriptblock]$do) {
@@ -1056,6 +1067,7 @@ try {
             $checker = @($python) + @("-I", "-B", $with, (Join-Path $tmp "packages"))
         } else {
             if ($fetching) { Write-Host "  the Python packages come through pip: $(Get-Content (Join-Path $tmp "packages.err") -ErrorAction SilentlyContinue | Select-Object -Last 1)" }
+            Step-Downloads 10
             New-Venv (Join-Path $tmp "venv") @("-r", $needed)
             $checker = @((Join-Path $tmp "venv\Scripts\python.exe"), "-I", "-B")
         }

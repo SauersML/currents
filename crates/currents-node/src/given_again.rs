@@ -416,6 +416,18 @@ mod tests {
         }
     }
 
+    /// The grant names the right letters with the right keys, but it isn't one that can open them: written for another current, or not in private.
+    #[test]
+    fn a_grant_that_does_not_fit_the_letters_counts_for_nothing() {
+        for (what, change) in [("as it is", None), ("for another current", Some("UPDATE grants_due SET thread = 'h.bob/tea' WHERE grant_env = ?")),
+                               ("to all", Some("UPDATE messages SET mode = 'members' WHERE env_id = ?"))] {
+            let w = Waiting::new();
+            let grant = w.grant();
+            if let Some(sql) = change { assert!(w.ops.store.conn().execute(sql, [&grant.env_id]).unwrap() > 0, "{what}"); }
+            assert_eq!(w.counted(), (change.is_none(), change.is_none()), "{what}");
+        }
+    }
+
     /// The certificate of the key that signed the grant is ended by hand, from a time after the grant or before it.
     #[test]
     fn a_grant_by_a_key_ended_by_hand_from_an_earlier_time_counts_for_nothing() {
@@ -579,6 +591,125 @@ mod tests {
             hand_on(&mac, &ops);
             assert_eq!((refused(&ops), members_at(&ops, PLAN)), (None, vec!["h.bob".to_string(), "ops.fern".into()]), "{second}");
             assert!(ops.may_seal_in(PLAN, None, None, &[ops.me()], None, None).is_ok(), "{second}");
+        }
+    }
+
+    /// h.bob took dana out on the pod with the first key, and has a second one since. The third computer doesn't know the pod. It has h.bob's grant,
+    /// which names the removal, but not the removal yet.
+    struct Removed { mac: Node, pod: Node, ops: Node, old: Seed, second: Seed, rotation: Event, reveal: Seed, removal: Envelope }
+
+    impl Removed {
+        /// `log`: whether the third computer has h.bob's log. `vouched`: whether h.bob vouches in another current for dana, who is at home on the pod.
+        fn new(log: bool, vouched: bool) -> Removed {
+            let (mac, pod, ops, _, there) = on_two();
+            takes_out_dana(&pod, &there);
+            hand_on(&pod, &mac);
+            assert_eq!(members_at(&mac, PLAN), ["h.bob"]);
+            let id = removal_by(&pod);
+            let removal = sent(&pod).into_iter().find(|e| e.id == id).unwrap();
+            let old = seed_at(&mac, "h.bob");
+            let (bob, rotation, reveal) = new_key_with(&mac, &pod, currents_core::now_millis() as u64, true);
+            std::thread::sleep(Duration::from_millis(WINDOW + 100));
+            fern_comes(&mac, &pod, &ops);
+            ops.members.write().unwrap().nodes.retain(|n| n.key != fmt_key(&pod.me()));
+            if log { assert!(keys(&mac, &ops)); } else { certificates(&mac, &ops); }
+            if vouched {
+                mac.new_current(&bob, "tea", &["dana".into(), "ops.fern".into()], "", false).unwrap();
+                let members = mac.vouch_entries("h.bob/tea").unwrap();
+                mac.current_send(&bob, "h.bob/tea", json!({ "text": "vouched" }), Some(&Change::Vouch { members })).unwrap();
+            }
+            mac.current_add(&bob, PLAN, &["ops.fern".into()]).unwrap();
+            crate::net::take_in_order(&ops, sent(&mac), "mac");
+            let r = Removed { second: seed_at(&mac, "h.bob"), mac, pod, ops, old, rotation, reveal, removal };
+            assert_eq!(r.ops.kel_view().of("h.bob").is_some(), log);
+            assert_eq!((r.noted(), refused(&r.ops)), (false, None));
+            r
+        }
+
+        fn noted(&self) -> bool {
+            self.ops.store.read().query_row("SELECT count(*) FROM put_back_refused WHERE env_id = ?", [&self.removal.id], |r| r.get::<_, i64>(0)).unwrap() > 0
+        }
+
+        fn grant(&self) -> crate::store::Row {
+            let due = self.ops.store.grants_due(&self.removal.id).unwrap();
+            assert_eq!(due.len(), 1, "one grant names the removal");
+            self.ops.store.row_of(&due[0].source).unwrap().unwrap()
+        }
+
+        /// The removal comes now and is refused for `why`. Whether it is noted, and who is held for it.
+        fn comes(&self, why: &str) -> (bool, Option<Vec<String>>) {
+            assert!(same(&self.grant().thread, PLAN));
+            assert_eq!(self.removal.node, fmt_key(&self.pod.me()));
+            let said = format!("{:#}", self.ops.ingest(self.removal.clone()).unwrap_err());
+            assert!(said.contains(why), "{said}");
+            (self.noted(), refused(&self.ops))
+        }
+    }
+
+    const UNKNOWN: &str = "no vouch in a current names it as a home node";
+
+    fn held(is: bool) -> (bool, Option<Vec<String>>) { (is, is.then(|| vec!["dana".to_string()])) }
+
+    /// The pod isn't trusted, but somebody vouches for an agent there. So the removal is looked at, and refused only as nobody vouches for h.bob there.
+    #[test]
+    fn a_removal_from_a_vouched_computer_is_noted_if_the_maker_names_it() {
+        for by_the_maker in [true, false] {
+            let r = Removed::new(true, true);
+            let list = r.ops.members.read().unwrap().clone();
+            assert!(!list.is_node(&r.pod.me()) && r.ops.vouched_agents(&list).iter().any(|a| a.homes.contains(&r.pod.me())));
+            if !by_the_maker { sent_by_dana(&r); }
+            assert_eq!(r.comes("no vouch of h.bob/plan's creator covers it"), held(by_the_maker), "named by the maker: {by_the_maker}");
+        }
+    }
+
+    /// The grant is by dana, who is in the current, but didn't make it.
+    fn sent_by_dana(r: &Removed) {
+        assert_eq!(r.ops.store.conn().execute("UPDATE messages SET sender = 'dana' WHERE env_id = ?", [r.grant().env_id]).unwrap(), 1);
+    }
+
+    /// From a computer that nobody vouches for.
+    #[test]
+    fn a_removal_from_an_unknown_computer_is_noted_only_if_the_maker_names_it() {
+        for by_the_maker in [true, false] {
+            let r = Removed::new(true, false);
+            if !by_the_maker { sent_by_dana(&r); }
+            assert_eq!(r.comes(UNKNOWN), held(by_the_maker), "named by the maker: {by_the_maker}");
+        }
+    }
+
+    /// Two rotations follow the key that signed the grant.
+    #[test]
+    fn a_removal_named_in_a_frozen_log_is_not_noted() {
+        for frozen in [false, true] {
+            let r = Removed::new(true, false);
+            for _ in 0..if frozen { 2 } else { 1 } {
+                let next = crate::kel::tests::rotate(&r.rotation, Some(&r.second), &r.reveal, &Seed::generate(), &Seed::generate(), Default::default(), currents_core::now_millis() as u64);
+                r.ops.take_kel(&next.encode(), true).unwrap();
+            }
+            assert_eq!(r.ops.kel_view().of("h.bob").unwrap().status, if frozen { Status::Frozen } else { Status::Live });
+            assert_eq!(r.comes(UNKNOWN), held(!frozen), "frozen: {frozen}");
+        }
+    }
+
+    /// The grant is dated before the first key ended, and signed with the second key or with the first, which signed the removal, too.
+    #[test]
+    fn the_makers_own_removal_is_noted_only_if_a_later_key_names_it() {
+        for by_the_first in [false, true] {
+            let r = Removed::new(true, false);
+            let (end, _) = r.ops.kel_view().of("h.bob").unwrap().eras[0].until.unwrap();
+            let (at, key) = (end as i64 - 1, fmt_key(&if by_the_first { &r.old } else { &r.second }.public()));
+            assert_eq!(r.ops.store.conn().execute("UPDATE messages SET agent_key = ?, ts = ? WHERE env_id = ?",
+                                                  rusqlite::params![key, currents_core::ts_from_millis(at), r.grant().env_id]).unwrap(), 1);
+            assert!(r.ops.store.revoked_at(&fmt_key(&r.mac.me()), &key).unwrap().is_none_or(|t| t > at));
+            assert_eq!(r.comes(UNKNOWN), held(!by_the_first), "by the first key: {by_the_first}");
+        }
+    }
+
+    /// Without the log nobody can say which key is the later one.
+    #[test]
+    fn the_makers_own_removal_is_not_noted_without_the_log() {
+        for log in [true, false] {
+            assert_eq!(Removed::new(log, false).comes(UNKNOWN), held(log), "with the log: {log}");
         }
     }
 

@@ -7,6 +7,7 @@ installs it. Windows, where it needs an administrator, and Linux, where it needs
 For a computer that is thrown away afterwards (CI): on Windows it writes to the user's PATH.
 """
 import hashlib
+import http.server
 import importlib.util
 import os
 import platform
@@ -15,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WINDOWS = os.name == "nt"
@@ -236,8 +239,60 @@ def play(dist, script, work, disk):
         code, said = install(*options, TEMP=other, TMP=other, TMPDIR=other)
         check("no room for what is %s: everything is as it was" % what, code != 0 and files() == was and not broken(), said[-1500:])
         words("no room for what is %s" % what, said)
+        print("     it ended with 0x%X" % (code & 0xFFFFFFFF), flush=True)
         make_room()
         check("no room for what is %s: nothing is left" % what, not os.listdir(other), os.listdir(other))
+    if WINDOWS:
+        in_pieces(script, disk, other, leave, make_room, run)
+
+
+class Pieces(http.server.BaseHTTPRequestHandler):
+    """8 MB in pieces of as many bytes as the address says."""
+
+    def do_GET(self):
+        size = int(self.path.strip("/"))
+        self.send_response(200)
+        self.send_header("Content-Length", str(8 * MB))
+        self.end_headers()
+        self.wfile.flush()
+        time.sleep(0.2)
+        try:
+            for _ in range(8 * MB // size):
+                self.wfile.write(b"x" * size)
+                self.wfile.flush()
+                time.sleep(0.002)
+        except OSError:   # the other side has ended
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
+def in_pieces(script, disk, other, leave, make_room, run):
+    """The disk gets full in the middle of a piece, and at the end of one. Windows PowerShell's own way to download into a file could end the
+    whole program without a word in the first case: v0.5.23's build, where it came by chance."""
+    with open(script, encoding="utf-8-sig") as f:
+        text = f.read()
+    body = re.search(r"(?ms)^function Full-Disk.*?(?=^# A release file on its way)", text)[0]
+    path = os.path.join(disk, "alone.ps1")
+    with open(path, "w", encoding="utf-8-sig") as f:
+        f.write("param([string]$Url, [string]$To)\n$ErrorActionPreference = 'Stop'\n$Share = $To\n$coming = @{}\nfunction Die([string]$m) { throw $m }\n" + body
+                + "\n$code = 0\ntry { $d = Start-Download $Url $To; [void](Wait-Download $d 'it') } catch { \"caught: $_\"; $code = 3 } finally { 'finally ran' }\nexit $code\n")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pieces)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        for size in (3000, 4096) * 3:
+            leave(300 << 10)
+            code, said = run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path, "http://127.0.0.1:%d/%d" % (server.server_port, size), os.path.join(other, "file")],
+                             TEMP=other, TMP=other, TMPDIR=other)
+            make_room()
+            said, left = re.sub(r"\s+", " ", said), os.listdir(other)
+            check("the disk gets full in a download in pieces of %d: it is said, and nothing is left" % size,
+                  code == 3 and "no room left on the disk" in said and "finally ran" in said and not left, ("0x%X" % (code & 0xFFFFFFFF), said[-1500:], left))
+            for name in left:
+                os.unlink(os.path.join(other, name))
+    finally:
+        server.shutdown()
 
 
 if __name__ == "__main__":

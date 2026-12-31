@@ -61,10 +61,15 @@ FAKE = ("function Invoke-WebRequest([switch]$UseBasicParsing, [int]$TimeoutSec, 
         # From 0.5.10 on the installer downloads by a WebClient (as in tests/signed_install.py).
         "function New-Object { if ($args[0] -ne 'Net.WebClient') { return Microsoft.PowerShell.Utility\\New-Object @args }; "
         "$c = Microsoft.PowerShell.Utility\\New-Object Net.WebClient; "
-        "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -PassThru -Value { param($uri, $to) "
+        "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -Value { param($uri, $to) "
         "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
         "if (([string]$uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { Copy-Item $f $to; [Threading.Tasks.Task]::FromResult($true) } "
-        "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } } }; ")
+        "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } }; "
+        # From 0.5.24 on it asks for the stream and writes the file itself.
+        "$c | Add-Member -MemberType ScriptMethod -Name OpenReadTaskAsync -Force -PassThru -Value { param($uri) "
+        "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
+        "if (([string]$uri -like \"*/releases/download/$env:SERVED_TAG/*\") -and (Test-Path $f)) { [Threading.Tasks.Task]::FromResult([IO.File]::OpenRead($f)) } "
+        "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).OpenReadTaskAsync([Uri]$uri) } } }; ")
 class Computer:
     def __init__(s, name, real=False):
         s.name, s.home = name, os.path.expanduser("~") if real else os.path.join(W, name); os.makedirs(s.home, exist_ok=True); homes.append(s)

@@ -155,10 +155,14 @@ def install(h, served, *options, script=None, cwd=None, **env):
                 # The installer's own downloads: a WebClient whose files come from the folder.
                 "function New-Object { if ($args[0] -ne 'Net.WebClient') { return Microsoft.PowerShell.Utility\\New-Object @args }; "
                 "$c = Microsoft.PowerShell.Utility\\New-Object Net.WebClient; "
-                "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -PassThru -Value { param($uri, $to) "
+                "$c | Add-Member -MemberType ScriptMethod -Name DownloadFileTaskAsync -Force -Value { param($uri, $to) "
                 "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
                 "if (Test-Path $f) { Copy-Item $f $to; [Threading.Tasks.Task]::FromResult($true) } "
-                "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } } }; ")
+                "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).DownloadFileTaskAsync([Uri]$uri, $to) } }; "
+                "$c | Add-Member -MemberType ScriptMethod -Name OpenReadTaskAsync -Force -PassThru -Value { param($uri) "
+                "$f = Join-Path $env:SERVED ([string]$uri -split '/')[-1]; "
+                "if (Test-Path $f) { [Threading.Tasks.Task]::FromResult([IO.File]::OpenRead($f)) } "
+                "else { (Microsoft.PowerShell.Utility\\New-Object Net.WebClient).OpenReadTaskAsync([Uri]$uri) } } }; ")
         said = " ".join({"--tag": "-Tag", "--from": "-From"}.get(o, "'%s'" % o) for o in options)
         argv = [SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                 "$ErrorActionPreference = 'Stop'; " + fake + "& '%s' %s" % (script, said)]

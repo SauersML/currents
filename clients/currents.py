@@ -9826,10 +9826,12 @@ def cmd_current_watch(a):
 def wait_mail(ident, after, timeout, match):
     # The first message after seq AFTER, not from you, that MATCH accepts; None once TIMEOUT seconds pass. Each request
     # waits at the node for new mail (wait=, up to LIST_WAIT s) and resumes after the node's `upto`, past the mail
-    # this agent may not see; an older node (no `upto`) is polled every 2 s.
-    deadline = time.monotonic() + timeout
+    # this agent may not see; an older node (no `upto`) is polled every 2 s. TIMEOUT is for what is still to come: the mail that was
+    # here at the last request before its end is looked through, and what comes during that isn't waited for.
+    deadline, here = time.monotonic() + timeout, None
     while True:
         left = deadline - time.monotonic()
+        in_time = left > 0 or here is None
         wait = max(0, min(LIST_WAIT, int(left)))
         try:
             page = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"after": after, "limit": 50, "wait": wait}),
@@ -9839,12 +9841,14 @@ def wait_mail(ident, after, timeout, match):
                 raise
             time.sleep(1)
             continue
+        if in_time:
+            here = page.get("last_seq") or 0
         for m in page["messages"]:
             after = max(after, m["seq"])
             if _addr(m["from"]) != _addr(ident["name"]) and not is_event(m) and match(m):
                 return m
         left = deadline - time.monotonic()
-        if left <= 0:
+        if left <= 0 and not (page.get("more") and page["messages"] and after < here):
             return None
         if page.get("more"):
             continue

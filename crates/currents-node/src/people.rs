@@ -6000,6 +6000,49 @@ mod tests {
         }
     }
 
+    /// With less room than the look at older contacts asks for, the node starts and goes on, they count as before, and nothing is written for
+    /// them. Once there is room, the duties do it.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_with_little_room_leaves_older_contacts_for_later() {
+        const ALONE: &str = "CURRENTS_TEST_LITTLE_ROOM";
+        if std::env::var_os(ALONE).is_none() {
+            // Such a limit is for the whole process, so this runs in one of its own.
+            let me = "people::tests::a_start_with_little_room_leaves_older_contacts_for_later";
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args([me, "--exact", "--nocapture"]).env(ALONE, "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let limit = |bytes: libc::rlim_t| unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut now), 0);
+            now.rlim_cur = bytes.min(now.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &now), 0);
+        };
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let path = {
+            let db = b.store.conn();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+            db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        let (list, seed, held) = (b.members.read().unwrap().clone(), b.own_seed().clone(), b.held());
+        drop(b);
+        limit((LOOK_ROOM - 4096) as libc::rlim_t);
+        let opts = Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+        let b = Node::new(crate::store::Store::open(&path).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0);
+        b.look_at_old();
+        assert!(!noted_before(&b.store.read()).unwrap() && added(&b.store.read(), &me(&p), "name").unwrap().is_empty());
+        assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"), "as before");
+        limit(libc::RLIM_INFINITY);
+        b.look_at_old();
+        assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+        assert_eq!(about_plum(&b, "bun"), 1);
+    }
+
     /// The way of a real start, from a store without any of this, its clock ahead when the two agreed: the contact counts as older, and one
     /// that is made before there was room to look doesn't.
     #[test]

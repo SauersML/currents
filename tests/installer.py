@@ -261,6 +261,17 @@ def old_commands(work, script):
             want = {"link": "mine", "script": "#!/bin/sh\necho mine\n", "installed": name.replace("islandmail", "currents")}[kind]
             got = os.readlink(path) if os.path.islink(path) else text_of(path)
             check("%s: %s" % (name, kind), p.returncode == 0 and got == want, (got, p.stdout, p.stderr))
+    # The new version is in place by then, so a link that can't be made is said, and the installer goes on.
+    for what, no in (("link", 'ln() { return 1; }\n'), ("move", 'mv() { return 1; }\n')):
+        home = os.path.join(work, "old no " + what)
+        os.makedirs(os.path.join(home, "bin"))
+        with open(os.path.join(home, "bin", "islandmail"), "w") as f:
+            f.write("# installed by install.sh\n")
+        p = subprocess.run(["bash", "-c", no + body + "echo went on\n"], env=dict(os.environ, HOME=home), capture_output=True, text=True, timeout=60)
+        notes = ["note: %s could not be led to %s" % (os.path.join(home, "bin", old), new)
+                 for old, new in (("islandmail-node", "currents-node"), ("islandmail", "currents"))]
+        check("an old command whose %s fails: the installer says so and goes on" % what,
+              p.returncode == 0 and p.stdout.splitlines() == notes + ["went on"], (p.returncode, p.stdout, p.stderr))
 
 
 def one_environment(work, script):

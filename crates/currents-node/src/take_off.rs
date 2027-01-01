@@ -132,13 +132,52 @@ pub fn take_off(node: &Node, body: &Value) -> Result<Value, ApiError> {
             for e in &p.open {
                 crate::people::note_off(db, &p.key, e)?;
             }
-            for e in &p.takes { db.execute("DELETE FROM people_added WHERE node = ? AND what = 'name' AND entry = ?", [&p.key, &norm(e)]).map_err(anyhow::Error::from)?; }
+            for e in &p.takes { crate::people::forget_added(db, &p.key, "name", &norm(e)).map_err(anyhow::Error::from)?; }
             db.cache_flush().map_err(anyhow::Error::from)?;
             Ok(())
         })?;
         tracing::info!("the owner took {} off the entry of the computer {}", p.takes.join(", "), p.key);
     }
     Ok(json!({ "name": name, "node": p.key, "takes": p.takes, "stays": p.stays, "words": p.words(&name, &currents, done), "sum": p.sum(), "done": done }))
+}
+
+/// POST /api/names/keep {name, ts, sig}: a name that counts as one a contact added counts as the other names of its computer again.
+/// With `to`, agents here ("heron,fern"; signed as "NAME to AGENTS"): the computer of that name may write to those, also where that
+/// was so for a contact alone. The contacts stay, and so does what an agent here has ended.
+pub fn keep(node: &Node, body: &Value) -> Result<Value, ApiError> {
+    let raw = body["name"].as_str().unwrap_or("");
+    let to = body["to"].as_str().unwrap_or("");
+    operator(node, body, "keep", &if to.is_empty() { raw.to_string() } else { format!("{raw} to {to}") })?;
+    let to: Vec<String> = to.split(',').map(|a| norm(a.trim().trim_start_matches('@'))).filter(|a| !a.is_empty()).collect();
+    let name = norm(raw.trim().trim_start_matches('@').trim_end_matches('.'));
+    let shown = shown_name(&name);
+    let (mut key, mut was) = (String::new(), false);
+    let list = edit_trust(node, |list, me, db| {
+        let sql = |e: rusqlite::Error| ApiError::from(anyhow::Error::from(e));
+        let Some(n) = list.nodes.iter().find(|n| n.key != me && n.covers(&name)) else { return Err(no(409, format!("no other computer has the name {shown} here"))) };
+        if db.prepare("SELECT 1 FROM people_nodes WHERE node = ?").and_then(|mut s| s.exists([&n.key])).map_err(sql)? {
+            return Err(no(409, format!("{shown}'s computer is here only because agents have agreed to write to each other. To let it in for more: currents invite {shown}")));
+        }
+        key = n.key.clone();
+        was = false; // of an earlier try
+        if to.is_empty() {
+            was = crate::people::forget_added(db, &key, "name", &name).map_err(sql)?;
+            return Ok(());
+        }
+        if let Some(a) = to.iter().find(|a| !list.nodes.iter().any(|n| n.key == me && n.covers(a))) { return Err(no(409, format!("{} is no agent of this computer", shown_name(a)))); }
+        let Some(s) = list.scoped.iter_mut().find(|s| s.key == key) else { return Err(no(409, format!("{shown}'s computer is trusted in full here, so it can write to every agent already"))) };
+        for a in &to {
+            was |= crate::people::forget_added(db, &key, "share", a).map_err(sql)?;
+            if !s.share.iter().any(|e| entry_covers(e, a)) { s.share.push(a.clone()); was = true; }
+        }
+        Ok(())
+    })?;
+    if was && !to.is_empty() { tracing::info!("the owner let the computer {key} write to {}", to.join(", ")); }
+    else if was { tracing::info!("the owner let in {name}, at the computer {key}, as that computer's other names"); }
+    let to = list.scoped.iter().find(|s| s.key == key).map(|s| s.share.clone());
+    // That name itself may still count for those alone who agreed with it.
+    let alone = crate::people::known_by_contact(node, &key, &name)?;
+    Ok(json!({ "name": name, "node": key, "changed": was, "to": to, "alone": alone }))
 }
 
 /// The currents here that the name, or a session of it, is in.

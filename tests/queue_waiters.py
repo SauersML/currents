@@ -35,11 +35,12 @@ with open(%r, "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
 """
 # What is put into this test's copy of the client: who starts a waiter notes that, so each start counts before the call or the window that
-# did it is through, however long the new process takes to come. A waiter notes its number and stays at its beginning while the file HOLD
-# is there, and a new window notes when it is through with the waiters.
+# did it is through, however long the new process takes to come. A waiter notes its number and since when it runs, as Windows soon gives the
+# number of one that has ended to another process, and stays at its beginning while the file HOLD is there. A new window notes when it is
+# through with the waiters.
 PUSH = "def cmd_notify_push(a):\n"
 HELD = PUSH + """    with open(%r, "a") as f:
-        f.write("%%d\\n" %% os.getpid())
+        f.write("%%d %%s\\n" %% (os.getpid(), proc_start(os.getpid())))
     while os.path.exists(%r):
         time.sleep(0.05)
 """
@@ -109,7 +110,8 @@ def main():
         return len(lines(started))
 
     def running():
-        return [int(p) for p in lines(begun) if im.proc_start(int(p))]
+        """The waiters that have begun and run still: not a process of somebody else that has the number of one by now."""
+        return [int(p) for p, since in (line.split(" ", 1) for line in lines(begun)) if im.proc_start(int(p)) == since]
 
     def waiter():
         return im.waiter_pid("alice.work", "push")
@@ -193,7 +195,7 @@ def main():
         text = status()
         check("status says so, too", "was started a moment ago" in text and "isn't running" not in text, text)
         b = noted()
-        check("its start is written down", b and im.proc_start(b["pid"]) == b["start"] and (os.name == "nt" or lines(begun) == [str(b["pid"])]), (b, lines(begun)))
+        check("its start is written down", b and im.proc_start(b["pid"]) == b["start"] and (os.name == "nt" or lines(begun) == ["%d %s" % (b["pid"], b["start"])]), (b, lines(begun)))
         text = letter(letters[0])
         check("who writes meanwhile isn't told that nothing wakes it", "doesn't wake" not in text, text)
         call(w, "whoami")

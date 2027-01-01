@@ -131,6 +131,7 @@ def shell(base, work):
     programs_stay(work, script)
     exchange_stops(work, script)
     names_the_folder(work, script)
+    names_the_python(work, script)
     # The signature has no connection of its own: made while the program comes over a slow line, that one is refused.
     check("the signature comes with the other small files", re.search(r"(?m)^begin files get_if_there .*\brelease\.sigstore\.json\b", script)
           and "get_signature" not in script)
@@ -289,6 +290,29 @@ def one_environment(work, script):
             got = f.read()
         left = [n for n in os.listdir(base) if n.startswith("venv.") and not (earlier and n == "venv.old")]   # that one goes when the programs are exchanged
         check("one Python environment, %s" % name, p.returncode == 0 and got == want and not left, (p.stdout, got, left))
+
+
+PACKAGE = (("3.9.0", True), ("3.9.1", True), ("3.9.2", False), ("3.12.1", False), (None, False))   # the Python, and whether it is what's in the way
+
+
+def right_reason(check_name, rc, out, version, python):
+    ok = ("the Python here is %s," % version in out and "3.9.2 and newer" in out and "proxy" not in out) if python else ("proxy" in out and "no such host" in out and "3.9.2" not in out)
+    check("no package for Python %s%s: it names %s" % (version or "that doesn't answer", check_name, "the Python" if python else "the network"), rc != 0 and ok and out.count("error: ") == 1, out)
+
+
+def names_the_python(work, script):
+    """There is no cryptography for Python 3.9.0 and 3.9.1: no proxy helps there."""
+    fn = re.search(r"(?ms)^no_package\(\) \{.*?^\}\n", script)[0]
+    with open(os.path.join(work, "pip.log"), "w") as f:
+        f.write("no such host\n")
+    path = os.path.join(work, "a python")
+    for version, python in PACKAGE:
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n%s\n" % ("echo " + version if version else "exit 1"))
+        os.chmod(path, 0o755)
+        p = subprocess.run(["bash", "-c", "set -euo pipefail\ntmp='%s' WHAT_FOR=''\ndie() { echo \"error: $*\"; exit 1; }\ncut_off() { :; }\n%sfalse || no_package '%s'" % (work, fn, path)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
+        right_reason("", p.returncode, p.stdout, version, python)
 
 
 def old_one_answers(work, script):
@@ -469,6 +493,15 @@ def windows(base, work, exe):
     Files.breaks = {"late": 1}
     rc, out = run("c", late + "$r = Wait-Download (Start-Download '%s/late' '%s') 'it'; Write-Host \"got $r\"" % (base, at("late")))
     check("a download that begins late has its own time", rc == 0 and "got True" in out and whole(work, "late"), out)
+
+    package = re.search(r"(?ms)^function No-Package.*?^\}\n", script)[0]
+    fake = at("a python.cmd" if os.name == "nt" else "a python for ps")
+    for version, python in PACKAGE:
+        with open(fake, "w") as f:
+            f.write(("@echo off\n" if os.name == "nt" else "#!/bin/sh\n") + ("echo %s\n" % version if version else "exit 1\n"))
+        os.chmod(fake, 0o755)
+        rc, out = run("p", "$WhatFor = ''; $LastLine = 'no such host'\n%sNo-Package '%s'" % (package, fake))
+        right_reason(", " + exe, rc, out, version, python)
 
     began = time.monotonic()
     rc, out = run("s", "$r = Wait-Download (Start-Download '%s/still-%s' '%s') 'it'; Write-Host \"got $r\"" % (base, exe, at("still")))

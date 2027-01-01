@@ -212,8 +212,11 @@ need_python() {  # why there is no Python for the client, and what helps
     die "$1. ${WHAT_FOR}Install Python 3.9 or newer, or uv, which brings its own Python and needs no admin rights: curl -LsSf https://astral.sh/uv/install.sh | sh   Then open a new terminal and run the same line again"
 }
 
-no_package() {
+no_package() {  # $1: the Python it was to be for
+    local v
     cut_off
+    v=$("$1" -I -B -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null) || v=""
+    case "$v" in 3.9.0|3.9.1) die "the Python here is $v, and the package 'cryptography' exists for 3.9.2 and newer only. ${WHAT_FOR}Install a newer Python, or uv, which brings its own and needs no admin rights: curl -LsSf https://astral.sh/uv/install.sh | sh   Then open a new terminal and run the same line again" ;; esac
     die "could not get the Python package 'cryptography' from pypi.org: $(grep -v '^ *$' "$tmp/pip.log" | tail -n 1 | sed 's/^ *//'). ${WHAT_FOR}Behind a company proxy: set HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (PIP_INDEX_URL, for uv UV_INDEX_URL)"
 }
 
@@ -239,12 +242,12 @@ make_venv() {
         # Whatever those say. Releases before v0.5.3 have no hashes in their list.
         ! grep -qs -e --hash= "${2:-}" || hashes=(--require-hashes)
         uv venv -q "${conf[@]}" --python "${UV_PYTHON:-~=3.9}" "$venv" >/dev/null 2>&1 || die "uv venv $venv failed. $WHAT_FOR"
-        uv pip install -q "${conf[@]}" --python "$venv/bin/python" --only-binary cryptography ${hashes[@]+"${hashes[@]}"} "$@" 2>"$tmp/pip.log" || no_package
+        uv pip install -q "${conf[@]}" --python "$venv/bin/python" --only-binary cryptography ${hashes[@]+"${hashes[@]}"} "$@" 2>"$tmp/pip.log" || no_package "$venv/bin/python"
     else
         find_python
         right_python
         "$py" -I -B -m venv "$venv" >/dev/null 2>&1 || { rm -rf "$venv"; need_python "$py can't make an environment of its own (python3 -m venv failed; on Debian and Ubuntu this helps: sudo apt install python3-venv)"; }
-        "$venv/bin/python" -I -B -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package
+        "$venv/bin/python" -I -B -m pip install -q --disable-pip-version-check --cache-dir "$tmp/pip" --only-binary cryptography "$@" 2>"$tmp/pip.log" || no_package "$venv/bin/python"
     fi
 }
 

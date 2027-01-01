@@ -154,8 +154,13 @@ function Get-ReleaseFile([string]$f) {
 }
 
 $WhatFor = ""  # added to what is said when there's no Python or package for it
-function No-Package {
-    Die "could not get the Python package 'cryptography' from pypi.org: $LastLine. ${WhatFor}Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
+function No-Package([string]$python) {  # $python: the one it was to be for
+    $why = $LastLine
+    $v = try { "$(& $python -I -B -c "import sys; print('%d.%d.%d' % sys.version_info[:3])" 2>$null)".Trim() } catch { "" }
+    if ($v -in "3.9.0", "3.9.1") {
+        Die "the Python here is $v, and the package 'cryptography' exists for 3.9.2 and newer only. ${WhatFor}This installs a newer one without admin rights: winget install --scope user Python.Python.3.12   (or take it from https://www.python.org). Then open a new PowerShell and run the same line again"
+    }
+    Die "could not get the Python package 'cryptography' from pypi.org: $why. ${WhatFor}Behind a company proxy: set `$env:HTTPS_PROXY to it and run the same line again, or ask those who run the network for the address of its own package index (`$env:PIP_INDEX_URL, for uv `$env:UV_INDEX_URL)"
 }
 # The program of that name in a folder of PATH: no function or alias.
 function Find-Program([string]$name) {
@@ -199,12 +204,12 @@ function New-Venv([string]$venv, [string[]]$what, [string[]]$base) {
         # Whatever those say. Releases before v0.5.3 have no hashes in their list.
         $hashes = @(if (Select-String -Quiet -SimpleMatch -Pattern "--hash=" -LiteralPath $what[-1]) { "--require-hashes" })
         if ((Quiet $uv (@("venv", "-q") + $conf + @("--python", $python, $venv))) -ne 0) { Die "uv venv $venv failed: $LastLine. $WhatFor" }
-        if ((Quiet $uv (@("pip", "install", "-q") + $conf + @("--python", $vpy, "--only-binary", "cryptography") + $hashes + $what)) -ne 0) { No-Package }
+        if ((Quiet $uv (@("pip", "install", "-q") + $conf + @("--python", $vpy, "--only-binary", "cryptography") + $hashes + $what)) -ne 0) { No-Package $vpy }
     } else {
         $python = @(if ($base) { $base } else { Find-Python })
         if (-not $python) { No-Python }
         if ((Quiet $python[0] (@($python | Select-Object -Skip 1) + @("-I", "-B", "-m", "venv", $venv))) -ne 0) { Die "$($python[0]) can't make an environment of its own: $LastLine. $WhatFor" }
-        if ((Quiet $vpy (@("-I", "-B", "-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package }
+        if ((Quiet $vpy (@("-I", "-B", "-m", "pip", "install", "-q", "--disable-pip-version-check", "--cache-dir", (Join-Path $tmp "pip"), "--only-binary", "cryptography") + $what)) -ne 0) { No-Package $vpy }
     }
 }
 # A program that runs beside this script; its exit code comes from Wait-Beside. Its words go to files in $tmp.

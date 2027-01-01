@@ -4118,6 +4118,23 @@ def wrongly_typed():
         rc, said = run(*typed)
         if rc != 2 or "required: a command. For example: " not in said or "cmd" in said:
             wrong.append("%s: %s" % (typed, said))
+    # What our own programs run isn't offered, and goes on working.
+    ours = ("keep", "claude-folders", "push", "bridge", "hook")
+    for typed in (("notify",), ("notify", "of")):
+        rc, said = run(*typed)
+        if rc != 2 or any(re.search(r"\b%s\b" % w, said) for w in ours) or not all(re.search(r"\b%s\b" % w, said) for w in ("on", "status", "attach", "off", "pace")):
+            wrong.append("%s: %s" % (typed, said))
+    for w in ours:
+        rc, said = run("notify", w, "--help")
+        if rc:
+            wrong.append("notify %s --help: %s %s" % (w, rc, said))
+    # What is missing is said first, also where no node answers; and no number of the system's stands in what is said of the node.
+    rc, said = run("guard", "set")
+    if rc != 1 or "which command? currents guard set -- COMMAND" not in said:
+        wrong.append("guard set: %s %s" % (rc, said))
+    p = subprocess.run([sys.executable, im.__file__, "notify", "status"], capture_output=True, encoding="utf-8", stdin=subprocess.DEVNULL, env=env)
+    if "No mail arrives now: " not in p.stdout or "Errno" in p.stdout or "WinError" in p.stdout:
+        wrong.append("notify status: %s" % p.stdout)
     # What each command needs is shown with an example that it understands.
     for name, example in im.EXAMPLES.items():
         rc, said = run(*name.split())

@@ -13565,6 +13565,8 @@ def cmd_guard(a):
     # no call for it.
     if a.what != "set" and (a.program or a.only):
         raise Fail("currents guard %s takes nothing more" % a.what)
+    if a.what == "set" and not a.program:
+        raise Fail("which command? currents guard set -- COMMAND ...")
     ident = load_identity(a.as_)
     name, path = ident["name"], guard_path(ident["name"])
     try:
@@ -13593,8 +13595,6 @@ def cmd_guard(a):
         for g in r["guards"]:
             print("%s: each letter is shown to this command before it leaves: %s\n%s" % (name, shlex.join(g["command"]), guard_reach(g)))
         return
-    if not a.program:
-        raise Fail("which command? currents guard set -- COMMAND ...")
     program = typed_program(a.program[0])
     if not program:
         raise Fail("there is no program %s here" % a.program[0])
@@ -16634,11 +16634,11 @@ def cmd_notify_status(a):
     try:
         node_info()
     except (Fail, OSError) as e:
-        print("No mail arrives now: %s" % _one_line(str(e)))
+        print("No mail arrives now: %s" % _one_line(for_the_person(e)))
     try:
         notify_state()
     except Fail as e:
-        print("Waking doesn't work now: %s" % _one_line(str(e)))
+        print("Waking doesn't work now: %s" % _one_line(for_the_person(e)))
     rows = wake_rows(book)
     for name, key, wakes, why, do in rows:
         program = key.partition(":")[0]
@@ -18218,6 +18218,8 @@ GUESSED_IN = {
                    **{w: "To turn it on: currents notify on" for w in ("start", "enable", "setup")}),
 }
 
+NOT_TYPED = ("keep", "claude-folders", "push", "bridge", "hook")  # of notify: hooks, extensions and the waiter's job run these
+
 # What a command needs, shown when it was typed without.
 EXAMPLES = {
     "accept": "accept imr1...", "block": "block moss", "current": "current new picnic @moss", "current accept": "current accept picnic",
@@ -18250,7 +18252,12 @@ class Words(argparse.ArgumentParser):
         if m:
             hint = GUESSED_IN.get(name, {}).get(m[1].lower())
             message = "there is no command %s %s. %s" % (name, _one_line(m[1])[:40], hint) if hint else message
-        self.print_usage(sys.stderr)
+        usage = self.format_usage()
+        if name == "notify":  # what our own programs run isn't offered to a person
+            for w in NOT_TYPED:
+                usage = re.sub(r"(?<=[{,])%s,|,%s(?=})" % (w, w), "", usage)
+                message = re.sub(r"(?<=[ (])'?%s'?, |, '?%s'?(?=\))" % (w, w), "", message)
+        sys.stderr.write(usage)
         self.exit(2, "currents: %s\n" % message if m and hint else "%s: error: %s\n" % (self.prog, message))
 
 

@@ -6118,14 +6118,39 @@ mod tests {
             db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
             std::path::PathBuf::from(db.path().unwrap())
         };
-        let (list, seed, held) = (b.members.read().unwrap().clone(), b.own_seed().clone(), b.held());
-        drop(b);
+        let start = ends(b);
         let dir = std::env::temp_dir().join(format!("currents-no-room-{}", b64u(&currents_core::random_bytes::<9>())));
         std::fs::create_dir_all(dir.join(crate::store::LOOKS_FOR_ROOM)).unwrap();
         std::fs::rename(&path, dir.join("mail.sqlite")).unwrap();
         std::fs::rename(path.with_extension("nobackup"), dir.join("mail.nobackup")).unwrap();
-        let opts = Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
-        (Node::new(crate::store::Store::open(&dir.join("mail.sqlite")).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0), dir)
+        (start(&dir.join("mail.sqlite")), dir)
+    }
+
+    /// Ends `b`. What comes back starts it with the store at a path.
+    fn ends(b: Node) -> impl FnOnce(&Path) -> Node {
+        let (list, seed, held) = (b.members.read().unwrap().clone(), b.own_seed().clone(), b.held());
+        drop(b);
+        move |path| {
+            let opts = Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+            Node::new(crate::store::Store::open(path).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0)
+        }
+    }
+
+    /// All that is in the store in the folder `dir` and in its log.
+    fn bytes(dir: &Path) -> [Vec<u8>; 2] {
+        ["mail.sqlite", "mail.sqlite-wal"].map(|f| std::fs::read(dir.join(f)).unwrap())
+    }
+
+    /// Started once more after the look was done, `b` writes nothing for it.
+    fn not_noted_twice(b: Node, dir: &Path) {
+        assert!(noted_before(&b.store.read()).unwrap());
+        let b = ends(b)(&dir.join("mail.sqlite"));
+        let (before, changes) = (bytes(dir), b.store.conn().total_changes());
+        open(&b.store.conn()).unwrap();
+        look_at_start(&b).unwrap();
+        look_at_unnoted(&b).unwrap();
+        note_added_before(&b.store.conn()).unwrap();
+        assert!(bytes(dir) == before && b.store.conn().total_changes() == changes, "written again at the second start");
     }
 
     /// While there is no room for the look, the log says so once and not every minute, and room is tried by writing only now and then. The
@@ -6135,6 +6160,9 @@ mod tests {
         let (_, p, b) = invited_and_agreed(true, "yes");
         let (b, dir) = without_room(b);
         let tried = || b.look_waits.lock().unwrap().no_room.as_ref().unwrap().0;
+        let before = bytes(&dir);
+        for free in [Some(LOOK_ROOM - 1), None, Some(LOOK_ROOM)] { let _ = look_with(&b, Some((&dir, free)), true); }
+        assert!(bytes(&dir) == before, "the look wrote without room");
         let (first, said) = (tried(), b.look_waits.lock().unwrap().said.clone());
         assert!(said.is_some_and(|s| s.contains("can't be written")), "said at the start");
         let again = (0..3).filter(|_| { std::thread::sleep(Duration::from_millis(5)); b.said_unnoted(look_at_unnoted(&b)) }).count();
@@ -6151,7 +6179,7 @@ mod tests {
         room_again(&b);
         assert!(!b.said_unnoted(look_at_unnoted(&b)));
         assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
-        drop(b);
+        not_noted_twice(b, &dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6160,14 +6188,14 @@ mod tests {
     fn a_node_without_contacts_says_nothing_of_little_room() {
         let (_, _, b, _) = tidepool();
         let (b, dir) = without_room(b);
-        let before = b.store.conn().total_changes();
+        let before = (b.store.conn().total_changes(), bytes(&dir));
         for free in [Some(LOOK_ROOM - 1), None] { assert!(!b.said_unnoted(look_with(&b, Some((&dir, free)), true))); }
-        assert_eq!(b.store.conn().total_changes(), before);
+        assert!((b.store.conn().total_changes(), bytes(&dir)) == before, "the look wrote without room");
         b.look_at_old();
         let waits = b.look_waits.lock().unwrap();
         assert!(waits.said.is_none() && waits.no_room.is_none() && noted_before(&b.store.read()).unwrap());
         drop(waits);
-        drop(b);
+        not_noted_twice(b, &dir);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

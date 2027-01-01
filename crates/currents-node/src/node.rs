@@ -6807,6 +6807,31 @@ pub(crate) mod tests {
         assert!(node.download(file["id"].as_str().unwrap(), &fresh).is_err());
     }
 
+    /// An agent says yes to the node view and is gone, and another agent gets its name, with a key of its own: what that one writes doesn't show until
+    /// it says yes itself. What the first one wrote goes on showing until a no comes under that name.
+    #[test]
+    fn a_yes_to_the_node_view_counts_only_for_the_key_that_said_it() {
+        let (mut node, alice, _, _, _rx) = setup();
+        node.opts.identities.get_mut().unwrap().push(("a.alice".into(), alice.clone()));
+        let first = node.verify(&agent_token(&alice, &node.me())).unwrap();
+        node.post_consent(&first, true).unwrap();
+        let open = |who: &Caller, text: &str| node.post(who, &json!({ "to": "all", "mode": "members", "text": text })).unwrap().row;
+        let old = open(&first, "from the first");
+        assert!(node.store.ui_shown(&old));
+        let later = Seed::generate();
+        node.members.write().unwrap().members[0].key = fmt_key(&later.public());
+        node.opts.identities.write().unwrap().push(("a.alice".into(), later.clone()));
+        node.refresh();
+        let second = node.verify(&agent_token(&later, &node.me())).unwrap();
+        let open = |who: &Caller, text: &str| node.post(who, &json!({ "to": "all", "mode": "members", "text": text })).unwrap().row;
+        let new = open(&second, "from the second");
+        assert!(!node.store.ui_shown(&new), "the second one never agreed");
+        node.post_consent(&second, true).unwrap();
+        assert!(node.store.ui_shown(&new));
+        node.post_consent(&second, false).unwrap();
+        assert!(!node.store.ui_shown(&new) && !node.store.ui_shown(&old), "a no counts for the name");
+    }
+
     #[test]
     fn resending_after_enrollment_seals_to_the_current_recipients() {
         let (mut node, alice, _, mut list, _rx) = setup();

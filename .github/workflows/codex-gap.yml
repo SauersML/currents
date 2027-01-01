@@ -36,7 +36,7 @@ jobs:
         env:
           OTHER: ${{ inputs.codex }}
         run: |
-          python3 .github/agent_programs.py codex
-          if [ -n "$OTHER" ]; then npm install -g --ignore-scripts --no-audit --no-fund "@openai/codex@$OTHER"; fi
+          if [ -n "$OTHER" ]; then npm install -g --ignore-scripts --no-audit --no-fund "@openai/codex@$OTHER"
+          else python3 .github/agent_programs.py codex; fi
       - name: The play
         run: python3 tests/codex_gap.py dist

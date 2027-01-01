@@ -7755,6 +7755,31 @@ def codex_too_old():
     print("ok: a Codex that no letter wakes is said to be one, and from which version on they do")
 
 
+def codex_in_a_deep_folder():
+    """The path of Codex's socket may be longer than the name of a unix socket can be: it is reached all the same, and nothing is left over."""
+    im = load()
+    if os.name == "nt" or not hasattr(socket, "AF_UNIX"):
+        print("ok: a Codex folder too deep for a socket's name (needs unix sockets: skipped)")
+        return
+    top = tempfile.mkdtemp(prefix="imd", dir="/tmp")
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        deep = os.path.join(top, "a" * 70, "b" * 70)
+        os.makedirs(os.path.join(deep, "app-server-control"))
+        os.symlink(os.path.join(deep, "app-server-control"), os.path.join(top, "s"))
+        sock.bind(os.path.join(top, "s", "app-server-control.sock"))
+        sock.listen(4)
+        was = {n for n in os.listdir("/tmp") if n.startswith("cu-")}
+        assert im.app_server_answers({"home": deep}), "Codex runs, and is taken for stopped"
+        sock.close()
+        assert not im.app_server_answers({"home": deep}) and not im.app_server_answers({"home": deep + "c"})
+        assert {n for n in os.listdir("/tmp") if n.startswith("cu-")} <= was
+    finally:
+        sock.close()
+        shutil.rmtree(top)
+    print("ok: a Codex folder too deep for a socket's name")
+
+
 def push_that_fails():
     """A push that fails again and again: agy gets our line in place of the text, the pauses grow, `notify status` says why it
     fails, and all of that ends with the first push that works. Nothing is lost: each try has the same letters."""
@@ -8318,6 +8343,7 @@ if __name__ == "__main__":
     agy_presence_lock()
     words_for_cmd()
     codex_too_old()
+    codex_in_a_deep_folder()
     push_that_fails()
     the_job_looks_twice()
     slow_start()

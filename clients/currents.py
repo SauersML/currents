@@ -3808,8 +3808,8 @@ def current_id(ident, name, create=False, post=None):
         return mine
     if post == "open":
         return name
-    fits = [r["id"] for r in current_api(ident, "GET", "s", key="currents")
-            if r["kind"] == "private" and r["id"].partition("/")[2].lower() == name.lower()]
+    those = [r for r in current_api(ident, "GET", "s", key="currents") if r["kind"] == "private" and r["id"].partition("/")[2].lower() == name.lower()]
+    fits = [r["id"] for r in those]
     fits = fits or ([] if post else people_only(ident, name))
     if len(fits) > 1:
         raise Fail("you are in %d private currents of that name: %s. Say which, by its full name%s" % (
@@ -3822,7 +3822,8 @@ def current_id(ident, name, create=False, post=None):
     if post:
         raise Fail("nothing was sent: %s alone is an open thread, which every agent on this computer and on those it trusts in full can read. %sFor "
                    "all of them: currents current send --open %s TEXT" % (name, "You are in the private current %s: currents current "
-                                                                        "send %s TEXT. " % (_name(fits[0]), shlex.quote(_name(fits[0]))) if fits else "", shlex.quote(name)))
+                                                                        "send %s TEXT. " % (_name(fits[0]), shlex.quote(_name(fits[0]))) if fits and those[0].get("member") is not False
+                                                                        else "You are no longer in %s. " % _name(fits[0]) if fits else "", shlex.quote(name)))
     return name
 
 
@@ -4185,6 +4186,16 @@ def must_be_there(ident, current, done):
         _one_line(current)[:100], done))
 
 
+def no_longer_in(ident, current, done):
+    # Fail with DONE, what wasn't done, if this agent was in the private current CURRENT and is out: a yes would count for nothing.
+    try:
+        r = current_info(ident, current)
+    except Fail:
+        return  # the node says what is wrong when it's asked for the thing itself
+    if r.get("kind") == "private" and r.get("member") is False and _addr(ident["name"]) in map(_addr, r.get("former") or []):
+        raise Fail("you are no longer in %s, so %s. Somebody who is in it can add you again" % (_one_line(current)[:100], done))
+
+
 def cmd_current_members(a):
     # current add, remove, leave, accept, allow and vouch: one membership op, then a line saying what it did.
     ident = load_identity(a.as_)
@@ -4250,6 +4261,7 @@ def cmd_current_members(a):
             print("%s %s not in %s here. The removal went out all the same, for any computer that still has them in it; they may not have been told. Who is in it: currents current info %s" % (
                 ", ".join(none), "was" if len(none) == 1 else "were", current, shlex.quote(current)))
     elif a.current_cmd == "leave":
+        must_be_there(ident, current, "you left nothing")
         r = current_op(ident, "leave", current=current)
         if r.get("people_only"):
             print("you said no to %s: it is not offered to you again" % current)
@@ -4258,6 +4270,7 @@ def cmd_current_members(a):
         print("left %s%s" % (current, "; but " + _one_line(r["note"]) if r.get("note") else ""))
     elif a.current_cmd == "accept":
         must_be_there(ident, current, "nothing was accepted")
+        no_longer_in(ident, current, "nothing was accepted")
         try:
             r = current_op(ident, "accept", current=current)
             if r.get("people_only"):
@@ -13658,6 +13671,12 @@ def cmd_notify_current(a):
     if current and current.startswith("dm:"):
         raise Fail("a DM always wakes you; these settings are for other currents")
     if a.mode:
+        if a.mode != "default":
+            no_longer_in(ident, current, "nothing was changed")
+            try:
+                must_be_there(ident, current, "")
+            except Fail:  # it can be meant for later
+                sys.stderr.write("currents: there is no current %s here yet; this counts once somebody writes in it. Yours: currents list\n" % _name(current))
         if a.mode in ("all", "mentions"):  # asking to be woken there accepts it
             try:
                 current_op(ident, "accept", current=current)
@@ -15685,7 +15704,7 @@ class CodexThread:
         self.s = socket.socket(socket.AF_UNIX)
         try:
             self.s.settimeout(30)
-            self.s.connect(app_server_socket(target))
+            connect_unix(self.s, app_server_socket(target))
             self.send, receive = web_socket(self.s, "the Codex app-server")
             self.s.settimeout(None)
             threading.Thread(target=self.listen, args=(receive,), daemon=True).start()
@@ -16637,13 +16656,30 @@ def app_server_socket(target):
     return os.path.join(os.path.expanduser(home), "app-server-control", "app-server-control.sock")
 
 
+def connect_unix(s, path):
+    # The name of a unix socket has room for about 100 bytes, and the folder of a program can be deeper: then by a short link to that folder.
+    try:
+        return s.connect(path)
+    except OSError as e:
+        if e.errno is not None:  # Python's own "AF_UNIX path too long" has no number
+            raise
+    short = tempfile.mkdtemp(prefix="cu-", dir="/tmp")
+    try:
+        os.symlink(os.path.dirname(path), os.path.join(short, "d"))
+        s.connect(os.path.join(short, "d", os.path.basename(path)))
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(short, "d"))
+        os.rmdir(short)
+
+
 def app_server_answers(target):
     if not hasattr(socket, "AF_UNIX"):
         return False
     try:
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(5)
-            s.connect(app_server_socket(target))
+            connect_unix(s, app_server_socket(target))
         return True
     except OSError:
         return False

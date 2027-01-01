@@ -214,6 +214,21 @@ def main():
         st, raw = req("GET", api["pod"], "/api/messages?thread=alice/quiet&limit=200", token("ops.bob"))
         check("(not even as a row it may read)", st == 200 and all(m["text"] != "after ops removed" for m in raw["messages"]))
 
+        # What one is no longer in, and what was never there: the answer doesn't say that something was done.
+        for words in (("current", "accept", "plan"), ("notify", "current", "plan", "all"), ("notify", "current", "alice/plan", "mentions")):
+            rc, out = cl("dev.carol", *words)
+            check("who has left is told so: %s" % " ".join(words), rc == 1 and "no longer in alice/plan" in out and "you take part" not in out, out[-300:])
+        rc, out = cl("dev.carol", "current", "send", "plan", "hi")
+        check("a post there by its bare name isn't said to go if the full one is typed", rc == 1 and "You are no longer in alice/plan." in out
+              and "You are in the private current" not in out, out[-400:])
+        rc, out = cl("alice", "current", "leave", "qiuet")
+        check("leaving a current whose name was mistyped is refused", rc == 1 and "there is no current qiuet here" in out and "left qiuet" not in out, out[-300:])
+        rc, out = cl("alice", "current", "read", "qiuet")
+        check("and it isn't there from then on", "left the current" not in out and "membership" not in out, out[-300:])
+        rc, out = cl("alice", "notify", "current", "qiuet", "off")
+        check("how one is woken can be set beforehand, and it says that nobody has written there yet", rc == 0 and "there is no current qiuet here yet" in out, out[-300:])
+        cl("alice", "notify", "current", "qiuet", "default")
+
         # Mentions wake watchers.
         w = bg("ops.bob", "watch", "--mine", "--until", "--name", "mention")
         rw = bg("ops.bob", "current", "watch", "release", "--mentions", "--until")

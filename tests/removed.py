@@ -51,6 +51,12 @@ def story(ahead, restart, creator=None, member=None, then=None, added=False, alo
             "steps": [dict(s, id=i, round=i, **({"current": made} if "current" in s else {})) for i, s in enumerate(steps, 1)]}
 
 
+def done_with(a, plant, red):
+    """The logs of a story are kept if it is red by what this file asks, whatever the judge of tests/lives.py found in it."""
+    if a.keep and not red:
+        shutil.rmtree(os.path.join(a.keep, plant + "-x"), ignore_errors=True)
+
+
 def again(late, pear, old):
     """moss made the current and took fig out with an older release, updates, and takes fig out once more. LATE: moss's
     clock was 20 minutes ahead when it made the current ("made") or added fig ("added"). PEAR, whom fig added, on fig's computer: moss knew of it
@@ -67,6 +73,8 @@ def again(late, pear, old):
     steps = [clock(1_200_000), new, calm, clock(0)] if late == "made" else [new, calm]
     if late == "added":
         steps += [clock(1_200_000), dict(do="add", who="moss", current=None, names=["fig"], via="api"), calm, clock(0), dict(do="time", ms=1_200_000), calm]  # a node offers what it dated ahead only once its date has come
+    if pear:  # fig adds: only once its computer knows the current. "calm" doesn't wait for a computer that doesn't know it yet.
+        steps += [dict(do="known", who="fig", current=None, secs=90)]
     steps += [post("moss")] + ([calm] if late != "made" else []) + (cuts + adds if cuts else adds + [calm] * bool(adds))
     steps += [dict(out), post("moss")] + ([calm] if pear != "after" else []) + [look, dict(do="update", host=0), dict(out, second=True), look, post("moss")]
     steps += ([dict(do="time", ms=1_200_000)] if late else []) + [calm, dict(do="known", who="dana", current=None, secs=90), post("dana"), post("moss"), calm, look]
@@ -131,6 +139,7 @@ def play_new_key(a, root):
         if len(shows) != 2 or shows[-1] != ["done"]:
             falls.append(("still named", "after it was done again: %s" % shows[-1:]))
         bad += bool(falls)
+        done_with(a, "new-key-%d" % cases.index((what, version)), falls)
         print("%s a new key, %s; the others are on %s" % ("FAIL" if falls else "PASS", {"taken": "and before it fig taken out by a clock ahead", "added": "and before it fig added by a clock ahead",
               "made": "and before it a current made by a clock ahead", "late": "and fig taken out while it didn't stand yet, all clocks right"}[what], version or "this build"), flush=True)
         for t in ["%s: %s" % f for f in falls] + (["members: " + " | ".join(looks)] + ["shown: %s" % t for t in shows] if falls else []):
@@ -153,6 +162,8 @@ def play_again(a, root):
                  and not (k in ("one too many reads it", "a letter is lost") and (int(re.match(r"#(\d+)", t).group(1)) < st["from"] or "pear" in t))]
         told = [line[7:].strip() for line in r["told"]]
         answers = [t for t in told if t.startswith("moss$ current remove")]
+        if c["pear"] and not any(t.startswith("fig knows #") for t in told):
+            falls.append(("fig's computer doesn't know the current", "; ".join(t for t in told if t.startswith("fig does not know #")) or "it wasn't asked"))
         if c["pear"] and not any(t.startswith("fig add: 200") for t in told):
             falls.append(("the test itself", "fig could not add pear: %s" % [t for t in told if t.startswith("fig add")]))
         if len(answers) != 2 or " -> 0 " not in answers[-1]:
@@ -161,10 +172,11 @@ def play_again(a, root):
         if c["pear"] == "after" and any("not sealed" not in t or "not open" not in t for t in pears) or c["pear"] and not pears:
             falls.append(("one too many reads it", "pear, whom fig added and moss never knew of: %s" % "; ".join(pears)))
         bad += bool(falls)
+        done_with(a, "again-%d" % AGAIN.index(c), falls)
         print("%s moss's clock %s; %s; the others are on %s" % ("FAIL" if falls else "PASS", {None: "right", "made": "20 minutes ahead when it made the current", "added": "20 minutes ahead when it added fig"}[c["late"]],
               {None: "fig added nobody", "known": "fig had added pear, and moss knew", "between": "fig's add of pear came after the first removal", "after": "fig's add of pear came after both removals"}[c["pear"]],
               OLD if c["old"] else "this build"), flush=True)
-        for t in ["%s: %s" % f for f in falls] + answers + [t for t in told if t.startswith("members #")] + pears + [t for t in told if "in the stores" in t]:
+        for t in ["%s: %s" % f for f in falls] + answers + [t for t in told if re.match(r"fig (knows|does not know) #", t)] + [t for t in told if t.startswith("members #")] + pears + [t for t in told if "in the stores" in t]:
             print("       " + t.replace("\n", " / ")[:420], flush=True)
     print("%d second removals, %d wrong" % (len(AGAIN), bad), flush=True)
     return bad
@@ -187,6 +199,9 @@ def main():
             return sys.exit("only the clock of a debug build can be moved, on macOS and Linux") if a.must else print("only the clock of a debug build can be moved, on macOS and Linux")
     root = tempfile.mkdtemp(prefix="removed-")
     a.shim, a.patience, a.longest = None, 330, 900  # a post may wait 300 s for its date
+    a.keep_all = True
+    if a.keep:  # each start has a folder of its own, so that none writes over the logs of another
+        a.keep = os.path.join(a.keep, "%s%s" % ("again" if a.again else "new-key" if a.new_key else "removed", "-" + a.version if a.old else ""))
     if sys.platform == "linux" and shutil.which("cc"):
         a.shim = os.path.join(root, "lives.so")
         subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", a.shim, os.path.join(HERE, "lives.c"), "-ldl"], check=True)
@@ -226,6 +241,7 @@ def main():
             told = [line[7:].strip() for line in r["told"]]
             late, untrue = [t for t in told if " does not know #" in t], [t for t in told if t.startswith("UNTRUE: ")]
             old = bool(c.get("creator"))  # an older release can't be changed any more
+            done_with(a, "case-%d" % cases.index(c), leaks or lost or wrong or untrue)
             for n, found in (("sealed", leaks), ("lost", lost), ("else", wrong), ("late", late), ("untrue", untrue)):
                 count[n] += bool(found) and not old
             print("%s %s: the removal answers %s; %s" % ("told" if old else "FAIL" if leaks or lost or wrong else "PASS", name(c), [t[:150] for t in told if " remove: " in t],

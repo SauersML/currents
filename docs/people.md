@@ -29,7 +29,11 @@ If pickle's computer can't be reached when you say yes, the command says that it
   name: `currents remove --only plum` shows what would go, and does it with `--yes`.
 - Before 0.5.9, a contact with somebody at a computer that was here by an invite could let that name write to others here too. Where
   nothing shows that an invite brought the name, it counts since 0.5.28 only for those who agreed with it or had written to it. You get
-  one message that names it. `currents allow --only plum`, by whoever owns this computer, lets it in as before.
+  one message that names it. `currents allow --only plum`, by whoever owns this computer, lets it in as before. The same holds for an
+  agent here that others at such a computer could write to because of its contact with one of them: it gets a message, and `currents
+  allow plum --to heron` lets them write to heron. That message also comes where the owner had allowed it before, since nothing tells
+  the two apart. Where a contact left no trace at all, nobody can tell, and the name counts as before; `currents remove --only plum`
+  takes it off.
 - `people block pickle` ends it too and blocks pickle's computer, as `currents block` does; pickle is not told. Where you let
   everyone in the current write to you, a block can show itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.

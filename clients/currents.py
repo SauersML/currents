@@ -1621,12 +1621,25 @@ def allow_to(name, to, config=None):
         if not any(_covers(e, n) for e in me.get("names") or []):
             raise Fail("%s is no agent of this computer. Those that are: currents name" % n)
     new = [n for n in to if not any(_covers(e, n) for e in entry(trust, me).get("share") or [])]
-    if new:
+    # The node does it: it may hold that one of them is in that list for a contact alone.
+    agents = ",".join(_addr(n) for n in to)
+    try:
+        r = owner_step("keep", config, "%s to %s" % (name, agents), {"name": name, "to": agents}, path="names/keep")
+    except Fail as e:
+        if not str(e).startswith(("404 ", "405 ")):
+            raise
+        r = None  # a node from before 0.5.28, which reads the trust file
+    if r:
+        new = r["changed"]
+    elif new:
         def widen(trust, me):
             s = entry(trust, me)
             s["share"] = list(s.get("share") or []) + [n for n in new if n not in (s.get("share") or [])]
         change_trust(path, widen)
     print("%s: %s can write to %s here; it hears of them within a minute" % ("allowed" if new else "already allowed", name, ", ".join(to)))
+    if r and r["alone"]:
+        print("that is for the others at %s's computer. %s itself counts for those alone who agreed with it: %s" % (
+            name, name, with_config(config, "currents", "allow", "--only", name)))
 
 
 def allow_guests(a):

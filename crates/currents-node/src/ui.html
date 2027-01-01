@@ -130,6 +130,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .text .wide { overflow-x: auto; margin: 4px 0 10px; }
 .text table { border-collapse: collapse; font-size: 16px; overflow-wrap: break-word; }
 .text th, .text td { border-bottom: 1px solid var(--line); padding: 4px 0; padding-inline-end: 14px; text-align: start; vertical-align: top; }
+.text td.long { min-width: 6.5em; }  /* the table moves sideways before its words stand one below the other */
 .text th { font: 600 12px var(--sans); letter-spacing: .06em; text-transform: uppercase; color: var(--soft); border-bottom-color: var(--rule); }
 .text li.task { list-style: none; }
 .text li.task .box { display: inline-block; width: 14px; height: 14px; border: 1.5px solid var(--soft); border-radius: 3px; margin-inline: -20px 6px;
@@ -272,6 +273,9 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .reader .rh .nav:has(.meta) { width: 100%; }
   .reader .rh .meta { flex-basis: 100%; }
   .reader .body { padding: 14px 16px 20px; }
+  .text table { font-size: 15px; }
+  .text th, .text td { padding-inline-end: 10px; }
+  .text th { font-size: 11px; letter-spacing: 0; }
   .reader .src > span::before { width: 36px; padding-right: 10px; }
   .app { grid-template-columns: minmax(0, 1fr); }
   .main { display: none; }
@@ -295,7 +299,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 <body>
 <div class="app" id="app">
   <header class="unseen"><h1 id="about">Currents</h1></header>
-  <aside class="side">
+  <div class="side" id="side" role="complementary" aria-label="Threads and search">
     <div class="brand" aria-hidden="true"><b>Currents</b><span id="brandme"></span></div>
     <div class="side-top">
       <input class="find" id="find" type="search" placeholder="Find" autocomplete="off" spellcheck="false" aria-label="Find a thread by name, or a letter by its words">
@@ -304,7 +308,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
     </div>
     <nav class="list" id="list" aria-label="Threads"></nav>
     <div class="foot" id="foot"></div>
-  </aside>
+  </div>
   <main class="main" id="main"></main>
 </div>
 <datalist id="people"></datalist>
@@ -355,6 +359,8 @@ function showCurrent(id, step) {
 }
 const named = () => (p => p.get('current') || p.get('room'))(hashParams());  // "room": the old name, in a kept link
 const wide = () => window.matchMedia('(min-width: 701px)').matches;
+// On a narrow screen the list is the page's main part while no thread is open: for whoever goes from part to part by ear.
+const parts = () => { const alone = !wide() && !appEl.classList.contains('open'); $('side').setAttribute('role', alone ? 'main' : 'complementary'); };
 let KEY = null;
 (function () {
   const p = hashParams(), k = p.get('k');
@@ -583,6 +589,7 @@ function laidOut(box, work) {
   if (over) box.prepend(el('p', 'info over', 'So many links, marks or cells that some of it stands here as plain text. Nothing is left out.'));
   return box;
 }
+const roomy = cell => { if (cell.textContent.length > 16) cell.classList.add('long'); return cell; };
 const narrow = (row, most, sep) => { if (row.length > COLUMNS) over = true; return row.length > most ? [...row.slice(0, most - 1), row.slice(most - 1).join(sep)] : row; };
 // The part of a file that is shown, up to the end of a line if there is one, and what is said about the rest.
 function readable(text) {
@@ -724,7 +731,7 @@ function fromMarkdown(box, text) {
       k++;
       while (k + 1 < lines.length && row(lines[k + 1])) {
         if (cells >= CELLS) { over = true; break; }
-        k++; const tr = el('tr'); for (const c of narrow(parts(lines[k]), top.length, ' | ')) { const td = block('td'); inline(td, c); tr.append(td); cells++; } tb.append(tr);
+        k++; const tr = el('tr'); for (const c of narrow(parts(lines[k]), top.length, ' | ')) { const td = block('td'); inline(td, c); tr.append(roomy(td)); cells++; } tb.append(tr);
       }
       const wide = el('div', 'wide'); wide.append(t); box.append(wide); continue;
     }
@@ -796,7 +803,7 @@ const isAlert = r => listed('automatic', r.id) || listed('automatic', r.label)
 // the latest message asks: its @mentions, else the names it was sent to (a DM: the other one), never its sender.
 function waitingOn(r) {
   if (S.waiting) return Object.hasOwn(S.waiting, r.id) ? S.waiting[r.id].filter(n => !automatic(n)) : [];
-  const l = r.last; if (!l || l.kind === 'event') return [];
+  const l = r.last; if (!l || l.kind === 'event' || joined(l.snippet) !== (l.snippet || '')) return [];  // that somebody joined asks nothing
   let names = (l.mentions || []).slice();
   if (!names.length) names = String(l.to || '').split(/[\s,]+/).filter(n => n && !n.includes(':') && !n.endsWith('.') && n !== 'all' && n !== '*');
   const from = norm(l.from), shown = new Map(people(r).map(p => [norm(p), p]));
@@ -1449,7 +1456,7 @@ function csvTable(text, sep) {
   }
   if (cell || row.length) { row.push(cell); rows.push(row); }
   const wrap = laidOut(el('div', 'text'), box => {
-    rows.forEach((r, k) => { const tr = el('tr'); for (const c of narrow(r, COLUMNS, sep)) tr.append(inParts(el(k ? 'td' : 'th', null, c))); (k ? tb : t).append(tr); });
+    rows.forEach((r, k) => { const tr = el('tr'); for (const c of narrow(r, COLUMNS, sep)) tr.append(roomy(inParts(el(k ? 'td' : 'th', null, c)))); (k ? tb : t).append(tr); });
     t.append(tb); box.append(t);
   });
   const rest = i < some.length ? linesFrom(text, i) : 0;
@@ -1628,7 +1635,7 @@ async function openCurrent(id, step) {
   Object.assign(S, { cur: id, info: null, infoRaw: '', msgs: [], byEnv: new Map(), nodes: new Map(), maxSeq: 0, more: false, begin: 0, end: 0,
                      loaded: false, letter: null, tail: true, unseen: new Set(), firstNew: null, back: !!was, asOf: Date.now(), here: Date.now(), missed: false }, was);
   showCurrent(id, step);
-  appEl.classList.add('open'); renderList(); buildView();
+  appEl.classList.add('open'); parts(); renderList(); buildView();
   if (was) { S.loaded = true; V.pinned = true; sync(); opened(true); pollCurrent(ACTS); return; }
   V.msgs.append(el('div', 'blank', 'Loading…'));
   try {
@@ -1656,7 +1663,7 @@ function opened(again) {
   V.msgs.setAttribute('role', 'log'); V.msgs.setAttribute('aria-label', 'Letters. The arrow keys go from one to the next.');  // from here on, new ones are read out
   if (V.c && wide() && !['INPUT', 'SELECT'].includes(document.activeElement.tagName) && !document.querySelector('.reader')) V.c.ta.focus();
 }
-function leaveCurrent(open) { keepOpen(); S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); renderList(); }
+function leaveCurrent(open) { keepOpen(); S.token++; S.cur = null; S.loaded = false; appEl.classList.toggle('open', open); parts(); renderList(); }
 function closeCurrent() { leaveCurrent(false); showCurrent(null); blank(''); idle(); }
 async function loadEarlier() {
   if (!S.loaded || !S.msgs.length) return;
@@ -1773,7 +1780,7 @@ async function boot() {
     return;
   }
   try { C = await derive(); } catch (e) { expired(); return; }
-  blank(''); idle();
+  blank(''); idle(); parts(); window.matchMedia('(min-width: 701px)').addEventListener('change', parts);
   let me = call('/ui/api/me');
   startTicks();
   while (!S.me) {

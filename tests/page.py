@@ -1286,11 +1286,58 @@ def for_eye_and_ear(d):
     got = d.js("[...document.querySelectorAll('.filesbtn, .title .sub')].map(e => e.getBoundingClientRect().height)")
     check("on a phone what can be pressed above the letters is large enough for a finger", got and min(got) >= 24, got)
     d.size()
+    side = "[document.getElementById('side').getAttribute('role'), [...document.querySelectorAll('main, [role=main]')].filter(e => e.offsetWidth).length]"
+    got = []
+    for w, touch, leave in ((1200, False, False), (390, True, False), (390, True, True), (1200, False, False)):
+        d.size(w, 800, touch)
+        d.js("closeCurrent(); 1" if leave else "1")
+        got.append(d.js(side))
+    check("one part of the page is its main part, on a phone the list while no thread is open", got == [["complementary", 1], ["complementary", 1], ["main", 1], ["complementary", 1]], got)
+    got = d.js("(() => { const was = S.waiting; S.waiting = null; const on = (snippet, kind) => waitingOn({ id: 'x', members: ['heron', 'moss'], last: { from: 'heron', to: 'moss', snippet, kind } }); "
+               "const out = [on('joined with your invite (node ed25519:' + 'A'.repeat(43) + ')'), on('is the kettle on?')]; S.waiting = was; return out; })()")
+    check("where the newest letter says who is waited on, that somebody joined waits on nobody", got == [[], ["moss"]], got)
+    d.size(390, 800, True)
+    got = d.js("(() => { const box = el('div', 'text'), at = el('div', 'msg'); at.append(box); renderText(box, '| Night | Clouds | Pictures | Note |\\n|---|---|---|---|\\n| Wednesday | few | 388 | the cat sat on the lens cap |'); "
+               "document.body.append(at); at.style.cssText = 'position: absolute; width: 390px'; const c = [...at.querySelectorAll('td')].pop(), w = at.querySelector('.wide'), h = c.getBoundingClientRect(), "
+               "out = [Math.round(h.height / parseFloat(getComputedStyle(c).lineHeight)), at.offsetWidth - w.offsetLeft - w.offsetWidth >= 0]; at.remove(); return out; })()")
+    check("on a phone the last column of a table keeps room for some words on a line", got[0] <= 3 and got[1], got)
+    d.size()
+
+
+def looks_right(d):
+    """What one sees at a glance: heights that match, a whole frame where the keyboard is, and words that stand out from what is behind them."""
+    name = d.new("looks")
+    d.letter("heron", name, "one letter")
+    d.letter("heron", name, "and another?")
+    d.size()
+    d.open()
+    d.thread(name, "and another?")
+    got = d.js("['.attach', 'textarea', '.btn'].map(q => document.querySelector('#main .compose ' + q).getBoundingClientRect()).map(b => [Math.round(b.top), Math.round(b.bottom)])")
+    check("the paperclip, the field and Send stand in one line and are one height", all(abs(x - y) <= 1 for a in got for x, y in zip(a, got[0])), got)
+    d.js("V.c.ta.focus(); 1")
+    for _ in range(4):
+        d.key("Tab", 9, modifiers=8)
+        if d.js("document.activeElement.classList.contains('msg')"):
+            break
+    got = d.js("(() => { const e = document.activeElement, s = getComputedStyle(e), b = e.getBoundingClientRect(), v = V.scroll.getBoundingClientRect(), out = parseFloat(s.outlineOffset) + parseFloat(s.outlineWidth); "
+               "return [e.className.split(' ')[0], s.outlineStyle, b.left - out >= v.left - 0.5 && b.right + out <= v.right + 0.5]; })()")
+    check("the frame round the letter that the keyboard is at is whole", got == ["msg", "solid", True], got)
+    ratio = ("(() => { const of = n => { const e = el('i'); e.style.color = 'var(' + n + ')'; document.body.append(e); const c = getComputedStyle(e).color.match(/[\\d.]+/g).slice(0, 3).map(x => x / 255); e.remove(); "
+             "const [r, g, b] = c.map(x => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4); return 0.2126 * r + 0.7152 * g + 0.0722 * b; }; const out = {}; "
+             "for (const [front, behind] of [...['ink', 'soft', 'faint', 'sea', 'rust'].flatMap(f => ['paper', 'sheet'].map(b => [f, b])), ['on-sea', 'sea'], ['ink', 'code'], ['ink', 'input'], ['faint', 'input'], ['sea', 'sea-wash'], ['ink', 'sea-wash'], ['soft', 'sea-wash']]) "
+             "{ const [a, b] = [of('--' + front), of('--' + behind)].sort((x, y) => y - x); out[front + ' on ' + behind] = Math.round((a + 0.05) / (b + 0.05) * 100) / 100; } return out; })()")
+    for theme in ("light", "dark"):
+        d.chrome.call("Emulation.setEmulatedMedia", d.chrome.session, features=[{"name": "prefers-color-scheme", "value": theme}])
+        got = d.js(ratio)
+        check("every colour of words stands out from what is behind it, %s: 4.5 to 1 or more" % theme, min(got.values()) >= 4.5, {k: v for k, v in got.items() if v < 4.5} or min(got.values()))
+    d.chrome.call("Emulation.setEmulatedMedia", d.chrome.session, features=[])
+    got = d.js("INKS.map(c => { const n = [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16) / 255).map(x => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4); return Math.round(0.99 / (0.2126 * n[0] + 0.7152 * n[1] + 0.0722 * n[2] + 0.05) * 100) / 100; })")
+    check("and so do the initials from their discs", min(got) >= 4.5, got)
 
 
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, links_as_they_go, odd_files, nobody_waits, ways_back,
               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
-              not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from, for_eye_and_ear]
+              not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from, for_eye_and_ear, looks_right]
 
 
 def no_mail_yet(chrome, cl, at):

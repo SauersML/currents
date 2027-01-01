@@ -5063,6 +5063,16 @@ def letters_that_may_stay_shut():
     assert "otto" in line and "may stay shut" in line and until in line and "currents resend abcdefgh" in line, line
     assert "not delivered yet" not in line and "fern delivered" in line, line
     assert "may stay shut" not in im.receipt_line(dict(old, receipts=[dict(got, to="otto")]))
+    # The key has changed: nobody waits for that letter any more. Only what is known: probably, as no receipt came.
+    gone = dict(lost[0], key_changed=True, since="2027-01-01T11:38:00.000Z")
+    line = im.receipt_line(dict(old, receipts=[{"to": "otto"}, got], may_stay_shut=[gone]))
+    assert "otto can probably not open this letter any more: since 11:38Z" in line and "no receipt" in line and "gets it twice" in line, line
+    assert "currents resend abcdefgh" in line and "not delivered yet" not in line and "After" not in line, line
+    assert "since" not in im.receipt_line(dict(old, may_stay_shut=[dict(lost[0], key_changed=True)]))
+    assert "probably" not in im.receipt_line(dict(old, receipts=[dict(got, to="otto")], may_stay_shut=[gone]))
+    for came, says in ((None, "otto not delivered yet"), ("2027-01-01T12:09:00.000Z", "otto has that one since 12:09Z")):
+        line = im.receipt_line(dict(old, may_stay_shut=[dict(gone, again={"id": "abcdefghz", "delivered": came})]))
+        assert "You sent it again as abcdefghz: " + says in line and "currents resend" not in line, line
     assert "not delivered yet" in im.receipt_line({"receipts": [{"to": "otto"}]})
     assert im.check_shut({}) is None
     state, says, do = im.check_shut({"may_stay_shut": [{"host": "otto", "until": until}]})

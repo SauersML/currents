@@ -243,7 +243,11 @@ mod tests {
         assert!(notes[0].1.contains(&format!("currents resend {}", request["resend"].as_str().unwrap())));
         assert!(!notes[0].1.contains(&currents_core::short_id(&old.row.env_id)));
         let listed = crate::api::messages_json(&mac, std::slice::from_ref(&letter.row), &bob);
-        assert_eq!(listed[0]["may_stay_shut"], json!(expected));
+        // The key it was sealed to is out of use: from here on it isn't waited for any more.
+        let now = &listed[0]["may_stay_shut"][0];
+        assert_eq!((&now["to"], &now["until"], &now["key_changed"]), (&json!("dana"), &json!(until), &json!(true)));
+        let since = currents_core::parse_ts(now["since"].as_str().unwrap()).unwrap();
+        assert!((now_millis() - since).abs() < 60_000 && now["again"].is_null(), "{now}");
         assert!(mac.from_agent(&bob, &json!({"resend": old.row.env_id})).is_err());
         for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
         let again = mac.from_agent(&bob, &request).unwrap();
@@ -254,9 +258,31 @@ mod tests {
         let file = again.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
         assert_ne!(file, letter.row.to_message()["files"][0]["id"].as_str().unwrap());
         assert_eq!(mac.download(&file, &bob).unwrap().1, b"hello");
+        // The old letter says what became of the new one.
+        let of_old = || mac.shut_for(&letter.row)[0]["again"].clone();
+        assert_eq!(of_old(), json!({ "id": currents_core::short_id(&again.row.env_id), "delivered": null }));
+        let at = currents_core::now_ts();
+        mac.store.conn().execute("INSERT INTO receipts (of, agent, node, delivered) VALUES (?, 'dana', ?, ?)", [&again.row.env_id, &fmt_key(&pod.me()), &at]).unwrap();
+        assert_eq!(of_old()["delivered"], json!(at));
+        assert!(mac.shut_for(&again.row).is_empty());
         let repeated = mac.from_agent(&bob, &request).unwrap();
         assert!(repeated.repeated);
         assert_eq!(again.row.env_id, repeated.row.env_id);
+    }
+
+    /// A computer that changes its key as all do, each six hours, has lost none: a letter to the one before may still come, and nothing else is said.
+    #[test]
+    fn a_new_key_in_its_time_says_nothing_of_earlier_letters() {
+        let (mac, pod, _, bob) = sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let key = |epoch| NodeHybridKey::issue(&pod.seed, &network, epoch, &Seed::generate());
+        mac.store.remember_hybrid_key(&key(epoch)).unwrap();
+        let letter = mac.from_agent(&bob, &json!({"to": "dana", "text": "tea"})).unwrap();
+        mac.store.remember_hybrid_key(&key(epoch + 1)).unwrap();
+        assert!(mac.shut_for(&letter.row).is_empty());
+        mac.tell_shut((epoch + 2) * ROTATION_MS).unwrap();
+        assert!(mac.store.notices("computers").unwrap().is_empty());
     }
 
     #[test]

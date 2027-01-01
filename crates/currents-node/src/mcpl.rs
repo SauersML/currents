@@ -2037,7 +2037,10 @@ mod tests {
         assert!(mac.store.remember_hybrid_key(&issue(epoch)).is_err());
         assert!(again().unwrap_err().message.contains("has not come yet"));
         mac.store.remember_hybrid_key(&issue(epoch + 1)).unwrap();
+        let sent = || Conn::mail_tool(&mac, &bob, "sent", &json!({})).unwrap();
+        assert!(sent().contains("dana can probably not open this letter any more") && sent().contains("gets it twice") && sent().contains(&format!("resend {id}")), "{}", sent());
         let said = again().unwrap();
+        assert!(sent().contains("You sent it again as ") && sent().contains("dana not delivered yet") && !sent().contains("resend"), "{}", sent());
         assert!(said.starts_with(&format!("Sent {id} again as ")) && said.contains("to dana"), "{said}");
         assert!(again().unwrap().starts_with("Already sent again as "), "once");
         assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE text = 'the tide is low'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);

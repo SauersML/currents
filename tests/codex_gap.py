@@ -11,12 +11,15 @@ Only for a throwaway machine, like tests/codex_wakes.py, whose windows and stand
 way). By chance it was seen in 1 of 32 Linux jobs, so this uses a client in which one line is changed: while the file FORCE is there, a thread in which
 a turn runs is first taken for idle. What the client asks or hears after that is true, so a mend can be shown here.
 
+Then Codex's background server is killed while a letter stands in its queue (STOP: the changed client waits there until that is done).
+
 The letter has to come, and once; each command has to run to its end undisturbed. Before that, a letter to a window in which nothing runs: it goes by
 the queue, which the changed client notes in QUEUED, and the open window has to show it.
 """
 import hashlib
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -27,7 +30,8 @@ import codex_wakes as w
 TURNS = 3   # with the gap, and as many without
 FORCE = "/tmp/currents-codex-gap"
 QUEUED = "/tmp/currents-codex-queued"
-BY_QUEUE = '        if isinstance(queued, dict) and queued.get("id"):\n'   # in CodexThread.say_if_idle
+STOP = "/tmp/currents-codex-stop"
+BY_QUEUE = '            self.call("thread/queue/start", {'   # in CodexThread.say_if_idle
 IDLE = '        if thread.status != "active":\n            told.update('   # in codex_give
 
 
@@ -42,7 +46,13 @@ def changed(dist):
         raise SystemExit("codex_give looks different now: this play has to be adapted (IDLE)")
     if text.count(BY_QUEUE) != 1:
         raise SystemExit("say_if_idle looks different now: this play has to be adapted (BY_QUEUE)")
-    text = text.replace(BY_QUEUE, BY_QUEUE + '            with open("%s", "a", encoding="utf-8") as noted:\n                noted.write(text)\n' % QUEUED)
+    text = text.replace(BY_QUEUE, """            with open("%s", "a", encoding="utf-8") as noted:
+                noted.write(text)
+            if os.path.exists("%s"):
+                os.rename("%s", "%s.now")
+                while os.path.exists("%s.now"):
+                    time.sleep(0.1)
+""" % (QUEUED, STOP, STOP, STOP, STOP) + BY_QUEUE)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text.replace(IDLE, IDLE.replace('!= "active":', '!= "active" or os.path.exists("%s"):' % FORCE)))
     names = sorted(n for n in os.listdir(to) if n != "SHA256SUMS")
@@ -95,6 +105,44 @@ def shown(one, thread, name):
     print("--- what the window has shown since then:\n%s\n---" % one.shown()[before:][-2500:], flush=True)
 
 
+def server_dies(one, thread, name, stopped):
+    """Codex's background server is killed after a letter has gone into its queue. It starts that at once, unless somebody has STOPPED the last turn: then
+    the letter stands there."""
+    what = "the server dies with a letter in its queue" if stopped else "the server dies"
+    if stopped:
+        n = len(w.asked)
+        one.write(b'CALL shell {"cmd": "sleep 100", "yield_time_ms": 25000}')
+        time.sleep(0.5)
+        one.write(b"\r")
+        w.until(lambda: len(w.asked) > n, 30)
+        time.sleep(3)
+        one.write(b"\x1b")
+        time.sleep(3)
+    word, n = "letter" + uuid.uuid4().hex[:12], len(w.asked)
+    open(STOP, "w").close()
+    rc, out = w.run(w.CURRENTS, "--as", "alice.writer", "send", "--to", name, word)
+    w.check(what + ": a letter is sent", rc == 0, out)
+    if not w.check(what + ": the letter goes into its queue", w.until(lambda: os.path.exists(STOP + ".now"), 150), one.shown()[-900:]):
+        return
+    time.sleep(2)
+    early = any(word in a["text"] for a in list(w.asked)[n:])
+    w.check(what + ": the letter %s started by then" % ("isn't" if stopped else "is"), early != stopped)
+    for pid, (age, exe, version, words, above) in servers().items():
+        print("killed: %s, %s | %s | %s" % (pid, version, words, above), flush=True)
+        os.kill(pid, signal.SIGKILL)
+    os.unlink(STOP + ".now")
+    time.sleep(2)
+    print("started again: %r" % (w.run("codex", "app-server", "daemon", "start"),), flush=True)
+    mine = lambda: [a["text"] for a in list(w.asked)[n:] if a["thread"] == thread and word in a["text"]]
+    w.check(what + ": the letter comes", w.until(mine, 90), one.shown()[-900:])
+    time.sleep(40)   # longer than Codex's own look into its queue, and than the waiter's next tries
+    last = (mine() or [""])[-1]
+    w.check(what + ": and once", last.count("> " + word) == 1 and "may be a repeat" not in last, last[-1500:])
+    print("the window after it, %s the letter:\n%s\n---" % ("with" if word in one.shown() else "without", one.shown()[-1500:]), flush=True)
+    with open(os.path.join(w.HOME, ".currents", "notify.log"), encoding="utf-8") as f:
+        print("notify.log: " + f.read()[-1500:], flush=True)
+
+
 def turn(one, thread, name, gap):
     """A letter while a command runs, with the GAP or without. Whether Codex handed the command back."""
     end, word, n = "end-" + uuid.uuid4().hex[:12], "letter" + uuid.uuid4().hex[:12], len(w.asked)
@@ -138,6 +186,13 @@ def play(dist):
         return
     shown(*got)
     got[0].end()
+    if sys.platform.startswith("linux"):
+        for stopped in (False, True):
+            got = window()
+            if not got:
+                return
+            server_dies(*got, stopped)
+            got[0].end()
     back = {True: 0, False: 0}
     for i in range(2 * TURNS):
         gap, got = i % 2 == 0, window()
@@ -185,6 +240,19 @@ def look_at_servers(dist):
         return
     rc, out = w.run(w.CURRENTS, "name", "writer")
     w.check("a name to write from", rc == 0, out)
+    kept = w.Window(places[1])   # open all the time: does it still get its letters when the server under it has become another one?
+    heard = kept.say("CALL whoami {}")
+    of_kept = heard and w.re.findall(r"You are (\S+) in Currents", heard["text"])
+    if not w.check("the window that stays open has a name", of_kept, kept.shown()[-900:]):
+        return
+
+    def to_kept(when):
+        word = "letter" + uuid.uuid4().hex[:12]
+        w.run(w.CURRENTS, "--as", "alice.writer", "send", "--to", of_kept[-1], word)
+        woken = w.until(lambda: any(a["thread"] == heard["thread"] and word in a["text"] for a in list(w.asked)), 90)
+        print("THE OPEN WINDOW %s: %s, %s\n%s\n---" % (when, "woken" if woken else "NOT woken", "shown" if w.until(lambda: word in kept.shown(), 10) else "NOT shown",
+                                                      kept.shown()[-1500:]), flush=True)
+    to_kept("at the start")
     for i in range(10):
         for pid, (age, *what) in servers().items() or [("none", (0, ""))]:
             print("SERVER before window %d, at %.0f s: %s, for %.0f s: %s" % (i + 1, time.time() - start, pid, age, " | ".join(what)), flush=True)
@@ -192,17 +260,19 @@ def look_at_servers(dist):
         w.until(lambda: "Background server" in one.shown() or "for shortcuts" in one.shown(), 30)
         time.sleep(5)
         refused = lambda: "incompatible feature settings" in one.shown()
-        heard = None if refused() else one.say("CALL whoami {}")
+        its = None if refused() else one.say("CALL whoami {}")
         if refused():
             print("REFUSED: window %d, at %.0f s: %s" % (i + 1, time.time() - start, one.shown()[-900:]), flush=True)
+            to_kept("after the server became another one")
             return
-        name = heard and w.re.findall(r"You are (\S+) in Currents", heard["text"])
+        name = its and w.re.findall(r"You are (\S+) in Currents", its["text"])
         if not w.check("window %d has a name" % (i + 1), name, one.shown()[-900:]):
             return
         word = "letter" + uuid.uuid4().hex[:12]
         w.run(w.CURRENTS, "--as", "alice.writer", "send", "--to", name[-1], word)
-        w.check("window %d is woken" % (i + 1), w.until(lambda: any(a["thread"] == heard["thread"] and word in a["text"] for a in list(w.asked)), 60), one.shown()[-900:])
+        w.check("window %d is woken" % (i + 1), w.until(lambda: any(a["thread"] == its["thread"] and word in a["text"] for a in list(w.asked)), 60), one.shown()[-900:])
         one.end()
+    to_kept("after all")
     print("NEVER REFUSED: 10 windows in %.0f s" % (time.time() - start), flush=True)
 
 

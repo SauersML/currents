@@ -10161,16 +10161,20 @@ def given_out(ident, msgs, whole=False):
         if _shown_bytes[0] > room:
             return
     all_out()
-    path, new = given_path(ident["name"]), [letter_key(m) for m in msgs]
+    note_given(ident["name"], [letter_key(m) for m in msgs])
+
+
+def note_given(name, new):
+    path = given_path(name)
 
     def write():
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         with _CursorLock(path, time.time() + 5):
-            write_private(path, json.dumps(([x for x in given_to(ident["name"]) if x not in new] + new)[-GIVEN_KEEP:]))
+            write_private(path, json.dumps(([x for x in given_to(name) if x not in new] + new)[-GIVEN_KEEP:]))
     try:
         noted_if_room(write)
     except (Fail, OSError) as e:
-        notify_log("%s: what was read: %s" % (ident["name"], e))
+        notify_log("%s: what was read: %s" % (name, e))
 
 
 def mark_shown(ident, msgs):
@@ -15701,7 +15705,7 @@ class CodexThread:
         if not hasattr(socket, "AF_UNIX"):
             raise Fail("this Python has no unix sockets, so no Codex app-server (notify attach --queue codex THREAD uses "
                        "codex queue instead)")
-        self.stopped = None
+        self.stopped, self.refusal = None, ""
         self.id, self.status, self.asks, self.ended, self.n, self.heard = target["id"], "", False, False, 0, queue.Queue()
         self.s = socket.socket(socket.AF_UNIX)
         try:
@@ -15772,53 +15776,67 @@ class CodexThread:
     def stopped_at(self, seen):
         # When somebody stopped the last turn (Esc), 0 if it ended otherwise. SEEN: a turn that was seen to end so, which Codex's list may not
         # have yet. Turn ids grow with time. A Codex that doesn't know the question tells nothing.
-        try:
-            got = self.call("thread/turns/list", {"threadId": self.id, "limit": 1, "itemsView": "notLoaded"})
-        except Fail as e:
-            if not getattr(e, "by_codex", False):
-                raise
-            got = None
-        rows = got.get("data") if isinstance(got, dict) else None
-        last = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+        last = (self.rows("thread/turns/list", {"limit": 1, "itemsView": "notLoaded"}) or [{}])[0]
         if seen and str(last.get("id") or "") <= seen[0]:
             return seen[1]
         at = last.get("completedAt")
         return at if last.get("status") == "interrupted" and type(at) in (int, float) else 0
 
-    def say(self, text):
+    def say(self, text, sent=None):
         # Starts a turn. In a turn that runs it would end the call that runs there and throw away an answer being written.
-        self.call("turn/start", {"threadId": self.id, "clientUserMessageId": str(uuid.uuid4()),
+        self.call("turn/start", {"threadId": self.id, "clientUserMessageId": sent or str(uuid.uuid4()),
                                  "input": [{"type": "text", "text": text, "text_elements": []}]})
 
-    def say_if_idle(self, text):
-        # Starts a turn with TEXT if none runs, and says whether it did. Between "idle" and turn/start a turn of the user's can begin, and
-        # turn/start would go into that one; what stands in Codex's own queue starts only an idle thread. Codex may start it as soon as it
-        # is in the queue, or is asked to; what it didn't start is taken out again. A Codex or a thread without a queue gets turn/start.
+    def ask_if_known(self, method, more):
+        # None from a Codex or a thread that refuses the question.
         try:
-            got = self.call("thread/queue/add", {"threadId": self.id, "clientUserMessageId": str(uuid.uuid4()),
-                                                 "input": [{"type": "text", "text": text, "text_elements": []}]})
+            return self.call(method, dict({"threadId": self.id}, **more))
         except Fail as e:
             if not getattr(e, "by_codex", False):
                 raise
-            got = None
+            return None
+
+    def rows(self, method, more):
+        got = self.ask_if_known(method, more)
+        rows = got.get("data") if isinstance(got, dict) else None
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+    def say_if_idle(self, text, sent):
+        # Starts a turn with TEXT, under the ID SENT, if none runs: True if it did, False if not, None if that can't be told. Between "idle"
+        # and turn/start a turn of the user's can begin, and turn/start would go into that one; what stands in Codex's own queue starts only
+        # an idle thread. Codex may start it as soon as it is in the queue, or is asked to; what it didn't start is taken out again.
+        # Only a Codex or a thread without a queue gets turn/start. Codex keeps the queue when its server ends: after an error here ask `became`.
+        got = self.ask_if_known("thread/queue/add", {"clientUserMessageId": sent, "input": [{"type": "text", "text": text, "text_elements": []}]})
         queued = got.get("queuedSubmission") if isinstance(got, dict) else None
-        if isinstance(queued, dict) and queued.get("id"):
-            which = {"threadId": self.id, "queuedSubmissionId": queued["id"]}
-            try:
-                self.call("thread/queue/start", which)
-                return True
-            except Fail as e:
-                if not getattr(e, "by_codex", False):
-                    raise
-            out = self.call("thread/queue/delete", which)
-            if not (isinstance(out, dict) and out.get("deleted")):
-                return True  # it was started before we asked
-            self.ended = False
-            self.ask("thread/read")
-            if self.status == "active":
-                return False
-        self.say(text)
-        return True
+        if not (isinstance(queued, dict) and queued.get("id")):
+            self.say(text, sent)
+            return True
+        try:
+            self.call("thread/queue/start", {"threadId": self.id, "queuedSubmissionId": queued["id"]})
+            return True
+        except Fail as e:
+            if not getattr(e, "by_codex", False):
+                raise
+            self.refusal = str(e)
+        return self.became(sent)
+
+    def became(self, sent, leave=False):
+        # What became of the text that went to Codex under the ID SENT: True if the thread has it, False if it surely hasn't and won't,
+        # None if that can't be told. If it is still in the queue it is taken out, or with LEAVE stays there: Codex starts it by itself.
+        for last in (False, True):
+            for q in self.rows("thread/queue/list", {"limit": 100}):
+                if q.get("clientUserMessageId") == sent:
+                    if leave:
+                        return True
+                    out = self.ask_if_known("thread/queue/delete", {"queuedSubmissionId": q.get("id")})
+                    if isinstance(out, dict) and out.get("deleted"):
+                        return False
+            for turn in self.rows("thread/turns/list", {"limit": 20, "itemsView": "summary"}):
+                items = turn.get("items")
+                if any(isinstance(x, dict) and x.get("clientId") == sent for x in (items if isinstance(items, list) else [])):
+                    return True
+            if not last:
+                time.sleep(1)  # Codex lists a turn a moment after it has taken it out of the queue
 
     def add(self, text):
         # For the model's next step in the turn that runs. It starts nothing and ends no command, only a `wait_agent`.
@@ -15850,6 +15868,53 @@ CODEX_STOPPED = 60  # seconds after somebody stopped a turn in which no letter s
 CODEX_ASK = 300  # seconds without a word from Codex after which it is asked whether the turn still runs
 
 
+CODEX_TRIES = 10  # times, a second apart, that an idle thread may refuse a turn before the wake counts as failed
+CODEX_REPEAT = ("- This may be a repeat: Codex's server went away, or took the last wake with these letters out of its queue, before it said "
+                "whether you got them.")
+
+
+def codex_sent(name, told, now=None):
+    # The wake that went to NAME's Codex thread and of which nobody knows yet whether it came: {"id": of its text, "thread": T, "letters": theirs,
+    # "maybe": letters of earlier ones of which that could not be told}, or {}. It is on disk too, for the next waiter. NOW: what it is from now on.
+    path = os.path.join(DIR, "notify", "sent-%s.json" % safe_name(name))
+    if now is not None:
+        told["sent"] = now
+        try:
+            if now:
+                write_private(path, json.dumps(now))
+            elif os.path.exists(path):
+                os.unlink(path)
+        except OSError as e:
+            notify_log("%s: %s" % (name, e))
+            with contextlib.suppress(OSError):
+                os.unlink(path)  # an older one would be wrong
+    elif "sent" not in told:
+        try:
+            with open_held(path, encoding="utf-8") as f:
+                was = json.load(f)
+            told["sent"] = {"id": str(was["id"]), "thread": str(was["thread"]), "letters": [str(x) for x in was["letters"]], "maybe": [str(x) for x in was["maybe"]]}
+        except (OSError, ValueError, KeyError, TypeError):
+            told["sent"] = {}
+    return told["sent"]
+
+
+def codex_settle(name, thread, told, msgs=None, came=None):
+    # Finds out what became of the last wake, or is told that it CAME. Letters that did are left out from now on. If that can't be told they go out
+    # again, with CODEX_REPEAT: twice is better than lost. MSGS: what is to go out now; letters that aren't among it wait for nobody but Codex.
+    sent = codex_sent(name, told)
+    if not sent:
+        return
+    if msgs is not None and sent["letters"]:
+        gone = set(sent["letters"]) - {letter_key(m) for m in msgs} - set(given_to(name))
+        came = thread.became(sent["id"], leave=bool(gone)) if sent["thread"] == thread.id else None
+        if came:
+            told.setdefault("had", set()).update(sent["letters"])  # the disk may be full
+            note_given(name, sent["letters"])
+    maybe = [] if came else sent["maybe"] + (sent["letters"] if came is None else [])
+    if sent["letters"] or came:
+        codex_sent(name, told, {"id": "", "thread": thread.id, "letters": [], "maybe": maybe} if maybe else {})
+
+
 def not_given(name, msgs):
     had = set(given_to(name))
     return [m for m in msgs if letter_key(m) not in had]
@@ -15875,7 +15940,8 @@ def codex_give(ident, got, claims, target, told, over):
     # What is still in CLAIMS afterwards could not go back (a full disk): the caller comes again with the same GOT.
     name, thread = ident["name"], CodexThread(target)
     try:
-        left = not_given(name, got[0])  # at the last moment before it goes out
+        codex_settle(name, thread, told, got[0])
+        left = [m for m in not_given(name, got[0]) if letter_key(m) not in told.get("had", ())]  # at the last moment before it goes out
         if thread.status != "active":
             told.update(ids=set(), no=False, asks=None)
             until = left and thread.status == "idle" and thread.stopped_at(told.get("stopped")) + CODEX_STOPPED or 0
@@ -15891,8 +15957,33 @@ def codex_give(ident, got, claims, target, told, over):
                 left = not_given(name, left)
             if left:
                 pace_woke(ident, left)
-            if not left or thread.say_if_idle(notify_text(ident, left, got[1])):
+            if not left:
+                claims.clear()  # it stays: they were read
+                return
+            new, maybe = str(uuid.uuid4()), [letter_key(m) for m in left if letter_key(m) in codex_sent(name, told).get("maybe", ())]
+            text = notify_text(ident, left, got[1]) + ("\n" + CODEX_REPEAT if maybe else "")
+            codex_sent(name, told, {"id": new, "thread": thread.id, "letters": [letter_key(m) for m in left], "maybe": maybe})
+            try:
+                came = thread.say_if_idle(text, new)
+            except Fail as e:
+                if getattr(e, "by_codex", False):
+                    codex_settle(name, thread, told, came=False)  # refused: it has nothing of it
+                raise
+            codex_settle(name, thread, told, came=came)
+            if came:
+                told["tries"] = 0
                 claims.clear()  # it stays: they are with the session
+                return
+            thread.ended = False
+            thread.ask("thread/read")
+            if thread.status != "active":
+                # A turn is about to begin there, or somebody took the letters out of the queue: once more in a second.
+                told["tries"] = told.get("tries", 0) + 1
+                if told["tries"] >= CODEX_TRIES:
+                    told["tries"] = 0
+                    raise Fail(thread.refusal or "Codex took no turn")
+                claims[:] = notify_unclaim(claims)
+                thread.next(1)
                 return
             # A turn has begun in this very moment: it gets the line.
         if not left:

@@ -12,6 +12,9 @@ on:
         description: "Instead: which background server of Codex runs before each window, with this client and with the one of v0.5.27"
         type: boolean
         default: false
+      turns:
+        description: "Instead: tests/codex_turns.py, which has a stand-in for Codex, with the client of this commit (or: this)"
+        default: ""
 
 permissions:
   contents: read
@@ -39,12 +42,26 @@ jobs:
       - name: Codex, at its fixed version (.github/agent-programs)
         env:
           OTHER: ${{ inputs.codex }}
+        if: ${{ !inputs.turns }}
         run: |
           if [ -n "$OTHER" ]; then npm install -g --ignore-scripts --no-audit --no-fund "@openai/codex@$OTHER"
           else python3 .github/agent_programs.py codex; fi
       - name: The play
-        if: ${{ !inputs.servers }}
+        if: ${{ !inputs.servers && !inputs.turns }}
         run: python3 tests/codex_gap.py dist
+      - name: A stand-in for Codex
+        if: inputs.turns
+        env:
+          TURNS: ${{ inputs.turns }}
+        run: |
+          python3 -m pip install -q -r clients/requirements.txt
+          client=clients/currents.py
+          if [ "$TURNS" != this ]; then
+            git fetch -q --depth 1 origin "$TURNS"
+            git show FETCH_HEAD:clients/currents.py > "$RUNNER_TEMP/currents.py"
+            client="$RUNNER_TEMP/currents.py"
+          fi
+          python3 tests/codex_turns.py --bin target/release/currents-node --currents "$client"
       # Each in a home of its own, and so with a Codex folder of its own. The node has one address, so the first one ends before the second starts.
       - name: Which server runs, with the client of v0.5.27 and with this one
         if: inputs.servers

@@ -65,7 +65,13 @@ answer by itself, choose "Always allow" there once for `send` and once for `repl
 `$CODEX_HOME/app-server-control/app-server-control.sock` (the same socket the Codex TUI uses): `initialize`,
 `thread/resume` with `excludeTurns` (cheap: loads a stopped thread without sending its history back), then
 Codex's own queue (`thread/queue/add`), which starts one turn with all the letters that wait, and only when no turn runs: if you begin
-one yourself in that moment, yours goes on and gets the line below. A Codex without that queue gets `turn/start`. If the daemon is down or refuses, the mail waits.
+one yourself in that moment, yours goes on and gets the line below. If one is about to begin, Codex refuses the letters' turn, and the
+waiter takes them out of the queue and tries again a second later. A Codex without that queue gets `turn/start`. If the daemon is down or refuses, the mail waits.
+
+Codex keeps that queue when its server ends. So the waiter writes down the ID of each wake before it sends it
+(`notify/sent-NAME.json`), and if the connection ends before Codex has answered, it first looks for that ID in the queue and in the
+thread's last 20 turns: what has started isn't sent again, and what still waits is taken out first. If neither has it, the letters come
+again, and the wake says that it may be a repeat. That is also so when somebody takes the letters out of Codex's queue by hand.
 
 **While a turn runs** nothing of a letter goes in: Codex would end the command that runs there, or throw away the answer it
 is writing. Instead the waiter adds one line of its own for the model's next step (`thread/inject_items`, which ends no

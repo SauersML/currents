@@ -62,15 +62,33 @@ class Codex(AppServer):
         self.at_resume, self.turn, self.how, self.taken = lambda: None, 0, ("completed", 0), []
         # Codex's own queue: None without one, else what stands in it. SELF_START: it starts an idle thread by itself, as it does unless somebody stopped the last turn.
         self.queue, self.self_start, self.at_list, self.into = None, True, lambda: None, []
+        # The server goes away: GONE = (a method, whether it has done it by then); nobody gets its answer. The queue and the turns stay, as on Codex's disk.
+        # PENDING: how often it still says that a turn is about to begin, in an idle thread. BEGAN: the ID of the message that began each turn.
+        self.gone, self.pending, self.began, self.lost = None, 0, {}, []
+        self.keeps = False  # whether turn/start makes the thread busy and is found in its turns
 
     def answer(self, m, f):
         method, params = m["method"], m.get("params") or {}
         self.asked.append(method)
+        gone = self.gone if self.gone and self.gone[0] == method else None
+        if gone:
+            self.gone = None
+            if gone[1]:
+                self.done(m, method, params, f)
+            self.lost.append(method)
+            self.hang_up()
+            self.socks[f].shutdown(socket.SHUT_RDWR)
+            raise OSError("the server has gone")
+        return self.done(m, method, params, f)
+
+    def done(self, m, method, params, f):
         if method in self.refuse:
             return {"error": {"code": -32600, "message": "Invalid request: unknown variant `%s`" % method}}
         self.taken.append((method, time.time()))
         if method == "thread/resume":
             self.at_resume()
+            if self.queue and self.self_start and self.state and self.state["type"] == "idle" and self.how[0] != "interrupted":
+                self.begin_queued(self.queue[0])  # what was left in the queue
         if method in ("thread/resume", "thread/read"):
             if f not in self.open:
                 self.open.append(f)
@@ -81,7 +99,12 @@ class Codex(AppServer):
             return self.of_queue(method.rpartition("/")[2], params, f)
         if method == "thread/turns/list":
             self.at_list()
-            return {"result": {"data": [{"id": "turn-%06d" % self.turn, "items": [], "status": self.how[0], "completedAt": self.how[1]}], "nextCursor": None}}
+            return {"result": {"data": [{"id": "turn-%06d" % n, "items": [{"type": "userMessage", "id": "i%d" % n, "clientId": self.began.get(n), "content": []}],
+                                         "status": self.how[0] if n == self.turn else "completed", "completedAt": self.how[1] if n == self.turn else 1}
+                                        for n in range(self.turn, max(-1, self.turn - params["limit"]), -1)], "nextCursor": None}}
+        if method == "turn/start" and self.keeps and self.state and self.state["type"] == "idle":
+            self.now("active", activeFlags=[])
+            self.began[self.turn] = params["clientUserMessageId"]
         if method == "thread/inject_items":
             self.at_line()
             self.lines.append(params["items"][0]["content"][0]["text"])
@@ -90,24 +113,30 @@ class Codex(AppServer):
     def of_queue(self, what, params, f):
         busy = bool(self.state) and self.state["type"] == "active"
         if what == "add":
-            self.queue.append(("q%d" % len(self.asked), params["input"]))
+            self.queue.append(("q%d" % len(self.asked), params["input"], params["clientUserMessageId"]))
             added = {"result": {"queuedSubmission": {"id": self.queue[-1][0], "input": params["input"], "clientUserMessageId": params["clientUserMessageId"]}}}
             if self.self_start and not busy:
-                self.begin_queued(self.queue[0], f)
+                self.begin_queued(self.queue[0])
             return added
+        if what == "list":
+            return {"result": {"data": [{"id": q[0], "input": q[1], "clientUserMessageId": q[2]} for q in self.queue], "nextCursor": None}}
         mine = next((q for q in self.queue if q[0] == params["queuedSubmissionId"]), None)
         if what == "delete":
             self.queue = [q for q in self.queue if q is not mine]
             return {"result": {"deleted": mine is not None}}
+        if mine and not busy and self.pending:
+            self.pending -= 1
+            busy = True
         if mine is None or busy:
             return {"error": {"code": -32600, "message": "thread already has an active or pending turn" if mine else "queued submission not found"}}
-        self.begin_queued(mine, f)
+        self.begin_queued(mine)
         return {"result": {"turn": {"id": "turn-%06d" % self.turn, "items": [], "status": "inProgress"}}}
 
-    def begin_queued(self, one, f):
+    def begin_queued(self, one):
         self.queue.remove(one)
         self.turns.append((T, one[1][0]["text"]))
         self.now("active", activeFlags=[])
+        self.began[self.turn] = one[2]
 
     def times(self, method, since):
         # When METHOD was taken here, from SINCE on: a notice, or a wake. Not when this test got round to looking.
@@ -367,8 +396,9 @@ def main():
         server.now("idle")
         time.sleep(6)
         check("it comes once", not server.turns and not server.queue, (server.turns, server.queue))
-        server.queue, server.self_start = None, True
         server.into.clear()
+
+        server.queue, server.self_start = None, True
 
         # The waiter ends after its line and before the turn does.
         begin()
@@ -655,6 +685,132 @@ def main():
             check("each of them can be got, as it is printed", len(texts) > 1 and all(r == 0 for r, _ in texts) and all(any("end " + b in t for t in [out] + [t for _, t in texts]) for b in birds),
                   [t[-200:] for _, t in texts])
         os.unlink(full)
+
+        cl("--as", me, "notify", "pace", "all", "fast")  # these are many more in a few minutes
+
+        # Codex's server goes away in the middle of a wake, and comes back with its queue and its turns: each letter once.
+        def user_sends():
+            server.at_list = lambda: None
+            server.now("active", activeFlags=[])
+
+        def once(what, word, again=False, settle=8):
+            got(server.turns, 1, 60)
+            time.sleep(settle)
+            if server.state["type"] == "active":  # the end of that turn brings nothing more
+                server.now("idle")
+                time.sleep(settle)
+            had = [t for _, t in server.turns if word in t]
+            check(what, len(had) == 1 and ("may be a repeat" in had[0]) == again and not server.queue and not server.into and server.lost
+                  and not any("1 new message" in x for x in server.lines), (server.turns, server.queue, server.into, server.lost, server.lines))
+
+        for what, gone, starts, queued in (("after its queue had the letter, and it starts it when it is back", ("thread/queue/add", True), True, True),
+                                           ("after its queue had the letter, which is still there", ("thread/queue/add", True), False, True),
+                                           ("after it had started the letter", ("thread/queue/start", True), False, True),
+                                           ("before it started the letter", ("thread/queue/start", False), False, True),
+                                           ("before it started the letter, and does so when it is back", ("thread/queue/start", False), True, True),
+                                           ("after turn/start, without a queue", ("turn/start", True), False, False)):
+            begin()
+            server.lost.clear()
+            server.queue, server.self_start, server.keeps = [] if queued else None, False, True
+            if gone[0] == "thread/queue/start" and starts:
+                server.at_resume = lambda: server.lost and setattr(server, "self_start", True)
+            server.now("idle")
+            server.gone = gone
+            if gone[0] == "thread/queue/add":
+                server.at_resume = lambda: server.lost and setattr(server, "self_start", starts)
+            letter("fern", "a lost lapwing, " + what)
+            once("the server goes away %s: the letter comes once" % what, "a lost lapwing, " + what)
+            server.at_resume = lambda: None
+
+        begin()
+        server.lost.clear()
+        server.queue, server.self_start = [], False
+        server.now("idle")
+        server.gone = ("thread/queue/add", False)
+        letter("fern", "an unheard lapwing")
+        once("the server goes away before its queue has the letter, which nobody can tell: it comes, and says that it may be a repeat", "an unheard lapwing", again=True)
+
+        for what, gone in (("after the refusal, before the letter is out of the queue", ("thread/queue/delete", False)), ("after the letter is out of the queue", ("thread/queue/delete", True))):
+            begin()
+            server.lost.clear()
+            server.queue, server.self_start, server.at_list = [], False, user_sends
+            server.now("idle")
+            server.gone = gone
+            letter("fern", "a crossed lapwing, " + what)
+            wait_for(lambda: server.lost, timeout=40)
+            time.sleep(6)
+            early = list(server.turns), list(server.into)
+            server.lines.clear()
+            server.now("idle")
+            got(server.turns, 1, 60)
+            time.sleep(8)
+            had = [t for _, t in server.turns if "a crossed lapwing, " + what in t]
+            check("a turn of the user's began, and the server goes away %s: it comes after that turn, once" % what, early == ([], []) and len(had) == 1
+                  and not server.queue and not server.into and server.lost, (early, server.turns, server.queue, server.into, server.lost))
+
+        # Its waiter is killed after that, when it has put the letter back, or while it holds it.
+        begin()
+        server.lost.clear()
+        server.queue, server.self_start = [], False
+        server.now("idle")
+        server.gone = ("thread/queue/start", False)
+        letter("fern", "an orphaned lapwing")
+        wait_for(lambda: server.lost, timeout=40, every=0.02)
+        time.sleep(0.3)   # the next round comes after a second
+        w.kill()
+        w.wait()
+        w = waiter()
+        once("and its waiter is killed after that: the next one knows of it", "an orphaned lapwing")
+        begin()
+        server.lost.clear()
+        server.queue, server.self_start = [], False
+        server.now("idle")
+        server.gone = ("thread/queue/start", False)
+        server.at_resume = lambda: server.lost and w.kill()
+        letter("fern", "a forsaken lapwing")
+        w.wait(60)
+        server.at_resume, server.self_start = lambda: None, True
+        w = waiter()
+        letter("moss", "a second lapwing")
+        for _ in range(3):
+            time.sleep(8)
+            server.now("idle")
+        texts = [t for _, t in server.turns]
+        check("killed while it holds the letter: Codex starts it as soon as the next waiter comes, and the letter after it comes once, too",
+              [sum(x in t for t in texts) for x in ("a forsaken lapwing", "a second lapwing")] == [1, 1] and not server.queue and not server.into, (texts, server.queue, server.into))
+
+        # A turn that is about to begin: Codex says so, but the thread is still idle.
+        begin()
+        server.queue, server.self_start, server.pending = [], False, 3
+        server.now("idle")
+        n = server.asked.count("turn/start")
+        letter("fern", "a pending lapwing")
+        got(server.turns, 1, 60)
+        server.now("idle")
+        time.sleep(6)
+        check("a turn is about to begin: the letter waits for it in no other way than the queue, and comes once", len(server.turns) == 1 and not server.pending
+              and not server.queue and server.asked.count("turn/start") == n and "may be a repeat" not in server.turns[0][1], (server.turns, server.queue, server.asked[-12:]))
+
+        # Somebody takes the letter out of the queue before it starts.
+        begin()
+        server.queue, server.self_start, server.pending = [], False, 1
+        server.now("idle")
+        real = server.of_queue
+
+        def taken_out(what, params, f):
+            out = real(what, params, f)
+            if what == "start" and "error" in out:
+                server.queue.clear()
+                server.of_queue = real
+            return out
+        server.of_queue = taken_out
+        letter("fern", "a removed lapwing")
+        got(server.turns, 1, 60)
+        server.now("idle")
+        time.sleep(6)
+        check("taken out of the queue by somebody else: it comes, and says that it may be a repeat", len(server.turns) == 1 and "a removed lapwing" in server.turns[0][1]
+              and "may be a repeat" in server.turns[0][1], server.turns)
+        server.queue, server.self_start, server.keeps = None, True, False
 
         # Names are others' words too.
         batch_of = lambda *names: im.codex_notice(ident, [{"id": "a%d" % i, "from": n} for i, n in enumerate(names)], "currents")

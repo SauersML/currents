@@ -785,9 +785,8 @@ pub struct Store {
     room: Room,
     /// When this was opened.
     pub(crate) opened: i64,
-    /// Up to which row the ids of letters for MCPL hosts go by the row (`event_id`), and whether that is written down.
+    /// Up to which row the ids of letters for MCPL hosts go by the row (`event_id`).
     named_after: i64,
-    named_after_kept: std::sync::atomic::AtomicBool,
     /// How often `conn` was given back after a change: what was worked out from the store before is no longer known to hold.
     /// Notes (`note`) don't count, but for those of what was read (`reads`).
     changed: std::sync::atomic::AtomicU64,
@@ -1399,7 +1398,7 @@ impl Store {
         crate::put_back::init(&db)?;
         crate::away::init(&db)?;
         crate::free_again::init(&db)?;
-        // A start needs no room for this: what isn't written down here is before the first id that goes by it (`event_id`).
+        // A start needs no room for this: it is written down with the next letter (`keep_named_after`), and until then it is the last row.
         let kept: Option<i64> = db.query_row("SELECT CAST(v AS INTEGER) FROM settings WHERE k = ?", [NAMED_AFTER], |r| r.get(0)).optional()?;
         let named_after = match kept {
             Some(n) => n,
@@ -1421,7 +1420,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), room: Default::default(), opened: currents_core::now_millis(), named_after, named_after_kept: kept.is_some().into(), changed: Default::default(), newest: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), room: Default::default(), opened: currents_core::now_millis(), named_after, changed: Default::default(), newest: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
                                 kept_firsts: Default::default(), marks: Default::default(), marks_changed: Default::default(), undropped: Default::default(), key_records: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock,
                                 #[cfg(test)] counts: Box::leak(Box::default()) };
         #[cfg(test)]
@@ -1433,19 +1432,13 @@ impl Store {
         *store.newest.get_mut() = newest(store.db.get_mut().unwrap())?;
         store.set_cache_mb(CACHE_MB)?;
         store.look_for_forgotten_tokens(path, empty)?;
-        store.keep_named_after()?;
         Ok(store)
     }
 
-    /// Writes down up to which row the ids of letters go by the row, once.
-    fn keep_named_after(&self) -> Result<()> {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.named_after_kept.load(SeqCst) { return Ok(()); }
-        match self.note(|db| Ok(db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", params![NAMED_AFTER, self.named_after.to_string()])?)) {
-            Ok(_) => self.named_after_kept.store(true, SeqCst),
-            Err(e) if no_room(&e) => self.note_no_room(&e),
-            Err(e) => return Err(e),
-        }
+    /// Writes down up to which row the ids of letters go by the row, once: before the first row after it, in the same step.
+    fn keep_named_after(tx: &Connection) -> Result<()> {
+        tx.prepare_cached("INSERT INTO settings (k, v) SELECT ?1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0)
+            WHERE NOT EXISTS (SELECT 1 FROM settings WHERE k = ?1)")?.execute([NAMED_AFTER])?;
         Ok(())
     }
 
@@ -1454,7 +1447,6 @@ impl Store {
     /// at the first start with this rule keep the number of their row, under which the host may have had them.
     pub fn event_id(&self, id: i64, env_id: &str) -> String {
         if id <= self.named_after { return format!("mail-{id}"); }
-        if let Err(e) = self.keep_named_after() { tracing::warn!("up to where letters have the number of their row: {e:#}"); }
         format!("mail-{env_id}")
     }
 
@@ -1703,6 +1695,7 @@ impl Store {
         let mut db = self.conn();
         // One transaction: no reader, and no crash, finds a row without its envelope.
         let tx = db.transaction()?;
+        Self::keep_named_after(&tx)?;
         // A row this node cannot open keeps only what the wire shows (time, size, writer): no sender, thread or text.
         let Some(Read { header: h, v, ck }) = read else {
             let n = tx.execute(
@@ -4910,6 +4903,7 @@ impl Store {
     pub(crate) fn notice_in(db: &Connection, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
         let now = currents_core::now_millis();
         let env_id = blake3::hash(&currents_core::random_bytes::<32>()).to_hex().to_string();
+        Self::keep_named_after(db)?;
         db.execute(
             "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, node, \
              received, audience, kind) VALUES (?, 'local', ?, ?, ?, ?, ?, 'private', ?, ?, '[]', ?, ?, ?, 'mail')",

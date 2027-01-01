@@ -131,7 +131,7 @@ def main():
                 # The invite brought bun's name too, but that computer kept no list of them.
                 arrives("bun", "heron", "bun to heron after there", not before_notes, how)
                 must("plum", "people", "end", "bun")
-                check("a name that nothing explains stays on the entry", any("bun" in n for n in trust("there")[0]) == before_notes, trust("there"))
+                check("bun's name, which came with the invite, stays on the entry", any("bun" in n for n in trust("there")[0]), trust("there"))
                 if before_notes:
                     out = must("pickle", "allow", "--only", "bun")
                     check("the owner lets bun in", out.startswith("allowed: "), out)

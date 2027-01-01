@@ -71,10 +71,10 @@ with connectome-host `903f5e0`.
 
 What a host doesn't take comes again, under the same id. That goes for a full disk or any other failure there, and for a
 channel it doesn't know yet (`unknown channel`): a letter waits for the first three tries together with those behind it, which
-then go on, and it is tried again after 1, 2, 4 and up to 45 minutes, and as soon as the host takes another letter. To the
-error -32000 the node hangs up, and the same letter comes first on the next connection: all the others wait, for an hour at
-least before they are tried too. None of this is forgotten when the node or the host starts again. Until the host has taken it, it is unread, and its sender gets no
-"read". Only what is wrong with the letter itself (`coalesce_invalid`, `empty_content`, `invalid channel/message identity`,
+then go on, and it is tried again after 1, 2, 4 and up to 45 minutes, and as soon as the host takes another letter. One that
+comes after it in its thread is tried once and then waits with it. To the error -32000 the node hangs up, and the same letter
+comes first on the next connection: all the others wait, for an hour at least before they are tried too. None of this is
+forgotten when the node or the host starts again. Until the host has taken it, it is unread, and its sender gets no "read". Only what is wrong with the letter itself (`coalesce_invalid`, `empty_content`, `invalid channel/message identity`,
 and the error -32602 for an event) is passed over: it doesn't come again and isn't called read. It stays unread in the inbox,
 and `currents notify limits` says how many there are and why. A letter that comes while an earlier one of its thread still waits
 says so at its end.

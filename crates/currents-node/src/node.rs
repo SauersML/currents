@@ -9494,6 +9494,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// A grant's own letter comes while the pod lacks the key for it, and opens when that is back. By then a later grant has had its
+    /// second look: what the first one opens opens all the same.
+    #[test]
+    fn a_grant_whose_letter_opens_later_is_taken_then() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+        mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        let id = current_with_a_letter(&mac, &pod, &bob);
+        mac.new_current(&bob, "tea", &[], "", false).unwrap();
+        let other = mac.current_send(&bob, "h.bob/tea", json!({ "text": "another" }), None).unwrap().row.env_id;
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        let text = |id: &str| pod.store.row_of(id).unwrap().unwrap().text;
+
+        mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        *pod.epoch_keys.write().unwrap() = held;
+        mac.current_add(&bob, "h.bob/tea", &["dana".to_string()]).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        while pod.retake_grants().unwrap() > 0 {}
+        assert_eq!((text(&id), text(&other).as_deref()), (None, Some("another")), "the first grant is shut, the second was taken");
+
+        let retiring = keys.retiring(now + 15 * 86_400_000).unwrap();
+        assert!(pod.rekey_before_retire(&retiring).unwrap() > 0);
+        let opened: i64 = pod.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'grant' AND text IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert!(opened >= 2, "the first grant's own letter is open now");
+        while pod.retake_grants().unwrap() > 0 {}
+        assert_eq!(text(&id).as_deref(), Some("from before"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The pod gets the key to a letter before it lets the writer's name in, which it does later: the letter opens then, by
     /// itself, and so it does in a store where that had its second look long ago.
     #[test]

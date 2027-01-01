@@ -479,8 +479,10 @@ jobs:
           host_python=$(command -v python3 || command -v python)
           "$host_python" tests/back_and_forth.py dist
       # On a small disk of its own: NTFS, HFS+ and ext4. This build has to start wherever v0.5.23 did with the same room.
+      # The steps after it run also when it fails, so that one red doesn't hide what they find. The job ends red all the same.
       - &little_room
         name: A start with a few KB of room on the disk
+        id: little_room
         if: matrix.part != 'update' && !startsWith(matrix.part, 'after ')
         run: |
           host_python=$(command -v python3 || command -v python)
@@ -492,7 +494,7 @@ jobs:
       # when three tries in a row take several times as long as they should on a computer of this speed.
       - &time
         name: How long joining takes
-        if: matrix.part != 'update' && !startsWith(matrix.part, 'after ')
+        if: (success() || steps.little_room.outcome == 'failure') && matrix.part != 'update' && !startsWith(matrix.part, 'after ')
         run: |
           host_python=$(command -v python3 || command -v python)
           cp install.sh install.ps1 join.sh dist/
@@ -506,11 +508,11 @@ jobs:
       # The runner images bring Node 22.
       - &pi
         name: Exercise the Pi extension
-        if: runner.os != 'Windows'
+        if: (success() || steps.little_room.outcome == 'failure') && runner.os != 'Windows'
         run: node --experimental-strip-types tests/pi_extension.mjs clients/pi-currents.ts
       - &opencode
         name: Exercise the OpenCode plugin
-        if: matrix.part != 'update' && !startsWith(matrix.part, 'after ')
+        if: (success() || steps.little_room.outcome == 'failure') && matrix.part != 'update' && !startsWith(matrix.part, 'after ')
         run: node tests/opencode_plugin.mjs clients/opencode-currents/index.js
 
   # Apple Silicon, each part in a run of its own (apple.yml). GitHub often has no such machine for a quarter of an hour and then drops the

@@ -1,0 +1,31 @@
+# For this branch alone: the new checks of tests/page.py against the page from before them. Red is what it is to show.
+name: page-red-once
+on:
+  push:
+    branches: [page-red-once]
+permissions:
+  contents: read
+cache-mode: none
+jobs:
+  red:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The node, and both pages
+        run: |
+          cargo build --locked -p currents-node
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q -r clients/requirements.txt
+          git show c05060b65e22ce359dd8fcf6d6a88c3f03f5c4f1:crates/currents-node/src/ui.html > "$RUNNER_TEMP/old.html"
+          # The contrast was right on the old page, too: here three colours are made too weak.
+          sed 's/--faint: #6e675b/--faint: #9a9284/; s/--faint: #948c7d/--faint: #5a5448/; s/#7a6420/#b89a40/' "$RUNNER_TEMP/old.html" > "$RUNNER_TEMP/pale.html"
+          ! cmp -s "$RUNNER_TEMP/old.html" "$RUNNER_TEMP/pale.html"
+      - name: The old page
+        run: PAGE="$RUNNER_TEMP/old.html" "$RUNNER_TEMP/venv/bin/python" -u tests/page.py --bin target/debug/currents-node --currents clients/currents.py --workdir "$RUNNER_TEMP/a"
+      - name: The old page with weak colours
+        if: success() || failure()
+        run: PAGE="$RUNNER_TEMP/pale.html" "$RUNNER_TEMP/venv/bin/python" -u tests/page.py --bin target/debug/currents-node --currents clients/currents.py --workdir "$RUNNER_TEMP/b"

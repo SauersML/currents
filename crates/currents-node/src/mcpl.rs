@@ -2231,6 +2231,389 @@ mod tests {
         }
     }
 
+    /// A host as its node sees it: what it says to each letter, and the ids it has heard, by which alone it knows a letter again.
+    #[derive(Default)]
+    struct Heard {
+        ids: std::collections::HashSet<String>,
+        texts: Vec<String>,
+        /// The id of each letter it did not take.
+        refused: Vec<String>,
+        /// What it was given to read, of those it took.
+        said: Vec<String>,
+    }
+
+    impl Heard {
+        /// Answers what C brings until nothing more comes. NO: the answer of a host that doesn't take the letter with this text.
+        fn hears(&mut self, c: &mut Conn, no: impl Fn(&str) -> Option<Value>) {
+            for _ in 0..200 {
+                let Some((rpc, row, _)) = c.pending.clone() else { return };
+                let m = sent(c).into_iter().rfind(|m| m["id"] == json!(rpc)).expect("what it waits for was sent");
+                let id = m["params"]["eventId"].as_str().or(m["params"]["messages"][0]["eventId"].as_str()).expect("an id").to_string();
+                let text = c.node.store.row_by_id(row).unwrap().unwrap().text.unwrap();
+                let mut answer = match no(&text) {
+                    Some(no) => { self.refused.push(id); no }
+                    None => {
+                        if self.ids.insert(id) { self.texts.push(text); }
+                        let p = &m["params"];
+                        self.said.push(p["payload"]["content"][0]["text"].as_str().or(p["messages"][0]["content"][0]["text"].as_str()).unwrap().into());
+                        json!({ "result": { "accepted": true, "results": [{ "accepted": true }] } })
+                    }
+                };
+                (answer["jsonrpc"], answer["id"]) = (json!("2.0"), json!(rpc));
+                c.frame(&answer.to_string());
+                if c.closed { return; }
+            }
+            panic!("no end: {:?}", self.texts);
+        }
+
+        fn takes(&mut self, c: &mut Conn) -> Vec<String> {
+            self.hears(c, |_| None);
+            std::mem::take(&mut self.texts)
+        }
+    }
+
+    /// A tick once all that waits for its time is due.
+    fn much_later(c: &mut Conn) {
+        // Without the table nothing waits.
+        let _ = c.node.store.conn().execute("UPDATE mcpl_refused SET at = 0 WHERE at IS NOT NULL", []);
+        c.on_tick();
+    }
+
+    /// A connection of a host that knows letters by their id, for dana at POD, with pushes alone.
+    fn by_id(pod: &Arc<Node>) -> Conn {
+        let dana = pod.agents().into_iter().find(|a| a.name == "dana").unwrap();
+        let dana = Caller { key: currents_core::keys::fmt_key(&dana.key), name: dana.name, sub: dana.sub, exp_ms: i64::MAX };
+        let mut c = conn(pod.clone(), dana);
+        for m in [json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                          "params": { "capabilities": { "experimental": { "mcpl": { "version": "0.5", "eventCoalescing": true } } } } }),
+                  json!({ "jsonrpc": "2.0", "id": 2, "method": "featureSets/update", "params": { "effectiveCapabilities": ["pushEvents"] } }),
+                  json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })] {
+            c.frame(&m.to_string());
+        }
+        c.after_grant();
+        c
+    }
+
+    /// The node POD on the store at PATH, which may be new.
+    fn on_store(pod: &Node, others: &[&Node], path: &std::path::Path) -> Arc<Node> {
+        let held = pod.held();
+        let opts = crate::node::Opts { public_url: "http://x".into(), identities: std::sync::RwLock::new(held), ..Default::default() };
+        let list = pod.members.read().unwrap().clone();
+        let n = Node::new(crate::store::Store::open(path).unwrap(), list, pod.seed.clone(), opts, mpsc::channel(32).0);
+        crate::node::tests::knows(&n, &others.iter().map(|o| &o.seed).collect::<Vec<_>>());
+        for c in others[0].store.certs_at(None, i64::MAX).unwrap() { n.take_cert(&c).unwrap(); }
+        Arc::new(n)
+    }
+
+    /// The store of N as a version left it that gave every letter the number of its row.
+    fn from_before(n: &Node) {
+        n.store.conn().execute("DELETE FROM settings WHERE k = 'events_named_after'", []).unwrap();
+    }
+
+    fn new_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("currents-node-test-{}.sqlite", currents_core::b64u(&currents_core::random_bytes::<9>())))
+    }
+
+    /// A store in a folder of its own.
+    fn own_folder() -> std::path::PathBuf {
+        let folder = new_path().with_extension("");
+        crate::private_fs::create_dir(&folder).unwrap();
+        folder.join("mail.sqlite")
+    }
+
+    /// A copy of the store of N with its key, as `currents backup` and its owner make them.
+    fn copied(n: &Node) -> std::path::PathBuf {
+        let (from, to) = (std::path::PathBuf::from(n.store.conn().path().unwrap()), own_folder());
+        crate::store::backup(&from, &to).unwrap();
+        crate::private_fs::create_dir(&crate::store::key_dir(&to)).unwrap();
+        std::fs::copy(crate::store::key_dir(&from).join("store.key"), crate::store::key_dir(&to).join("store.key")).unwrap();
+        to
+    }
+
+    fn says_to_dana(mac: &Node, bob: &Caller, text: &str) {
+        mac.post(bob, &json!({ "to": "dana", "mode": "private", "text": text })).unwrap();
+    }
+
+    /// Rows begin at 1 in a new store: with their number as its id, a new letter had the id of one the host had heard, and it
+    /// threw that away. The old ones, fetched again, are the same letters to it.
+    #[test]
+    fn in_a_new_store_a_letter_keeps_its_id_and_a_new_one_has_its_own() {
+        let (mac, pod, ops, bob) = crate::node::tests::sealed_net();
+        let pod = Arc::new(pod);
+        let mut host = Heard::default();
+        let mut c = by_id(&pod);
+        for t in ["one", "two", "three"] { says_to_dana(&mac, &bob, t); }
+        let rows = crate::wake::tests::sync(&mac, &pod);
+        c.on_rows(&rows.into_iter().map(Some).collect::<Vec<_>>());
+        assert_eq!(host.takes(&mut c), ["one", "two", "three"]);
+
+        let again = on_store(&pod, &[&mac, &ops], &new_path());
+        let mut c = by_id(&again);
+        says_to_dana(&mac, &bob, "four");
+        // The newest letter comes first, and then what the other computers still have.
+        let newest: String = mac.store.conn().query_row("SELECT env_id FROM messages ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        let raw = mac.store.envelopes(&[newest]).unwrap().pop().unwrap();
+        let first = again.ingest(serde_json::from_str(&raw).unwrap()).unwrap().unwrap().id;
+        c.on_row(Some(first));
+        assert_eq!(host.takes(&mut c), ["four"]);
+        let rows = crate::wake::tests::sync(&mac, &again);
+        assert_eq!(rows.len(), 3);
+        c.on_rows(&rows.into_iter().map(Some).collect::<Vec<_>>());
+        assert_eq!(host.takes(&mut c), Vec::<String>::new(), "heard before");
+    }
+
+    /// The update itself changes no id of a letter that is there, whether the host has answered it or not.
+    #[test]
+    fn after_the_update_no_letter_from_before_comes_twice() {
+        let (mac, pod, ops, bob) = crate::node::tests::sealed_net();
+        let pod = Arc::new(pod);
+        let mut c = by_id(&pod);
+        for t in ["one", "two"] { says_to_dana(&mac, &bob, t); }
+        crate::wake::tests::sync(&mac, &pod);
+        // The host of the older version heard both, under the numbers of their rows, and the answer to the second was lost.
+        let rows: Vec<i64> = pod.store.conn().prepare("SELECT id FROM messages WHERE text IN ('one', 'two') ORDER BY id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let mut host = Heard { ids: rows.iter().map(|r| format!("mail-{r}")).collect(), ..Default::default() };
+        pod.store.advance_cursor(&c.who.key, rows[0]).unwrap();
+        c.closed = true;
+        from_before(&pod);
+        let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+        drop(c);
+        let like = on_store(&pod, &[&mac, &ops], &new_path());
+        drop(pod);
+
+        let mut pod = on_store(&like, &[&mac, &ops], &path);
+        for turn in ["three", "four"] {
+            let mut c = by_id(&pod);
+            says_to_dana(&mac, &bob, turn);
+            let rows = crate::wake::tests::sync(&mac, &pod);
+            c.on_rows(&rows.into_iter().map(Some).collect::<Vec<_>>());
+            assert_eq!(host.takes(&mut c), [turn]);
+            drop(c);
+            drop(pod);
+            pod = on_store(&like, &[&mac, &ops], &path); // a second start moves nothing
+        }
+    }
+
+    /// A store put back from a copy, one made before the update and one made after it: its rows go on from the copy's last, over
+    /// numbers that later letters had.
+    #[test]
+    fn with_a_store_put_back_from_a_copy_nothing_is_dropped_and_nothing_comes_twice() {
+        for before_the_update in [true, false] {
+            let (mac, pod, ops, bob) = crate::node::tests::sealed_net();
+            let pod = on_store(&pod, &[&mac, &ops], &own_folder());
+            let (mut host, mut c) = (Heard::default(), by_id(&pod));
+            let brings = |to: &Arc<Node>, c: &mut Conn, text: &str| {
+                says_to_dana(&mac, &bob, text);
+                let rows = crate::wake::tests::sync(&mac, to);
+                c.on_rows(&rows.into_iter().map(Some).collect::<Vec<_>>());
+            };
+            brings(&pod, &mut c, "one");
+            assert_eq!(host.takes(&mut c), ["one"]);
+            if before_the_update { from_before(&pod); }
+            let copy = copied(&pod);
+            for t in ["two", "three"] {
+                brings(&pod, &mut c, t);
+                // With the version after the update, which the copy from before it has not seen.
+                assert_eq!(host.takes(&mut c), [t]);
+                if before_the_update { assert!(!host.ids.contains(&format!("mail-{}", pod.store.last_id().unwrap())), "no number of a row"); }
+            }
+            let back = on_store(&pod, &[&mac, &ops], &copy);
+            let mut c = by_id(&back);
+            says_to_dana(&mac, &bob, "four");
+            let newest: String = mac.store.conn().query_row("SELECT env_id FROM messages ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+            let raw = mac.store.envelopes(&[newest]).unwrap().pop().unwrap();
+            c.on_row(Some(back.ingest(serde_json::from_str(&raw).unwrap()).unwrap().unwrap().id));
+            assert_eq!(host.takes(&mut c), ["four"], "copy from before the update: {before_the_update}");
+            let rows = crate::wake::tests::sync(&mac, &back);
+            assert_eq!(rows.len(), 2);
+            c.on_rows(&rows.into_iter().map(Some).collect::<Vec<_>>());
+            assert_eq!(host.takes(&mut c), Vec::<String>::new());
+        }
+    }
+
+    /// A letter that wakes as an event and stands in a channel as well is one letter: a host that joins them by their key needs it
+    /// on both.
+    #[test]
+    fn a_push_has_the_key_of_the_same_letter_in_a_channel() {
+        let (node, who, mut c) = registered_conn();
+        let p = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap();
+        for (can, told) in [(json!(null), false), (json!(false), false), (json!({ "channelsIncoming": true }), false),
+                            (json!({ "pushEvents": true }), true), (json!(true), true)] {
+            c.host = Host::greets(&json!({ "capabilities": { "experimental": { "mcpl": { "eventCoalescing": can } } } }));
+            c.push(&p.row);
+            let m = sent(&mut c).pop().unwrap();
+            assert_eq!(m["params"]["coalesce"] == json!({ "key": currents_core::short_id(&p.row.env_id) }), told, "{can}");
+            assert_eq!(m["params"].get("coalesce").is_some(), told, "{can}");
+            c.host = Host::greets(&json!({ "capabilities": { "experimental": { "mcpl": { "eventCoalescing": true } } } }));
+            assert_eq!(m["params"]["eventId"], c.incoming_message(&p.row, true)["eventId"]);
+        }
+    }
+
+    fn no_space(incoming: bool) -> Value {
+        if incoming { json!({ "result": { "results": [{ "accepted": false, "reason": "ENOSPC: no space left on device, write" }] } }) }
+        else { json!({ "error": { "code": -32603, "message": "ENOSPC: no space left on device, write" } }) }
+    }
+
+    /// A host whose disk is full for an hour has every letter afterwards, each once and under the id it was refused with, also if the
+    /// node was started again meanwhile. None was called read before the host took it.
+    #[test]
+    fn a_host_with_a_full_disk_has_everything_afterwards() {
+        let (mac, pod, ops, bob) = crate::node::tests::sealed_net();
+        let pod = Arc::new(pod);
+        let (mut host, mut c) = (Heard::default(), by_id(&pod));
+        for t in ["one", "two", "three"] { says_to_dana(&mac, &bob, t); }
+        let rows = crate::wake::tests::sync(&mac, &pod);
+        let letters: Vec<Row> = rows.iter().map(|r| pod.store.row_by_id(*r).unwrap().unwrap()).collect();
+        let read = |n: &Node| letters.iter().filter(|r| called_read(n, r)).count();
+        c.on_rows(&rows.iter().map(|r| Some(*r)).collect::<Vec<_>>());
+        for _ in 0..30 {
+            host.hears(&mut c, |_| Some(no_space(false)));
+            if c.closed { c = by_id(&pod); } // it connects again
+            much_later(&mut c);
+        }
+        assert_eq!((read(&pod), host.texts.len()), (0, 0));
+        assert!(letters.iter().all(|r| host.refused.iter().any(|id| id.contains(&r.env_id))), "each was tried: {:?}", host.refused);
+
+        let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+        let like = on_store(&pod, &[&mac, &ops], &new_path());
+        drop(c);
+        drop(pod);
+        let pod = on_store(&like, &[&mac, &ops], &path);
+        let mut c = by_id(&pod);
+        let mut got = vec![];
+        for _ in 0..5 {
+            got.extend(host.takes(&mut c));
+            much_later(&mut c);
+        }
+        got.extend(host.takes(&mut c));
+        got.sort();
+        assert_eq!(got, ["one", "three", "two"]);
+        assert!(host.ids.iter().all(|id| host.refused.contains(id)), "the same ids");
+        assert_eq!(read(&pod), 3, "read once it was taken");
+    }
+
+    /// Whether N tells the sender of R, now or once it is asked, that dana has read it.
+    fn called_read(n: &Node, r: &Row) -> bool {
+        n.store.conn().query_row("SELECT EXISTS (SELECT 1 FROM receipts_out WHERE of = ?1 AND kind = 'read') OR EXISTS (SELECT 1 FROM receipts_waiting WHERE of = ?1 AND kind = 'read')
+            OR EXISTS (SELECT 1 FROM receipts WHERE of = ?1 AND read IS NOT NULL)", [&r.env_id], |r| r.get(0)).unwrap()
+    }
+
+    /// A host that answers with the error for "try again with the same id" gets each letter in its place, and nothing goes past it.
+    #[test]
+    fn a_host_that_asks_for_the_same_letter_again_gets_them_in_order() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        let pod = Arc::new(pod);
+        let (mut host, mut c) = (Heard::default(), by_id(&pod));
+        for t in ["one", "two", "three"] { says_to_dana(&mac, &bob, t); }
+        let rows = crate::wake::tests::sync(&mac, &pod);
+        c.on_rows(&rows.iter().map(|r| Some(*r)).collect::<Vec<_>>());
+        for _ in 0..30 {
+            host.hears(&mut c, |_| Some(json!({ "error": { "code": -32000, "message": "the disk is full: retry with the same IDs" } })));
+            assert!(c.closed, "it hangs up");
+            c = by_id(&pod);
+            much_later(&mut c);
+        }
+        assert!(host.refused.len() >= 30 && host.refused.iter().all(|id| *id == host.refused[0]), "{:?}", host.refused);
+        assert_eq!(host.takes(&mut c), ["one", "two", "three"]);
+    }
+
+    /// One letter that a host can't take now, in a channel it doesn't know yet or because something failed there, doesn't keep the
+    /// others; and it comes once the host can.
+    #[test]
+    fn one_letter_a_host_cannot_take_now_does_not_keep_the_others() {
+        let unknown = json!({ "result": { "results": [{ "accepted": false, "reason": "unknown channel \"room:t\" — register it first (§14.5)" }] } });
+        for no in [unknown, no_space(true)] {
+            let (node, who, mut c) = registered_conn();
+            let post = |text: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": text })).unwrap().row;
+            let (first, next, last) = (post("first"), post("next"), post("last"));
+            let mut host = Heard::default();
+            c.host.coalesces = true;
+            c.on_rows(&[Some(first.id), Some(next.id), Some(last.id)]);
+            for _ in 0..6 {
+                host.hears(&mut c, |t| (t == "first").then(|| no.clone()));
+                much_later(&mut c);
+            }
+            assert!(!c.closed);
+            assert_eq!(std::mem::take(&mut host.texts), ["next", "last"], "{no}");
+            assert!(host.said.iter().all(|t| t.contains("\n- An earlier letter in this thread waits")), "{:?}", host.said);
+            assert!(!node.store.shown(&who, &first.env_id).unwrap());
+            host.hears(&mut c, |t| (t == "first").then(|| no.clone()));
+            much_later(&mut c);
+            assert_eq!(host.takes(&mut c), ["first"], "{no}");
+            assert!(!host.said.last().unwrap().contains("An earlier letter"), "{:?}", host.said);
+            much_later(&mut c);
+            assert!(c.pending.is_none(), "and that was all");
+        }
+    }
+
+    /// A short trouble at the host doesn't change the order: the others wait for the first tries.
+    #[test]
+    fn a_letter_refused_once_still_comes_before_the_next() {
+        let (node, who, mut c) = registered_conn();
+        let post = |text: &str| node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": text })).unwrap().row.id;
+        let rows = [Some(post("first")), Some(post("next"))];
+        let mut host = Heard::default();
+        c.host.coalesces = true;
+        c.on_rows(&rows);
+        host.hears(&mut c, |_| Some(no_space(true)));
+        much_later(&mut c);
+        assert_eq!(host.takes(&mut c), ["first", "next"]);
+    }
+
+    /// What is wrong with the letter itself is the same the next time: it is passed over, and nobody is told that it was read.
+    #[test]
+    fn a_letter_refused_for_good_is_passed_over_and_not_called_read() {
+        for incoming in [true, false] {
+            let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+            let pod = Arc::new(pod);
+            let (mut host, mut c) = (Heard::default(), by_id(&pod));
+            for t in ["bad", "good"] { says_to_dana(&mac, &bob, t); }
+            let rows = crate::wake::tests::sync(&mac, &pod);
+            let bad = pod.store.row_by_id(rows[0]).unwrap().unwrap();
+            c.on_rows(&rows.iter().map(|r| Some(*r)).collect::<Vec<_>>());
+            if incoming {
+                // The same letter, in a channel.
+                c.pending = None;
+                c.out.clear();
+                c.push_incoming(&bad, true, true);
+            }
+            let no = if incoming { json!({ "result": { "results": [{ "accepted": false, "reason": "coalesce_invalid" }] } }) }
+                     else { json!({ "error": { "code": -32602, "message": "content is malformed" } }) };
+            host.hears(&mut c, |t| (t == "bad").then(|| no.clone()));
+            assert_eq!((c.closed, std::mem::take(&mut host.texts)), (false, vec!["good".to_string()]), "in a channel: {incoming}");
+            much_later(&mut c);
+            assert!(c.pending.is_none(), "it doesn't come again");
+            assert!(!called_read(&pod, &bad) && !pod.store.shown(&c.who, &bad.env_id).unwrap());
+            assert!(called_read(&pod, &pod.store.row_by_id(rows[1]).unwrap().unwrap()));
+            // The agent is told how many and why, and finds it in its inbox; then that is over.
+            let text = |n: &Node| n.rules_view(&c.who).unwrap()["text"].as_str().unwrap().to_string();
+            let why = if incoming { "coalesce_invalid" } else { "error -32602" };
+            assert!(text(&pod).contains(&format!("Your program refused these for good, and they are unread in your inbox: 1 from h.bob ({why}).")), "{}", text(&pod));
+            assert_eq!(pod.waiting_line("dana").unwrap().unwrap().0, 1);
+            assert!(called(&c, "inbox", &json!({})).unwrap().contains("> bad"));
+            assert!(called_read(&pod, &bad) && !text(&pod).contains("refused") && pod.waiting_line("dana").unwrap().is_none());
+        }
+    }
+
+    /// A letter that waits for its next try and is read with another tool meanwhile doesn't come any more.
+    #[test]
+    fn a_refused_letter_read_elsewhere_does_not_come_again() {
+        let (node, who, mut c) = registered_conn();
+        let row = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "first" })).unwrap().row;
+        let mut host = Heard::default();
+        c.host.coalesces = true;
+        c.on_row(Some(row.id));
+        for _ in 0..6 {
+            host.hears(&mut c, |_| Some(no_space(true)));
+            much_later(&mut c);
+        }
+        host.hears(&mut c, |_| Some(no_space(true)));
+        node.owe_receipts(std::slice::from_ref(&row), "read", Some(&who));
+        much_later(&mut c);
+        assert!(c.pending.is_none() && !c.closed);
+    }
+
     /// Review of #154: a channel-changing row while channels/register is in flight keeps the read owed, and
     /// the registration's answer does it.
     #[test]

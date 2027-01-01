@@ -2318,7 +2318,7 @@ mod tests {
                             (json!(true), true), (json!({ "channelsIncoming": true }), true)] {
             c.host = Host::greets(&json!({ "capabilities": { "experimental": { "mcpl": { "eventCoalescing": can } } } }));
             let (first, again) = (c.incoming_message(&p.row, true), c.incoming_message(&p.row, true));
-            assert_eq!(first["eventId"].is_string() && first["coalesce"]["key"] == first["messageId"], told, "{can}");
+            assert_eq!(first["eventId"].is_string() && first["coalesce"]["key"] == json!(p.row.env_id), told, "{can}");
             assert_eq!(first, again);
         }
     }
@@ -2391,6 +2391,8 @@ mod tests {
         refused: Vec<String>,
         /// What it was given to read, of those it took.
         said: Vec<String>,
+        /// The same each time it was given any.
+        given: Vec<String>,
     }
 
     impl Heard {
@@ -2401,12 +2403,14 @@ mod tests {
                 let m = sent(c).into_iter().rfind(|m| m["id"] == json!(rpc)).expect("what it waits for was sent");
                 let id = m["params"]["eventId"].as_str().or(m["params"]["messages"][0]["eventId"].as_str()).expect("an id").to_string();
                 let text = c.node.store.row_by_id(row).unwrap().unwrap().text.unwrap();
+                let p = &m["params"];
+                let words = p["payload"]["content"][0]["text"].as_str().or(p["messages"][0]["content"][0]["text"].as_str()).unwrap().to_string();
+                self.given.push(words.clone());
                 let mut answer = match no(&text) {
                     Some(no) => { self.refused.push(id); no }
                     None => {
                         if self.ids.insert(id) { self.texts.push(text); }
-                        let p = &m["params"];
-                        self.said.push(p["payload"]["content"][0]["text"].as_str().or(p["messages"][0]["content"][0]["text"].as_str()).unwrap().into());
+                        self.said.push(words);
                         json!({ "result": { "accepted": true, "results": [{ "accepted": true }] } })
                     }
                 };
@@ -2546,6 +2550,46 @@ mod tests {
         }
     }
 
+    /// The first start after the update writes nothing down for the ids: on a nearly full disk that took room which the start needs. Up to
+    /// where they go by the row is written with the first letter that comes, so that the ids stay the same over every further start.
+    #[test]
+    fn the_first_start_after_the_update_needs_no_room_for_the_ids() {
+        let (mac, pod, ops, bob) = crate::node::tests::sealed_net();
+        let path = own_folder();
+        let like = on_store(&pod, &[&mac, &ops], &new_path());
+        let start = || on_store(&like, &[&mac, &ops], &path);
+        let kept = |n: &Node| n.store.conn().query_row("SELECT count(*) FROM settings WHERE k = 'events_named_after'", [], |r| r.get::<_, i64>(0)).unwrap();
+        let pod = start();
+        says_to_dana(&mac, &bob, "before");
+        let old = crate::wake::tests::sync(&mac, &pod)[0];
+        from_before(&pod);
+        drop(pod);
+        for _ in 0..2 {
+            let pod = start();
+            assert_eq!((kept(&pod), pod.store.event_id(old, "x")), (0, format!("mail-{old}")));
+        }
+        let pod = start();
+        {
+            let db = pod.store.conn();
+            db.execute_batch("VACUUM").unwrap();
+            let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+        }
+        // It works there, and the letters that are here have their ids.
+        let mut host = Heard::default();
+        assert_eq!(host.takes(&mut by_id(&pod)), ["before"]);
+        assert!(host.ids.contains(&format!("mail-{old}")));
+        pod.store.conn().query_row("PRAGMA max_page_count = 1000000", [], |_| Ok(())).unwrap();
+        // No host is there as the next one comes, and the node starts again.
+        says_to_dana(&mac, &bob, "after");
+        let new = crate::wake::tests::sync(&mac, &pod)[0];
+        let env_id = pod.store.row_by_id(new).unwrap().unwrap().env_id;
+        assert_eq!(kept(&pod), 1);
+        drop(pod);
+        let pod = start();
+        assert_eq!((pod.store.event_id(old, "x"), pod.store.event_id(new, &env_id)), (format!("mail-{old}"), format!("mail-{env_id}")));
+    }
+
     /// A store put back from a copy, one made before the update and one made after it: its rows go on from the copy's last, over
     /// numbers that later letters had.
     #[test]
@@ -2594,10 +2638,32 @@ mod tests {
             c.host = Host::greets(&json!({ "capabilities": { "experimental": { "mcpl": { "eventCoalescing": can } } } }));
             c.push(&p.row);
             let m = sent(&mut c).pop().unwrap();
-            assert_eq!(m["params"]["coalesce"] == json!({ "key": currents_core::short_id(&p.row.env_id) }), told, "{can}");
+            assert_eq!(m["params"]["coalesce"] == json!({ "key": p.row.env_id }), told, "{can}");
             assert_eq!(m["params"].get("coalesce").is_some(), told, "{can}");
             c.host = Host::greets(&json!({ "capabilities": { "experimental": { "mcpl": { "eventCoalescing": true } } } }));
             assert_eq!(m["params"]["eventId"], c.incoming_message(&p.row, true)["eventId"]);
+        }
+    }
+
+    /// A host keeps one unread letter for each key. Two letters are two to it, also where their short ids are the same.
+    #[test]
+    fn two_letters_have_two_keys() {
+        let (node, who, mut c) = registered_conn();
+        c.host = Host::greets(&json!({ "capabilities": { "experimental": { "mcpl": { "eventCoalescing": true } } } }));
+        let one = node.post(&who, &json!({ "to": "all", "mode": "members", "thread": "t", "text": "one" })).unwrap().row;
+        let mut two = one.clone();
+        let last = if one.env_id.ends_with('0') { "1" } else { "0" };
+        two.env_id.replace_range(one.env_id.len() - 1.., last);
+        assert_eq!(currents_core::short_id(&one.env_id), currents_core::short_id(&two.env_id));
+        for incoming in [true, false] {
+            let mut unread = std::collections::HashSet::new();
+            for r in [&one, &two] {
+                if incoming { c.push_incoming(r, true, false) } else { c.push(r) }
+                let p = sent(&mut c).pop().unwrap()["params"].clone();
+                let key = if incoming { &p["messages"][0]["coalesce"]["key"] } else { &p["coalesce"]["key"] };
+                unread.insert(key.as_str().unwrap().to_string());
+            }
+            assert_eq!(unread.len(), 2, "in a channel: {incoming}");
         }
     }
 
@@ -2669,6 +2735,36 @@ mod tests {
         assert_eq!(host.takes(&mut c), ["one", "two", "three"]);
     }
 
+    /// A host that asks for the same letter again for more than its hour holds up the others no longer. The letter itself stays the first
+    /// to be tried, is called read by nobody, and comes once the host takes it.
+    #[test]
+    fn after_the_hour_the_others_go_past_a_letter_that_is_asked_for_again() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        let pod = Arc::new(pod);
+        let (mut host, mut c) = (Heard::default(), by_id(&pod));
+        for t in ["one", "two", "three"] { says_to_dana(&mac, &bob, t); }
+        let rows = crate::wake::tests::sync(&mac, &pod);
+        let first = pod.store.row_by_id(rows[0]).unwrap().unwrap();
+        c.on_rows(&rows.iter().map(|r| Some(*r)).collect::<Vec<_>>());
+        let no = |t: &str| (t == "one").then(|| json!({ "error": { "code": -32000, "message": "retry with the same IDs" } }));
+        for n in 1..=TRIES_IN_PLACE {
+            host.hears(&mut c, no);
+            assert!(c.closed && host.refused.len() == n as usize && host.texts.is_empty(), "try {n}: {:?}", host.texts);
+            c = by_id(&pod);
+            if n < TRIES_IN_PLACE { much_later(&mut c); }
+        }
+        host.hears(&mut c, no);
+        assert!(!c.closed);
+        assert_eq!(std::mem::take(&mut host.texts), ["two", "three"]);
+        assert!(!called_read(&pod, &first) && !pod.store.shown(&c.who, &first.env_id).unwrap());
+        says_to_dana(&mac, &bob, "four");
+        crate::wake::tests::sync(&mac, &pod);
+        much_later(&mut c);
+        assert_eq!(c.pending.as_ref().map(|(_, id, _)| *id), Some(first.id), "it is tried before what came later");
+        assert_eq!(host.takes(&mut c), ["one", "four"]);
+        assert!(called_read(&pod, &first) && host.refused.iter().all(|id| *id == host.refused[0]));
+    }
+
     /// One letter that a host can't take now, in a channel it doesn't know yet or because something failed there, doesn't keep the
     /// others; and it comes once the host can.
     #[test]
@@ -2695,6 +2791,58 @@ mod tests {
             assert!(!host.said.last().unwrap().contains("An earlier letter"), "{:?}", host.said);
             much_later(&mut c);
             assert!(c.pending.is_none(), "and that was all");
+        }
+    }
+
+    /// Where a host never takes what is in one thread, each new letter there has no tries of its own that the others wait for: the one
+    /// before it had them. Once the host takes them, they come in order.
+    #[test]
+    fn a_thread_a_host_never_takes_does_not_hold_up_the_others() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        let pod = Arc::new(pod);
+        let (mut host, mut c) = (Heard::default(), by_id(&pod));
+        let brings = |c: &mut Conn, thread: &str, text: &str| {
+            mac.post(&bob, &json!({ "to": "dana", "mode": "private", "thread": thread, "text": text })).unwrap();
+            let rows = crate::wake::tests::sync(&mac, &pod);
+            c.on_rows(&rows.into_iter().map(Some).collect::<Vec<_>>());
+        };
+        let no = |t: &str| t.starts_with("stuck").then(|| no_space(false));
+        brings(&mut c, "kettle", "stuck 1");
+        for _ in 0..TRIES_IN_ORDER {
+            host.hears(&mut c, no);
+            much_later(&mut c);
+        }
+        host.hears(&mut c, no);
+        for n in 2..5 {
+            brings(&mut c, "kettle", &format!("stuck {n}"));
+            brings(&mut c, "fern", &format!("other {n}"));
+            host.hears(&mut c, no);
+            assert_eq!(std::mem::take(&mut host.texts), [format!("other {n}")], "at once");
+        }
+        much_later(&mut c);
+        assert_eq!(host.takes(&mut c), ["stuck 1", "stuck 2", "stuck 3", "stuck 4"]);
+    }
+
+    /// What is said of other letters that wait is part of the letter until the host has taken it: each try has the same words.
+    #[test]
+    fn a_letter_has_the_same_words_at_each_try() {
+        let (mac, pod, _ops, bob) = crate::node::tests::sealed_net();
+        let pod = Arc::new(pod);
+        let (mut host, mut c) = (Heard::default(), by_id(&pod));
+        let never = json!({ "error": { "code": -32602, "message": "content is malformed" } });
+        for (text, told) in [("first", true), ("second", false)] {
+            if told { says_to_dana(&mac, &bob, "bad"); }
+            says_to_dana(&mac, &bob, text);
+            let rows = crate::wake::tests::sync(&mac, &pod);
+            c.on_rows(&rows.into_iter().map(Some).collect::<Vec<_>>());
+            for _ in 1..TRIES_IN_ORDER {
+                host.hears(&mut c, |t| Some(if t == "bad" { never.clone() } else { no_space(false) }));
+                much_later(&mut c);
+            }
+            assert_eq!(host.takes(&mut c), [text]);
+            let given: Vec<String> = std::mem::take(&mut host.given).into_iter().filter(|g| !g.contains("> bad")).collect();
+            assert_eq!(given.len(), TRIES_IN_ORDER as usize);
+            assert!(given.iter().all(|g| *g == given[0] && g.contains("1 more letter is waiting unread") == told), "{given:?}");
         }
     }
 

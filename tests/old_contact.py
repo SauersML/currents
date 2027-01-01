@@ -92,7 +92,10 @@ def main():
         must("moss", "current", "new", "tidepool", "--people-only", "@bun", "@plum")
         for who in ("bun", "plum"):
             must(who, "people", "me", "I am %s" % who)
-        must("bun", "people", "ask", "plum", "shall we write?")
+        if not must("bun", "people", "ask", "plum", "shall we write?"):
+            for who in ("moss", "bun", "plum"):
+                print(who, cl(who, "people")[1], cl(who, "current", "info", "moss/tidepool")[1], cl(who, "read", "--peek", "--latest", "20")[1][-1500:], sep="\n", flush=True)
+            raise SystemExit("without that contact there is nothing to look at")
         wait_for(lambda: any("shall we write?" in t for t in mail("plum")), timeout=60, every=1)
         must("plum", "people", "yes", "bun")
         arrives("plum", "bun", "first of plum's")

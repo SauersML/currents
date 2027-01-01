@@ -192,7 +192,8 @@ fn tables(db: &Connection) -> Result<()> {
 /// contact's rights until an explicit invite says otherwise. Revisit stores that ran the first migration too,
 /// using its time, so a later contact with an invited agent cannot narrow the invite on restart.
 ///
-/// Nobody has heard of these notes yet: each has a mark beside it, for `look_at_unnoted`. A build that made them without marks wrote '1'
+/// Nobody has heard of these notes yet: each has a mark beside it, for `look_at_unnoted`. A mark alone is for what only that can decide, with
+/// the trust file: signs of an earlier contact beside a newer one or an open ask, at a computer that was here before there were notes. A build that made them without marks wrote '1'
 /// for people_added_joiner. There what is noted gets its mark, and nothing more is noted: an invite may have lifted it since.
 fn note_added_before(db: &Connection) -> Result<()> {
     if db.prepare_cached("SELECT 1 FROM settings WHERE k = 'people_added_joiner' AND v = '2' AND EXISTS (SELECT 1 FROM settings WHERE k = 'people_added')")?.exists([])? { return Ok(()); }
@@ -218,9 +219,21 @@ fn note_added_before(db: &Connection) -> Result<()> {
             )
         ) WHERE node NOT IN (SELECT node FROM people_nodes)")?
         .query_map([until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let invites_of = |node: &str| -> Result<Vec<(String, String)>> {
+        Ok(tx.prepare_cached("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?.query_map([node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    };
+    for (node, them, mine) in signs_and_notes(&tx)?.0.into_iter().filter(|s| !contacts.contains(s)) {
+        let here_before: bool = tx.prepare_cached("SELECT COALESCE(MIN(at) <= ?2, 0) FROM (SELECT received AS at FROM messages WHERE node = ?1 AND day != 'local'
+                UNION ALL SELECT first FROM receipt_nodes_first WHERE node = ?1 UNION ALL SELECT since FROM people_contacts WHERE node = ?1
+                UNION ALL SELECT at FROM people_ended WHERE node = ?1 UNION ALL SELECT at FROM people_last WHERE node = ?1
+                UNION ALL SELECT made FROM people_asks WHERE node = ?1 AND state = 'yes')")?.query_row(params![node, until], |r| r.get(0))?;
+        if !here_before || tx.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&node])? { continue; }
+        let (invites, them, mine) = (invites_of(&node)?, norm(&them), norm(&mine));
+        if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) && !added(&tx, &node, "name")?.contains(&them) { note_added(&tx, &node, "untold name", &them)?; }
+        if !invites.is_empty() && !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) && !added(&tx, &node, "share")?.contains(&mine) { note_added(&tx, &node, "untold share", &mine)?; }
+    }
     for (node, them, mine) in contacts {
-        let invites: Vec<(String, String)> = tx.prepare_cached("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?
-            .query_map([&node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        let invites = invites_of(&node)?;
         if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) {
             let new = if !noted { note_added(&tx, &node, "name", &them)? } else {
                 // Where the invite was made here, v0.5.9 had noted those with a contact, or one that an agent here ended.
@@ -286,7 +299,7 @@ struct Unnoted {
     tell: Vec<String>,
 }
 
-/// What `note_added_before` noted, once, with the trust file at hand. A name of which something shows that the invite brought it counts as
+/// What `note_added_before` noted or marked, once, with the trust file at hand. A name of which something shows that the invite brought it counts as
 /// before: it is the one that the entry itself goes by, or a letter came from it before there were contacts. Any other counts as a
 /// contact's: between it and those here who agreed with it or have written to it. Nobody is taken out of anything, what came before goes
 /// on as it was (`open_until`), and the agents concerned hear of it, with what lets it in as before (`take_off::keep`).
@@ -351,11 +364,13 @@ pub(crate) fn look_at_unnoted(node: &Node) -> Result<()> {
     let now = now_millis();
     for u in &names {
         note_off(&tx, &u.node, &u.them)?;
+        note_added(&tx, &u.node, "name", &u.them)?;
         note_added(&tx, &u.node, UNSURE, &u.them)?;
         for a in &u.with {
             tx.execute("INSERT OR IGNORE INTO people_contacts (node, them, me, grp, how, since) VALUES (?, ?, ?, '', 'yes', ?)", params![u.node, u.them, norm(a), now])?;
         }
     }
+    for s in &shares { note_added(&tx, &s.node, "share", &s.agent)?; }
     for (n, what, of) in &not { forget_added(&tx, n, what, of)?; }
     tx.execute("DELETE FROM people_added WHERE what IN ('untold name', 'untold share')", [])?;
     let mut told = Vec::new();
@@ -5930,6 +5945,30 @@ mod tests {
             b.look_at_old();
             assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"), "{step}");
             assert_eq!(about_plum(&b, "bun"), 1, "{step}");
+        }
+    }
+
+    /// An earlier contact is seen also where the two have agreed anew since there are notes, or where one has asked the other again.
+    #[test]
+    fn an_earlier_contact_counts_beside_a_newer_one_or_an_open_ask() {
+        for anew in [true, false] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            b.store.conn().execute("DELETE FROM people_added", []).unwrap();
+            assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "plum", "biscuit"), "anew: {anew}");
+            let noted = now_millis() + 1;
+            {
+                let db = b.store.conn();
+                if anew { db.execute("UPDATE people_contacts SET since = ?", [noted + 1000]).unwrap(); }
+                else {
+                    db.execute("INSERT INTO people_asks (mine, grp, me, them, node, addrs, words, state, made) SELECT 1, grp, me, them, node, '[]', 'again?', 'wait', ? FROM people_contacts", [noted + 1000]).unwrap();
+                    db.execute("DELETE FROM people_contacts", []).unwrap();
+                    said(&db, &me(&p), "plum", "bun", noted - 1).unwrap();
+                }
+            }
+            start_unnoted(&b, noted);
+            assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "pickle", "biscuit"), "anew: {anew}");
+            assert_eq!(takes(&b, &p, "plum", "bun"), anew);
+            assert_eq!(about_plum(&b, "bun"), 1, "anew: {anew}");
         }
     }
 

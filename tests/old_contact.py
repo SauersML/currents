@@ -4,7 +4,7 @@ with an invite: what that contact let in beside the two, before and after each s
 
   python3 tests/old_contact.py --bin target/debug/currents-node --currents clients/currents.py --old-bin NODE --old-client currents.py [--workdir DIR]
 
-moss has a current with a list of people. biscuit and bun are on one computer; biscuit invited pickle, on another one with plum. bun and plum
+moss has a current with a list of people. biscuit and bun are on one computer; biscuit invited pickle and heron, on another one with plum. bun and plum
 find each other in moss's current and agree. Before 0.5.9 that let pickle write to bun, and bun to pickle, too. --old-bin: 0.5.4 or later.
 """
 import json
@@ -16,7 +16,7 @@ import time
 
 from two_nodes import check, client_env, free_port, in_use, open_again, report, run, run_client, suite_args, wait_for
 
-HOST = {"moss": "moss", "biscuit": "here", "bun": "here", "pickle": "there", "plum": "there"}
+HOST = {"moss": "moss", "biscuit": "here", "bun": "here", "pickle": "there", "heron": "there", "plum": "there"}
 
 
 def main():
@@ -83,7 +83,7 @@ def main():
     try:
         setup("moss", "start", "moss", "--no-relay")
         setup("here", "join", invite("moss", "biscuit,bun"))
-        setup("there", "join", invite("biscuit", "pickle"))
+        setup("there", "join", invite("biscuit", "pickle,heron"))
         setup("there", "join", invite("moss", "plum"))
         for who in HOST:
             must(who, "whoami")
@@ -106,6 +106,7 @@ def main():
         print(trust("here"), trust("there"), flush=True)
         check("the contact is on the entries of both", any("plum" in n for n in trust("here")[0]) and any("bun" in n for n in trust("there")[0]))
         arrives("pickle", "bun", "pickle to bun, older nodes", before_notes, ", older nodes")
+        arrives("bun", "heron", "bun to heron, older nodes", why=", older nodes")
 
         for side in ("here", "there"):
             update(side)
@@ -126,13 +127,15 @@ def main():
             else:
                 n = told("plum", "currents allow --only bun")
                 check("plum hears once of bun's name, if an older node kept no note", n == (1 if before_notes else 0), n)
-                arrives("bun", "pickle", "bun to pickle after there", False, how)
+                arrives("bun", "pickle", "bun to pickle after there", why=how + ", who had written to bun")
+                # The invite brought bun's name too, but that computer kept no list of them.
+                arrives("bun", "heron", "bun to heron after there", not before_notes, how)
                 must("plum", "people", "end", "bun")
                 check("a name that nothing explains stays on the entry", any("bun" in n for n in trust("there")[0]) == before_notes, trust("there"))
                 if before_notes:
                     out = must("pickle", "allow", "--only", "bun")
                     check("the owner lets bun in", out.startswith("allowed: "), out)
-                    arrives("bun", "pickle", "bun to pickle, allowed", why=", allowed")
+                    arrives("bun", "heron", "bun to heron, allowed", why=", allowed")
                 arrives("pickle", "biscuit", "pickle at the end")
                 arrives("biscuit", "pickle", "biscuit at the end")
     finally:

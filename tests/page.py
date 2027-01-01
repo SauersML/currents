@@ -1335,9 +1335,41 @@ def looks_right(d):
     check("and so do the initials from their discs", min(got) >= 4.5, got)
 
 
+def arrows_in_a_file(d):
+    """In an open file the left and right arrows move wide code while the keyboard is in it, and go from file to file otherwise."""
+    name = d.new("arrows")
+    d.size()
+    d.letter("basil", name, "two lists\n```\n%s\n```" % ("bean " * 12), d.file("wide.txt", "one long row " * 60), d.file("short.txt", "a short row"))
+    d.open()
+    d.thread(name, "two lists")
+    d.click("[...document.querySelectorAll('#main .fcard')].find(x => x.innerText.includes('wide.txt'))")
+    title, pre = "document.querySelector('.reader .rh b').textContent", "document.querySelector('.reader .src')"
+    d.until("!!%s" % pre, 20)
+    d.js("%s.focus(); 1" % pre)
+    d.key("ArrowRight", 39)
+    moved = d.until("!!%s && %s.scrollLeft > 0" % (pre, pre), 5)
+    check("the right arrow moves wide code that the keyboard is in, and the same file stays open", moved and d.js(title) == "wide.txt", (moved, d.js(title)))
+    d.js("document.querySelector('.reader .sheet').focus(); 1")
+    d.key("ArrowRight", 39)
+    check("beside the code the right arrow goes to the next file", d.until("%s === 'short.txt'" % title, 10), d.js(title))
+    d.until("!!%s && %s.innerText.includes('a short row')" % (pre, pre), 20)
+    d.js("%s.focus(); 1" % pre)
+    d.key("ArrowLeft", 37)
+    check("and where nothing is too wide, the left arrow goes back", d.until("%s === 'wide.txt'" % title, 10), d.js(title))
+    d.key("Escape", 27)
+    d.js("stopAt(V.msgs.querySelector('.msg:not(.event)')); 1")
+    stop, got = "V.msgs.querySelector('pre').tabIndex", []
+    for w in (1200, 390, 1200):
+        d.size(w)
+        got.append(d.js(stop))
+    check("code that gets too wide with a narrower window is a stop for the Tab key from then on", got == [-1, 0, -1], got)
+    d.size()
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, links_as_they_go, odd_files, nobody_waits, ways_back,
               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
-              not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from, for_eye_and_ear, looks_right]
+              not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from, for_eye_and_ear, looks_right,
+              arrows_in_a_file]
 
 
 def no_mail_yet(chrome, cl, at):

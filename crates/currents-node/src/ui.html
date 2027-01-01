@@ -1360,7 +1360,10 @@ function openViewer(f, stem) {
     meta.textContent = [dn(g.from || ''), g.size ? size(g.size) : '', all.length > 1 ? (i + 1) + ' of ' + all.length : ''].filter(Boolean).join(', ');
     prev.hidden = next.hidden = all.length < 2; prev.disabled = i <= 0; next.disabled = i >= all.length - 1;
     prev.onclick = () => show(i - 1); next.onclick = () => show(i + 1);
-    m.wrap.onkey = ev => { if (ev.key === 'ArrowLeft' && i > 0) show(i - 1); if (ev.key === 'ArrowRight' && i < all.length - 1) show(i + 1); };
+    m.wrap.onkey = ev => {
+      const e = ev.target; if (m.body.contains(e) && e.scrollWidth > e.clientWidth + 1) return;  // there the arrows move what is too wide
+      if (ev.key === 'ArrowLeft' && i > 0) show(i - 1); if (ev.key === 'ArrowRight' && i < all.length - 1) show(i + 1);
+    };
     m.body.className = 'body'; m.body.replaceChildren(el('p', 'info', 'Opening…'));
     fileBytes(g).then(data => {
       if (mine !== token) return;
@@ -1747,6 +1750,8 @@ function freshForm() {
 
 /* ---------- boot ---------- */
 // Where a phone's keyboard lies over the page instead of making it smaller (iPhone), the page ends above it.
+// What fitted before may be too wide in a narrower window, and the other way round.
+window.addEventListener('resize', () => { for (const box of [V && V.stop, document.querySelector('.reader .body')]) if (box) reach(box, true); });
 if (window.visualViewport) visualViewport.addEventListener('resize', () => {
   const v = visualViewport, under = v.scale < 1.05 && innerHeight - v.height > 60;
   appEl.style.height = under ? v.height + 'px' : '';

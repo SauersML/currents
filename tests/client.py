@@ -5119,7 +5119,7 @@ def letters_that_may_stay_shut():
     im.check_known = im.reader_notes = im.let_it_move = im.own_node = lambda *args: None
     im.letter_number = lambda note: "n" * 16
     im.forget_number = lambda note: None
-    shown = old
+    shown, repeats = old, False
 
     def api(author, method, path, body=None, **kw):
         assert author == ident
@@ -5133,7 +5133,7 @@ def letters_that_may_stay_shut():
         if "resend" in body:
             if shown.get("changed"):
                 raise im.Fail("409 /api/messages: other readers now")
-            return {"message": dict(old, id="abcdefghz", may_stay_shut=[]), "reaches": ["otto"]}
+            return {"message": dict(old, id="abcdefghz", ts="2027-01-02T09:30:00.000Z", may_stay_shut=[]), "reaches": ["otto"], "repeated": repeats}
         return {"message": dict(old, may_stay_shut=[]), "reaches": ["otto"], "may_stay_shut": lost}
 
     im.api = api
@@ -5173,6 +5173,15 @@ def letters_that_may_stay_shut():
     shown = dict(old, files=[{"name": "here.txt", "id": "stored"}])
     assert "sent abcdefgh again" in run("resend", "abcd")[0]
     assert posted[1:] == [{"resend": old["env"]}], posted
+    repeats = True
+    out, err = run("resend", "abcd")
+    assert "abcdefgh was already sent again, as abcdefghz at 2027-01-02T09:30Z. Nothing was sent now." in out and "gone out already" not in err, (out, err)
+    # Once it was sent again, nobody waits for the old one.
+    receipts = [{"to": "otto", "delivered": None, "read": None}]
+    shown = dict(old, ts="2026-12-01T00:00:00.000Z", receipts=receipts)
+    assert "abcdefgh" in run("sent", "--unread-after", "1")[0]
+    shown["sent_again"] = {"id": "abcdefghz", "ts": "2027-01-02T09:30:00.000Z"}
+    assert "nothing of yours unread" in run("sent", "--unread-after", "1")[0]
     print("ok: a lost key is mentioned at once, without a name in check, and only the chosen letter is asked for again")
 
 

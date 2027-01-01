@@ -297,6 +297,41 @@ mod tests {
         assert_eq!(again.row.env_id, repeated.row.env_id);
     }
 
+    /// Whoever sent a letter again waits for the new one only: the old one is no open question, brings no notice that it didn't arrive, and
+    /// isn't offered again. It goes again once, also days later.
+    #[test]
+    fn a_letter_that_was_sent_again_is_no_longer_open() {
+        let (mac, pod, _, bob) = sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let key = |epoch| NodeHybridKey::issue(&pod.seed, &network, epoch, &Seed::generate());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.receipt_node(&fmt_key(&pod.me()));
+        mac.store.remember_hybrid_key(&key(epoch)).unwrap();
+        let old = mac.from_agent(&bob, &json!({"to": "dana", "text": "is there tea?"})).unwrap();
+        assert!(mac.store.remember_hybrid_key(&key(epoch)).is_err());
+        mac.store.remember_hybrid_key(&key(epoch + 1)).unwrap();
+        let open = || mac.questions(&bob, crate::questions::Side::Mine, None).unwrap().into_iter().map(|q| q.row.env_id).collect::<Vec<_>>();
+        assert_eq!(open(), [old.row.env_id.clone()]);
+        let request = json!({"resend": old.row.env_id});
+        let new = mac.from_agent(&bob, &request).unwrap();
+        let (old_id, new_id) = (currents_core::short_id(&old.row.env_id), currents_core::short_id(&new.row.env_id));
+        assert_eq!(open(), [new.row.env_id.clone()]);
+        let listed = crate::api::messages_json(&mac, &[old.row.clone(), new.row.clone()], &bob);
+        assert_eq!(listed[0]["sent_again"], json!({ "id": new_id, "ts": new.row.ts }));
+        assert!(listed[1]["sent_again"].is_null());
+        assert_eq!(mac.store.conn().execute("UPDATE alarms SET due = 0", []).unwrap(), 2);
+        mac.check_alarms();
+        let notes = mac.store.notices("undelivered").unwrap();
+        assert!(notes.len() == 1 && notes[0].1.contains(&new_id) && !notes[0].1.contains(&old_id), "{notes:?}");
+        mac.tell_shut((epoch + 1) * ROTATION_MS).unwrap();
+        assert!(mac.store.notices("computers").unwrap().is_empty(), "nothing is left to send again");
+        mac.store.forget_numbers(now_millis() + 30 * 86_400_000).unwrap();
+        let once_more = mac.from_agent(&bob, &request).unwrap();
+        assert!(once_more.repeated && once_more.row.env_id == new.row.env_id && once_more.row.ts == new.row.ts);
+        assert_eq!(mac.shut_for(&old.row)[0]["again"]["id"], json!(new_id));
+    }
+
     /// A computer that changes its key as all do, each six hours, has lost none: a letter to the one before may still come, and nothing else is said.
     #[test]
     fn a_new_key_in_its_time_says_nothing_of_earlier_letters() {

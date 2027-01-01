@@ -3207,6 +3207,39 @@ def one_key_for_a_name():
     print("ok: joins at one moment make one key")
 
 
+def a_move_that_ends_makes_no_second_key():
+    # The folder of names is on its way to the new name while a command looks for them, and there when it looks whether a move is at work.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        was, im.DIR = im.DIR, d
+        names, away = os.path.join(d, "identities"), os.path.join(d, "on-its-way")
+
+        def ends():
+            if os.path.exists(away):
+                os.rename(away, names)
+            return False
+
+        def key():
+            with open(os.path.join(names, "hazel.json"), encoding="utf-8") as f:
+                return f.read()
+        try:
+            im.node_info, im.node_names, im.certify, im.moving = lambda: {"network": "pond"}, lambda: None, lambda ident: None, ends
+            im.new_identity("hazel")
+            before = key()
+            for name, create in (("hazel", True), (None, True), ("hazel", False)):
+                os.rename(names, away)
+                said = io.StringIO()
+                with contextlib.redirect_stderr(said):
+                    ident = im._load_identity(name, create)
+                assert ident["name"] == "hazel" and "new key" not in said.getvalue(), (name, ident["name"], said.getvalue())
+                assert os.listdir(names) == ["hazel.json"] and key() == before
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert im._load_identity("moss")["name"] == "moss"  # one that isn't there is still made
+        finally:
+            im.DIR = was
+    print("ok: a move that ends meanwhile makes no second key")
+
+
 def one_process_only():
     # tests/one_process.py, in a process of its own: what an empty or broken pid file says ends neither it nor its group.
     said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
@@ -8312,6 +8345,7 @@ if __name__ == "__main__":
     silent_ps()
     quiet_commands()
     one_key_for_a_name()
+    a_move_that_ends_makes_no_second_key()
     one_process_only()
     the_systems_proxy()
     check_knows_a_new_key()

@@ -9186,6 +9186,39 @@ pub(crate) mod tests {
         assert_eq!(receipt_rows(&ops), 0);
     }
 
+    /// A letter and the word that it arrived are stored in one step, here and where it was written: if the computer stops between the two, or
+    /// the store takes only one of them, there is neither, and the letter comes once more. Else its writer would never hear that it arrived.
+    #[test]
+    fn a_letter_is_stored_together_with_its_receipt() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let (mac_key, pod_key) = (fmt_key(&mac.me()), fmt_key(&pod.me()));
+        let breaks = |n: &Node, table: &str| n.store.conn().execute_batch(&format!("CREATE TEMP TRIGGER breaks BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'stopped'); END")).unwrap();
+        let mends = |n: &Node| n.store.conn().execute_batch("DROP TRIGGER breaks").unwrap();
+        // Until mac's node has said that it reads receipts, they wait here for that.
+        for (text, table) in [("one", "receipts_waiting"), ("two", "receipts_out")] {
+            if table == "receipts_out" { pod.store.set_fetches_receipts(&mac_key).unwrap(); pod.receipt_node(&mac_key); }
+            let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": text})).unwrap();
+            breaks(&pod, table);
+            assert!(pod.ingest(stored(&mac, &p)).is_err(), "{table}");
+            assert!(pod.store.row_of(&p.row.env_id).unwrap().is_none(), "{table}: the letter alone is not there");
+            mends(&pod);
+            pod.ingest(stored(&mac, &p)).unwrap().expect("it comes once more");
+            assert_eq!(pod.store.conn().query_row(&format!("SELECT count(*) FROM {table} WHERE of = ?"), [&p.row.env_id], |r| r.get::<_, i64>(0)).unwrap(), 1, "{table}");
+        }
+        let got = pod.store.fetch_receipts(&mac_key, &[], 100).unwrap();
+        mac.take_receipts(&pod_key, &got);
+        // Between two agents of one computer.
+        mac.opts.identities.write().unwrap().push(("h.heron".into(), Seed::generate()));
+        mac.certify_identities();
+        let letter = json!({"to": "h.heron", "mode": "private", "text": "three"});
+        breaks(&mac, "receipts");
+        assert!(mac.post(&bob, &letter).is_err());
+        mends(&mac);
+        assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE text = 'three'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let p = mac.post(&bob, &letter).unwrap();
+        assert!(!p.repeated && mac.receipts_json(&p.row)[0]["delivered"].is_string());
+    }
+
     /// A peer is told at once that its letter arrived, but never that it was read, and nothing where letters wait here ("send_delay_s").
     #[test]
     fn only_that_a_letter_arrived_is_told_at_once() {

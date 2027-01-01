@@ -438,8 +438,9 @@ struct Conn {
     /// The list of currents can't be read.
     #[cfg(test)]
     no_list: bool,
-    /// How many letters the host was last told wait unread (`more_waiting`).
+    /// How many letters the host was last told wait unread (`more_waiting`), and the same with the letter that it hasn't taken yet.
     said_waiting: i64,
+    saying_waiting: i64,
     /// The last answer was a refusal: until the next tick, no other letter that the host didn't take is tried.
     refusing: bool,
     /// Rows behind one that waits for a read of the list of currents, which are done with; and whether `pending` is behind
@@ -655,6 +656,7 @@ impl Conn {
             #[cfg(test)]
             no_list: false,
             said_waiting: 0,
+            saying_waiting: 0,
             refusing: false,
             ahead: Default::default(),
             past_held: false,
@@ -801,6 +803,7 @@ impl Conn {
                 return self.close(1011, "cannot save what was delivered");
             }
             self.refusing = false;
+            self.said_waiting = self.saying_waiting;
             self.pending = None;
             tracing::info!("mcpl {}: push of #{m} accepted", self.who.name);
             self.flush_backlog();
@@ -1356,6 +1359,7 @@ impl Conn {
         // Without that note the cursor may not pass it: it comes again on the next connection.
         if kept.is_err() { return self.close(4008, "not taken; reconnect to retry"); }
         self.refusing = true;
+        self.saying_waiting = self.said_waiting;
         self.pending = None;
         if tries != Some(TRIES_IN_PLACE) { self.flush_backlog(); }
     }
@@ -1656,7 +1660,8 @@ impl Conn {
             Ok(w) => w.unwrap_or_default(),
             Err(e) => { tracing::warn!("mcpl {}: mail that waits: {e:#}", self.who.name); return String::new() }
         };
-        if n > std::mem::replace(&mut self.said_waiting, n) { format!("\n{line}") } else { String::new() }
+        self.saying_waiting = n;
+        if n > self.said_waiting { format!("\n{line}") } else { String::new() }
     }
 
     /// Woken by @current alone, of somebody it doesn't know, an agent is told how to end that for this current. "" else.

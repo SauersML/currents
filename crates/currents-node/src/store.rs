@@ -708,14 +708,21 @@ const TOKENS_IN_MEMORY: usize = if cfg!(test) { 40 } else { 100_000 };
 /// What has to fit on the disk before there is room again: the mail of a while, not a last crumb.
 pub(crate) const ROOM: usize = 1 << 20;
 /// The file that `room_for` writes.
-const LOOKS_FOR_ROOM: &str = "room.tmp";
+pub(crate) const LOOKS_FOR_ROOM: &str = "room.tmp";
+
+const WRITE: i32 = 778; // SQLITE_IOERR_WRITE, for a quota or a limit
+const SHM: i32 = 4874; // SQLITE_IOERR_SHMSIZE
+
+/// Whether a commit that failed with E surely left nothing in the store. With any other error all of it can be in the log already, and count
+/// from the next start on: SQLite waits for the disk, and makes room in the -shm, only after the last page is written.
+pub(crate) fn surely_undone(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull || f.extended_code == WRITE)
+}
 
 /// Whether E says that nothing more can be written: the disk is full, or this user (a quota) or this program (`ulimit -f`) may not write
 /// more. The free space of the disk says nothing about the last two.
 pub(crate) fn no_room(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
-    const WRITE: i32 = 778; // SQLITE_IOERR_WRITE, for a quota or a limit
-    const SHM: i32 = 4874; // SQLITE_IOERR_SHMSIZE
     e.chain().any(|c| match c.downcast_ref::<rusqlite::Error>() {
         Some(rusqlite::Error::SqliteFailure(f, _)) => f.code == rusqlite::ErrorCode::DiskFull || matches!(f.extended_code, WRITE | SHM),
         _ => c.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge)),

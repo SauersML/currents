@@ -676,15 +676,18 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
+        // `reload_members` would refuse it, but then the store has it already.
+        if !list.is_node(&node.seed.public()) { return Err(ApiError::new(409, "local node key missing from trust file")); }
         // With the rest, so that nothing is left to write once the file counts.
         crate::store::Store::bind_roster_in(&tx, &node.seed.public(), &list)?;
         // Dropped without a commit, `tx` takes back what `f` wrote.
         let data = serde_json::to_vec_pretty(&list).expect("JSON");
         let before = Aside::write(path, &was).map_err(|e| anyhow::anyhow!("writing beside {}: {e}", path.display()))?;
         if let Some(not) = replace_if_unchanged(path, &was, &data)? { return Ok(not); }
-        // The store can find only now that it has no room for the last of it. Then the file from before comes back, which needs none.
-        match tx.commit() {
-            Err(e) if before.put_back(path, &data) => return Err(anyhow::Error::from(e).into()),
+        // The store can find only now that it has no room for the last of it. Then the file from before comes back, which needs none. Where the
+        // store may have the change all the same, the new file stays: a start takes a file that is ahead of the store, and none that is behind.
+        match commit(tx) {
+            Err(e) if crate::store::surely_undone(&e) && before.put_back(path, &data) => return Err(anyhow::Error::from(e).into()),
             r => r,
         }
     };
@@ -695,6 +698,12 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     node.certify_identities();
     node.resync.notify_one();
     Ok(Edit::Done(Box::new(list)))
+}
+
+fn commit(tx: rusqlite::Transaction) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    if let Some(instead) = tests::COMMIT.take() { return instead(tx); }
+    tx.commit()
 }
 
 /// A file beside the trust file that can take its place. It goes when this is dropped, unless it did.
@@ -2323,6 +2332,118 @@ pub(crate) mod tests {
     #[cfg(not(windows))]
     pub(crate) fn hold(path: &Path, _share: u32) -> std::fs::File {
         std::fs::File::open(path).unwrap()
+    }
+
+    type Commit = Box<dyn FnOnce(rusqlite::Transaction) -> rusqlite::Result<()>>;
+    thread_local! {
+        /// What the next `commit` of this thread does instead.
+        pub(crate) static COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn failure(code: i32) -> rusqlite::Error { rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None) }
+
+    fn add_fig(a: &Node) -> Result<MemberList, ApiError> {
+        edit_trust(a, |list, _, _| {
+            list.nodes.push(NodeEntry { name: "fig".into(), key: fmt_key(&currents_core::keys::Seed::generate().public()), addrs: vec![], names: vec!["fig".into()] });
+            Ok(())
+        })
+    }
+
+    /// Ends `a`, and does what the next start does with its store and its trust file.
+    fn starts_again(a: Node) -> anyhow::Result<()> {
+        let (me, trust) = (a.seed.public(), a.opts.members_file.clone().unwrap());
+        let store = std::path::PathBuf::from(a.store.conn().path().unwrap());
+        drop(a);
+        crate::store::Store::open(&store)?.bind_roster(&me, &crate::config::Config::parse_members(&std::fs::read(trust)?)?)
+    }
+
+    /// The trust file from before comes back only if the store surely has nothing of the change. After an error that came when all was in the
+    /// store's log already, the next start can find it there, and would refuse an older file.
+    #[test]
+    fn a_change_that_the_store_may_have_kept_stays_in_the_trust_file() {
+        // The error, whether the change is in the store all the same, whether the file is the one from before.
+        for (code, kept, back) in [(rusqlite::ffi::SQLITE_FULL, false, true), (778, false, true), (1034, true, false), (1034, false, false), (4874, true, false)] {
+            let a = node_on([8u8; 32], &["alice"]);
+            let trust = a.opts.members_file.clone().unwrap();
+            let before = std::fs::read(&trust).unwrap();
+            COMMIT.set(Some(Box::new(move |tx| {
+                if kept { tx.commit()?; } else { tx.rollback()?; }
+                Err(failure(code))
+            })));
+            assert!(add_fig(&a).is_err(), "{code}");
+            starts_again(a).unwrap_or_else(|e| panic!("{code}, kept: {kept}: no start: {e:#}"));
+            assert_eq!(std::fs::read(&trust).unwrap() == before, back, "{code}, kept: {kept}");
+        }
+    }
+
+    /// The same while another program has the file open, which keeps it from being replaced on Windows: it comes back once that program is
+    /// done, within `HELD`. Later than that the new one stays. The node starts with either.
+    #[test]
+    fn the_trust_file_comes_back_also_while_another_program_has_it_open() {
+        for (ms, back) in [(300, true), (2500, cfg!(not(windows)))] {
+            let a = node_on([8u8; 32], &["alice"]);
+            let trust = a.opts.members_file.clone().unwrap();
+            let before = std::fs::read(&trust).unwrap();
+            let held = trust.clone();
+            let (done, ended) = std::sync::mpsc::channel();
+            COMMIT.set(Some(Box::new(move |tx| {
+                let file = hold(&held, 3);
+                if cfg!(windows) {
+                    let other = held.with_extension("other");
+                    std::fs::write(&other, "{}").unwrap();
+                    assert!(std::fs::rename(&other, &held).is_err_and(|e| held_open(&e)), "it can be replaced, so this shows nothing");
+                    std::fs::remove_file(&other).unwrap();
+                }
+                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(ms)); drop(file); let _ = done.send(()); });
+                tx.rollback()?;
+                Err(failure(rusqlite::ffi::SQLITE_FULL))
+            })));
+            assert!(add_fig(&a).is_err());
+            assert_eq!(std::fs::read(&trust).unwrap() == before, back, "open for {ms} ms");
+            ended.recv().unwrap();
+            starts_again(a).unwrap_or_else(|e| panic!("open for {ms} ms: no start: {e:#}"));
+        }
+    }
+
+    /// A trust file that is read again only after it was replaced, or can't be read at that moment, is not adopted: it may be one that has been
+    /// put back. The watcher looks again a second later.
+    #[test]
+    fn a_trust_file_that_cannot_be_read_just_now_is_not_adopted() {
+        let a = node_on([8u8; 32], &["alice"]);
+        let trust = a.opts.members_file.clone().unwrap();
+        let mut list = a.members.read().unwrap().clone();
+        list.seq += 1;
+        let raw = serde_json::to_vec(&list).unwrap();
+        std::fs::write(&trust, &raw).unwrap();
+        #[cfg(windows)]
+        {
+            let _held = hold(&trust, 0);
+            assert_eq!(crate::net::take_trust(&trust, &raw, &a).unwrap(), None);
+        }
+        let away = trust.with_extension("away");
+        std::fs::rename(&trust, &away).unwrap();
+        assert_eq!(crate::net::take_trust(&trust, &raw, &a).unwrap(), None);
+        assert_eq!(a.members.read().unwrap().seq, list.seq - 1);
+        std::fs::rename(&away, &trust).unwrap();
+        assert_eq!(crate::net::take_trust(&trust, &raw, &a).unwrap(), Some(true));
+    }
+
+    /// An edit of a trust file in which this node itself is missing changes nothing, in the store neither: once its owner has put the node back
+    /// in, it starts.
+    #[test]
+    fn a_trust_file_without_this_node_is_not_written_to_the_store() {
+        let a = node_on([8u8; 32], &["alice"]);
+        let trust = a.opts.members_file.clone().unwrap();
+        let good = a.members.read().unwrap().clone();
+        let mut list = good.clone();
+        list.nodes[0].key = fmt_key(&currents_core::keys::Seed::generate().public());
+        std::fs::write(&trust, serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(add_fig(&a).unwrap_err().status, 409);
+        // The owner mends the one line in what is there now.
+        let mut list = crate::config::Config::parse_members(&std::fs::read(&trust).unwrap()).unwrap();
+        list.nodes[0].key = good.nodes[0].key.clone();
+        std::fs::write(&trust, serde_json::to_vec(&list).unwrap()).unwrap();
+        starts_again(a).unwrap();
     }
 
     /// Windows lets nobody read a file that another program holds so, nor replace it: an edit waits for it, for a second at

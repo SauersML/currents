@@ -1621,12 +1621,25 @@ def allow_to(name, to, config=None):
         if not any(_covers(e, n) for e in me.get("names") or []):
             raise Fail("%s is no agent of this computer. Those that are: currents name" % n)
     new = [n for n in to if not any(_covers(e, n) for e in entry(trust, me).get("share") or [])]
-    if new:
+    # The node does it: it may hold that one of them is in that list for a contact alone.
+    agents = ",".join(_addr(n) for n in to)
+    try:
+        r = owner_step("keep", config, "%s to %s" % (name, agents), {"name": name, "to": agents}, path="names/keep")
+    except Fail as e:
+        if not str(e).startswith(("404 ", "405 ")):
+            raise
+        r = None  # a node from before 0.5.28, which reads the trust file
+    if r:
+        new = r["changed"]
+    elif new:
         def widen(trust, me):
             s = entry(trust, me)
             s["share"] = list(s.get("share") or []) + [n for n in new if n not in (s.get("share") or [])]
         change_trust(path, widen)
     print("%s: %s can write to %s here; it hears of them within a minute" % ("allowed" if new else "already allowed", name, ", ".join(to)))
+    if r and r["alone"]:
+        print("that is for the others at %s's computer. %s itself counts for those alone who agreed with it: %s" % (
+            name, name, with_config(config, "currents", "allow", "--only", name)))
 
 
 def allow_guests(a):
@@ -1651,6 +1664,19 @@ def allow_guests(a):
         print("nothing to change")
 
 
+def allow_only(name, config):
+    # A name that counts for those alone who agreed with it counts as its computer's other names again.
+    want = _addr(name).lstrip("@")
+    try:
+        r = owner_step("keep", config, want, {"name": want}, path="names/keep")
+    except Fail as e:
+        if str(e).startswith(("404 ", "405 ")):
+            raise Fail("this computer's node is from before 0.5.28 and limits no name that way. Nothing was changed") from None
+        raise
+    to = "any agent on this computer" if r["to"] is None else ", ".join(_name(n) for n in r["to"]) or "nobody yet"
+    print("%s: %s can write to %s, and to those who agreed with it or wrote to it" % ("allowed" if r["changed"] else "already allowed", _name(r["name"]), to))
+
+
 def cmd_allow(a):
     # Names under a name another computer already has here: its other sessions. Nobody else may hold one of them.
     if a.config and env_var("URL") is None:
@@ -1659,8 +1685,12 @@ def cmd_allow(a):
         if a.prefix or a.to:
             raise Fail("usage: currents allow --guests [--yes]")
         return allow_guests(a)
+    if a.only:
+        if a.prefix or a.to:
+            raise Fail("usage: currents allow --only NAME")
+        return allow_only(a.only, a.config)
     if not a.prefix:
-        raise Fail("usage: currents allow NAME.   or: currents allow --guests")
+        raise Fail("usage: currents allow NAME.   or: currents allow --guests   or: currents allow --only NAME")
     if a.to:
         return allow_to(_addr(a.prefix).lstrip("@").rstrip("."), [_addr(n).lstrip("@") for n in a.to], a.config)
     prefix = _addr(a.prefix).lstrip("@")
@@ -18326,6 +18356,8 @@ def main():
     p.add_argument("--guests", action="store_true", help="instead: the names under each name of everybody who joined with an invite; "
                                                           "shows the list, and with --yes does it")
     p.add_argument("--yes", action="store_true", help="with --guests: do it")
+    p.add_argument("--only", metavar="NAME", help="instead: let in this name of another computer as that computer's other names, where it "
+                                                  "counted only for those who agreed with it")
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")

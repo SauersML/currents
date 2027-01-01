@@ -16,6 +16,7 @@
 //! (guest.rs, `check_mail`), and the other node is told no keys but those it needs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -88,6 +89,8 @@ const LEFT_AGAIN_MS: i64 = 3 * DAY_MS;
 const NAMED: usize = 2000;
 /// Taken out this soon after its join, by a version that did not look twice, somebody was still joining (`back_in`).
 const JUST_JOINED_MS: i64 = 5000;
+/// 25 December 2026, 18:13:08 UTC: v0.5.4, the first version in which two agents could agree to write to each other.
+const FIRST_CONTACTS_MS: i64 = 1_798_222_388_000;
 
 /// Two tables that are made with their first row (`make`), and not at the start: on a nearly full disk a node has to start with no more
 /// room than the version before it needed. Without one of them nothing of its kind was ever written here (`has`).
@@ -117,7 +120,29 @@ pub(crate) fn note_off(db: &Connection, node: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn init(db: &Connection) -> Result<()> {
+    tables(db)?;
+    note_added_before(db)
+}
+
+/// At the start of a node. What contacts from before `people_added` let in is noted once the trust file is there (`look_at_start`). Here
+/// nothing is written that v0.5.27 did not write: on a nearly full disk the node has to start with no more room.
+pub fn open(db: &Connection) -> Result<()> {
+    tables(db)?;
+    if db.prepare_cached("SELECT 1 FROM settings WHERE k = 'people_added'")?.exists([])? { return Ok(()); }
+    // All contacts there are now are older than the notes, also those from a time when the clock was ahead. The one setting is from when
+    // there are notes, the other says until when a contact counts as older, until that is looked at.
+    let last: Option<i64> = db.query_row("SELECT MAX(at) FROM (SELECT since AS at FROM people_contacts UNION ALL SELECT at FROM people_ended
+        UNION ALL SELECT at FROM people_last UNION ALL SELECT made FROM people_asks)", [], |r| r.get(0))?;
+    let now = now_millis();
+    db.execute("INSERT INTO settings (k, v) VALUES ('people_added', ?), ('people_added_joiner', ?)", [now.to_string(), format!("{OLDER}{}", last.map_or(now, |l| l.max(now)))])?;
+    Ok(())
+}
+
+const OLDER: &str = "until ";
+
+fn tables(db: &Connection) -> Result<()> {
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS people_lists (grp TEXT PRIMARY KEY, only INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
             head TEXT, pass TEXT, checked INTEGER NOT NULL DEFAULT 0, told_old INTEGER NOT NULL DEFAULT 0, passed INTEGER NOT NULL DEFAULT 0);
@@ -168,23 +193,30 @@ pub fn init(db: &Connection) -> Result<()> {
     let _ = db.execute("ALTER TABLE people_out ADD COLUMN sure INTEGER NOT NULL DEFAULT 0", []);
     // 1: the agent has read that its yes has no answer yet, and hears of the answer.
     let _ = db.execute("ALTER TABLE people_tell ADD COLUMN waits INTEGER NOT NULL DEFAULT 0", []);
-    note_added_before(db)
+    Ok(())
 }
 
 /// A store from before 0.5.9 can have contact names mixed in with the names of an invite. The computer that
 /// made the invite kept its terms. The one that joined kept only a nonce, so give an ambiguous name just the
 /// contact's rights until an explicit invite says otherwise. Revisit stores that ran the first migration too,
 /// using its time, so a later contact with an invited agent cannot narrow the invite on restart.
+///
+/// Nobody has heard of these notes yet: each has a mark beside it, for `look_at_unnoted`. A mark alone is for what only that can decide, with
+/// the trust file: signs of an earlier contact beside a newer one or an open ask, at a computer that was here before there were notes.
+///
+/// A build that made the notes without marks wrote '1' for people_added_joiner. There what is noted gets its mark, and nothing more is noted: an invite may have lifted it since.
 fn note_added_before(db: &Connection) -> Result<()> {
+    if noted_before(db)? { return Ok(()); }
     let tx = db.unchecked_transaction()?;
-    let first = tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? != 0;
-    if tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added_joiner', '1')", [])? == 0 && !first {
-        return Ok(());
-    }
+    let new = tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? != 0;
+    let was: Option<String> = tx.query_row("SELECT v FROM settings WHERE k = 'people_added_joiner'", [], |r| r.get(0)).optional()?;
+    let older: Option<i64> = was.as_deref().and_then(|w| w.strip_prefix(OLDER)).map(str::parse).transpose()?;
+    let noted = was.is_some() && older.is_none() && !new;
+    tx.execute("INSERT OR REPLACE INTO settings (k, v) VALUES ('people_added_joiner', '2')", [])?;
     let since: String = tx.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0))?;
     // After an end from elsewhere only the time of the last word may be left. A pending or refused ask
     // by itself is no contact. On a direct upgrade every contact predates the migration, even after a clock change.
-    let until = if first { i64::MAX } else { since.parse()? };
+    let until = if new { i64::MAX } else { older.map_or_else(|| since.parse(), Ok)? };
     let contacts: Vec<(String, String, String)> = tx.prepare("SELECT node, them, me FROM (
             SELECT node, them, me FROM people_contacts WHERE since <= ?1
             UNION SELECT node, them, me FROM people_ended WHERE how IN ('end', 'block') AND at <= ?1
@@ -198,20 +230,256 @@ fn note_added_before(db: &Connection) -> Result<()> {
             )
         ) WHERE node NOT IN (SELECT node FROM people_nodes)")?
         .query_map([until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    let invites_of = |node: &str| -> Result<Vec<(String, String)>> {
+        Ok(tx.prepare_cached("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?.query_map([node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    };
+    for (node, them, mine) in signs_and_notes(&tx)?.0.into_iter().filter(|s| !contacts.contains(s)) {
+        let here_before: bool = tx.prepare_cached("SELECT COALESCE(MIN(at) <= ?2, 0) FROM (SELECT received AS at FROM messages WHERE node = ?1 AND day != 'local'
+                UNION ALL SELECT first FROM receipt_nodes_first WHERE node = ?1 UNION ALL SELECT since FROM people_contacts WHERE node = ?1
+                UNION ALL SELECT at FROM people_ended WHERE node = ?1 UNION ALL SELECT at FROM people_last WHERE node = ?1
+                UNION ALL SELECT made FROM people_asks WHERE node = ?1 AND state = 'yes')")?.query_row(params![node, until], |r| r.get(0))?;
+        if !here_before || tx.prepare_cached("SELECT 1 FROM people_nodes WHERE node = ?")?.exists([&node])? { continue; }
+        let (invites, them, mine) = (invites_of(&node)?, norm(&them), norm(&mine));
+        if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) && !added(&tx, &node, "name")?.contains(&them) { note_added(&tx, &node, "untold name", &them)?; }
+        if !invites.is_empty() && !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) && !added(&tx, &node, "share")?.contains(&mine) { note_added(&tx, &node, "untold share", &mine)?; }
+    }
     for (node, them, mine) in contacts {
-        let invites: Vec<(String, String)> = tx.prepare_cached("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?
-            .query_map([&node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) { note_added(&tx, &node, "name", &them)?; }
-        if !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) { note_added(&tx, &node, "share", &mine)?; }
+        let invites = invites_of(&node)?;
+        if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) {
+            let new = if !noted { note_added(&tx, &node, "name", &them)? } else {
+                // Where the invite was made here, v0.5.9 had noted those with a contact, or one that an agent here ended.
+                added(&tx, &node, "name")?.contains(&them) && (invites.is_empty() || !tx.prepare_cached("SELECT 1 FROM people_contacts WHERE node = ?1 AND them = ?2
+                    UNION ALL SELECT 1 FROM people_ended WHERE node = ?1 AND them = ?2 AND how = 'end'")?.exists([&node, &them])?)
+            };
+            if new { note_added(&tx, &node, "untold name", &them)?; }
+        }
+        if !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) {
+            if !noted { note_added(&tx, &node, "share", &mine)?; }
+            // Also one that v0.5.9 noted: it may be what the owner allowed, and nobody was told.
+            if added(&tx, &node, "share")?.contains(&mine) { note_added(&tx, &node, "untold share", &mine)?; }
+        }
     }
     // A failed write must leave the next start able to try the whole migration again.
     tx.commit()?;
     Ok(())
 }
 
-fn note_added(db: &Connection, node: &str, what: &str, entry: &str) -> Result<()> {
-    db.execute("INSERT OR IGNORE INTO people_added (node, what, entry) VALUES (?, ?, ?)", [node, what, entry])?;
+fn noted_before(db: &Connection) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM settings WHERE k = 'people_added_joiner' AND v = '2' AND EXISTS (SELECT 1 FROM settings WHERE k = 'people_added')")?.exists([])?)
+}
+
+/// Whether there are notes that nobody has heard of.
+fn untold(db: &Connection) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM people_added WHERE what IN ('untold name', 'untold share')")?.exists([])?)
+}
+
+/// Whether it is new.
+pub(crate) fn note_added(db: &Connection, node: &str, what: &str, entry: &str) -> Result<bool> {
+    Ok(db.execute("INSERT OR IGNORE INTO people_added (node, what, entry) VALUES (?, ?, ?)", [node, what, entry])? > 0)
+}
+
+/// Marks beside the notes, which an older version passes over. Unsure: nothing shows whether a contact put the name there. It counts as a
+/// contact's, but stays on the entry when no contact is left: the owner may want it let in again.
+const UNSURE: &str = "unsure name";
+
+/// It counts as what an invite gave, or is gone. Whether there was a note.
+pub(crate) fn forget_added(db: &Connection, node: &str, what: &str, entry: &str) -> rusqlite::Result<bool> {
+    db.execute("DELETE FROM people_added WHERE node = ? AND what IN ('unsure ' || ?2, 'untold ' || ?2) AND entry = ?3", [node, what, entry])?;
+    Ok(db.execute("DELETE FROM people_added WHERE node = ? AND what = ? AND entry = ?", [node, what, entry])? > 0)
+}
+
+/// Every sign that two agents had to do with each other (node, them, me), and what is noted: what `look_at_unnoted` goes by.
+type Signs = (Vec<(String, String, String)>, Vec<(String, String, String)>);
+
+fn signs_and_notes(db: &Connection) -> Result<Signs> {
+    let all = |sql: &str| -> Result<Vec<(String, String, String)>> {
+        Ok(db.prepare_cached(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
+    };
+    Ok((all("SELECT node, them, me FROM people_contacts UNION SELECT node, them, me FROM people_ended UNION SELECT node, them, me FROM people_last
+             UNION SELECT node, them, me FROM people_tell UNION SELECT node, them, me FROM people_asks WHERE state = 'yes' ORDER BY node, them, me")?,
+        all("SELECT node, what, entry FROM people_added ORDER BY node, what, entry")?))
+}
+
+/// An agent here that a computer invited here may write to, though its invites name others: by a contact, or by the owner's word
+/// (`currents allow NAME --to AGENT`), which left no note either.
+struct UnnotedShare {
+    node: String,
+    agent: String,
+    /// The name there that the agent had to do with.
+    them: String,
+}
+
+/// What `look_at_unnoted` found out about one name.
+struct Unnoted {
+    node: String,
+    them: String,
+    /// The agents here that have written to it, and so go on with it.
+    with: Vec<String>,
+    /// Those who hear of it.
+    tell: Vec<String>,
+}
+
+/// So much room (bytes) has to be free for `look_at_unnoted`. With less all counts as before, and it is done once there is room.
+const LOOK_ROOM: u64 = 1 << 20;
+/// A quota or a limit shows only when so much is written. Where it didn't fit, it is tried again after this time.
+const ROOM_AGAIN: Duration = Duration::from_secs(600);
+
+/// Why `look_at_unnoted` waits.
+#[derive(Default)]
+pub(crate) struct LookWaits {
+    /// The last reason in the log.
+    pub(crate) said: Option<String>,
+    /// From when on room is tried again, and why there was none.
+    no_room: Option<(std::time::Instant, String)>,
+}
+
+/// Whether FOLDER, with so many bytes FREE, has room for the look.
+fn room_to_look(node: &Node, folder: &Path, free: Option<u64>) -> Result<()> {
+    let free = free.with_context(|| format!("the system doesn't say how much is free in {}", folder.display()))?;
+    ensure!(free >= LOOK_ROOM, "less than 1 MB is free in {}", folder.display());
+    let mut waits = node.look_waits.lock().unwrap();
+    if let Some((_, why)) = waits.no_room.as_ref().filter(|w| std::time::Instant::now() < w.0) { anyhow::bail!("{why}"); }
+    waits.no_room = None;
+    if let Err(e) = crate::store::room_for(folder, LOOK_ROOM as usize) {
+        let why = format!("1 MB can't be written in {}: {e}", folder.display());
+        waits.no_room = Some((std::time::Instant::now() + ROOM_AGAIN, why.clone()));
+        anyhow::bail!("{why}");
+    }
     Ok(())
+}
+
+/// `look_at_unnoted`, before anybody can reach this node. Where no agent here ever had to do with one elsewhere it writes nothing, and leaves
+/// it to the regular duties to note that.
+pub(crate) fn look_at_start(node: &Node) -> Result<()> {
+    if signs_and_notes(&node.store.read())?.0.is_empty() { return Ok(()); }
+    look_at_unnoted(node)
+}
+
+/// What `note_added_before` noted or marked, once, with the trust file at hand. A name of which something shows that the invite brought it
+/// counts as before: it is the one that the entry itself goes by, or a letter came from it before there were contacts. Any other counts as a
+/// contact's: between it and those here who agreed with it or have written to it. Nobody is taken out of anything, what came before goes
+/// on as it was (`open_until`), and the agents concerned hear of it, with what lets it in as before (`take_off::keep`).
+///
+/// If it can't be done, as with a full disk, the marks stay, and it is tried again with the node's regular duties.
+pub(crate) fn look_at_unnoted(node: &Node) -> Result<()> {
+    let folder = node.store.read().path().and_then(|p| Path::new(p).parent()).filter(|f| f.is_dir()).map(Path::to_path_buf);
+    look_with(node, folder.as_deref().map(|f| (f, crate::private_fs::free_space(f))))
+}
+
+/// The same with the store's folder, if it has one, and how much is free there.
+fn look_with(node: &Node, at: Option<(&Path, Option<u64>)>) -> Result<()> {
+    {
+        let db = node.store.read();
+        if noted_before(&db)? && !untold(&db)? { return Ok(()); }
+        let (signs, notes) = signs_and_notes(&db)?;
+        if let Some((folder, free)) = at {
+            if !signs.is_empty() || !notes.is_empty() {
+                room_to_look(node, folder, free)?;
+            } else if free.is_none_or(|f| f < LOOK_ROOM) {
+                // Nothing to look at, and that can be noted any time.
+                return Ok(());
+            }
+        }
+    }
+    note_added_before(&node.store.conn())?;
+    let (list, mine, agents) = (node.members.read().unwrap().clone(), me(node), here(node));
+    let (mut names, mut shares): (Vec<Unnoted>, Vec<UnnotedShare>) = (vec![], vec![]);
+    // (node, what, entry): an invite's after all, or nothing that the trust file has.
+    let mut not: Vec<(String, &str, String)> = vec![];
+    let seen = {
+        let db = node.store.read();
+        if !untold(&db)? { return Ok(()); }
+        let seen = signs_and_notes(&db)?;
+        for (key, what, of) in &seen.1 {
+            let entry = list.nodes.iter().find(|n| n.key == *key && n.key != mine);
+            let its: Vec<_> = seen.0.iter().filter(|s| s.0 == *key).collect();
+            match (what.as_str(), entry) {
+                ("untold name", Some(entry)) => {
+                    let alone = entry.names.iter().any(|e| norm(e) == *of) && !entry.names.iter().any(|e| norm(e) != *of && entry_covers(e, of));
+                    let invited = norm(&entry.name) == *of && !db.prepare_cached("SELECT 1 FROM join_invites WHERE spent_by = ?")?.exists([key])?;
+                    if !alone || invited || db.prepare_cached("SELECT 1 FROM messages WHERE node = ? AND lower(sender) = ? AND kind = 'mail' AND mode = 'private' AND day != 'local' AND received < ?")?
+                        .exists(params![key, of, FIRST_CONTACTS_MS])? { not.push((key.clone(), "name", of.clone())); continue; }
+                    // Who reads that name's letters here has to do with it, too.
+                    let audiences: Vec<String> = db.prepare_cached("SELECT DISTINCT audience FROM messages WHERE node = ? AND lower(sender) = ? AND mode = 'private' AND day != 'local'")?
+                        .query_map([key, of], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                    let signed = |a: &Agent| its.iter().any(|s| norm(&s.1) == *of && under(&a.name, &s.2));
+                    names.push(Unnoted {
+                        node: key.clone(), them: of.clone(),
+                        // Whoever has a contact goes on with it, and whoever had one that is over agrees to a new one first.
+                        with: agents.iter().filter(|a| !signed(a)).map(|a| a.name.clone()).collect(),
+                        tell: agents.iter().filter(|a| { let k = fmt_key(&a.key); signed(a) || audiences.iter().any(|x| x.contains(&k)) }).map(|a| a.name.clone()).collect(),
+                    });
+                }
+                ("untold share", Some(entry)) if list.scoped.iter().any(|s| s.key == *key && s.share.iter().any(|e| norm(e) == *of)) => {
+                    let them = its.iter().filter(|s| norm(&s.2) == *of).map(|s| norm(&s.1)).find(|t| entry.covers(t))
+                        .unwrap_or_else(|| norm(entry.names.first().unwrap_or(&entry.name)).trim_end_matches('.').into());
+                    shares.push(UnnotedShare { node: key.clone(), agent: of.clone(), them });
+                }
+                ("untold name", _) => not.push((key.clone(), "name", of.clone())),
+                ("untold share", _) => not.push((key.clone(), "share", of.clone())),
+                _ => {}
+            }
+        }
+        seen
+    };
+    for u in &mut names {
+        let (peer, only) = (currents_core::keys::parse_key(&u.node)?, Scope { names: vec![u.them.clone()], share: vec![] });
+        let mut wrote = Vec::new();
+        for a in agents.iter().filter(|a| u.with.contains(&a.name)) { if node.may_write_to(&only, &peer, a)? { wrote.push(a.name.clone()); } }
+        u.with = wrote;
+        u.tell.extend(u.with.iter().cloned());
+        // Nobody here had to do with it: then whoever is here first.
+        if u.tell.is_empty() { u.tell.extend(agents.iter().map(|a| a.name.clone()).min()); }
+    }
+    let same = *node.members.read().unwrap() == list;
+    let mut db = node.store.conn();
+    let tx = db.transaction()?;
+    // With the regular duties others may have changed something meanwhile.
+    if !same || signs_and_notes(&tx)? != seen { anyhow::bail!("contacts or the trust file were changed meanwhile"); }
+    let now = now_millis();
+    for u in &names {
+        note_off(&tx, &u.node, &u.them)?;
+        note_added(&tx, &u.node, "name", &u.them)?;
+        note_added(&tx, &u.node, UNSURE, &u.them)?;
+        for a in &u.with {
+            tx.execute("INSERT OR IGNORE INTO people_contacts (node, them, me, grp, how, since) VALUES (?, ?, ?, '', 'yes', ?)", params![u.node, u.them, norm(a), now])?;
+        }
+    }
+    for s in &shares { note_added(&tx, &s.node, "share", &s.agent)?; }
+    for (n, what, of) in &not { forget_added(&tx, n, what, of)?; }
+    tx.execute("DELETE FROM people_added WHERE what IN ('untold name', 'untold share')", [])?;
+    let mut told = Vec::new();
+    for a in &agents {
+        let mut text: Vec<String> = names.iter().filter(|u| u.tell.contains(&a.name)).map(|u| unnoted_words(&tx, u, &a.name)).collect::<Result<_>>()?;
+        text.extend(shares.iter().filter(|s| under(&a.name, &s.agent)).map(unnoted_share_words));
+        if !text.is_empty() { told.extend(crate::store::Store::notice_in(&tx, &mine, &a.name, &fmt_key(&a.key), THREAD, &text.join("\n\n"))?); }
+    }
+    tx.commit()?;
+    for u in &names { tracing::info!("people: no note says how the name {} came to the computer {}; it counts for those alone who wrote to it or agreed with it", u.them, u.node); }
+    for s in &shares { tracing::info!("people: no note says why the computer {} may write to {}; it counts for those alone who agreed or were written to", s.node, s.agent); }
+    for row in told { let _ = node.events.send(row.id); }
+    Ok(())
+}
+
+fn unnoted_share_words(s: &UnnotedShare) -> String {
+    let (who, me) = (shown_name(&s.them), shown_name(&s.agent));
+    format!("Those at {who}'s computer can write to you only if you agreed to it or had written to them. Before 0.5.9 your contact with somebody there let \
+        the others there write to you too, by mistake, and no note tells that from what the owner of this computer allowed. Nothing is deleted, and nobody \
+        is taken out of a current.\n\
+        If whoever owns this computer wants them to write to you: currents allow {who} --to {me}")
+}
+
+/// For the agent `name`. Who else here goes on with that one is not for it to learn.
+fn unnoted_words(db: &Connection, u: &Unnoted, name: &str) -> Result<String> {
+    let who = shown_name(&u.them);
+    let mut st = db.prepare_cached("SELECT me FROM people_contacts WHERE node = ? AND them = ?")?;
+    let stays = st.query_map([&u.node, &u.them], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|m| under(name, m));
+    Ok(format!("{who} can write from now on only to those on this computer who agreed to it or had written to {who}. {} Until now {who} could write to others here \
+        too. A version of Currents before 0.5.9 may have let that in by mistake, and kept no note of how the name came here. Nothing is deleted, and nobody is taken \
+        out of a current.\n\
+        If whoever owns this computer wants {who} let in as before: currents allow --only {who}", if stays { "You two can go on as before.".into() } else {
+            format!("You are none of them: letters from {who} to you wait at {who}'s computer. To agree, where both of you are in a current with a list of people: \
+                currents people ask {who} \"...\"") }))
 }
 
 /// The names, or with `what` share the agents here, that contacts put on the entry of the computer `node`.
@@ -336,7 +604,7 @@ pub(crate) fn invited(db: &Connection, list: &mut MemberList, node: &str, names:
     for (what, given, there) in [("name", names, entry), ("share", share, shared)] {
         for e in added(db, node, what)? {
             if has(given, &e) || !there.iter().any(|x| norm(x) == e) {
-                db.execute("DELETE FROM people_added WHERE node = ? AND what = ? AND entry = ?", [node, what, &e])?;
+                forget_added(db, node, what, &e)?;
             }
         }
     }
@@ -1082,8 +1350,9 @@ fn drop_contacts(node: &Node, which: &[(String, String, String)]) -> Result<(), 
             };
             if !ours {
                 let over = |what: &str, still: HashSet<&String>| -> Result<HashSet<String>> {
-                    let gone: HashSet<String> = added(db, n, what)?.into_iter().filter(|e| !still.contains(e)).collect();
-                    for e in &gone { db.execute("DELETE FROM people_added WHERE node = ? AND what = ? AND entry = ?", [n.as_str(), what, e])?; }
+                    let unsure = if what == "name" { added(db, n, UNSURE)? } else { HashSet::new() };
+                    let gone: HashSet<String> = added(db, n, what)?.into_iter().filter(|e| !still.contains(e) && !unsure.contains(e)).collect();
+                    for e in &gone { forget_added(db, n, what, e)?; }
                     Ok(gone)
                 };
                 let (names, share) = (over("name", left.iter().map(|l| &l.0).collect())?, over("share", left.iter().map(|l| &l.1).collect())?);
@@ -5211,16 +5480,22 @@ mod tests {
         assert!(log > 200_000);
         let file = || std::fs::read(b.opts.members_file.as_ref().unwrap()).unwrap();
         let before = file();
-        // First nothing of any size fits, then all but one more page of the store's log.
-        for most in [8192, log] {
+        // First nothing of any size fits, then one page more of the store's log each time, until it is enough: also all but the last.
+        let (mut most, mut tries) = (8192, 0);
+        loop {
             limit(most as libc::rlim_t);
             let said = step(&b, "fig", &shown);
             limit(libc::RLIM_INFINITY);
+            let Err(e) = said else { break };
             assert!(file() == before, "the trust file was changed, with files of at most {most} bytes");
-            assert!(said.unwrap_err().is_no_room());
+            assert!(e.is_no_room(), "{most}: {e:?}");
             assert!(b.members.read().unwrap().nodes.iter().any(|n| n.covers("fig")));
+            assert!(!has(&b.store.read(), OFF).unwrap());
+            tries += 1;
+            assert!(tries < 200, "with {most} bytes still too little");
+            most = if most < log { log } else { most + 4096 + 24 };
         }
-        step(&b, "fig", &shown).unwrap();
+        assert!(tries > 2, "{tries}: no page was the last one");
         assert!(!b.members.read().unwrap().nodes.iter().any(|n| n.covers("fig")));
         assert!(open_until(&b, &me(&p), "fig").unwrap() > 0);
     }
@@ -5598,6 +5873,416 @@ mod tests {
         assert!(b.members.read().unwrap().node_by_key(&p.me()).unwrap().covers("plum"));
         assert!(!takes(&b, &p, "plum", "bun") && !takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "pickle", "bun"));
         assert!(takes(&b, &p, "pickle", "biscuit"));
+    }
+
+    /// What a start with this version finds in the store of B, where nothing notes what contacts added. `noted`: since when there are notes.
+    fn start_unnoted(b: &Node, noted: i64) {
+        {
+            let db = b.store.conn();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+            db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [noted.to_string()]).unwrap();
+        }
+        look_at_unnoted(b).unwrap();
+    }
+
+    fn about_plum(b: &Node, name: &str) -> usize {
+        told(b, name).iter().filter(|t| t.contains("currents allow --only plum")).count()
+    }
+
+    fn keep(n: &Node, name: &str) -> Result<Value, ApiError> {
+        let ts = now_ts();
+        let st = currents_core::statement(currents_core::wire::OPERATOR, Some(&network(n)), &["keep", &me(n), &ts, name]);
+        crate::take_off::keep(n, &json!({ "name": name, "ts": ts, "sig": b64u(&n.own_seed().sign(&st)) }))
+    }
+
+    /// The computer that used an invite: nothing there tells the names of the invite from one that a contact added before there were
+    /// notes. Such a name counts for those who agreed with it or wrote to it, they hear of it once, and the owner can let it in again.
+    #[test]
+    fn a_name_that_a_contact_may_have_added_before_there_were_notes_counts_for_its_two() {
+        for wrote in [false, true] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            b.store.conn().execute("DELETE FROM people_added", []).unwrap();
+            let letter = b.ingest(forged(&p, &b, "plum", &["biscuit"], "hello", Mode::Private, "")).unwrap().expect("let in by mistake, until now");
+            assert_eq!(b.from_where(&who(&b, "biscuit"), &letter), "trusted");
+            b.ingest(forged(&p, &b, "plum", &["biscuit"], "plum/tea", Mode::Private, &event("plum/tea", json!({ "op": "create", "private": true, "members": ["biscuit"] })))).unwrap();
+            if wrote {
+                p.certify_identities();
+                take_keys(&b, &me(&p), &keys_of(&p, "plum").unwrap()).unwrap();
+                b.post(&who(&b, "biscuit"), &json!({ "to": "plum", "mode": "private", "text": "hello" })).unwrap();
+            }
+            start_unnoted(&b, now_millis() + 1);
+            assert_eq!(takes(&b, &p, "plum", "biscuit"), wrote, "wrote: {wrote}");
+            assert!(takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "pickle", "bun"), "all else is as it was");
+            assert_eq!(b.from_where(&who(&b, "biscuit"), &letter), if wrote { "contact" } else { "outside" });
+            assert!(b.current_state("plum/tea").unwrap().unwrap().is_member("biscuit"), "nobody is taken out");
+            assert!(b.store.has(&letter.env_id).unwrap());
+            look_at_unnoted(&b).unwrap();
+            assert_eq!((about_plum(&b, "bun"), about_plum(&b, "biscuit")), (1, 1));
+            // An end holds as for any contact.
+            part(&b, &who(&b, "bun"), "plum", "end").unwrap();
+            assert!(!takes(&b, &p, "plum", "bun"));
+        }
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        start_unnoted(&b, now_millis() + 1);
+        assert!(!takes(&b, &p, "plum", "biscuit"));
+        assert_eq!(crate::take_off::keep(&b, &json!({ "name": "plum", "ts": now_ts(), "sig": "" })).unwrap_err().status, 401);
+        assert_eq!(keep(&b, "nobody").unwrap_err().status, 409);
+        assert_eq!((&keep(&b, "plum").unwrap()["changed"], &keep(&b, "plum").unwrap()["changed"]), (&json!(true), &json!(false)));
+        assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+    }
+
+    fn allow_to(n: &Node, name: &str, to: &str) -> Result<Value, ApiError> {
+        let ts = now_ts();
+        let st = currents_core::statement(currents_core::wire::OPERATOR, Some(&network(n)), &["keep", &me(n), &ts, &format!("{name} to {to}")]);
+        crate::take_off::keep(n, &json!({ "name": name, "to": to, "ts": ts, "sig": b64u(&n.own_seed().sign(&st)) }))
+    }
+
+    /// The owner had let the invited computer write to bun (`currents allow pickle --to bun`), and bun had a contact there too. Nothing
+    /// tells that from what the contact did: bun hears of it, with the command that lets them in again, and that does so for good.
+    /// `noted`: by the first start with notes, which said nothing.
+    #[test]
+    fn what_the_owner_allowed_beside_a_contact_is_not_lost_silently() {
+        for noted in [false, true] {
+            let (_, p, b) = invited_and_agreed(false, "yes");
+            b.store.conn().execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'pickle', '', 'biscuit', 0, ?, 1)", [me(&p)]).unwrap();
+            b.store.conn().execute("DELETE FROM people_added", []).unwrap();
+            assert!(takes(&b, &p, "pickle", "bun"), "noted: {noted}");
+            if noted {
+                let db = b.store.conn();
+                note_added(&db, &me(&p), "name", "plum").unwrap();
+                note_added(&db, &me(&p), "share", "bun").unwrap();
+                db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+                db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+                drop(db);
+                look_at_unnoted(&b).unwrap();
+            } else {
+                start_unnoted(&b, now_millis() + 1);
+            }
+            look_at_unnoted(&b).unwrap();
+            let words = |name: &str| told(&b, name).iter().filter(|t| t.contains("currents allow plum --to bun")).count();
+            assert_eq!((words("bun"), words("biscuit")), (1, 0), "noted: {noted}");
+            assert!(!takes(&b, &p, "pickle", "bun") && takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"), "noted: {noted}");
+            assert_eq!(allow_to(&b, "plum", "nobody").unwrap_err().status, 409);
+            assert_eq!(crate::take_off::keep(&b, &json!({ "name": "plum", "to": "bun", "ts": now_ts(), "sig": "" })).unwrap_err().status, 401);
+            let r = allow_to(&b, "plum", "bun").unwrap();
+            assert_eq!((&r["changed"], &r["alone"]), (&json!(true), &json!(true)), "plum itself counts for bun alone");
+            assert_eq!(allow_to(&b, "pickle", "bun").unwrap()["changed"], false);
+            assert!(takes(&b, &p, "pickle", "bun") && !takes(&b, &p, "plum", "biscuit"), "noted: {noted}");
+            // No contact of bun's takes it back.
+            part(&b, &who(&b, "bun"), "plum", "end").unwrap();
+            assert!(takes(&b, &p, "pickle", "bun") && !takes(&b, &p, "plum", "bun"), "noted: {noted}");
+        }
+    }
+
+    /// A name that nothing explains stays on the entry when contacts at its computer end, its own or others': it lets nobody in, and
+    /// the owner can let it in again.
+    #[test]
+    fn an_unexplained_name_stays_on_the_entry_when_a_contact_ends() {
+        for own in [false, true] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            {
+                let db = b.store.conn();
+                said(&db, &me(&p), "plum", "bun", now_millis()).unwrap();
+                if !own { db.execute("DELETE FROM people_contacts", []).unwrap(); }
+            }
+            let with = |them: &str, mine: &str| add_contact(&b, &Contact { node: &me(&p), addrs: &[], them, me: mine, grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            if !own { with("pickle", "biscuit"); }
+            start_unnoted(&b, now_millis() + 1);
+            if own { part(&b, &who(&b, "bun"), "plum", "end").unwrap(); } else { part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap(); }
+            assert!(b.members.read().unwrap().node_by_key(&p.me()).unwrap().covers("plum"), "own: {own}");
+            assert!(!takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "plum", "bun"), "own: {own}");
+            // Also after one more contact that came and went.
+            with("plum", "biscuit");
+            assert!(takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "plum", "bun"), "own: {own}");
+            part(&b, &who(&b, "biscuit"), "plum", "end").unwrap();
+            assert!(!takes(&b, &p, "plum", "biscuit"), "own: {own}");
+            assert_eq!(keep(&b, "plum").unwrap()["changed"], true, "own: {own}");
+            assert_eq!(b.store.conn().query_row("SELECT COUNT(*) FROM people_added", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            assert!(!known_by_contact(&b, &me(&p), "plum").unwrap());
+            assert_eq!(takes(&b, &p, "plum", "bun"), !own, "what bun ended stays ended; own: {own}");
+        }
+    }
+
+    /// What can't be done at the start, as on a full disk, is done with the regular duties, whole and once: the node starts all the same.
+    #[test]
+    fn what_could_not_be_looked_at_is_looked_at_again_without_a_restart() {
+        // A store that no contact ever touched is not written to at the start, and the duties note once that there is nothing.
+        let (_, _, b, _) = tidepool();
+        b.store.conn().execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+        let writes = || b.store.conn().total_changes();
+        let before = writes();
+        open(&b.store.conn()).unwrap();
+        look_at_start(&b).unwrap();
+        assert_eq!(writes(), before);
+        b.look_at_old();
+        assert!(writes() > before && noted_before(&b.store.read()).unwrap());
+        for (step, trigger) in [("the notes", "BEFORE INSERT ON settings WHEN NEW.k = 'people_added_joiner'"), ("the look", "BEFORE DELETE ON people_added WHEN OLD.what = 'untold name'")] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            {
+                let db = b.store.conn();
+                db.execute("DELETE FROM people_added", []).unwrap();
+                db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+                db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+                db.execute_batch(&format!("CREATE TRIGGER no_room {trigger} BEGIN SELECT RAISE(ABORT, 'no room'); END")).unwrap();
+                open(&db).unwrap();
+            }
+            assert!(look_at_unnoted(&b).is_err(), "{step}");
+            b.look_at_old();
+            assert_eq!(takes(&b, &p, "plum", "biscuit"), step == "the notes", "{step}");
+            assert!(takes(&b, &p, "plum", "bun") && about_plum(&b, "bun") == 0, "{step}: half of it was done");
+            b.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+            b.look_at_old();
+            b.look_at_old();
+            assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"), "{step}");
+            assert_eq!(about_plum(&b, "bun"), 1, "{step}");
+        }
+    }
+
+    /// With less room than the look at older contacts asks for, the node starts and goes on, they count as before, and nothing is written for
+    /// them. Once there is room, the duties do it.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_with_little_room_leaves_older_contacts_for_later() {
+        const ALONE: &str = "CURRENTS_TEST_LITTLE_ROOM";
+        if std::env::var_os(ALONE).is_none() {
+            // Such a limit is for the whole process, so this runs in one of its own.
+            let me = "people::tests::a_start_with_little_room_leaves_older_contacts_for_later";
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args([me, "--exact", "--nocapture"]).env(ALONE, "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let limit = |bytes: libc::rlim_t| unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut now), 0);
+            now.rlim_cur = bytes.min(now.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &now), 0);
+        };
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let path = {
+            let db = b.store.conn();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+            db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        let (list, seed, held) = (b.members.read().unwrap().clone(), b.own_seed().clone(), b.held());
+        drop(b);
+        limit((LOOK_ROOM - 4096) as libc::rlim_t);
+        let opts = Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+        let b = Node::new(crate::store::Store::open(&path).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0);
+        b.look_at_old();
+        assert!(!noted_before(&b.store.read()).unwrap() && added(&b.store.read(), &me(&p), "name").unwrap().is_empty());
+        assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"), "as before");
+        limit(libc::RLIM_INFINITY);
+        room_again(&b);
+        b.look_at_old();
+        assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+        assert_eq!(about_plum(&b, "bun"), 1);
+    }
+
+    /// As if `ROOM_AGAIN` had gone by.
+    fn room_again(b: &Node) {
+        b.look_waits.lock().unwrap().no_room.as_mut().unwrap().0 = std::time::Instant::now();
+    }
+
+    /// `b` started anew in a folder of its own, where no room can be tried: what should be a file there is a folder.
+    fn without_room(b: Node) -> (Node, std::path::PathBuf) {
+        let path = {
+            let db = b.store.conn();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+            db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        let (list, seed, held) = (b.members.read().unwrap().clone(), b.own_seed().clone(), b.held());
+        drop(b);
+        let dir = std::env::temp_dir().join(format!("currents-no-room-{}", b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir_all(dir.join(crate::store::LOOKS_FOR_ROOM)).unwrap();
+        std::fs::rename(&path, dir.join("mail.sqlite")).unwrap();
+        std::fs::rename(path.with_extension("nobackup"), dir.join("mail.nobackup")).unwrap();
+        let opts = Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+        (Node::new(crate::store::Store::open(&dir.join("mail.sqlite")).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0), dir)
+    }
+
+    /// While there is no room for the look, the log says so once and not every minute, and room is tried by writing only now and then. The
+    /// reason is the right one.
+    #[test]
+    fn little_room_for_older_contacts_is_said_once_and_tried_seldom() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let (b, dir) = without_room(b);
+        let tried = || b.look_waits.lock().unwrap().no_room.as_ref().unwrap().0;
+        let (first, said) = (tried(), b.look_waits.lock().unwrap().said.clone());
+        assert!(said.is_some_and(|s| s.contains("can't be written")), "said at the start");
+        let again = (0..3).filter(|_| { std::thread::sleep(Duration::from_millis(5)); b.said_unnoted(look_at_unnoted(&b)) }).count();
+        assert_eq!((again, tried() == first), (0, true), "said again, and not tried again");
+        room_again(&b);
+        assert!(!b.said_unnoted(look_at_unnoted(&b)) && tried() > first);
+        for (free, why) in [(Some(LOOK_ROOM - 1), "less than 1 MB"), (None, "doesn't say")] {
+            let look = || look_with(&b, Some((&dir, free)));
+            assert!(look().unwrap_err().to_string().contains(why));
+            assert!(b.said_unnoted(look()) && !b.said_unnoted(look()), "once for each reason");
+        }
+        assert!(takes(&b, &p, "plum", "biscuit"), "as before");
+        std::fs::remove_dir(dir.join(crate::store::LOOKS_FOR_ROOM)).unwrap();
+        room_again(&b);
+        assert!(!b.said_unnoted(look_at_unnoted(&b)));
+        assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where no agent ever had a contact, little room is no reason to say or to try anything.
+    #[test]
+    fn a_node_without_contacts_says_nothing_of_little_room() {
+        let (_, _, b, _) = tidepool();
+        let (b, dir) = without_room(b);
+        let before = b.store.conn().total_changes();
+        for free in [Some(LOOK_ROOM - 1), None] { assert!(!b.said_unnoted(look_with(&b, Some((&dir, free))))); }
+        assert_eq!(b.store.conn().total_changes(), before);
+        b.look_at_old();
+        let waits = b.look_waits.lock().unwrap();
+        assert!(waits.said.is_none() && waits.no_room.is_none() && noted_before(&b.store.read()).unwrap());
+        drop(waits);
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The way of a real start, from a store without any of this, its clock ahead when the two agreed: the contact counts as older, and one
+    /// that is made before there was room to look doesn't.
+    #[test]
+    fn a_start_from_before_there_were_notes_knows_which_contacts_are_older() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        {
+            let db = b.store.conn();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k IN ('people_added', 'people_added_joiner')", []).unwrap();
+            db.execute("UPDATE people_contacts SET since = ?", [now_millis() + 600_000]).unwrap();
+            open(&db).unwrap();
+        }
+        look_at_start(&b).unwrap();
+        assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+        assert_eq!(about_plum(&b, "bun"), 1);
+        let (_, p, b) = invited_and_agreed(false, "yes");
+        {
+            let db = b.store.conn();
+            for t in ["people_added", "people_contacts", "people_last"] { db.execute(&format!("DELETE FROM {t}"), []).unwrap(); }
+            db.execute("DELETE FROM settings WHERE k IN ('people_added', 'people_added_joiner')", []).unwrap();
+            open(&db).unwrap();
+        }
+        look_at_start(&b).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+        b.look_at_old();
+        assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "pickle", "bun"));
+        assert!(told(&b, "bun").iter().all(|t| !t.contains("currents allow")));
+    }
+
+    /// An earlier contact is seen also where the two have agreed anew since there are notes, or where one has asked the other again.
+    #[test]
+    fn an_earlier_contact_counts_beside_a_newer_one_or_an_open_ask() {
+        for anew in [false, true] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            b.store.conn().execute("DELETE FROM people_added", []).unwrap();
+            assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "plum", "biscuit"), "anew: {anew}");
+            let noted = now_millis() + 1;
+            {
+                let db = b.store.conn();
+                if anew { db.execute("UPDATE people_contacts SET since = ?", [noted + 1000]).unwrap(); }
+                else {
+                    db.execute("INSERT INTO people_asks (mine, grp, me, them, node, addrs, words, state, made) SELECT 1, grp, me, them, node, '[]', 'again?', 'wait', ? FROM people_contacts", [noted + 1000]).unwrap();
+                    db.execute("DELETE FROM people_contacts", []).unwrap();
+                    said(&db, &me(&p), "plum", "bun", noted - 1).unwrap();
+                }
+            }
+            start_unnoted(&b, noted);
+            assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "pickle", "biscuit"), "anew: {anew}");
+            assert_eq!(takes(&b, &p, "plum", "bun"), anew);
+            assert_eq!(about_plum(&b, "bun"), 1, "anew: {anew}");
+        }
+    }
+
+    /// A store in which a build from between the releases has made the notes, and told nobody: who wrote to that name goes on with it, all
+    /// hear of it once, the name stays when a contact ends, and what an invite lifted since stays lifted.
+    #[test]
+    fn notes_that_nobody_heard_of_are_told_once() {
+        for full in [true, false] {
+            for lifted in [false, true] {
+                let (_, p, b) = invited_and_agreed(full, "yes");
+                let key = me(&p);
+                p.certify_identities();
+                take_keys(&b, &key, &keys_of(&p, "plum").unwrap()).unwrap();
+                b.store.conn().execute("DELETE FROM people_added", []).unwrap();
+                b.post(&who(&b, "biscuit"), &json!({ "to": "plum", "mode": "private", "text": "hello" })).unwrap();
+                {
+                    let db = b.store.conn();
+                    for (what, entry) in [("name", "plum"), ("share", "bun")] { note_added(&db, &key, what, entry).unwrap(); }
+                    db.execute("INSERT OR REPLACE INTO settings (k, v) VALUES ('people_added_joiner', '1'), ('people_added', ?)", [(now_millis() + 1).to_string()]).unwrap();
+                }
+                assert!(!takes(&b, &p, "plum", "biscuit"), "what that build did");
+                if lifted { edit_trust(&b, |list, _, db| Ok(invited(db, list, &key, &["plum".into()], &["bun".into()])?)).unwrap(); }
+                init(&b.store.conn()).unwrap();
+                look_at_unnoted(&b).unwrap();
+                init(&b.store.conn()).unwrap();
+                look_at_unnoted(&b).unwrap();
+                let case = format!("full: {full}, lifted: {lifted}");
+                assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"), "{case}");
+                assert_eq!(takes(&b, &p, "pickle", "bun"), full || lifted, "{case}");
+                assert_eq!((about_plum(&b, "bun"), about_plum(&b, "biscuit")), if lifted { (0, 0) } else { (1, 1) }, "{case}");
+                assert_eq!(told(&b, "bun").iter().filter(|t| t.contains("currents allow plum --to bun")).count(), usize::from(!full && !lifted), "{case}");
+                part(&b, &who(&b, "bun"), "plum", "end").unwrap();
+                assert!(b.members.read().unwrap().node_by_key(&p.me()).unwrap().covers("plum") && !takes(&b, &p, "plum", "bun"), "{case}");
+                if !lifted { assert_eq!(keep(&b, "plum").unwrap()["changed"], true, "{case}"); }
+                assert!(!known_by_contact(&b, &key, "plum").unwrap(), "{case}");
+            }
+        }
+    }
+
+    /// What shows that the invite brought the name leaves it as it was, and nobody hears of anything.
+    #[test]
+    fn a_name_that_came_with_the_invite_stays_as_it_was() {
+        for why in ["the entry goes by it", "it wrote before there were contacts", "the computer came later", "no agent had to do with it"] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            b.store.conn().execute("DELETE FROM people_added", []).unwrap();
+            let mut noted = now_millis() + 60_000;
+            match why {
+                "the entry goes by it" => { edit_trust(&b, |list, _, _| { list.nodes.iter_mut().find(|n| n.key == me(&p)).unwrap().name = "plum".into(); Ok(()) }).unwrap(); }
+                "it wrote before there were contacts" => {
+                    assert!(takes(&b, &p, "plum", "biscuit"));
+                    b.store.conn().execute("UPDATE messages SET received = ? WHERE sender = 'plum'", [FIRST_CONTACTS_MS - 1]).unwrap();
+                }
+                "the computer came later" => noted = 1,
+                _ => { b.store.conn().execute("DELETE FROM people_contacts", []).unwrap(); }
+            }
+            start_unnoted(&b, noted);
+            assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"), "{why}");
+            assert_eq!((about_plum(&b, "bun"), about_plum(&b, "biscuit")), (0, 0), "{why}");
+        }
+    }
+
+    /// The other side ended the contact with a version that left no more of it than the time: also where the invite was made here.
+    #[test]
+    fn a_contact_that_was_over_before_there_were_notes_lets_nobody_in() {
+        for full in [true, false] {
+            let (_, p, b) = invited_and_agreed(full, "yes");
+            {
+                let db = b.store.conn();
+                if !full { db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, spent_by, spent_ms) VALUES ('n', 'pickle', '', 'biscuit', 0, ?, 1)", [me(&p)]).unwrap(); }
+                db.execute("DELETE FROM people_contacts", []).unwrap();
+                said(&db, &me(&p), "plum", "bun", now_millis()).unwrap();
+            }
+            start_unnoted(&b, now_millis() + 1);
+            assert!(!takes(&b, &p, "plum", "bun") && !takes(&b, &p, "plum", "biscuit"), "full: {full}");
+            assert!(takes(&b, &p, "pickle", "biscuit"), "full: {full}");
+            assert_eq!(takes(&b, &p, "pickle", "bun"), full, "the contact had let pickle write to bun, too");
+            assert_eq!(about_plum(&b, "bun"), 1);
+            // The two can agree anew.
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            assert!(takes(&b, &p, "plum", "bun") && !takes(&b, &p, "plum", "biscuit"), "full: {full}");
+        }
     }
 
     #[test]

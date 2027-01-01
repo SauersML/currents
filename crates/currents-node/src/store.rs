@@ -863,8 +863,16 @@ struct Consents {
     yes: HashMap<String, String>,
     /// The keys each of them counts for.
     keys: HashMap<String, HashSet<String>>,
-    /// The keys of computers: a letter is sealed to its readers' computers, too, and they agree to nothing.
-    nodes: HashSet<String>,
+    known: Known,
+}
+
+/// Which keys are whose. A letter is sealed to its readers' computers, too, and they agree to nothing.
+#[derive(Default)]
+pub(crate) struct Known {
+    /// Computers, by the trust list and the certificates that count. `UI_SHOWN` finds those that are no longer in either.
+    pub nodes: HashSet<String>,
+    /// Every key that a certificate, a key event log or the trust list gives to an agent, ever: such a key needs a yes, also if a computer has it, too.
+    pub agents: HashSet<String>,
 }
 
 impl Consents {
@@ -882,15 +890,17 @@ impl Consents {
 
     fn says_yes(&self, name: &str, key: &str) -> bool { self.keys.get(&norm(name)).is_some_and(|k| k.contains(key)) }
 
-    fn may_read(&self, key: &str) -> bool { self.nodes.contains(key) || self.keys.values().any(|k| k.contains(key)) }
+    fn may_read(&self, key: &str) -> bool { self.known.nodes.contains(key) && !self.known.agents.contains(key) || self.keys.values().any(|k| k.contains(key)) }
 }
 
 /// Whether a node view may show a row of `messages`: its sender's yes counts for the key that wrote it, and of private mail every reader's name has
-/// a yes and every key it was sealed or granted to is one that a yes counts for. So a key that nobody here knows hides it. (`audience` leaves out the
-/// keys whose agents here don't see the letter.) A notice of this node has no writer and needs its reader alone.
+/// a yes and every key it was sealed or granted to is one that a yes counts for. So a key that nobody here knows hides it. A computer's key needs
+/// none, also once it is off the trust list: it has written into the network or said that it takes receipts. (`audience` leaves out the keys whose agents
+/// here don't see the letter.) A notice of this node has no writer and needs its reader alone.
 const UI_SHOWN: &str = "((sender_sub LIKE 'node:%' OR says_yes(sender, agent_key)) AND (mode != 'private' OR (names_say_yes(readers) \
-    AND NOT EXISTS (SELECT 1 FROM json_each(audience) a WHERE NOT may_read(a.value)) \
-    AND NOT EXISTS (SELECT 1 FROM grants g WHERE g.env_id = messages.env_id AND NOT may_read(g.key)))))";
+    AND NOT EXISTS (SELECT 1 FROM (SELECT value AS k FROM json_each(audience) UNION ALL SELECT g.key FROM grants g WHERE g.env_id = messages.env_id) \
+        WHERE NOT may_read(k) AND (is_agents(k) OR NOT EXISTS (SELECT 1 FROM messages w WHERE w.node = k) \
+                                                   AND NOT EXISTS (SELECT 1 FROM receipt_nodes_first n WHERE n.node = k))))))";
 /// Whether the rows of `grants` count. Not as long as some of an older version are there that nobody looked at
 /// (`Node::sort_grants`): every query that lets somebody read by them asks this (`grants_count()`).
 type GrantsCount = std::sync::Arc<std::sync::atomic::AtomicBool>;
@@ -4223,6 +4233,8 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent, grants: 
     })?;
     let c = consent.clone();
     db.create_scalar_function("may_read", 1, FunctionFlags::SQLITE_UTF8, move |x| Ok(c.read().unwrap().may_read(x.get_raw(0).as_str()?)))?;
+    let c = consent.clone();
+    db.create_scalar_function("is_agents", 1, FunctionFlags::SQLITE_UTF8, move |x| Ok(c.read().unwrap().known.agents.contains(x.get_raw(0).as_str()?)))?;
     Ok(())
 }
 
@@ -4457,8 +4469,15 @@ impl Store {
         self.consent.write().unwrap().look(&self.aliases);
     }
 
-    /// The keys of the computers known here (`Consents`).
-    pub fn set_node_keys(&self, nodes: HashSet<String>) { self.consent.write().unwrap().nodes = nodes; }
+    pub(crate) fn set_known(&self, known: Known) { self.consent.write().unwrap().known = known; }
+
+    /// Every key that a certificate here was made out for, also one that was taken back.
+    pub fn cert_keys(&self) -> Result<HashSet<String>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT DISTINCT key FROM certs")?;
+        let keys = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
+    }
 
     /// Whether a node view may show this row (`UI_SHOWN`).
     pub fn ui_shown(&self, r: &Row) -> Result<bool> {
@@ -6176,7 +6195,8 @@ mod tests {
             params![currents_core::b64u(&currents_core::random_bytes::<9>()), at, format!("{{\"ui_consent\":{yes}}}"), key]).unwrap();
         let path = dir.join("store");
         let s = Store::open(&path)?;
-        s.set_node_keys(HashSet::from(["knode".to_string()]));
+        let known = |agents: &[&str]| Known { nodes: HashSet::from(["knode".to_string()]), agents: agents.iter().map(|k| k.to_string()).collect() };
+        s.set_known(known(&[]));
         let open = |k: &str| put(&s, Some(k), "agent:alice", "members", "", &[]);
         let private = |keys: &[&str]| put(&s, Some("k1"), "agent:alice", "private", ",alice,bob,", keys);
         let (first, second) = (open("k1"), open("k2"));
@@ -6196,6 +6216,15 @@ mod tests {
         assert!(s.ui_shown(&whole)?, "a computer's own key agrees to nothing and hides nothing");
         assert!(!s.ui_shown(&private(&["k1", "kbob", "kbob2"]))?, "two keys of one name, and one said yes");
         assert!(!s.ui_shown(&private(&["k1", "kbob", "kunknown"]))?, "a key that nobody here has a name for");
+        // Computers that nothing names any more: one wrote a letter into the network, one takes receipts.
+        let old = [private(&["k1", "kbob", "kwrote"]), private(&["k1", "kbob", "ktakes"])];
+        assert!(!s.ui_shown(&old[0])? && !s.ui_shown(&old[1])?, "nothing says yet that they are computers");
+        s.conn().execute("UPDATE messages SET node = 'kwrote' WHERE env_id = ?", [&first.env_id])?;
+        s.conn().execute("INSERT INTO receipt_nodes_first (node, first) VALUES ('ktakes', 1)", [])?;
+        assert!(s.ui_shown(&old[0])? && s.ui_shown(&old[1])?, "off the list, the letters still show");
+        s.set_known(known(&["kwrote", "ktakes", "knode"]));
+        assert!(!s.ui_shown(&old[0])? && !s.ui_shown(&old[1])? && !s.ui_shown(&whole)?, "an agent's key needs a yes, whatever else it is");
+        s.set_known(known(&[]));
         s.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, 'kbob2', '', '', 't')", [&whole.env_id])?;
         assert!(!s.ui_shown(&whole)?, "granted later to another key");
         // A notice of this node is for its reader alone.

@@ -788,8 +788,8 @@ impl Node {
         self.publish(self.accepted(&members));
     }
 
-    /// Who `list` accepts, by what the store holds now, and the keys of all computers in it. For `publish`, with `refreshing` held across both.
-    fn accepted(&self, list: &MemberList) -> (Vec<Agent>, crate::kel::KelView, HashSet<String>) {
+    /// Who `list` accepts, by what the store holds now, and which keys are known to be computers' and agents'. For `publish`, with `refreshing` held across both.
+    fn accepted(&self, list: &MemberList) -> (Vec<Agent>, crate::kel::KelView, crate::store::Known) {
         let certs = self.store.certs_at(None, i64::MAX).unwrap_or_else(|e| {
             tracing::error!("reading certificate state: {e:#}");
             vec![]
@@ -798,11 +798,18 @@ impl Node {
         let base = list.agents(&certs, &|_| None, i64::MAX);
         let agents = self.kel_roster(&view, list, base, &certs);
         let nodes = list.node_keys().iter().chain(agents.iter().flat_map(|a| &a.homes)).map(fmt_key).collect();
-        (agents, view, nodes)
+        let mut held = self.store.cert_keys().unwrap_or_else(|e| {
+            tracing::error!("reading certificate state: {e:#}");
+            certs.iter().map(|c| c.key.clone()).collect()
+        });
+        held.extend(view.keys.iter().cloned());
+        held.extend(agents.iter().map(|a| fmt_key(&a.key)));
+        held.extend(list.members.iter().filter_map(|m| parse_key(&m.key).ok()).map(|k| fmt_key(&k)));
+        (agents, view, crate::store::Known { nodes, agents: held })
     }
 
     /// Reads nothing from the store: requests wait for the roster's lock. Nor the list, which whoever calls this may hold for a write.
-    fn publish(&self, (agents, view, nodes): (Vec<Agent>, crate::kel::KelView, HashSet<String>)) {
+    fn publish(&self, (agents, view, known): (Vec<Agent>, crate::kel::KelView, crate::store::Known)) {
         let aliases = view.states.values().filter_map(|s| {
             let signing = fmt_key(&s.signing_key()?.id());
             Some((signing, s.eras.iter().map(|e| fmt_key(&e.key.id())).collect()))
@@ -810,7 +817,7 @@ impl Node {
         let mut roster = self.roster.write().unwrap();
         *roster = agents;
         self.store.set_aliases(aliases);
-        self.store.set_node_keys(nodes);
+        self.store.set_known(known);
         *self.kel.write().unwrap() = view;
         self.trust.send_modify(|g| *g += 1);
     }

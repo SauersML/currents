@@ -177,6 +177,8 @@ pub struct KelView {
     pub states: HashMap<String, State>,
     /// Names that the trust file pins to a later step (`kel_sn`) of a log that is not here: no key signs for them until it is.
     pub behind: HashSet<String>,
+    /// Every key that a log here gives to an agent, also one whose name the trust file gives to another key.
+    pub keys: HashSet<String>,
 }
 
 impl KelView {
@@ -274,6 +276,7 @@ impl Node {
         for (lname, aid) in bound {
             let state = self.store.kel_log(&aid).and_then(|log| log.resolve(&aid, now));
             let floor = list.member_by_name(&lname).filter(|m| m.aid.as_deref() == Some(&kel::fmt_aid(&aid))).and_then(|m| m.kel_sn);
+            if let Ok(s) = &state { out.keys.extend(s.eras.iter().map(|e| fmt_key(&e.key.id()))); }
             let mut s = match state {
                 Ok(s) if norm(&s.name) == lname => s,
                 other => {

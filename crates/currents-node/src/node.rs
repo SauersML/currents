@@ -1731,7 +1731,7 @@ impl Node {
             || !self.store.not_out([&r.env_id])?.is_empty() || !self.store.screen_rows(who, std::slice::from_mut(&mut r))?.is_empty() {
             return Err(ApiError::new(409, "not sent: only your own private letters already sent from here can go again"));
         }
-        let n = crate::store::Number { agent: who.key.clone(), number: format!("resend:{}", r.env_id), what: r.env_id.clone() };
+        let n = crate::store::Number { agent: who.key.clone(), number: crate::shut::again_number(&r.env_id), what: r.env_id.clone() };
         if let Some(row) = self.sent_already(who, &n)? { return Ok(self.answered_again(who, row, vec![])); }
         self.ready_to_resend(&r)?;
         let original = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default();

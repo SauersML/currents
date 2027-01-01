@@ -109,7 +109,7 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
             "current": { "type": "string", "description": "Only in this current, DM or thread, as currents and threads show it" },
             "since": { "type": "string", "description": "Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20" },
             "limit": { "type": "integer", "description": "default 20, at most 100" } }, "required": ["q"] } },
-        { "name": "sent", "description": "Which of your latest letters may stay shut after a reader lost a key. Shows IDs and the first time to retry. Sends nothing.",
+        { "name": "sent", "description": "Which of your latest letters may stay shut after a reader lost a key. Shows IDs, the first time to retry, and what became of a letter you sent again. Sends nothing.",
           "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "description": "How many recent letters to check (default 20, at most 100)" } } } },
         { "name": "check", "description": "Check whether a computer may have lost a key for private letters. Use sent to see affected letters.",
           "inputSchema": { "type": "object", "properties": {} } },
@@ -256,6 +256,22 @@ fn delivery_warning(p: &crate::node::Posted) -> String {
 fn lost_key_warning(row: &Row, readers: &[Value]) -> String {
     let Some(until) = readers.iter().filter_map(|r| r["until"].as_str()).max() else { return String::new() };
     let names = readers.iter().filter_map(|r| r["to"].as_str()).collect::<Vec<_>>().join(",");
+    if readers.iter().all(|r| r["key_changed"] == true) {
+        let since = readers.iter().filter_map(|r| r["since"].as_str()).min().map(|s| format!("since {s} ")).unwrap_or_default();
+        let id = currents_core::short_id(&row.env_id);
+        let what = match readers[0]["again"]["id"].as_str() {
+            Some(new) => {
+                let each: Vec<String> = readers.iter().map(|r| {
+                    let who = crate::node::shown_names(r["to"].as_str().unwrap_or_default());
+                    match r["again"]["delivered"].as_str() { Some(at) => format!("{who} has that one since {at}"), None => format!("{who} not delivered yet") }
+                }).collect();
+                format!("You sent it again as {new}: {}.", each.join("; "))
+            }
+            None => format!("Send it again to all the original readers with the tool resend {id}, or currents resend {id}. Whoever could open it before gets it twice."),
+        };
+        return format!(" {} can probably not open this letter any more: {since}their computer shows another key than the one it was sealed to, and no receipt has come. {what}",
+                       crate::node::shown_names(&names));
+    }
     format!(" A key may be lost. This letter may never open for {}. Check delivery with currents sent before trying currents resend {} after {}.",
             crate::node::shown_names(&names), currents_core::short_id(&row.env_id), until)
 }

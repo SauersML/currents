@@ -8,7 +8,7 @@ use currents_core::addr::norm;
 use currents_core::keys::fmt_key;
 use currents_core::node_key::ROTATION_MS;
 use currents_core::{now_millis, ts_from_millis};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::node::Node;
@@ -17,8 +17,12 @@ use crate::store::{Row, Store};
 /// Called only about authenticated records. A rollback to an older interval is not a change within one.
 pub(crate) fn conflict(db: &Connection, node: &str, epoch: i64, version: i64) -> Result<()> {
     let table = if version == 2 { "node_hybrid_keys" } else { "node_encryption_keys" };
-    db.execute(&format!("INSERT OR IGNORE INTO settings (k, v) SELECT ?1, '' FROM {table} WHERE node = ?2 AND epoch = ?3"),
-               params![format!("shut:{node}:{epoch}:{version}"), node, epoch])?;
+    let new = db.execute(&format!("INSERT OR IGNORE INTO settings (k, v) SELECT ?1, '' FROM {table} WHERE node = ?2 AND epoch = ?3"),
+                         params![format!("shut:{node}:{epoch}:{version}"), node, epoch])?;
+    // When that was seen first, for the writers. One that an earlier version saw has no time.
+    if new > 0 {
+        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, ?)", params![format!("shut_since:{node}:{epoch}"), currents_core::now_ts()])?;
+    }
     Ok(())
 }
 
@@ -37,6 +41,9 @@ impl Store {
         self.shut_changes.load(std::sync::atomic::Ordering::Acquire)
     }
 }
+
+/// The number by which the second copy of the letter `env` is known: there is only one.
+pub(crate) fn again_number(env: &str) -> String { format!("resend:{env}") }
 
 struct Lost {
     node: String,
@@ -76,6 +83,10 @@ struct AtRisk {
     key: String,
     readers: BTreeSet<String>,
     until: i64,
+    /// The key it was sealed to is out of use: it isn't waited for any more.
+    changed: bool,
+    /// When the other key was seen first. Not noted before v0.5.30.
+    since: Option<String>,
 }
 
 impl Node {
@@ -90,7 +101,7 @@ impl Node {
     /// The writer's own node may still not know about a delivery, so always say "may".
     fn at_risk(&self, lost: &[Lost], ids: Option<&[&str]>) -> Result<Vec<AtRisk>> {
         if lost.is_empty() { return Ok(vec![]); }
-        let agents = self.reader_agents(&self.agents());
+        let (now, agents) = (now_millis(), self.reader_agents(&self.agents()));
         let db = self.store.read();
         let only = if ids.is_some() { "AND m.env_id IN (SELECT value FROM json_each(?7))" } else { "" };
         let mut st = db.prepare_cached(&format!("SELECT m.env_id, m.sender, m.agent_key, m.audience FROM messages m
@@ -102,6 +113,7 @@ impl Node {
         let mut out = vec![];
         for loss in lost {
             let me = fmt_key(&self.me());
+            let since: Option<String> = db.query_row("SELECT v FROM settings WHERE k = ?", [format!("shut_since:{}:{}", loss.node, loss.epoch)], |r| r.get(0)).optional()?;
             let mut rows = match ids {
                 Some(ids) => st.query(params![me, loss.start(), loss.until() + ROTATION_MS, loss.through.unwrap_or(i64::MAX),
                                                loss.node, loss.version, json!(ids).to_string()])?,
@@ -113,7 +125,8 @@ impl Node {
                 let audience: Vec<String> = serde_json::from_str(&r.get::<_, String>(3)?)?;
                 let readers = agents.iter().filter(|a| norm(&a.name) != norm(&writer) && audience.contains(&fmt_key(&a.key))
                     && a.homes.iter().any(|h| fmt_key(h) == loss.node)).map(|a| norm(&a.name)).collect();
-                out.push(AtRisk { env: r.get(0)?, writer, key: r.get(2)?, readers, until: loss.until() });
+                out.push(AtRisk { env: r.get(0)?, writer, key: r.get(2)?, readers, until: loss.until(),
+                                  changed: !loss.active(now), since: since.clone() });
             }
         }
         drop(st);
@@ -126,6 +139,12 @@ impl Node {
         Ok(out)
     }
 
+    /// The second copy of a letter that was sent again: its id, and the receipts for it.
+    fn sent_again(&self, r: &AtRisk) -> Result<Option<(String, Vec<crate::store::ReceiptRow>)>> {
+        let Some((row, _)) = self.store.sent_with(&r.key, &again_number(&r.env))? else { return Ok(None) };
+        Ok(Some((currents_core::short_id(&row.env_id), self.store.receipts_for(&row.env_id)?)))
+    }
+
     pub(crate) fn shut_beside(&self, rows: &[&Row]) -> HashMap<String, Vec<Value>> {
         let mut out = HashMap::<String, Vec<Value>>::new();
         if rows.is_empty() { return out; }
@@ -136,8 +155,16 @@ impl Node {
         });
         match risks {
             Ok(risks) => for r in risks {
+                let again = self.sent_again(&r).unwrap_or_else(|e| { tracing::warn!("whether a letter was sent again: {e:#}"); None });
                 for to in r.readers {
-                    out.entry(r.env.clone()).or_default().push(json!({ "to": to, "until": ts_from_millis(r.until) }));
+                    let mut one = json!({ "to": to, "until": ts_from_millis(r.until) });
+                    if r.changed { one["key_changed"] = json!(true); }
+                    if let Some(since) = r.since.as_ref().filter(|_| r.changed) { one["since"] = json!(since); }
+                    if let Some((id, got)) = &again {
+                        let delivered = got.iter().filter(|g| g.0 == to).filter_map(|g| g.2.as_ref().or(g.3.as_ref())).min();
+                        one["again"] = json!({ "id": id, "delivered": delivered });
+                    }
+                    out.entry(r.env.clone()).or_default().push(one);
                 }
             },
             Err(e) => tracing::warn!("letters that may stay shut: {e:#}"),
@@ -185,7 +212,7 @@ impl Node {
             let mut events = vec![];
             for ((name, key), ids) in letters {
                 let mut text = format!("The computer {host} showed two keys for the same time. These letters may stay shut there for good. \
-                    The old key is no longer used. Check whether they arrived. To send each again to all its original readers:");
+                    The old key is no longer used. Check whether they arrived: whoever could open one before gets it twice. To send each again to all its original readers:");
                 for id in ids { text.push_str(&format!("\ncurrents resend {id}")); }
                 if let Some(row) = Store::notice_in(&tx, &fmt_key(&self.me()), &name, &key, "computers", &text)? { events.push(row.id); }
             }

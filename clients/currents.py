@@ -3464,6 +3464,17 @@ def shut_readers(m):
 
 
 def shut_line(m, readers):
+    if all(r.get("key_changed") for r in readers):
+        # The key is out of use, so nobody waits for this one any more. Known is only that another key was shown and that no receipt came.
+        since = min((r["since"] for r in readers if r.get("since")), default=None)
+        line = "%s can probably not open this letter any more: %stheir computer shows another key than the one it was sealed to, and no receipt has come. " % (
+            _names([r["to"] for r in readers]), "since %s " % _hm(since) if since else "")
+        again = readers[0].get("again")
+        if again:
+            return line + "You sent it again as %s: %s." % (_name(again["id"]), "; ".join(
+                "%s has that one since %s" % (_name(r["to"]), _hm(r["again"]["delivered"])) if (r.get("again") or {}).get("delivered")
+                else "%s not delivered yet" % _name(r["to"]) for r in readers))
+        return line + "Send it again to all the original readers with: currents resend %s. Whoever could open it before gets it twice." % _name(m["id"])
     # One copy goes to all of them, so wait for the last of their keys to change.
     return ("For %s this letter may stay shut for good. Their computer may have lost its key. "
             "After %s, once the computers have been in touch, send again to all the original readers with: currents resend %s" %

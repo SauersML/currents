@@ -92,6 +92,9 @@ def main():
         must("moss", "current", "new", "tidepool", "--people-only", "@bun", "@plum")
         for who in ("bun", "plum"):
             must(who, "people", "me", "I am %s" % who)
+        # The list goes from one computer to the next, and an older node asks for it seldom.
+        got, t = wait_for(lambda: "I am plum" in cl("bun", "people")[1], timeout=240, every=3)
+        check("bun finds plum", got, "%.0fs" % t)
         if not must("bun", "people", "ask", "plum", "shall we write?"):
             for who in ("moss", "bun", "plum"):
                 print(who, cl(who, "people")[1], cl(who, "current", "info", "moss/tidepool")[1], cl(who, "read", "--peek", "--latest", "20")[1][-1500:], sep="\n", flush=True)

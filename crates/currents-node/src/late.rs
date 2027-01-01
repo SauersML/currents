@@ -1820,6 +1820,43 @@ pub(crate) mod tests {
         assert_eq!(mac.current_view(&bob, PLAN).unwrap()["not_reached"][0]["name"], "dana.lab", "and it is said");
     }
 
+    /// dana adds somebody, and h.bob adds ops.carol without having heard of it, more than five minutes later. What h.bob hands on can't
+    /// hold dana's add. dana's computer does: else ops.carol's never learns of that member. What dana wrote then stays where it was.
+    #[test]
+    fn whoever_is_added_hears_of_an_add_that_crossed_with_its_own() {
+        let (mac, pod, ops, bob, dana) = three();
+        hold(&ops, "ops.carol", &Seed::generate());
+        ops.certify_identities();
+        for n in [&mac, &pod] {
+            for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = n.take_cert(&c); }
+            for r in ops.kem_records(None) { n.store.put_identity_kem(&r, false).unwrap(); }
+        }
+        for c in pod.store.certs_at(None, i64::MAX).unwrap() { let _ = ops.take_cert(&c); }
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        let before = pod.store.last_id().unwrap();
+        pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
+        let early = post(&pod, &dana, "ten minutes ago");
+        let ago = currents_core::ts_from_millis(currents_core::now_millis() - 600_000);
+        pod.store.conn().execute("UPDATE messages SET ts = ?, received = received - 600000 WHERE id > ?", rusqlite::params![ago, before]).unwrap();
+        mac.current_add(&bob, PLAN, &["ops.carol".into()]).unwrap();
+        for (from, to) in [(&mac, &pod), (&mac, &ops), (&pod, &ops), (&pod, &mac)] { hand_on(from, to); }
+        let member = |n: &Node, name: &str| n.current_state(PLAN).unwrap().is_some_and(|s| s.is_member(name));
+        assert!(member(&ops, "ops.carol") && member(&pod, "ops.carol") && member(&mac, "dana.lab"));
+        assert!(!member(&ops, "dana.lab"), "its add is shut there");
+        look(&pod);
+        hand_on(&pod, &ops);
+        assert!(member(&ops, "dana.lab"));
+        assert_eq!(ops.store.row_of(&early).unwrap().unwrap().mode, "sealed");
+        // What h.bob's add knew of, h.bob has handed on: dana's computer does so once more for nobody.
+        let sent = count(&pod, "kind = 'grant'");
+        look(&pod);
+        mac.current_add(&bob, PLAN, &["ops.heron".into()]).unwrap();
+        hand_on(&mac, &pod);
+        look(&pod);
+        assert_eq!(count(&pod, "kind = 'grant'"), sent);
+    }
+
     /// The date in an add is its writer's word: by somebody who has left, say, and dated before that.
     #[test]
     fn an_add_dated_back_opens_nothing_from_before_it_came() {

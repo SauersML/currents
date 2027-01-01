@@ -552,9 +552,28 @@ impl Node {
         peers.is_empty() || (all || since.elapsed() > HEAR) && peers.iter().any(heard)
     }
 
+    /// The changes that whoever `add` brought in needs for the list of members and didn't get with it, as it didn't come after them: an
+    /// add of somebody who is in there, and the end of a stay whose add it did get. A change is signed as a whole, so its text and
+    /// whoever else it names go with it.
+    fn needed(&self, current: &str, add: &Added, posts: &crate::guest::Posts) -> Result<HashSet<String>, ApiError> {
+        let Some(state) = self.current_state(current)? else { return Ok(HashSet::new()) };
+        let steps: Vec<(String, String, Event)> = self.store.event_steps(current)?.iter()
+            .filter_map(|s| Some((s.0.clone(), s.2.clone(), Meta::stored(&s.3).ok()?.event?))).collect();
+        let got: HashSet<&str> = steps.iter().map(|s| s.0.as_str())
+            .filter(|id| *id == add.env || crate::guest::descends(posts, &[add.env.as_str()], id) == Some(true)).collect();
+        let knows = |n: &str| steps.iter().any(|(id, _, e)| got.contains(id.as_str()) && e.added().iter().any(|a| same(a, n)));
+        Ok(steps.iter().filter(|(id, by, e)| !got.contains(id.as_str()) && match e {
+            Event::Create { .. } => true,
+            Event::Add { members } => members.iter().any(|n| state.is_member(n)),
+            Event::Remove { members } => members.iter().any(|n| knows(n)),
+            Event::Leave {} => knows(by),
+            Event::Topic { .. } | Event::Vouch { .. } => false,
+        }).map(|(id, ..)| id.clone()).collect())
+    }
+
     /// What `who` wrote here after the row, or since the date, of `add`, and `agent` lacks. Without what the guard of `who` said no
     /// to. Only rows after `has`. FROM: since this date, letters and changes alike. Without it the date is the add's, and changes of
-    /// members count whatever their date, unless the add came after them: then its writer had them and has handed them on. POSTS:
+    /// members count whatever their date, as far as `agent` needs them for the list of members (`needed`). POSTS:
     /// those of the current, read once if that has to be asked.
     #[allow(clippy::too_many_arguments)]
     fn owed(&self, current: &str, who: &Caller, agent: &Agent, add: &Added, from: Option<&str>, since: &str, has: i64,
@@ -564,8 +583,8 @@ impl Node {
         let early = |r: &(i64, String, String, String)| r.0 <= add.row && r.1.as_str() < date;
         if from.is_none() && rows.iter().any(early) {
             if posts.get().is_none() { let _ = posts.set(self.store.posts_in(current)?); }
-            let posts = posts.get().expect("set above");
-            rows.retain(|r| !early(r) || crate::guest::descends(posts, &[add.env.as_str()], &r.2) != Some(true));
+            let needed = self.needed(current, add, posts.get().expect("set above"))?;
+            rows.retain(|r| !early(r) || needed.contains(&r.2));
         }
         let (now, no) = (now_ts(), self.store.late_no(current, &who.name, &key)?);
         let (mut items, mut held) = (Vec::new(), Vec::new());

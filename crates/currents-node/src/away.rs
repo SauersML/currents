@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use currents_core::addr::norm;
 use currents_core::current::{creator_of, dm_pair, Event};
 use currents_core::envelope::{Envelope, Opened};
@@ -38,6 +38,10 @@ pub(crate) const SAYS_NOTHING: &str = "";
 const BEGAN: &str = "last_exchange_began";
 /// A sign of this kind is for one current alone.
 pub(crate) const AWAY: &str = "away:";
+/// One of this kind holds nothing: those in that current are only asked, as they wrote nothing for long and may have been out of touch or not.
+pub(crate) const QUIET: &str = "quiet:";
+/// A silence that ended longer ago than this (ms) before the first start with a version that notes exchanges holds nothing.
+const SILENCE_COUNTS: i64 = 60 * 86_400_000;
 /// Whole exchanges come every few seconds: noted is one in so long (ms).
 const NOTE_EVERY: i64 = 600_000;
 
@@ -169,6 +173,13 @@ impl Store {
         })
     }
 
+    /// The last stretch of `long` ms or more in which no letter came from another computer than `me`, before one that did: its begin and its end.
+    fn last_silence(&self, me: &str, long: i64) -> Result<Option<(i64, i64)>> {
+        Ok(self.read().prepare("SELECT before, received FROM (SELECT received, lag(received) OVER (ORDER BY received) AS before FROM messages
+                WHERE day != 'local' AND NOT reads_as(node, ?1)) WHERE received - before >= ?2 ORDER BY received DESC LIMIT 1")?
+            .query_row(params![me, long], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+
     /// When the first change of `current` came.
     fn first_change_came(&self, current: &str) -> Result<Option<i64>> {
         Ok(self.read().prepare_cached("SELECT min(received) FROM messages WHERE thread = ? AND kind = 'event'")?.query_row([current], |r| r.get(0))?)
@@ -187,9 +198,21 @@ impl Store {
 }
 
 impl Node {
+    /// An earlier version noted no absence. A long time without a letter from any other computer can have been one, also if letters came since:
+    /// that holds what was there then.
+    fn silence_before(&self, now: i64) -> Result<()> {
+        let Some((since, until)) = self.store.last_silence(&fmt_key(&self.me()), self.long_ms())?.filter(|(_, until)| *until >= now - SILENCE_COUNTS) else { return Ok(()) };
+        for current in self.store.event_threads()? {
+            if self.store.first_change_came(&current)?.is_none_or(|at| at >= until) || self.others_homes(&current)?.is_none() { continue; }
+            self.store.away_sign(&current, since, now)?;
+        }
+        Ok(())
+    }
+
     /// Older nodes recorded the arrival of each letter but not every exchange. Merge the stretches of
-    /// contact with the other members' computers. Mail from outside the group cannot fill a gap.
-    fn earlier_absences(&self, now: i64) -> Result<()> {
+    /// contact with the other members' computers. Mail from outside the group cannot fill a gap. Nobody need have been
+    /// away in one, so those computers are only asked, until each has answered (`asked_for_quiet`).
+    fn quiet_before(&self, now: i64) -> Result<()> {
         let long = self.long_ms();
         let mut times: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
         let mut groups = Vec::new();
@@ -226,27 +249,46 @@ impl Node {
                 last = last.max(end);
             }
             if self.is_long(last, now) { gap = Some(last); }
-            if let Some(since) = gap { self.store.away_sign(&current, since, now)?; }
+            // While it is held all of them are asked anyway.
+            if let Some(since) = gap { if !self.store.is_held_for_a_sign(&current)? { self.store.quiet_sign(&current, since, now)?; } }
         }
         Ok(())
     }
 
     /// Called before any exchange. A v1 store already records exchanges. Until one takes place,
-    /// checking it again is harmless: the same gap cannot hold a current twice.
+    /// checking it again is harmless: the same gap is no second sign.
     pub(crate) fn begin_exchanges(&self) -> Result<()> {
         let began: Option<String> = self.store.read().prepare_cached("SELECT v FROM settings WHERE k = ?")?
             .query_row([BEGAN], |r| r.get(0)).optional()?;
         if began.as_deref() == Some("2") { return Ok(()); }
-        self.earlier_absences(now_millis())?;
+        if began.is_none() { self.silence_before(now_millis())?; }
+        self.quiet_before(now_millis())?;
         if began.is_some() { return Ok(()); }
         let me = self.me();
         let nodes: Vec<String> = self.members.read().unwrap().node_keys().iter().filter(|k| **k != me).map(fmt_key).collect();
         self.store.begin_exchanges(&fmt_key(&me), &nodes)
     }
 
+    /// The same at a start, which an error, as of a full disk, doesn't end: then it is tried again (`begin_if_due`).
+    pub(crate) fn begin_exchanges_or_later(&self) {
+        let Err(e) = self.begin_exchanges() else { return };
+        self.begin_due.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!("whether this computer missed a change of a current before this version can't be looked at now; until it can, nothing goes out in private currents: {e:#}");
+    }
+
+    /// Before a contact is noted, before something goes out in a private current, and every half minute: what failed at the start.
+    pub(crate) fn begin_if_due(&self) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.begin_due.load(Relaxed) { return Ok(()); }
+        self.begin_exchanges().context("whether this computer missed a change of a current can't be looked at now")?;
+        if self.begin_due.swap(false, Relaxed) { tracing::info!("whether this computer missed a change of a current has been looked at now"); }
+        Ok(())
+    }
+
     /// This node has all that `peer` had at `at`, letters and removals of others among it. Before that is noted, each current is judged by the
     /// contact from before. A letter alone notes nothing: it can come before a removal does.
     pub(crate) fn note_exchange(&self, peer: &PublicKey, at: i64) -> Result<()> {
+        self.begin_if_due()?;
         let (key, now) = (fmt_key(peer), now_millis());
         let last = self.store.last_exchange(&key)?;
         if last.is_some_and(|l| l <= now && at < l.saturating_add(NOTE_EVERY)) { return Ok(()); }

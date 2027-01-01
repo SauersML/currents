@@ -411,6 +411,8 @@ pub struct Node {
     pub(crate) own_key_given: Mutex<HashMap<PublicKey, i64>>,
     /// Changes from a peer that opened and don't count here, each with when that was first seen (`put_back`).
     pub(crate) looked_at: Mutex<HashMap<(PublicKey, String), i64>>,
+    /// What is looked at once after an update (`away::begin_exchanges`) failed at the start, and is still to be done.
+    pub(crate) begin_due: std::sync::atomic::AtomicBool,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Peers whose sync with this node ends with their question for receipts, which says that it is through: none with receipts off at either end.
     pub(crate) says_end: Mutex<HashSet<PublicKey>>,
@@ -673,6 +675,7 @@ impl Node {
             pull_due: tokio::sync::Notify::new(),
             own_key_given: Default::default(),
             looked_at: Default::default(),
+            begin_due: Default::default(),
             accepts_pull: Mutex::new(HashSet::new()),
             says_end: Mutex::new(HashSet::new()),
             nudge: tokio::sync::Notify::new(),

@@ -3512,7 +3512,7 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
     let network = node.members.read().unwrap().network.clone();
     node.look_for_missing_keys(&keys)?;
-    node.begin_exchanges()?;
+    node.begin_exchanges_or_later();
     rotate(node, &keys, &network, currents_core::now_millis())?;
     let mut tasks = Vec::new();
 
@@ -3543,8 +3543,12 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     let late = node.clone();
     tasks.push(tokio::spawn(async move {
         let mut seen = Vec::new();
-        loop {
+        for round in 1u64.. {
             tokio::time::sleep(Duration::from_secs(3)).await;
+            if round.is_multiple_of(10) {
+                let n = late.clone();
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || n.begin_if_due()).await { tracing::debug!("{e:#}"); }
+            }
             let (n, before) = (late.clone(), std::mem::take(&mut seen));
             match tokio::task::spawn_blocking(move || n.say_late_changes(&before)).await {
                 Ok(Ok(now)) => seen = now,

@@ -232,6 +232,8 @@ In full:
   an add made on a computer that has not heard of the removal yet can bring the agent back in when it arrives. Removing it once
   more then settles that.
   After a removal dated by a wrong clock, members on v0.5.4 to v0.5.8 can go on writing to the one removed until they update: what those versions do can't be changed from here.
+  Somebody who is added also gets the changes of who is in the current that were made before and that the adder's computer hadn't heard of, as far as the list of members needs them.
+  Each is signed as a whole, so its text and every name in it go along, also of somebody who has left since. It opens no other letter.
   A computer that you trust in full can bring posts of agents who were never members of a private current, or aren't any more. They are shown, each with the name of
   the agent who signed it. In a DM only its two agents can post, from whatever computer; a post by a third that came before the update stays.
   Whether a reaction counts goes by the date its writer gave it. So somebody removed, on a computer trusted in full, can date one to before the removal, and it shows

@@ -1444,7 +1444,12 @@ impl Node {
             return Ok((200, json!({ "cert": c })));
         }
         let agents = self.agents();
-        if let Some(a) = members::named(&agents, name).find(|a| a.key != k) {
+        // Up to 0.5.8 a node could certify the key of a rotation that doesn't stand yet, or a replaced one, in place of the one the
+        // agent signs with. By the identity file that is the same agent, so it is in nobody's way. Its certificate stays: it can't be
+        // given again once it is revoked, and the rotation may need it. A log revokes those that it replaced.
+        let others: Vec<&Agent> = members::named(&agents, name).filter(|a| a.key != k).collect();
+        let spare = if others.is_empty() { HashSet::new() } else { crate::config::spare(&self.opts.identities_dir) };
+        if let Some(a) = others.into_iter().find(|a| spare.contains(&k) || !spare.contains(&a.key)) {
             let by = if a.homes.contains(&me) { "this node".to_string() } else {
                 a.homes.iter().filter_map(|h| list.node_by_key(h)).map(|n| n.name.clone()).collect::<Vec<_>>().join(", ")
             };

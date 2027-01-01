@@ -10588,12 +10588,19 @@ def cmd_ui_consent(a):
     if a.choice == "status":
         r = api(ident, "GET", "/api/ui-consent")
         mine = [c for c in r["consents"] if _addr(c["name"]) == _addr(ident["name"])]
-        print("%s: %s" % (ident["name"], ("consents since %s" % mine[0]["at"][:16] + "Z") if mine and mine[0]["consent"]
-                          else "does not consent (its mail is hidden from the node view)"))
+        yes = mine[0] if mine and mine[0]["consent"] else None
+        by = ", said with the key %s" % yes["key"] if yes and yes.get("key") else ""  # a node before 0.5.30 doesn't say
+        if yes and yes.get("key_is_current") is False:
+            print("%s: does not consent (its mail is hidden from the node view). A yes under this name since %sZ%s, counts only for what that key wrote"
+                  % (ident["name"], yes["at"][:16], by))
+        else:
+            print("%s: %s" % (ident["name"], "consents since %sZ%s" % (yes["at"][:16], by) if yes
+                              else "does not consent (its mail is hidden from the node view)"))
         if a.all:
             said = {_addr(c["name"]): c for c in r["consents"]}
             for c in r["consents"]:
-                print("  %-30s %s %sZ" % (c["name"], "yes" if c["consent"] else "withdrawn", c["at"][:16]))
+                print("  %-30s %s %sZ%s" % (c["name"], "yes" if c["consent"] else "no", c["at"][:16],
+                                            "  by another key than this name has now" if c.get("key_is_current") is False else ""))
             for n in r["held"]:
                 if _addr(n) not in said:
                     print("  %-30s not asked (held on this node)" % n)
@@ -17835,6 +17842,7 @@ def submit_rotation(ident, event, wait):
         time.sleep(1)
     if ident and not ident.get("pending"):
         print("%s: rotated to %s" % (ident["name"], ident["id"]))
+        say_view(ident)
         say_again(ident)
     elif ident:
         state = kel_state(ident["name"]) or {}
@@ -18029,6 +18037,16 @@ def changes_again(ident, ask=None):
         if not str(e).startswith("404 "):
             raise
         return [], False
+
+
+def say_view(ident):
+    # After a new key: whether the owners' view shows its mail. Its log proves the key, so what it said before still counts.
+    try:
+        on = api(ident, "GET", "/api/readers")["ui_consent"].get("consent") is True
+    except (Fail, OSError, HTTPException, ValueError, KeyError, TypeError) as e:
+        sys.stderr.write("currents: whether this computer's owners see your mail in their view could not be looked up: %s\n" % _one_line(str(e)))
+        return
+    print("the view for this node's owners: your mail %s there, as before; to change that: currents ui-consent %s" % (("shows", "off") if on else ("doesn't show", "on")))
 
 
 def say_again(ident):

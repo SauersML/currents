@@ -788,19 +788,21 @@ impl Node {
         self.publish(self.accepted(&members));
     }
 
-    /// Who `list` accepts, by what the store holds now. For `publish`, with `refreshing` held across both.
-    fn accepted(&self, list: &MemberList) -> (Vec<Agent>, crate::kel::KelView) {
+    /// Who `list` accepts, by what the store holds now, and the keys of all computers in it. For `publish`, with `refreshing` held across both.
+    fn accepted(&self, list: &MemberList) -> (Vec<Agent>, crate::kel::KelView, HashSet<String>) {
         let certs = self.store.certs_at(None, i64::MAX).unwrap_or_else(|e| {
             tracing::error!("reading certificate state: {e:#}");
             vec![]
         });
         let view = self.kel_resolve(list);
         let base = list.agents(&certs, &|_| None, i64::MAX);
-        (self.kel_roster(&view, list, base, &certs), view)
+        let agents = self.kel_roster(&view, list, base, &certs);
+        let nodes = list.node_keys().iter().chain(agents.iter().flat_map(|a| &a.homes)).map(fmt_key).collect();
+        (agents, view, nodes)
     }
 
-    /// Reads nothing from the store: requests wait for the roster's lock.
-    fn publish(&self, (agents, view): (Vec<Agent>, crate::kel::KelView)) {
+    /// Reads nothing from the store: requests wait for the roster's lock. Nor the list, which whoever calls this may hold for a write.
+    fn publish(&self, (agents, view, nodes): (Vec<Agent>, crate::kel::KelView, HashSet<String>)) {
         let aliases = view.states.values().filter_map(|s| {
             let signing = fmt_key(&s.signing_key()?.id());
             Some((signing, s.eras.iter().map(|e| fmt_key(&e.key.id())).collect()))
@@ -808,6 +810,7 @@ impl Node {
         let mut roster = self.roster.write().unwrap();
         *roster = agents;
         self.store.set_aliases(aliases);
+        self.store.set_node_keys(nodes);
         *self.kel.write().unwrap() = view;
         self.trust.send_modify(|g| *g += 1);
     }
@@ -4108,7 +4111,7 @@ impl Node {
                     "witness": if scoped { Some(false) } else { witness.get(&n.key).copied() },
                     "reached_ago": reached.get(&n.key), "joined_ago": joined.get(&n.key).map(|ms| ago(*ms)) })
         }).collect();
-        let consent = self.store.consents()?.into_iter().find(|(n, _, _)| currents_core::addr::same(n, &who.name));
+        let consent = self.store.consents()?.into_iter().find(|c| currents_core::addr::same(&c.0, &who.name));
         let currents = self.currents(who)?;
         let private: Vec<Value> = currents.iter().filter(|r| r["kind"] != "open" && r["member"] == true).map(|r| json!({
             "id": r["id"], "label": r["label"], "kind": r["kind"], "creator": r["creator"], "history": r["history"],
@@ -4118,7 +4121,7 @@ impl Node {
         let mut r = json!({
             "name": who.name, "key": who.key, "node": me, "host": self.host_name(&me),
             "certs": certs, "pins": pins, "nodes": nodes,
-            "ui_consent": { "consent": consent.as_ref().is_some_and(|c| c.1), "at": consent.map(|c| c.2) },
+            "ui_consent": { "consent": self.store.consents_with(&who.name, &who.key), "at": consent.as_ref().map(|c| c.2.clone()), "key": consent.and_then(|c| c.3) },
             "currents": private, "open_currents": open, "rooms": private, "open_rooms": open,
             "receipts": self.receipts_setting(who)?,
             "limit": READERS_LIMIT,
@@ -4276,7 +4279,7 @@ impl Node {
                    else { "withdraws its consent to showing its mail on its node owners' read-only view" };
         let posted = self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, ..Default::default() })?;
         match self.store.consent_of(&who.name)? {
-            Some((noted, _)) if noted == consent => Ok(posted),
+            Some((noted, _)) if noted == consent && (!consent || self.store.consents_with(&who.name, &who.key)) => Ok(posted),
             _ => Err(ApiError::new(409, "this does not count: something else was said about the node view at the same time. Look at what counts now, and say it again")),
         }
     }
@@ -5252,6 +5255,19 @@ impl Node {
         Ok(self.store.current_keys(current, who, events_only)?.into_iter().map(|(env, ck)| json!({ "env": env, "ck": ck })).collect())
     }
 
+    /// Whether all who are or were in the private current agreed to the node view, each with the key that its name has now. Of one who is out of it
+    /// again that can be somebody else's: so a change that is here has to have been sealed to a key of that yes, too.
+    fn all_in_it_agreed(&self, current: &str, s: &currents_core::current::State) -> Result<bool, ApiError> {
+        let agents = self.agents();
+        let agreed = |name: &String| {
+            let mut keys = agents.iter().filter(|a| norm(&a.name) == *name).peekable();
+            keys.peek().is_some() && keys.all(|a| self.store.consents_with(name, &fmt_key(&a.key)))
+        };
+        if !s.members.keys().chain(&s.former).all(agreed) { return Ok(false); }
+        for name in &s.former { if !self.store.event_reached(current, name)? { return Ok(false); } }
+        Ok(true)
+    }
+
     /// One current as the caller sees it: kind, topic, members, creator, history, whether the caller is a member.
     pub fn current_info(&self, who: &Caller, current: &str, senders: &[String]) -> Result<Value, ApiError> {
         use currents_core::current::Kind;
@@ -5267,7 +5283,7 @@ impl Node {
             // says that there is one, and who wrote what shows of it.
             // One in a private current may have got none of them yet, so each is asked for by name.
             Some(s) if who.is_node_view() && !(self.store.events_shown(current)?
-                && (s.kind != Kind::Private || self.store.all_consent(s.members.keys().chain(&s.former)))) =>
+                && (s.kind != Kind::Private || self.all_in_it_agreed(current, &s)?)) =>
                 json!({ "id": current, "label": current, "kind": null, "topic": "", "creator": null, "history": null,
                         "members": senders, "participants": true, "member": false, "created": true }),
             Some(s) => {
@@ -6817,7 +6833,7 @@ pub(crate) mod tests {
         node.post_consent(&first, true).unwrap();
         let open = |who: &Caller, text: &str| node.post(who, &json!({ "to": "all", "mode": "members", "text": text })).unwrap().row;
         let old = open(&first, "from the first");
-        assert!(node.store.ui_shown(&old));
+        assert!(node.store.ui_shown(&old).unwrap());
         let later = Seed::generate();
         node.members.write().unwrap().members[0].key = fmt_key(&later.public());
         node.opts.identities.write().unwrap().push(("a.alice".into(), later.clone()));
@@ -6825,11 +6841,32 @@ pub(crate) mod tests {
         let second = node.verify(&agent_token(&later, &node.me())).unwrap();
         let open = |who: &Caller, text: &str| node.post(who, &json!({ "to": "all", "mode": "members", "text": text })).unwrap().row;
         let new = open(&second, "from the second");
-        assert!(!node.store.ui_shown(&new), "the second one never agreed");
+        assert!(!node.store.ui_shown(&new).unwrap(), "the second one never agreed");
+        assert!(node.store.ui_shown(&old).unwrap(), "the first one did");
         node.post_consent(&second, true).unwrap();
-        assert!(node.store.ui_shown(&new));
+        assert!(node.store.ui_shown(&new).unwrap() && !node.store.ui_shown(&old).unwrap(), "each for itself");
         node.post_consent(&second, false).unwrap();
-        assert!(!node.store.ui_shown(&new) && !node.store.ui_shown(&old), "a no counts for the name");
+        assert!(!node.store.ui_shown(&new).unwrap() && !node.store.ui_shown(&old).unwrap(), "a no counts for the name");
+    }
+
+    /// An agent's new key, which its own log proves, keeps its yes to the node view on both nodes, and its no.
+    #[test]
+    fn a_new_key_of_the_same_log_keeps_what_was_said_about_the_node_view() {
+        for yes in [true, false] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            mac.post_consent(&bob, true).unwrap();
+            if !yes { mac.post_consent(&bob, false).unwrap(); }
+            let old = mac.post(&bob, &json!({ "to": "all", "mode": "members", "text": "with the first key" })).unwrap().row;
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            let bob = crate::late::tests::new_key(&mac, &pod, now_millis() as u64, true);
+            let new = mac.post(&bob, &json!({ "to": "all", "mode": "members", "text": "with the second key" })).unwrap().row;
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            for n in [&mac, &pod] {
+                let row = |r: &Row| n.store.row_of(&r.env_id).unwrap().unwrap();
+                assert_eq!((n.store.ui_shown(&row(&old)).unwrap(), n.store.ui_shown(&row(&new)).unwrap()), (yes, yes));
+                assert_eq!(n.store.consents_with("h.bob", &bob.key), yes);
+            }
+        }
     }
 
     #[test]
@@ -9778,7 +9815,7 @@ pub(crate) mod tests {
         let id = current_with_a_letter(&mac, &pod, &bob);
         assert_eq!(offer(&mac, &pod, ""), 0);
         pod.block("dana", "h.bob", 0).unwrap();
-        pod.store.set_consent("h.bob", true, &now_ts()).unwrap();
+        pod.store.set_consent("h.bob", true, &now_ts(), &bob.key).unwrap();
         mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
         offer(&mac, &pod, "");
         let row = || pod.store.row_of(&id).unwrap().unwrap();
@@ -9804,7 +9841,7 @@ pub(crate) mod tests {
             .query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
     }
 
-    fn bob_shows(s: &Store) -> bool { s.all_consent(["h.bob".to_string()].iter()) }
+    fn bob_shows(s: &Store) -> bool { s.consents().unwrap().iter().any(|c| c.0 == "h.bob" && c.1) }
 
     /// The letters of `from` about the node view, in the order they are signed.
     fn consent_envelopes(from: &Node) -> Vec<Envelope> {
@@ -9865,7 +9902,7 @@ pub(crate) mod tests {
             let s = Store::open(&path).unwrap();
             let noted: (bool, String) = s.conn().query_row("SELECT consent, at FROM ui_consent WHERE name = 'h.bob'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
             assert_eq!(noted.0, bob_shows(&s), "it is written down, too");
-            assert_eq!(s.consents().unwrap(), [("h.bob".to_string(), noted.0, noted.1.clone())]);
+            assert_eq!(s.consents().unwrap(), [("h.bob".to_string(), noted.0, noted.1.clone(), noted.0.then(|| bob.key.clone()))]);
             noted
         };
         assert_eq!(started(Some((true, &yes.ts)), None), (false, no.ts.clone()), "the no was stored and not counted");
@@ -9898,15 +9935,15 @@ pub(crate) mod tests {
     fn a_no_to_the_node_view_counts_at_once_after_a_yes_dated_ahead() {
         let (mac, pod, _ops, bob) = sealed_net();
         let ahead = ts_from_millis(now_millis() + 5 * 60_000);
-        for n in [&mac, &pod] { assert!(n.store.set_consent("h.bob", true, &ahead).unwrap()); }
+        for n in [&mac, &pod] { assert!(n.store.set_consent("h.bob", true, &ahead, &bob.key).unwrap()); }
         assert!(mac.post_consent(&bob, false).unwrap().row.ts > ahead);
         assert_eq!(offer(&mac, &pod, ""), 0, "it goes out at once, and the other node takes it at once");
         assert!(!bob_shows(&mac.store) && !bob_shows(&pod.store));
         assert!(mac.no_to_say_again(&bob).unwrap().is_none());
         // Two hours ahead no letter can be dated after it. The other node has heard nothing of it yet.
         let far = ts_from_millis(now_millis() + 2 * 3_600_000);
-        assert!(mac.store.set_consent("h.bob", true, &far).unwrap() && bob_shows(&mac.store));
-        assert!(pod.store.set_consent("h.bob", true, &ts_from_millis(now_millis() + 6 * 60_000)).unwrap());
+        assert!(mac.store.set_consent("h.bob", true, &far, &bob.key).unwrap() && bob_shows(&mac.store));
+        assert!(pod.store.set_consent("h.bob", true, &ts_from_millis(now_millis() + 6 * 60_000), &bob.key).unwrap());
         pod.store.conn().execute("UPDATE ui_consent SET at = ?", [ts_from_millis(now_millis() - 1)]).unwrap();
         assert!(mac.post_consent(&bob, false).unwrap().row.ts < ts_from_millis(now_millis() + 1000), "its letter is dated now");
         assert_eq!((consent_letters(&mac), bob_shows(&mac.store)), (vec![false, false], false));

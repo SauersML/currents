@@ -483,7 +483,7 @@ impl Node {
         let names: Vec<String> = state.members.keys().cloned().collect();
         let (known, vouched) = self.known_in(current)?;
         let adds = self.added(current, &names)?;
-        let (mut rest, mut unmeant) = (true, Unmeant::new());
+        let (mut rest, mut unmeant, posts) = (true, Unmeant::new(), Default::default());
         // Whom a notice is due for. Not for the adds of long ago that an older version left behind: the current's page has those.
         let (mut tell, lately) = (vec![Vec::new(); mine.len()], ts_from_millis(currents_core::now_millis() - LATELY_MS));
         for name in &names {
@@ -495,9 +495,9 @@ impl Node {
                 let at = (current.to_string(), norm(&who.name), add.env.clone(), fmt_key(&agent.key));
                 // What doesn't go by itself is said: all of it, or what was written too long before the add came.
                 if meant.is_err() || add.ts < add.from && !looked.none_early.contains(&at) {
-                    let mut rows: HashSet<i64> = self.owed(current, who, agent, (add.row, &add.ts), since, 0)?.items.iter().map(|i| i.0).collect();
+                    let mut rows: HashSet<i64> = self.owed(current, who, agent, add, Some(&add.ts), since, 0, &posts)?.items.iter().map(|i| i.0).collect();
                     if meant.is_ok() {
-                        for i in self.owed(current, who, agent, (add.row, &add.from), since, 0)?.items { rows.remove(&i.0); }
+                        for i in self.owed(current, who, agent, add, Some(&add.from), since, 0, &posts)?.items { rows.remove(&i.0); }
                         if rows.is_empty() { looked.none_early.insert(at.clone()); }
                     }
                     if !rows.is_empty() {
@@ -511,7 +511,7 @@ impl Node {
                     }
                 }
                 if meant.is_err() { continue }
-                let owed = self.owed(current, who, agent, (add.row, &add.from), since, looked.has.get(&at).copied().unwrap_or(0))?;
+                let owed = self.owed(current, who, agent, add, None, since, looked.has.get(&at).copied().unwrap_or(0), &posts)?;
                 rest &= owed.held.is_empty();
                 if owed.items.is_empty() {
                     if owed.held.is_empty() { looked.has.insert(at, upto); }
@@ -553,10 +553,20 @@ impl Node {
     }
 
     /// What `who` wrote here after the row, or since the date, of `add`, and `agent` lacks. Without what the guard of `who` said no
-    /// to. Only rows after `has`.
-    fn owed(&self, current: &str, who: &Caller, agent: &Agent, add: (i64, &str), since: &str, has: i64) -> Result<Owed, ApiError> {
-        let key = fmt_key(&agent.key);
-        let rows = self.store.owed(current, who, &fmt_key(&self.me()), &agent.name, &key, add, since, has)?;
+    /// to. Only rows after `has`. FROM: since this date, letters and changes alike. Without it the date is the add's, and changes of
+    /// members count whatever their date, unless the add came after them: then its writer had them and has handed them on. POSTS:
+    /// those of the current, read once if that has to be asked.
+    #[allow(clippy::too_many_arguments)]
+    fn owed(&self, current: &str, who: &Caller, agent: &Agent, add: &Added, from: Option<&str>, since: &str, has: i64,
+            posts: &std::cell::OnceCell<crate::guest::Posts>) -> Result<Owed, ApiError> {
+        let (key, date) = (fmt_key(&agent.key), from.unwrap_or(&add.from));
+        let mut rows = self.store.owed(current, who, &fmt_key(&self.me()), &agent.name, &key, (add.row, date, from.is_none()), since, has)?;
+        let early = |r: &(i64, String, String, String)| r.0 <= add.row && r.1.as_str() < date;
+        if from.is_none() && rows.iter().any(early) {
+            if posts.get().is_none() { let _ = posts.set(self.store.posts_in(current)?); }
+            let posts = posts.get().expect("set above");
+            rows.retain(|r| !early(r) || crate::guest::descends(posts, &[add.env.as_str()], &r.2) != Some(true));
+        }
         let (now, no) = (now_ts(), self.store.late_no(current, &who.name, &key)?);
         let (mut items, mut held) = (Vec::new(), Vec::new());
         for (row, ts, env, ck) in rows {
@@ -573,7 +583,7 @@ impl Node {
         let with: Vec<Agent> = agents.iter().chain(by_vouch.then_some(agent)).cloned().collect();
         let its: Vec<PublicKey> = std::iter::once(agent.key).chain(agent.homes.iter().copied()).collect();
         if !self.kemless_keys(&members, &with, &its)?.is_empty() { return Err(ApiError::new(503, format!("{NO_KEM}{name} yet"))) }
-        let owed = self.owed(current, who, agent, (add.row, &add.from), since, 0)?;
+        let owed = self.owed(current, who, agent, add, None, since, 0, &Default::default())?;
         let mut items = Vec::new();
         for (_, env, ck) in &owed.items {
             if self.guarded(&who.name) && !self.showable(who, env)? { continue }
@@ -1825,7 +1835,7 @@ pub(crate) mod tests {
     #[test]
     fn whoever_is_added_hears_of_an_add_that_crossed_with_its_own() {
         let (mac, pod, ops, bob, dana) = three();
-        hold(&ops, "ops.carol", &Seed::generate());
+        for name in ["ops.carol", "ops.heron"] { hold(&ops, name, &Seed::generate()); }
         ops.certify_identities();
         for n in [&mac, &pod] {
             for c in ops.store.certs_at(None, i64::MAX).unwrap() { let _ = n.take_cert(&c); }
@@ -1838,7 +1848,8 @@ pub(crate) mod tests {
         pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
         let early = post(&pod, &dana, "ten minutes ago");
         let ago = currents_core::ts_from_millis(currents_core::now_millis() - 600_000);
-        pod.store.conn().execute("UPDATE messages SET ts = ?, received = received - 600000 WHERE id > ?", rusqlite::params![ago, before]).unwrap();
+        let age = || pod.store.conn().execute("UPDATE messages SET ts = ?, received = received - 600000 WHERE id > ? AND node = ?", rusqlite::params![ago, before, fmt_key(&pod.me())]).unwrap();
+        age();
         mac.current_add(&bob, PLAN, &["ops.carol".into()]).unwrap();
         for (from, to) in [(&mac, &pod), (&mac, &ops), (&pod, &ops), (&pod, &mac)] { hand_on(from, to); }
         let member = |n: &Node, name: &str| n.current_state(PLAN).unwrap().is_some_and(|s| s.is_member(name));
@@ -1850,9 +1861,10 @@ pub(crate) mod tests {
         assert_eq!(ops.store.row_of(&early).unwrap().unwrap().mode, "sealed");
         // What h.bob's add knew of, h.bob has handed on: dana's computer does so once more for nobody.
         let sent = count(&pod, "kind = 'grant'");
-        look(&pod);
+        age();
         mac.current_add(&bob, PLAN, &["ops.heron".into()]).unwrap();
         hand_on(&mac, &pod);
+        assert!(member(&pod, "ops.heron"));
         look(&pod);
         assert_eq!(count(&pod, "kind = 'grant'"), sent);
     }

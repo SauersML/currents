@@ -527,7 +527,7 @@ mod tests {
         let past = currents_core::ts_from_millis(now_millis() - 1000);
         mac.store.conn().execute("UPDATE messages SET ts = ? WHERE id = ?", params![past, held.id]).unwrap();
         assert!(mac.store.waits_here(&held.env_id).unwrap());
-        let owed = || mac.store.owed("h.bob/plan", &bob, &fmt_key(&mac.me()), "h.fig", "ed25519:fig", (0, ""), "", 0).unwrap();
+        let owed = || mac.store.owed("h.bob/plan", &bob, &fmt_key(&mac.me()), "h.fig", "ed25519:fig", (0, "", false), "", 0).unwrap();
         assert!(owed().iter().any(|o| o.2 == held.env_id));
         remove(&mac, &bob, "h.bob/plan", "dana");
         mac.release_due(now_millis() + 301_000);

@@ -4451,16 +4451,17 @@ impl Store {
 
     /// What `who` wrote in the private current `thread` at this node `node` after the row, or since the date, of `add`, not dated
     /// nor written before `since`, that is neither sealed nor granted to `key` and hasn't reached `name` with another key: (row, date,
-    /// envelope, content key). Also what waits for its time, which has a later date than now. Only rows after `has`.
+    /// envelope, content key). Also what waits for its time, which has a later date than now. Only rows after `has`. The third of `add`:
+    /// changes of who is in there whatever their date.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub fn owed(&self, thread: &str, who: &Caller, node: &str, name: &str, key: &str, add: (i64, &str), since: &str, has: i64) -> Result<Vec<(i64, String, String, String)>> {
-        let filter = format!("mode = 'private' AND kind != 'mail' AND {} AND node = ? AND lower(sender) = ? AND id > ? AND (id > ? OR ts >= ?) AND ts >= ? \
-                              AND (id > ? OR received >= ?) AND NOT EXISTS (SELECT 1 FROM json_each(audience) a WHERE reads_as(a.value, ?)) \
+    pub fn owed(&self, thread: &str, who: &Caller, node: &str, name: &str, key: &str, add: (i64, &str, bool), since: &str, has: i64) -> Result<Vec<(i64, String, String, String)>> {
+        let filter = format!("mode = 'private' AND kind != 'mail' AND {} AND node = ? AND lower(sender) = ? AND id > ? \
+                              AND ((? AND kind = 'event') OR ((id > ? OR ts >= ?) AND ts >= ? AND (id > ? OR received >= ?))) AND NOT EXISTS (SELECT 1 FROM json_each(audience) a WHERE reads_as(a.value, ?)) \
                               AND NOT EXISTS (SELECT 1 FROM grants o WHERE o.env_id = messages.env_id AND reads_as(o.key, ?)) \
                               AND instr(coalesce(readers, ''), ?) = 0", visible_sql(who));
         // What waited for its time is dated later than it was written. The row says it where the date of the join is ahead of this clock.
         let written = currents_core::parse_ts(since).unwrap_or(0);
-        let keys = self.content_keys(&filter, params![thread, format!(",{},", norm(&who.name)), who.key, who.key, node, norm(&who.name), has, add.0, add.1, since,
+        let keys = self.content_keys(&filter, params![thread, format!(",{},", norm(&who.name)), who.key, who.key, node, norm(&who.name), has, add.2, add.0, add.1, since,
                                                       add.0, written, key, key, format!(",{},", norm(name))])?;
         let db = self.read();
         let mut st = db.prepare_cached("SELECT id, ts FROM messages WHERE env_id = ?")?;

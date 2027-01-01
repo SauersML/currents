@@ -87,10 +87,10 @@ pub struct Guests {
 type Step = (String, String, String, Meta);
 
 /// The posts of a thread by id: who wrote each, when, and what it names as its parents.
-type Posts = HashMap<String, (String, String, Vec<String>)>;
+pub(crate) type Posts = HashMap<String, (String, String, Vec<String>)>;
 
 /// Whether `e` is among the ancestors of one of the posts `of`: `None` if not, and one that is not here is among them.
-fn descends(posts: &Posts, of: &[&str], e: &str) -> Option<bool> {
+pub(crate) fn descends(posts: &Posts, of: &[&str], e: &str) -> Option<bool> {
     let (mut seen, mut next, mut whole) = (HashSet::new(), of.to_vec(), true);
     while let Some(x) = next.pop() {
         if !seen.insert(x) { continue }

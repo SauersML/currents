@@ -349,7 +349,7 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
 }
 
 /// The domain of what the host owner signs with the node key to ask for one step (`currents_core::statement` over
-/// action, node key, ts, arg): action is invite, join, accept, invites, revoke, names or vouch.
+/// action, node key, ts, arg): action is invite, join, accept, invites, revoke, names, keep or vouch.
 pub const OPERATOR: &str = currents_core::wire::OPERATOR;
 
 pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
@@ -676,11 +676,22 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
+        // `reload_members` would refuse it, but then the store has it already.
+        if !list.is_node(&node.seed.public()) { return Err(ApiError::new(409, "local node key missing from trust file")); }
+        // With the rest, so that nothing is left to write once the file counts.
+        crate::store::Store::bind_roster_in(&tx, &node.seed.public(), &list)?;
         // Dropped without a commit, `tx` takes back what `f` wrote.
-        if let Some(not) = replace_if_unchanged(path, &was, &serde_json::to_vec_pretty(&list).expect("JSON"))? { return Ok(not); }
-        tx.commit()
+        let data = serde_json::to_vec_pretty(&list).expect("JSON");
+        let before = Aside::write(path, &was).map_err(|e| anyhow::anyhow!("writing beside {}: {e}", path.display()))?;
+        if let Some(not) = replace_if_unchanged(path, &was, &data)? { return Ok(not); }
+        // The store can find only now that it has no room for the last of it. Then the file from before comes back, which needs none. Where the
+        // store may have the change all the same, the new file stays: a start takes a file that is ahead of the store, and none that is behind.
+        match commit(tx) {
+            Err(e) if crate::store::surely_undone(&e) && before.put_back(path, &data) => return Err(anyhow::Error::from(e).into()),
+            r => r,
+        }
     };
-    // The file is written either way: adopt it, as the trust watcher would.
+    // The file is written: adopt it, as the trust watcher would.
     node.reload_members(&list).map_err(|e| ApiError::new(409, format!("{e:#}")))?;
     committed.map_err(anyhow::Error::from)?;
     // As when the trust watcher adopts a change: held identities newly in our names, and a sync with the new peer now.
@@ -689,13 +700,29 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     Ok(Edit::Done(Box::new(list)))
 }
 
-/// Puts `data` in the place of the file at `path` if that still holds `was`. Else why it did not.
-fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<Option<Edit>, ApiError> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("tmp-{}", b64u(&currents_core::random_bytes::<6>())));
-    let r = (|| -> std::io::Result<Option<Edit>> {
+fn commit(tx: rusqlite::Transaction) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    if let Some(instead) = tests::COMMIT.take() { return instead(tx); }
+    tx.commit()
+}
+
+/// A file beside the trust file that can take its place. It goes when this is dropped, unless it did.
+struct Aside(std::path::PathBuf);
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Aside {
+    /// With `data`, for the trust file at `path`. It is on the disk then, and taking the file's place needs no more room.
+    fn write(path: &Path, data: &[u8]) -> std::io::Result<Aside> {
+        use std::io::Write;
+        let tmp = path.with_extension(format!("tmp-{}", b64u(&currents_core::random_bytes::<6>())));
         // Owner-only whatever the umask, so the node never writes a trust file it would then refuse.
         let mut f = crate::private_fs::options().write(true).create_new(true).open(&tmp)?;
+        let aside = Aside(tmp);
         // Keep who may read it (iroh-relay's allowlist, say); never group or other write.
         #[cfg(unix)]
         if let Ok(md) = std::fs::metadata(path) {
@@ -704,16 +731,39 @@ fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<Option<E
         }
         f.write_all(data)?;
         f.sync_all()?;
-        // Last, after all that takes time.
-        match std::fs::read(path).map(|now| now == was).and_then(|same| if same { std::fs::rename(&tmp, path).map(|()| true) } else { Ok(false) }) {
-            Ok(true) => Ok(None),
-            Ok(false) => Ok(Some(Edit::Changed)),
-            Err(e) if held_open(&e) => Ok(Some(Edit::Held(e))),
-            Err(e) => Err(e),
+        Ok(aside)
+    }
+
+    /// In the place of the file at `path`, if that still holds `was`: whether it did.
+    fn replace(&self, path: &Path, was: &[u8]) -> std::io::Result<bool> {
+        if std::fs::read(path)? != was { return Ok(false); }
+        std::fs::rename(&self.0, path).map(|()| true)
+    }
+
+    /// The same for one that has to come back in the place of `data`. Windows may refuse it for a moment, while another program reads the file.
+    fn put_back(self, path: &Path, data: &[u8]) -> bool {
+        let begun = std::time::Instant::now();
+        loop {
+            match self.replace(path, data) {
+                Ok(done) => return done,
+                Err(e) if held_open(&e) && begun.elapsed() < HELD => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    tracing::error!("the trust file {} could not be put back as it was: {e}", path.display());
+                    return false;
+                }
+            }
         }
-    })();
-    if !matches!(r, Ok(None)) { let _ = std::fs::remove_file(&tmp); }
-    r.map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()).into())
+    }
+}
+
+/// Puts `data` in the place of the file at `path` if that still holds `was`. Else why it did not.
+fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<Option<Edit>, ApiError> {
+    match Aside::write(path, data).and_then(|new| new.replace(path, was)) {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some(Edit::Changed)),
+        Err(e) if held_open(&e) => Ok(Some(Edit::Held(e))),
+        Err(e) => Err(anyhow::anyhow!("writing {}: {e}", path.display()).into()),
+    }
 }
 
 fn own_entry(node: &Node) -> Result<NodeEntry, ApiError> {
@@ -1006,7 +1056,13 @@ fn join_finish_for(node: &Node, plan: JoinPlan, outcome: Outcome, most: Duration
             Some(n) => {
                 let had = std::mem::replace(n, inv.node.clone());
                 // Whom agents here have agreed to write to stays.
-                for them in crate::people::agreed(db, &had.key)? { if had.covers(&them) && !n.covers(&them) { n.names.push(them); } }
+                for them in crate::people::agreed(db, &had.key)? {
+                    if had.covers(&them) && !n.covers(&them) {
+                        // The new invite doesn't have that name: from now on it is here by the contact alone.
+                        crate::people::note_added(db, &had.key, "name", &them)?;
+                        n.names.push(them);
+                    }
+                }
             }
             None => list.nodes.push(inv.node.clone()),
         }
@@ -2278,6 +2334,118 @@ pub(crate) mod tests {
         std::fs::File::open(path).unwrap()
     }
 
+    type Commit = Box<dyn FnOnce(rusqlite::Transaction) -> rusqlite::Result<()>>;
+    thread_local! {
+        /// What the next `commit` of this thread does instead.
+        pub(crate) static COMMIT: std::cell::Cell<Option<Commit>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn failure(code: i32) -> rusqlite::Error { rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None) }
+
+    fn add_fig(a: &Node) -> Result<MemberList, ApiError> {
+        edit_trust(a, |list, _, _| {
+            list.nodes.push(NodeEntry { name: "fig".into(), key: fmt_key(&currents_core::keys::Seed::generate().public()), addrs: vec![], names: vec!["fig".into()] });
+            Ok(())
+        })
+    }
+
+    /// Ends `a`, and does what the next start does with its store and its trust file.
+    fn starts_again(a: Node) -> anyhow::Result<()> {
+        let (me, trust) = (a.seed.public(), a.opts.members_file.clone().unwrap());
+        let store = std::path::PathBuf::from(a.store.conn().path().unwrap());
+        drop(a);
+        crate::store::Store::open(&store)?.bind_roster(&me, &crate::config::Config::parse_members(&std::fs::read(trust)?)?)
+    }
+
+    /// The trust file from before comes back only if the store surely has nothing of the change. After an error that came when all was in the
+    /// store's log already, the next start can find it there, and would refuse an older file.
+    #[test]
+    fn a_change_that_the_store_may_have_kept_stays_in_the_trust_file() {
+        // The error, whether the change is in the store all the same, whether the file is the one from before.
+        for (code, kept, back) in [(rusqlite::ffi::SQLITE_FULL, false, true), (778, false, true), (1034, true, false), (1034, false, false), (4874, true, false)] {
+            let a = node_on([8u8; 32], &["alice"]);
+            let trust = a.opts.members_file.clone().unwrap();
+            let before = std::fs::read(&trust).unwrap();
+            COMMIT.set(Some(Box::new(move |tx| {
+                if kept { tx.commit()?; } else { tx.rollback()?; }
+                Err(failure(code))
+            })));
+            assert!(add_fig(&a).is_err(), "{code}");
+            starts_again(a).unwrap_or_else(|e| panic!("{code}, kept: {kept}: no start: {e:#}"));
+            assert_eq!(std::fs::read(&trust).unwrap() == before, back, "{code}, kept: {kept}");
+        }
+    }
+
+    /// The same while another program has the file open, which keeps it from being replaced on Windows: it comes back once that program is
+    /// done, within `HELD`. Later than that the new one stays. The node starts with either.
+    #[test]
+    fn the_trust_file_comes_back_also_while_another_program_has_it_open() {
+        for (ms, back) in [(300, true), (2500, cfg!(not(windows)))] {
+            let a = node_on([8u8; 32], &["alice"]);
+            let trust = a.opts.members_file.clone().unwrap();
+            let before = std::fs::read(&trust).unwrap();
+            let held = trust.clone();
+            let (done, ended) = std::sync::mpsc::channel();
+            COMMIT.set(Some(Box::new(move |tx| {
+                let file = hold(&held, 3);
+                if cfg!(windows) {
+                    let other = held.with_extension("other");
+                    std::fs::write(&other, "{}").unwrap();
+                    assert!(std::fs::rename(&other, &held).is_err_and(|e| held_open(&e)), "it can be replaced, so this shows nothing");
+                    std::fs::remove_file(&other).unwrap();
+                }
+                std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(ms)); drop(file); let _ = done.send(()); });
+                tx.rollback()?;
+                Err(failure(rusqlite::ffi::SQLITE_FULL))
+            })));
+            assert!(add_fig(&a).is_err());
+            assert_eq!(std::fs::read(&trust).unwrap() == before, back, "open for {ms} ms");
+            ended.recv().unwrap();
+            starts_again(a).unwrap_or_else(|e| panic!("open for {ms} ms: no start: {e:#}"));
+        }
+    }
+
+    /// A trust file that is read again only after it was replaced, or can't be read at that moment, is not adopted: it may be one that has been
+    /// put back. The watcher looks again a second later.
+    #[test]
+    fn a_trust_file_that_cannot_be_read_just_now_is_not_adopted() {
+        let a = node_on([8u8; 32], &["alice"]);
+        let trust = a.opts.members_file.clone().unwrap();
+        let mut list = a.members.read().unwrap().clone();
+        list.seq += 1;
+        let raw = serde_json::to_vec(&list).unwrap();
+        std::fs::write(&trust, &raw).unwrap();
+        #[cfg(windows)]
+        {
+            let _held = hold(&trust, 0);
+            assert_eq!(crate::net::take_trust(&trust, &raw, &a).unwrap(), None);
+        }
+        let away = trust.with_extension("away");
+        std::fs::rename(&trust, &away).unwrap();
+        assert_eq!(crate::net::take_trust(&trust, &raw, &a).unwrap(), None);
+        assert_eq!(a.members.read().unwrap().seq, list.seq - 1);
+        std::fs::rename(&away, &trust).unwrap();
+        assert_eq!(crate::net::take_trust(&trust, &raw, &a).unwrap(), Some(true));
+    }
+
+    /// An edit of a trust file in which this node itself is missing changes nothing, in the store neither: once its owner has put the node back
+    /// in, it starts.
+    #[test]
+    fn a_trust_file_without_this_node_is_not_written_to_the_store() {
+        let a = node_on([8u8; 32], &["alice"]);
+        let trust = a.opts.members_file.clone().unwrap();
+        let good = a.members.read().unwrap().clone();
+        let mut list = good.clone();
+        list.nodes[0].key = fmt_key(&currents_core::keys::Seed::generate().public());
+        std::fs::write(&trust, serde_json::to_vec(&list).unwrap()).unwrap();
+        assert_eq!(add_fig(&a).unwrap_err().status, 409);
+        // The owner mends the one line in what is there now.
+        let mut list = crate::config::Config::parse_members(&std::fs::read(&trust).unwrap()).unwrap();
+        list.nodes[0].key = good.nodes[0].key.clone();
+        std::fs::write(&trust, serde_json::to_vec(&list).unwrap()).unwrap();
+        starts_again(a).unwrap();
+    }
+
     /// Windows lets nobody read a file that another program holds so, nor replace it: an edit waits for it, for a second at
     /// most, and one that ends without it changes nothing. Meanwhile the store is free for others.
     #[cfg(windows)]
@@ -2766,5 +2934,22 @@ pub(crate) mod tests {
         assert!(!list.is_scoped(&a.seed.public()), "like any computer whose invite was used");
         let added = crate::people::added(&j.store.read(), &key, "name").unwrap();
         assert_eq!(added, std::collections::HashSet::from(["bob".to_string()]), "still between the two");
+    }
+
+    /// A new invite of a computer whose first one had another name too: that name goes on for the two who agreed, and for nobody else.
+    #[test]
+    fn a_name_that_the_next_invite_leaves_out_stays_for_its_contact_alone() {
+        let (a, j) = (node_on([3u8; 32], &["alice"]), node_on([3u8; 32], &["carol"]));
+        let key = fmt_key(&a.seed.public());
+        edit_trust(&j, |list, _, db| {
+            list.nodes.push(NodeEntry { name: "alice".into(), key: key.clone(), addrs: vec![], names: vec!["alice".into(), "bob".into()] });
+            db.execute("INSERT INTO people_contacts (node, them, me, grp, how, since, mark, seen) VALUES (?, 'bob', 'carol', '', 'yes', 0, '', 0)", [&key]).map_err(anyhow::Error::from)?;
+            Ok(())
+        }).unwrap();
+        let added = || crate::people::added(&j.store.read(), &key, "name").unwrap();
+        assert!(added().is_empty());
+        join(&j, &make(&a, "carol.x", "")).unwrap();
+        assert!(j.members.read().unwrap().nodes.iter().any(|n| n.key == key && n.covers("bob")));
+        assert_eq!(added(), std::collections::HashSet::from(["bob".to_string()]));
     }
 }

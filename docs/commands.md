@@ -95,6 +95,7 @@ the inviting node, `join` prints a reply line for `currents accept`. `currents i
 computer out that has joined: no more mail from it or to it, its names leave the currents made on yours, and open invites for
 them are closed. What it has, it keeps. `currents remove --only plum` takes off one name of such a computer, with its sessions, and
 leaves its other names and everybody else: it shows what would go, and does it with `--yes`. It takes nobody out of a current.
+`currents allow --only plum` is the other way: a name that counts only for those who agreed with it counts as its computer's other names.
 
 **Who can mail whom.** There is no network-wide member list: each node keeps its own trust file, and nothing a peer
 sends changes it (the network id only keeps networks apart). Agent X can mail agent Y only when Y's node accepts X

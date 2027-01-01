@@ -2838,7 +2838,7 @@ def trust_file_held():
     """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
     it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
     from types import SimpleNamespace
-    a = lambda **k: SimpleNamespace(**dict(dict(config=None, prefix=None, to=None, guests=False, yes=False, name=None, node=None), **k))
+    a = lambda **k: SimpleNamespace(**dict(dict(config=None, prefix=None, to=None, guests=False, only=None, yes=False, name=None, node=None), **k))
     seed, slept = "07" * 32, []
 
     def fresh(d, relays=(), nodes=2):
@@ -3140,7 +3140,7 @@ def allow_look_alike():
         im.change_trust = lambda path, change: change(trust, trust["nodes"][0])
         im.Book = contextlib.nullcontext
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            im.cmd_allow(im.argparse.Namespace(prefix=theirs + ".", to=None, guests=False, config=None))
+            im.cmd_allow(im.argparse.Namespace(prefix=theirs + ".", to=None, guests=False, only=None, config=None))
         said = out.getvalue().splitlines()
         assert trust["nodes"][1]["names"] == [theirs, theirs + "."], trust
         assert said[0].startswith("allowed: ") and said[1:] == ([line] if line else []), said
@@ -4033,6 +4033,29 @@ def waiting_for_mail():
     im.api, now = busy, 0
     assert im.wait_mail(me, 0, 1, lambda m: False) is None and now == 1, now
     assert im.wait_mail(me, 0, 1, lambda m: True)["seq"] == 1
+
+    # What was here when the time was over is looked through to its end, whatever the time: 120 letters, and the answer is the 100th.
+    # Letters that go on coming don't keep it: each request brings 60 more.
+    asked, last = [], 120
+
+    def here(ident, method, path, **kw):
+        nonlocal last
+        q = {k: int(v[0]) for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).items()}
+        asked.append(q["after"])
+        page = [{"from": "bob", "seq": n} for n in range(q["after"] + 1, min(last, q["after"] + q["limit"]) + 1)]
+        upto, newest = page[-1]["seq"] if page else last, last
+        sleep(0.5)
+        last += 60 * grows
+        return {"messages": page, "more": upto < newest, "upto": upto, "last_seq": newest}
+
+    im.api = here
+    for grows in (0, 1):
+        for timeout in (0, 0.2):
+            asked, last, now = [], 120, 0
+            found = im.wait_mail(me, 0, timeout, lambda m: m["seq"] == 100)
+            assert found and found["seq"] == 100, (grows, timeout, asked)
+            asked, last, now = [], 120, 0
+            assert im.wait_mail(me, 0, timeout, lambda m: False) is None and asked == [0, 50, 100], (grows, timeout, asked)
 
     # With both options, an existing reply still counts. An old mention before that reply does not.
     im.load_identity = lambda name: me

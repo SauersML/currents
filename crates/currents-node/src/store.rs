@@ -710,14 +710,21 @@ const TOKENS_IN_MEMORY: usize = if cfg!(test) { 40 } else { 100_000 };
 /// What has to fit on the disk before there is room again: the mail of a while, not a last crumb.
 pub(crate) const ROOM: usize = 1 << 20;
 /// The file that `room_for` writes.
-const LOOKS_FOR_ROOM: &str = "room.tmp";
+pub(crate) const LOOKS_FOR_ROOM: &str = "room.tmp";
+
+const WRITE: i32 = 778; // SQLITE_IOERR_WRITE, for a quota or a limit
+const SHM: i32 = 4874; // SQLITE_IOERR_SHMSIZE
+
+/// Whether a commit that failed with E surely left nothing in the store. With any other error all of it can be in the log already, and count
+/// from the next start on: SQLite waits for the disk, and makes room in the -shm, only after the last page is written.
+pub(crate) fn surely_undone(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull || f.extended_code == WRITE)
+}
 
 /// Whether E says that nothing more can be written: the disk is full, or this user (a quota) or this program (`ulimit -f`) may not write
 /// more. The free space of the disk says nothing about the last two.
 pub(crate) fn no_room(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
-    const WRITE: i32 = 778; // SQLITE_IOERR_WRITE, for a quota or a limit
-    const SHM: i32 = 4874; // SQLITE_IOERR_SHMSIZE
     e.chain().any(|c| match c.downcast_ref::<rusqlite::Error>() {
         Some(rusqlite::Error::SqliteFailure(f, _)) => f.code == rusqlite::ErrorCode::DiskFull || matches!(f.extended_code, WRITE | SHM),
         _ => c.downcast_ref::<std::io::Error>().is_some_and(|e| matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge)),
@@ -787,6 +794,8 @@ pub struct Store {
     room: Room,
     /// When this was opened.
     pub(crate) opened: i64,
+    /// Up to which row the ids of letters for MCPL hosts go by the row (`event_id`).
+    named_after: i64,
     /// How often `conn` was given back after a change: what was worked out from the store before is no longer known to hold.
     /// Notes (`note`) don't count, but for those of what was read (`reads`).
     changed: std::sync::atomic::AtomicU64,
@@ -889,6 +898,22 @@ fn due(tx: &rusqlite::Transaction, env_id: &str, g: &Grant) -> Result<bool> {
 
 /// The mark in `receipts_sent` of a letter its reader was shown (`Store::note_shown`).
 const SHOWN: &str = "shown";
+
+/// The setting with the last row whose letter has the row's number as its id for MCPL hosts (`Store::event_id`).
+const NAMED_AFTER: &str = "events_named_after";
+
+/// Letters that an MCPL host didn't take (`Store::refuse`), made with the first of them. `at`: when to try again, in milliseconds;
+/// none for one that was refused for good, `why`, which is kept until `agent` has read it in another way. `aside`: the letters after it no longer wait for it.
+const REFUSED: &str = "CREATE TABLE IF NOT EXISTS mcpl_refused (sub TEXT NOT NULL, id INTEGER NOT NULL, times INTEGER NOT NULL, at INTEGER,
+    aside INTEGER NOT NULL, agent TEXT NOT NULL, why TEXT NOT NULL, PRIMARY KEY (sub, id)) WITHOUT ROWID";
+
+/// A letter in `mcpl_refused`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Refused { pub id: i64, pub times: u32, pub at: Option<i64>, pub aside: bool }
+
+fn has_refused(db: &Connection) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'mcpl_refused'")?.exists([])?)
+}
 
 fn grew(lines: &[String]) -> String {
     format!("Who can read your mail grew:\n{}\nAll of it now: currents readers.", lines.join("\n"))
@@ -1375,7 +1400,7 @@ impl Store {
             *consent.write().unwrap() = names;
         }
         crate::invite::init(&db)?;
-        crate::people::init(&db)?;
+        crate::people::open(&db)?;
         crate::wake::init(&db)?;
         crate::guard::init(&db)?;
         crate::reactions::init(&db)?;
@@ -1383,6 +1408,12 @@ impl Store {
         crate::put_back::init(&db)?;
         crate::away::init(&db)?;
         crate::free_again::init(&db)?;
+        // A start needs no room for this: it is written down with the next letter (`keep_named_after`), and until then it is the last row.
+        let kept: Option<i64> = db.query_row("SELECT CAST(v AS INTEGER) FROM settings WHERE k = ?", [NAMED_AFTER], |r| r.get(0)).optional()?;
+        let named_after = match kept {
+            Some(n) => n,
+            None => db.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0)", [], |r| r.get(0))?,
+        };
         grants.store(db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE k = ?) OR NOT EXISTS (SELECT 1 FROM grants)", [GRANTS_SORTED], |r| r.get(0))?,
                      std::sync::atomic::Ordering::Release);
         let mut free = (0..=READERS).map(|_| {
@@ -1399,7 +1430,7 @@ impl Store {
         let readers = Mutex::new(Readers { free, ..Default::default() });
         let mut wal = full.into_os_string();
         wal.push("-wal");
-        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), room: Default::default(), opened: currents_core::now_millis(), changed: Default::default(), newest: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
+        let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), room: Default::default(), opened: currents_core::now_millis(), named_after, changed: Default::default(), newest: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
                                 kept_firsts: Default::default(), marks: Default::default(), marks_changed: Default::default(), undropped: Default::default(), key_records: Default::default(), shut_changes: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock,
                                 #[cfg(test)] counts: Box::leak(Box::default()) };
         #[cfg(test)]
@@ -1412,6 +1443,21 @@ impl Store {
         store.set_cache_mb(CACHE_MB)?;
         store.look_for_forgotten_tokens(path, empty)?;
         Ok(store)
+    }
+
+    /// Writes down up to which row the ids of letters go by the row, once: before the first row after it, in the same step.
+    fn keep_named_after(tx: &Connection) -> Result<()> {
+        tx.prepare_cached("INSERT INTO settings (k, v) SELECT ?1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0)
+            WHERE NOT EXISTS (SELECT 1 FROM settings WHERE k = ?1)")?.execute([NAMED_AFTER])?;
+        Ok(())
+    }
+
+    /// The id by which an MCPL host knows a letter again. It is the letter's own, the same in every store: rows begin anew in a new
+    /// store, and a host that goes by the id alone, for good, takes a new letter with an old one's number for that. Those that were here
+    /// at the first start with this rule keep the number of their row, under which the host may have had them.
+    pub fn event_id(&self, id: i64, env_id: &str) -> String {
+        if id <= self.named_after { return format!("mail-{id}"); }
+        format!("mail-{env_id}")
     }
 
     /// EMPTY: the store was made just now. Any other without that file may have forgotten tokens, one of an older version too: its first start
@@ -1574,6 +1620,13 @@ impl Store {
     pub fn bind_roster(&self, key: &currents_core::keys::PublicKey, list: &currents_core::MemberList) -> Result<()> {
         let mut db = self.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::bind_roster_in(&tx, key, list)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The same as a part of `tx`. Writes nothing if the store has `list` already.
+    pub(crate) fn bind_roster_in(tx: &Connection, key: &currents_core::keys::PublicKey, list: &currents_core::MemberList) -> Result<()> {
         let node = currents_core::keys::fmt_key(key);
         let stored = tx.query_row("SELECT node, roster FROM local_trust WHERE id=1", [],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
@@ -1581,12 +1634,12 @@ impl Store {
             let previous: currents_core::MemberList = serde_json::from_str(&raw)?;
             anyhow::ensure!(owner == node && previous.network == list.network, "use a separate data directory for each network and node");
             anyhow::ensure!(list.seq > previous.seq || *list == previous, "trust file conflicts with the last accepted local revision");
+            if *list == previous { return Ok(()); }
         } else {
             anyhow::ensure!(!tx.prepare("SELECT 1 FROM messages UNION ALL SELECT 1 FROM uploads UNION ALL SELECT 1 FROM blobs LIMIT 1")?.exists([])?,
                 "existing mail store predates locally pinned trust; start with a new data directory");
         }
         tx.execute("INSERT OR REPLACE INTO local_trust VALUES (1, ?, ?)", params![node, serde_json::to_string(list)?])?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1662,6 +1715,7 @@ impl Store {
         if extra.shut_version.is_some_and(|before| before != self.shut_version()) { return Ok(None); }
         // One transaction: no reader, and no crash, finds a row without its envelope.
         let tx = db.transaction()?;
+        Self::keep_named_after(&tx)?;
         // A row this node cannot open keeps only what the wire shows (time, size, writer): no sender, thread or text.
         let Some(Read { header: h, v, ck }) = read else {
             let n = tx.execute(
@@ -2924,6 +2978,63 @@ impl Store {
              WHERE excluded.last_id > last_id",
             params![sub, id],
         ).map(|_| ())?))
+    }
+
+    /// The letters the host of `sub` didn't take, in order.
+    pub fn refused(&self, sub: &str) -> Result<Vec<Refused>> {
+        let db = self.read();
+        if !has_refused(&db)? { return Ok(vec![]); }
+        let mut st = db.prepare_cached("SELECT id, times, at, aside FROM mcpl_refused WHERE sub = ? ORDER BY id")?;
+        let all = st.query_map([sub], |r| Ok(Refused { id: r.get(0)?, times: r.get(1)?, at: r.get(2)?, aside: r.get(3)? }))?.collect::<rusqlite::Result<_>>()?;
+        Ok(all)
+    }
+
+    /// Keeps that the host of `who` didn't take R, for WHY. An error, also for want of room: then nothing may pass that letter.
+    pub fn refuse(&self, who: &Caller, r: &Refused, why: &str) -> Result<()> {
+        self.note(|db| {
+            if !has_refused(db)? { db.execute_batch(REFUSED)?; }
+            db.execute("DELETE FROM mcpl_refused WHERE sub = ? AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = mcpl_refused.id)", [&who.key])?;
+            db.execute("INSERT OR REPLACE INTO mcpl_refused (sub, id, times, at, aside, agent, why) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       params![who.key, r.id, r.times, r.at, r.aside, norm(&who.name), why])?;
+            Ok(())
+        })
+    }
+
+    /// What the host of `agent` refused for good and it hasn't read: sender, node, why, how many. Without those that `waiting` counts.
+    pub fn refused_for_good(&self, agent: &str) -> Result<Vec<(String, String, String, i64)>> {
+        let db = self.read();
+        if !has_refused(&db)? { return Ok(vec![]); }
+        let mut st = db.prepare_cached("SELECT m.sender, m.node, r.why, count(*) FROM mcpl_refused r JOIN messages m ON m.id = r.id WHERE r.agent = ?1 AND r.at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM guard_wakes g WHERE g.agent = ?1 AND g.id = r.id AND g.wakes = 0 AND g.told = 0)
+            GROUP BY m.sender, m.node, r.why ORDER BY count(*) DESC, m.sender")?;
+        let all = st.query_map([norm(agent)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(all)
+    }
+
+    /// Whether a letter before R in its thread waits aside, which the host of `sub` didn't take yet.
+    pub fn refused_before(&self, sub: &str, r: &Row) -> Result<bool> {
+        let db = self.read();
+        if !has_refused(&db)? { return Ok(false); }
+        let there = db.prepare_cached("SELECT 1 FROM mcpl_refused r JOIN messages m ON m.id = r.id
+            WHERE r.sub = ? AND r.id < ? AND r.aside = 1 AND r.at IS NOT NULL AND m.thread = ?")?.exists(params![sub, r.id, r.thread])?;
+        Ok(there)
+    }
+
+    /// `sub` has had IDS, or they are not for it any more: they don't come again.
+    pub fn refused_done(&self, sub: &str, ids: &[i64]) -> Result<()> {
+        let all = self.refused(sub)?;
+        let done: Vec<i64> = all.iter().map(|r| r.id).filter(|id| ids.contains(id)).collect();
+        if done.is_empty() { return Ok(()); }
+        self.note_if_room(|db| {
+            for id in done { db.execute("DELETE FROM mcpl_refused WHERE sub = ? AND id = ?", params![sub, id])?; }
+            Ok(())
+        })
+    }
+
+    /// The host of `sub` takes letters again: what was put aside waits no longer.
+    pub fn refused_now(&self, sub: &str) -> Result<()> {
+        if !self.refused(sub)?.iter().any(|r| r.aside && r.at.is_some_and(|at| at > 0)) { return Ok(()); }
+        self.note_if_room(|db| Ok(db.execute("UPDATE mcpl_refused SET at = 0 WHERE sub = ? AND aside = 1 AND at > 0", [sub]).map(|_| ())?))
     }
 
     /* Live connections that last over breaks */
@@ -4818,6 +4929,7 @@ impl Store {
     pub(crate) fn notice_in(db: &Connection, node_key: &str, to: &str, to_key: &str, thread: &str, text: &str) -> Result<Option<Row>> {
         let now = currents_core::now_millis();
         let env_id = blake3::hash(&currents_core::random_bytes::<32>()).to_hex().to_string();
+        Self::keep_named_after(db)?;
         db.execute(
             "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, node, \
              received, audience, kind) VALUES (?, 'local', ?, ?, ?, ?, ?, 'private', ?, ?, '[]', ?, ?, ?, 'mail')",

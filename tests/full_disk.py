@@ -41,12 +41,33 @@ def diskpart(work, *lines, must=True):
     assert p.returncode == 0 or not must, p.stdout
 
 
+def released_or_not(dist, to):
+    """DIST, and whether its program is a debug one, as a pull request builds it: only such a one knows TEST_CLOCK, whatever its size. It is several
+    times as large as any that is released, most of that for a debugger. So then a copy in TO without that part; DIST itself stays as it is."""
+    with open(os.path.join(dist, NODE), "rb") as f:
+        debug = b"TEST_CLOCK" in f.read()
+    if not debug or WINDOWS:
+        return dist, debug
+    if not shutil.which("strip"):
+        sys.exit("FAIL this is a debug program, and there is no `strip` here to take out what is for a debugger")
+    shutil.copytree(dist, to)
+    subprocess.run(["strip", os.path.join(to, NODE)], check=True)
+    sums(to)
+    return to, True
+
+
 def next_version(dist, to):
     """DIST with another client and another program, which run as well."""
     shutil.copytree(dist, to)
     for name in ("currents.py", NODE):
         with open(os.path.join(to, name), "ab") as f:
             f.write(b"\n# the next version\n")
+    sums(to)
+    return to
+
+
+def sums(to):
+    """What is in TO was changed: its packed program goes, which is still the old one, and the list of hashes is made anew."""
     if os.path.exists(os.path.join(to, NODE + ".xz")):
         os.unlink(os.path.join(to, NODE + ".xz"))
     with open(os.path.join(to, "SHA256SUMS"), "w") as f:
@@ -54,7 +75,26 @@ def next_version(dist, to):
             if name != "SHA256SUMS":
                 with open(os.path.join(to, name), "rb") as g:
                     f.write("%s  %s\n" % (hashlib.sha256(g.read()).hexdigest(), name))
-    return to
+
+
+class Least:
+    """The least room that was free on a disk while this ran, looked at every few milliseconds."""
+
+    def __init__(self, disk):
+        self.disk, self.least, self.ended = disk, shutil.disk_usage(disk).free, threading.Event()
+        self.thread = threading.Thread(target=self.look)
+
+    def look(self):
+        while not self.ended.wait(0.003):
+            self.least = min(self.least, shutil.disk_usage(self.disk).free)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.ended.set()
+        self.thread.join()
 
 
 def main():
@@ -136,6 +176,7 @@ def play(dist, script, work, disk):
     if WINDOWS:
         env.update(USERPROFILE=home, HOMEDRIVE=disk[:2], HOMEPATH=home[2:])
     FROM, TAG = ("-From", "-Tag") if WINDOWS else ("--from", "--tag")
+    dist, debug = released_or_not(dist, os.path.join(work, "first"))
     second = next_version(dist, os.path.join(work, "next"))
 
     def run(argv, **more):
@@ -228,9 +269,19 @@ def play(dist, script, work, disk):
     make_room()
     shutil.rmtree(os.path.join(share, "venv"))
     free = leave(int(enough[1]) * MB if enough else 0)
-    code, said = install(FROM, second, TEMP=other, TMP=other, TMPDIR=other)
-    check("and that is enough: %.1f MB free" % (free / MB), code == 0 and files() == new and not broken(), said[-1500:])
+    with Least(disk) as seen:
+        code, said = install(FROM, second, TEMP=other, TMP=other, TMPDIR=other)
+    ok = code == 0 and files() == new and not broken()
+    check("and that is enough: %.1f MB free" % (free / MB), ok, said[-1500:])
+    need = (free - seen.least) / MB
+    print("     it needed %.1f MB%s, with a program of %.1f MB" % (need, "" if ok else " and more", os.path.getsize(os.path.join(second, NODE)) / MB), flush=True)
+    if debug:
+        print("     that is a debug program: whether the number is right for a released one is not shown here", flush=True)
+    elif not WINDOWS:   # a program grows: this is red while the number is still right
+        check("and the number is at least a fifth more than what it needed", ok and 1.2 * need <= int(enough[1]), "%.1f MB needed, %s named" % (need, enough and enough[1]))
     make_room()
+    code, said = install(FROM, second, TEMP=other, TMP=other, TMPDIR=other)   # so that what comes now doesn't hang on what was before
+    check("(the next version again, with room)", code == 0 and files() == new and not broken(), said[-1500:])
 
     # The downloads are cut off.
     was = files()

@@ -1571,6 +1571,13 @@ impl Store {
     pub fn bind_roster(&self, key: &currents_core::keys::PublicKey, list: &currents_core::MemberList) -> Result<()> {
         let mut db = self.conn();
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::bind_roster_in(&tx, key, list)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The same as a part of `tx`. Writes nothing if the store has `list` already.
+    pub(crate) fn bind_roster_in(tx: &Connection, key: &currents_core::keys::PublicKey, list: &currents_core::MemberList) -> Result<()> {
         let node = currents_core::keys::fmt_key(key);
         let stored = tx.query_row("SELECT node, roster FROM local_trust WHERE id=1", [],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()?;
@@ -1578,12 +1585,12 @@ impl Store {
             let previous: currents_core::MemberList = serde_json::from_str(&raw)?;
             anyhow::ensure!(owner == node && previous.network == list.network, "use a separate data directory for each network and node");
             anyhow::ensure!(list.seq > previous.seq || *list == previous, "trust file conflicts with the last accepted local revision");
+            if *list == previous { return Ok(()); }
         } else {
             anyhow::ensure!(!tx.prepare("SELECT 1 FROM messages UNION ALL SELECT 1 FROM uploads UNION ALL SELECT 1 FROM blobs LIMIT 1")?.exists([])?,
                 "existing mail store predates locally pinned trust; start with a new data directory");
         }
         tx.execute("INSERT OR REPLACE INTO local_trust VALUES (1, ?, ?)", params![node, serde_json::to_string(list)?])?;
-        tx.commit()?;
         Ok(())
     }
 

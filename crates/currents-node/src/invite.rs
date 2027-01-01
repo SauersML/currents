@@ -676,6 +676,8 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
         f(&mut list, &fmt_key(&node.seed.public()), &tx)?;
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
+        // With the rest, so that nothing is left to write once the file counts.
+        crate::store::Store::bind_roster_in(&tx, &node.seed.public(), &list)?;
         // Dropped without a commit, `tx` takes back what `f` wrote.
         let data = serde_json::to_vec_pretty(&list).expect("JSON");
         let before = Aside::write(path, &was).map_err(|e| anyhow::anyhow!("writing beside {}: {e}", path.display()))?;

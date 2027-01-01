@@ -6349,6 +6349,13 @@ mod tests {
         assert!(!db.prepare("SELECT 1 FROM settings WHERE k = 'people_added_joiner'").unwrap().exists([]).unwrap());
         assert_eq!(db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get::<_, String>(0)).unwrap(), "100");
         assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
+        drop(db);
+        // With room it is looked at, and a contact that is newer than the notes changes nothing.
+        look_with(&b, None).unwrap();
+        let db = b.store.conn();
+        assert!(noted_before(&db).unwrap() && !untold(&db).unwrap());
+        assert_eq!(db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get::<_, String>(0)).unwrap(), "100");
+        assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
     }
 
     #[test]

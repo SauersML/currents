@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A letter comes in the very moment in which the user sends Codex a line, brought about on purpose. Our waiter has just heard that the thread is
-idle; but by then a turn of the user's runs. Up to v0.5.27 the letter went into that one, and Codex handed the command that runs there back before
+idle; but by then a turn of the user's runs. Up to v0.5.29 the letter went into that one, and Codex handed the command that runs there back before
 it had ended. Now the letter goes by Codex's own queue, which starts only an idle thread, and a turn that runs gets our line.
 
   python3 tests/codex_gap.py DIST

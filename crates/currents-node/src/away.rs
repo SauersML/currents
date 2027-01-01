@@ -1019,6 +1019,47 @@ pub(crate) mod tests {
         assert!((now_millis() - DAY - at(&mac)).abs() < DAY / 2);
     }
 
+    /// A current in which nobody wrote for 20 days is held by the first start after the update, though every computer was reached today. Whether that
+    /// ends by itself hangs on who still answers. Where the maker's computer is gone it takes two others, on two computers, and nobody missing.
+    #[test]
+    fn what_ends_the_hold_of_a_quiet_current_after_the_update() {
+        let mut out = Vec::new();
+        for (members, answer) in [(&["ops.wren"][..], &["pod"][..]), (&[], &[]), (&["ops.wren"], &["ops"]), (&["ops.wren", "a.fern"], &["ops", "fourth"]),
+                                  (&["ops.wren", "ops.moss"], &["ops"]), (&["ops.wren", "a.fern"], &["ops"]), (&["ops.fig"], &["ops"])] {
+            let (mac, pod, ops, _) = sealed_net();
+            let fourth = currents_core::keys::Seed::generate();
+            mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "fourth".into(), key: fmt_key(&fourth.public()), names: vec!["a.".into()], addrs: vec![] });
+            for (by, name) in [(ops.own_seed(), "ops.wren"), (ops.own_seed(), "ops.moss"), (&fourth, "a.fern")] { // ops.fig has no key here
+                mac.take_cert(&currents_core::cert::Cert::issue(by, None, name, &currents_core::keys::Seed::generate().public(), &currents_core::now_ts())).unwrap();
+            }
+            let all: Vec<&str> = std::iter::once("h.bob").chain(members.iter().copied()).collect();
+            let row = pod.current_send(&pod.caller_for_tests("dana"), "dana/plum", json!({ "text": "made" }), Some(&create(&all))).unwrap().row;
+            mac.ingest(serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()).unwrap();
+            mac.store.conn().execute("UPDATE messages SET received = received - ?", [20 * DAY]).unwrap();
+            let computer = |name: &str| match name { "pod" => pod.me(), "ops" => ops.me(), _ => fourth.public() };
+            for name in ["pod", "ops", "fourth"] { mac.store.note_exchange(&fmt_key(&computer(name)), now_millis(), false).unwrap(); }
+            assert_eq!(mac.out_of_touch("dana/plum").unwrap(), None, "nobody was away");
+            mac.begin_exchanges().unwrap();
+            let held = || mac.put_back_hold("dana/plum").unwrap().is_some();
+            let before = held();
+            for name in answer {
+                if let Some(n) = mac.asks_for_changes(&computer(name)).unwrap() { mac.heard_changes(&computer(name), n, now_millis(), now_millis()).unwrap(); }
+                mac.note_exchange(&computer(name), now_millis()).unwrap();
+            }
+            let after = held();
+            if after {
+                // Each post takes the word, and one that had it frees none after it.
+                let post = |word: Option<&str>| mac.may_seal_in("dana/plum", None, None, &[mac.me()], word, None);
+                let said = post(None).unwrap_err().message;
+                let word = said.split("--to-these ").nth(1).unwrap()[..8].to_string();
+                assert!(post(Some(&word)).unwrap().is_some() && post(None).is_err());
+            }
+            println!("HOLD besides dana and bob: {members:?}, answered: {answer:?}, held after the update: {before}, held after the answers: {after}");
+            out.push((before, after));
+        }
+        assert_eq!(out, [(true, false), (false, false), (true, true), (true, false), (true, true), (true, true), (true, true)]);
+    }
+
     fn stranger() -> PublicKey { currents_core::keys::Seed::from_bytes([7; 32]).public() }
 
     /// Two that were out of touch at the same time must not wait for each other.

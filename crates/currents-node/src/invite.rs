@@ -349,7 +349,7 @@ pub fn init(db: &rusqlite::Connection) -> anyhow::Result<()> {
 }
 
 /// The domain of what the host owner signs with the node key to ask for one step (`currents_core::statement` over
-/// action, node key, ts, arg): action is invite, join, accept, invites, revoke, names or vouch.
+/// action, node key, ts, arg): action is invite, join, accept, invites, revoke, names, keep or vouch.
 pub const OPERATOR: &str = currents_core::wire::OPERATOR;
 
 pub(crate) fn operator(node: &Node, body: &Value, action: &str, arg: &str) -> Result<(), ApiError> {
@@ -1006,7 +1006,13 @@ fn join_finish_for(node: &Node, plan: JoinPlan, outcome: Outcome, most: Duration
             Some(n) => {
                 let had = std::mem::replace(n, inv.node.clone());
                 // Whom agents here have agreed to write to stays.
-                for them in crate::people::agreed(db, &had.key)? { if had.covers(&them) && !n.covers(&them) { n.names.push(them); } }
+                for them in crate::people::agreed(db, &had.key)? {
+                    if had.covers(&them) && !n.covers(&them) {
+                        // The new invite doesn't have that name: from now on it is here by the contact alone.
+                        crate::people::note_added(db, &had.key, "name", &them)?;
+                        n.names.push(them);
+                    }
+                }
             }
             None => list.nodes.push(inv.node.clone()),
         }
@@ -2766,5 +2772,22 @@ pub(crate) mod tests {
         assert!(!list.is_scoped(&a.seed.public()), "like any computer whose invite was used");
         let added = crate::people::added(&j.store.read(), &key, "name").unwrap();
         assert_eq!(added, std::collections::HashSet::from(["bob".to_string()]), "still between the two");
+    }
+
+    /// A new invite of a computer whose first one had another name too: that name goes on for the two who agreed, and for nobody else.
+    #[test]
+    fn a_name_that_the_next_invite_leaves_out_stays_for_its_contact_alone() {
+        let (a, j) = (node_on([3u8; 32], &["alice"]), node_on([3u8; 32], &["carol"]));
+        let key = fmt_key(&a.seed.public());
+        edit_trust(&j, |list, _, db| {
+            list.nodes.push(NodeEntry { name: "alice".into(), key: key.clone(), addrs: vec![], names: vec!["alice".into(), "bob".into()] });
+            db.execute("INSERT INTO people_contacts (node, them, me, grp, how, since, mark, seen) VALUES (?, 'bob', 'carol', '', 'yes', 0, '', 0)", [&key]).map_err(anyhow::Error::from)?;
+            Ok(())
+        }).unwrap();
+        let added = || crate::people::added(&j.store.read(), &key, "name").unwrap();
+        assert!(added().is_empty());
+        join(&j, &make(&a, "carol.x", "")).unwrap();
+        assert!(j.members.read().unwrap().nodes.iter().any(|n| n.key == key && n.covers("bob")));
+        assert_eq!(added(), std::collections::HashSet::from(["bob".to_string()]));
     }
 }

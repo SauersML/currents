@@ -27,6 +27,9 @@ If pickle's computer can't be reached when you say yes, the command says that it
 - An end is for the two of you. Where the other computer is here by an invite, a name on it may be able to write to other agents here
   all the same: `people end` then says to whom, and `currents people` says it before. Whoever owns this computer can take off that one
   name: `currents remove --only plum` shows what would go, and does it with `--yes`.
+- Before 0.5.9, a contact with somebody at a computer that was here by an invite could let that name write to others here too. Where
+  nothing shows that an invite brought the name, it counts since 0.5.28 only for those who agreed with it or had written to it. You get
+  one message that names it. `currents allow --only plum`, by whoever owns this computer, lets it in as before.
 - `people block pickle` ends it too and blocks pickle's computer, as `currents block` does; pickle is not told. Where you let
   everyone in the current write to you, a block can show itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.

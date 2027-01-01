@@ -141,6 +141,29 @@ pub fn take_off(node: &Node, body: &Value) -> Result<Value, ApiError> {
     Ok(json!({ "name": name, "node": p.key, "takes": p.takes, "stays": p.stays, "words": p.words(&name, &currents, done), "sum": p.sum(), "done": done }))
 }
 
+/// POST /api/names/keep {name, ts, sig}: a name that counts as one a contact added counts as the other names of its computer again.
+/// The contacts stay, and so does what an agent here has ended.
+pub fn keep(node: &Node, body: &Value) -> Result<Value, ApiError> {
+    let raw = body["name"].as_str().unwrap_or("");
+    operator(node, body, "keep", raw)?;
+    let name = norm(raw.trim().trim_start_matches('@').trim_end_matches('.'));
+    let shown = shown_name(&name);
+    let (mut key, mut was) = (String::new(), false);
+    let list = edit_trust(node, |list, me, db| {
+        let sql = |e: rusqlite::Error| ApiError::from(anyhow::Error::from(e));
+        let Some(n) = list.nodes.iter().find(|n| n.key != me && n.covers(&name)) else { return Err(no(409, format!("no other computer has the name {shown} here"))) };
+        if db.prepare("SELECT 1 FROM people_nodes WHERE node = ?").and_then(|mut s| s.exists([&n.key])).map_err(sql)? {
+            return Err(no(409, format!("{shown}'s computer is here only because agents have agreed to write to each other. To let it in for more: currents invite {shown}")));
+        }
+        key = n.key.clone();
+        was = db.execute("DELETE FROM people_added WHERE node = ? AND what = 'name' AND entry = ?", [&n.key, &name]).map_err(sql)? > 0;
+        Ok(())
+    })?;
+    if was { tracing::info!("the owner let in {name}, at the computer {key}, as that computer's other names"); }
+    let to = list.scoped.iter().find(|s| s.key == key).map(|s| s.share.clone());
+    Ok(json!({ "name": name, "node": key, "changed": was, "to": to }))
+}
+
 /// The currents here that the name, or a session of it, is in.
 fn in_currents(node: &Node, name: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();

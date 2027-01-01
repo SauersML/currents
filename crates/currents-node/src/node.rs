@@ -727,6 +727,9 @@ impl Node {
         };
         node.refresh();
         node.note_guests();
+        if let Err(e) = crate::people::look_at_unnoted(&node) {
+            tracing::error!("names that a contact may have added before v0.5.9 could not be looked at, and count as before. It is tried again at the next start: {e:#}");
+        }
         if let Err(e) = node.note_vouched() {
             tracing::warn!("who was vouched for before this version: {e:#}");
         }
@@ -5276,14 +5279,14 @@ impl Node {
         let scope = {
             let list = self.members.read().unwrap();
             if !list.is_node(&writer) { return OUTSIDE; }
-            match list.scope(&writer) {
-                Some(scope) => scope,
-                None => return if list.is_scoped(&writer) { OUTSIDE } else { "trusted" },
-            }
+            let scope = list.scope(&writer);
+            if scope.is_none() && list.is_scoped(&writer) { return OUTSIDE; }
+            scope
         };
         let key = fmt_key(&writer);
         match crate::people::known_by_contact(self, &key, &r.sender) {
-            Ok(false) if scope.names.iter().any(|e| currents_core::cert::entry_covers(e, &r.sender)) => "invited",
+            Ok(false) if scope.is_none() => "trusted",
+            Ok(false) if scope.iter().flat_map(|s| &s.names).any(|e| currents_core::cert::entry_covers(e, &r.sender)) => "invited",
             Ok(true) if crate::people::agreed_with(self, &key, &r.sender, who).unwrap_or(false) => "contact",
             _ => OUTSIDE,
         }

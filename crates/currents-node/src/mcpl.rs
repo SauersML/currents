@@ -19,7 +19,7 @@ use tokio::task::{block_in_place, JoinSet};
 use crate::api::{bearer, blocking, AppState};
 use crate::live;
 use crate::node::{plain_name, safe_current, shown_name, shown_names, titled, ApiError, Caller, Node};
-use crate::store::{in_lane, Lane, Query, Row};
+use crate::store::{in_lane, Lane, Query, Refused, Row};
 use crate::waits;
 
 /// Characters of a message's text a push or channel message carries; past it, a note says how many more there are and
@@ -348,8 +348,9 @@ pub struct Host {
     pub mcpl: bool,
     version: Option<String>,
     grant: Option<Vec<String>>,
-    /// It knows a message in a current it was sent before, by its `eventId` and `coalesce` (RFC-006).
+    /// It knows a message in a current it was sent before, by its `eventId` and `coalesce` (RFC-006); and a push.
     coalesces: bool,
+    coalesces_pushes: bool,
 }
 
 impl Host {
@@ -358,7 +359,8 @@ impl Host {
         let host = &params["capabilities"]["experimental"]["mcpl"];
         let coalescing = &host["eventCoalescing"];
         Host { mcpl: !host.is_null(), version: host["version"].as_str().map(|s| s.chars().take(16).collect()), grant: None,
-               coalesces: [coalescing, &coalescing["channelsIncoming"]].contains(&&json!(true)) }
+               coalesces: [coalescing, &coalescing["channelsIncoming"]].contains(&&json!(true)),
+               coalesces_pushes: [coalescing, &coalescing["pushEvents"]].contains(&&json!(true)) }
     }
 
     /// Takes over the grant in the PARAMS of a `featureSets/update`; the answer to it, for FEATURES that need tools and
@@ -438,6 +440,8 @@ struct Conn {
     no_list: bool,
     /// How many letters the host was last told wait unread (`more_waiting`).
     said_waiting: i64,
+    /// The last answer was a refusal: until the next tick, no other letter that the host didn't take is tried.
+    refusing: bool,
     /// Rows behind one that waits for a read of the list of currents, which are done with; and whether `pending` is behind
     /// one, so that the cursor stays where it is. Those that were not brought have no mark in the store: the next connection
     /// looks at them anew, and brings what is in a channel that is open there.
@@ -464,6 +468,46 @@ const REFUSED_WAIT: Duration = Duration::from_secs(30);
 /// one that coalesces knows them for copies, for an hour after the first.
 pub(crate) fn patience(times: u32) -> Duration {
     Duration::from_secs((60u64 << times.min(6)).min(45 * 60))
+}
+
+/// So many times a letter that the host didn't take is tried while the ones after it wait, a tick or so apart, so that a short
+/// trouble there doesn't change the order. Then they go on, and it is tried less and less often (`patience`).
+const TRIES_IN_ORDER: u32 = 3;
+const NEXT_TRY: Duration = Duration::from_secs(10);
+
+/// What a host says to a letter.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Taken,
+    /// Its connection ends; the next one gets it.
+    Stopping,
+    /// What is wrong is in the letter.
+    Never(String),
+    /// It is to come again in its place.
+    Again(String),
+    NotNow(String),
+}
+
+/// The reasons that are about the letter itself. Any other may be gone the next time: a full disk, a channel that the host doesn't know yet.
+const FOR_GOOD: [&str; 4] = ["coalesce_invalid", "empty_content", "empty-content", "invalid channel/message identity"];
+const INVALID_PARAMS: i64 = -32602;
+/// The host itself is in trouble, a full disk for one, and wants the same again: no other letter would fare better, so that they all
+/// keep their places, for about an hour (so many tries, each on a connection of its own). Then the others are tried all the same.
+const SERVER_ERROR: i64 = -32000;
+const TRIES_IN_PLACE: u32 = 360;
+
+/// By the answer MSG to a push, or to a channel message (INCOMING).
+fn answer(msg: &Value, incoming: bool) -> Answer {
+    let r = if incoming { &msg["result"]["results"][0] } else { &msg["result"] };
+    let (error, reason) = (msg.get("error"), r["reason"].as_str().or(msg["error"]["message"].as_str()).unwrap_or(""));
+    // A host may answer a channel message with nothing about it.
+    let taken = error.is_none() && (r["accepted"] == json!(true) || reason == "duplicate" || incoming && r["accepted"] != json!(false) && reason.is_empty());
+    if taken { return Answer::Taken; }
+    let said = crate::node::one_line(&reason.chars().take(200).collect::<String>());
+    if reason == "host is stopping" { Answer::Stopping }
+    else if FOR_GOOD.contains(&reason) || !incoming && msg["error"]["code"] == json!(INVALID_PARAMS) { Answer::Never(said) }
+    else if msg["error"]["code"] == json!(SERVER_ERROR) { Answer::Again(said) }
+    else { Answer::NotNow(said) }
 }
 
 /// Bytes of frames read ahead of the step that runs, each counted with `FRAME` more: at least one of the largest fits.
@@ -576,6 +620,14 @@ async fn run(socket: WebSocket, node: Arc<Node>, who: Caller, mut replaced: ones
 #[derive(PartialEq)]
 enum Had { No, Shown, Elsewhere }
 
+/// How a letter comes to an agent (`Conn::way`). `own`: not at all, it is the agent's own or it has had it. `deliver`: in its channel.
+struct Way { own: bool, had: Had, to_me: bool, deliver: bool, wakes: bool }
+
+/// Whether the time of R is there. None waits longer than `patience` says, whatever the clock said when it was written down.
+fn due(r: &Refused, now_ms: i64) -> bool {
+    r.at.is_some_and(|at| at <= now_ms || at > now_ms + patience(u32::MAX).as_millis() as i64)
+}
+
 impl Conn {
     fn new(node: Arc<Node>, who: Caller, later: mpsc::UnboundedSender<Value>) -> Conn {
         Conn {
@@ -602,6 +654,7 @@ impl Conn {
             #[cfg(test)]
             no_list: false,
             said_waiting: 0,
+            refusing: false,
             ahead: Default::default(),
             past_held: false,
         }
@@ -717,16 +770,16 @@ impl Conn {
             }
             let Some((rpc, m, _)) = self.pending.as_ref() else { return };
             if rpc != &key { return; }
-            let m = *m;
-            let r = &msg["result"];
-            let incoming = rpc.starts_with("incoming-");
-            if incoming {
-                // Any other refusal is about the message or its current, and would be the same next time.
-                if msg.get("error").is_some() || r["results"][0]["reason"] == json!("host is stopping") {
-                    return self.close(4008, "channel message declined; reconnect to retry");
+            let (m, incoming) = (*m, rpc.starts_with("incoming-"));
+            match answer(msg, incoming) {
+                Answer::Taken => {}
+                Answer::Stopping => return self.close(4008, "not taken; reconnect to retry"),
+                Answer::Never(why) => return self.refused(m, None, &why),
+                Answer::NotNow(why) => return self.refused(m, Some(TRIES_IN_ORDER), &why),
+                Answer::Again(why) => {
+                    self.refused(m, Some(TRIES_IN_PLACE), &why);
+                    return if !self.closed { self.close(4008, "not taken; reconnect to retry") };
                 }
-            } else if r["accepted"] != json!(true) && r["reason"] != json!("duplicate") {
-                return self.close(4008, "push declined; reconnect to retry");
             }
             let row = self.node.store.row_by_id(m);
             if self.past_held {
@@ -742,6 +795,11 @@ impl Conn {
             if let Ok(Some(row)) = row {
                 self.node.owe_receipts(&[row], "read", Some(&self.who));
             }
+            // It takes letters: what it didn't take before comes now.
+            if self.node.store.refused_done(&self.who.key, &[m]).and_then(|_| self.node.store.refused_now(&self.who.key)).is_err() {
+                return self.close(1011, "cannot save what was delivered");
+            }
+            self.refusing = false;
             self.pending = None;
             tracing::info!("mcpl {}: push of #{m} accepted", self.who.name);
             self.flush_backlog();
@@ -1256,7 +1314,8 @@ impl Conn {
     /// on its own).
     fn on_tick(&mut self) {
         self.owed_scan();
-        if self.currents_by.is_some() && !self.registered {
+        self.refusing = false;
+        if self.currents_by.is_some() && !self.registered || self.pending.is_none() && self.try_due() {
             self.flush_backlog(); // the wait may be over
         }
         if let Some((_, mail, since)) = self.pending.as_ref().filter(|_| !self.closed) {
@@ -1268,6 +1327,34 @@ impl Conn {
                 self.close(4008, "push acknowledgement timed out");
             }
         }
+    }
+
+    /// Whether a letter that the host didn't take is to be tried again.
+    fn try_due(&self) -> bool {
+        let now = currents_core::now_millis();
+        self.node.store.refused(&self.who.key).is_ok_and(|all| all.iter().any(|r| due(r, now)))
+    }
+
+    /// The host didn't take the letter of row ID, for WHY. TRIES: it may the next time, and so many times the
+    /// others wait for it; None: it never will. Nobody is told that it was read.
+    fn refused(&mut self, id: i64, tries: Option<u32>, why: &str) {
+        let store = &self.node.store;
+        let kept = store.refused(&self.who.key).and_then(|all| {
+            let times = all.iter().find(|r| r.id == id).map_or(0, |r| r.times).saturating_add(1);
+            let aside = tries.is_none_or(|n| times >= n) || all.iter().any(|r| r.id == id && r.aside);
+            let wait = if aside { patience(times.saturating_sub(tries.unwrap_or(0))) } else { NEXT_TRY };
+            let at = tries.map(|_| currents_core::now_millis() + wait.as_millis() as i64);
+            tracing::warn!("mcpl {}: the host didn't take #{id}: {why}; {}", self.who.name,
+                           if at.is_some() { format!("it is tried again in {} s", wait.as_secs()) } else { "it doesn't come again, and stays unread".into() });
+            // The agent is told no words of the host: they may be the letter's.
+            let why = if FOR_GOOD.contains(&why) { why } else { "error -32602" };
+            store.refuse(&self.who, &Refused { id, times, at, aside }, why)
+        });
+        // Without that note the cursor may not pass it: it comes again on the next connection.
+        if kept.is_err() { return self.close(4008, "not taken; reconnect to retry"); }
+        self.refusing = true;
+        self.pending = None;
+        if tries != Some(TRIES_IN_PLACE) { self.flush_backlog(); }
     }
 
     /// `sync_channels` for a new row: now, unless the list of currents was read in the last RESCAN_EVERY or a
@@ -1404,7 +1491,7 @@ impl Conn {
                 "author": { "id": shown_name(&r.sender_sub), "name": crate::node::writer_shown(r) }, "timestamp": r.ts,
                 "content": [{ "type": "text", "text": text }], "metadata": meta, "tags": tags });
         if self.host.coalesces {
-            m["eventId"] = json!(format!("mail-{}", r.id));
+            m["eventId"] = json!(self.node.store.event_id(r.id, &r.env_id));
             m["coalesce"] = json!({ "key": id });
         }
         m
@@ -1429,6 +1516,8 @@ impl Conn {
         let pushing = self.host.takes_pushes();
         let incoming = self.registered && self.channels_allowed();
         if !pushing && !incoming { return; }
+        let Ok(refused) = self.node.store.refused(&self.who.key) else { return self.close(1011, "cannot read what was not taken") };
+        if !self.refusing && self.try_again(&refused, pushing, incoming, owed) { return; }
         loop {
             let rows = self.node.store.cursor(&self.who.key).and_then(|cursor| {
                 let q = Query { after: Some(cursor), limit: Some(50), ..Default::default() };
@@ -1443,23 +1532,22 @@ impl Conn {
             let mut held = std::collections::HashSet::new();
             for row in &rows {
                 if !held.is_empty() && (self.ahead.contains(&row.id) || row.current().is_some_and(|c| held.contains(c))) { continue; }
-                // Not for this agent any more: its own words, and what it has had.
-                let had = match self.had(row) {
-                    Ok(had) => had,
-                    Err(_) => return self.close(1011, "cannot tell what the agent has had"),
+                match refused.iter().find(|r| r.id == row.id) {
+                    // It comes by itself when its time is there (`try_again`), or never.
+                    Some(r) if r.aside => {
+                        if held.is_empty() { passed = Some(row.id) } else { self.ahead.insert(row.id); }
+                        continue;
+                    }
+                    Some(r) if !due(r, currents_core::now_millis()) => { self.pass(passed); return; }
+                    _ => {}
+                }
+                let Ok(Way { own, had, to_me, deliver, wakes }) = self.way(row, pushing, incoming) else {
+                    return self.close(1011, "cannot tell whether the agent is to have it");
                 };
-                let own = self.own(row) || had != Had::No;
-                let (addressed, mention, dm, reply) = self.address(row);
                 // Nobody knows whether it was read there, so it is counted here.
-                if had == Had::Elsewhere && !self.own(row) && (addressed || mention || dm || reply) {
+                if had == Had::Elsewhere && !self.own(row) && to_me {
                     if let Err(e) = self.node.store.waits_unread(&self.who.name, row) { tracing::warn!("mcpl {}: a letter that waits: {e:#}", self.who.name); }
                 }
-                let deliver = !own && incoming && row.current().is_some_and(|t| self.open.contains(t));
-                let to_me = addressed || mention || dm || reply;
-                let wakes = !own && to_me && (deliver || pushing) && match self.node.let_wake(&self.who, std::slice::from_ref(row)) {
-                    Ok(w) => w == [true],
-                    Err(_) => return self.close(1011, "cannot tell whether mail may wake"),
-                };
                 let tell = pushing && wakes;
                 if deliver || tell {
                     if !self.pass(passed) { return; }
@@ -1487,6 +1575,58 @@ impl Conn {
             if held.is_empty() { self.ahead.clear(); }
             if !self.pass(passed) || !more || !held.is_empty() { return; }
         }
+    }
+
+    /// How ROW comes to the agent.
+    fn way(&self, row: &Row, pushing: bool, incoming: bool) -> anyhow::Result<Way> {
+        // Not for this agent any more: its own words, and what it has had.
+        let had = self.had(row)?;
+        let own = self.own(row) || had != Had::No;
+        let (addressed, mention, dm, reply) = self.address(row);
+        let deliver = !own && incoming && row.current().is_some_and(|t| self.open.contains(t));
+        let to_me = addressed || mention || dm || reply;
+        let wakes = !own && to_me && (deliver || pushing) && self.node.let_wake(&self.who, std::slice::from_ref(row))? == [true];
+        Ok(Way { own, had, to_me, deliver, wakes })
+    }
+
+    /// Brings the first of REFUSED, the letters that the host didn't take, whose time is there. True: one is on its way, or the
+    /// connection ends. One that can't be brought just now, its channel closed, keeps its place. OWED: the list of currents is yet to
+    /// be read, which may open it.
+    fn try_again(&mut self, refused: &[Refused], pushing: bool, incoming: bool, owed: bool) -> bool {
+        let now = currents_core::now_millis();
+        for r in refused.iter().filter(|r| r.aside && due(r, now)) {
+            // Asked for as all others are, so that it is still the agent's to read.
+            let q = Query { after: Some(r.id - 1), limit: Some(1), ..Default::default() };
+            let found = self.node.store.query(&q, &self.who, PUSH_TEXT as i64).and_then(|(rows, _)| {
+                let Some(row) = rows.into_iter().find(|row| row.id == r.id) else { return Ok(None) };
+                let way = self.way(&row, pushing, incoming)?;
+                Ok((!way.own).then_some((row, way)))
+            });
+            let cursor = self.node.store.cursor(&self.who.key);
+            let (Ok(found), Ok(cursor)) = (found, cursor) else {
+                self.close(1011, "cannot read what was not taken");
+                return true;
+            };
+            let Some((row, way)) = found else {
+                if let Err(e) = self.node.store.refused_done(&self.who.key, &[r.id]) { tracing::warn!("mcpl {}: {e:#}", self.who.name); }
+                continue;
+            };
+            // Behind one that waits for the list of currents, the cursor may not pass that one with it.
+            self.past_held = row.id > cursor;
+            if way.deliver {
+                self.push_incoming(&row, way.wakes || !way.to_me, way.wakes);
+                return true;
+            }
+            if pushing && way.wakes {
+                self.push(&row);
+                return true;
+            }
+            if !owed {
+                let later = Refused { at: Some(now + patience(r.times.saturating_sub(TRIES_IN_ORDER)).as_millis() as i64), ..r.clone() };
+                if let Err(e) = self.node.store.refuse(&self.who, &later, "") { tracing::warn!("mcpl {}: {e:#}", self.who.name); }
+            }
+        }
+        false
     }
 
     /// Whether a read of the list of currents can open R's: one that is no channel yet, or that was not to be open. One
@@ -1524,22 +1664,31 @@ impl Conn {
         } else { "" }
     }
 
+    /// After a letter that overtook one in its thread which the host didn't take: that there is one. "" else.
+    fn overtaken(&self, r: &Row) -> &'static str {
+        match self.node.store.refused_before(&self.who.key, r) {
+            Ok(true) => "\n- An earlier letter in this thread waits: your program could not take it yet. It comes again by itself, and is in your inbox",
+            Ok(false) => "",
+            Err(e) => { tracing::warn!("mcpl {}: an earlier letter: {e:#}", self.who.name); "" }
+        }
+    }
+
     /// WOKE: it wakes the agent, so that it is told what else waits.
     fn push_incoming(&mut self, r: &Row, wakes: bool, woke: bool) {
         let rpc = format!("incoming-{}-{}", r.id, currents_core::b64u(&currents_core::random_bytes::<6>()));
         let mut m = self.incoming_message(r, wakes);
-        if woke {
-            m["content"][0]["text"] = json!(format!("{}{}{}", m["content"][0]["text"].as_str().unwrap_or(""), self.called_from_outside(r), self.more_waiting()));
-        }
+        let mut more = self.overtaken(r).to_string();
+        if woke { more += self.called_from_outside(r); more += &self.more_waiting(); }
+        if !more.is_empty() { m["content"][0]["text"] = json!(format!("{}{more}", m["content"][0]["text"].as_str().unwrap_or(""))); }
         self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "channels/incoming", "params": { "messages": [m] } }));
         tracing::info!("mcpl {}: channels/incoming {} in {}", self.who.name, currents_core::short_id(&r.env_id), r.thread);
         self.pending = Some((rpc, r.id, std::time::Instant::now()));
     }
 
     fn push(&mut self, r: &Row) {
-        let event_id = format!("mail-{}", r.id);
+        let event_id = self.node.store.event_id(r.id, &r.env_id);
         let rpc = format!("push-{event_id}-{}", currents_core::b64u(&currents_core::random_bytes::<6>()));
-        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who) + self.called_from_outside(r) + &self.more_waiting();
+        let text = self.node.fmt_one(r, PUSH_TEXT, &self.who) + self.overtaken(r) + self.called_from_outside(r) + &self.more_waiting();
         let (tags, meta) = self.tags(r, true);
         let mut o = json!({ "server": currents_core::wire::HOST_ORIGIN, "messageId": currents_core::short_id(&r.env_id), "seq": r.id,
                             "thread": if plain_name(&r.thread) { r.thread.clone() } else { titled("thread", &r.thread).0 },
@@ -1552,11 +1701,13 @@ impl Conn {
         if let (Some(o), Some(m)) = (o.as_object_mut(), meta.as_object()) {
             o.extend(m.clone());
         }
-        self.send(json!({
-            "jsonrpc": "2.0", "id": rpc, "method": "push/event",
-            "params": { "featureSet": "mail", "eventId": event_id, "timestamp": now_ts(), "origin": o,
-                        "tags": tags, "payload": { "content": [{ "type": "text", "text": text }] } },
-        }));
+        let mut params = json!({ "featureSet": "mail", "eventId": event_id, "timestamp": now_ts(), "origin": o,
+                                 "tags": tags, "payload": { "content": [{ "type": "text", "text": text }] } });
+        // The key it has in a channel (`incoming_message`), where the host may find it as well.
+        if self.host.coalesces_pushes {
+            params["coalesce"] = json!({ "key": currents_core::short_id(&r.env_id) });
+        }
+        self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "push/event", "params": params }));
         tracing::info!("mcpl {}: push/event {event_id}", self.who.name);
         self.pending = Some((rpc, r.id, std::time::Instant::now()));
     }
@@ -2775,7 +2926,7 @@ mod tests {
         node.store.advance_cursor(&dana.key, answer.id).unwrap();
         let more = says("biscuits");
         c.on_row(Some(more.id));
-        assert!(sent(&mut c).iter().any(|m| m["method"] == "push/event" && m["params"]["eventId"] == json!(format!("mail-{}", more.id))));
+        assert!(sent(&mut c).iter().any(|m| m["method"] == "push/event" && m["params"]["eventId"] == json!(format!("mail-{}", more.env_id))));
 
         // never: no @ to it, no answer to it; what waits is said when it asks, and its channel closes until then.
         c.host.grant = Some(["pushEvents"].iter().chain(&CURRENT_CAPS).map(|s| s.to_string()).collect());

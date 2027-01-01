@@ -1847,6 +1847,13 @@ pub(crate) mod tests {
         let before = pod.store.last_id().unwrap();
         pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
         let early = post(&pod, &dana, "ten minutes ago");
+        // What the list of members doesn't need: a topic, and somebody who is gone again.
+        let topic = pod.current_send(&dana, PLAN, json!({ "text": "about" }), Some(&Event::Topic { topic: "tides".into() })).unwrap().row.env_id;
+        hold(&pod, "dana.gone", &Seed::generate());
+        pod.certify_identities();
+        pod.current_add(&dana, PLAN, &["dana.gone".into()]).unwrap();
+        let gone = pod.verify(&crate::node::tests::token(&seed_at(&pod, "dana.gone"), "dana.gone", &pod)).unwrap();
+        pod.current_op(&gone, &json!({ "op": "leave", "current": PLAN })).unwrap();
         let ago = currents_core::ts_from_millis(currents_core::now_millis() - 600_000);
         let age = || pod.store.conn().execute("UPDATE messages SET ts = ?, received = received - 600000 WHERE id > ? AND node = ?", rusqlite::params![ago, before, fmt_key(&pod.me())]).unwrap();
         age();
@@ -1858,7 +1865,9 @@ pub(crate) mod tests {
         look(&pod);
         hand_on(&pod, &ops);
         assert!(member(&ops, "dana.lab"));
-        assert_eq!(ops.store.row_of(&early).unwrap().unwrap().mode, "sealed");
+        let open: Vec<String> = ops.store.event_steps(PLAN).unwrap().iter().map(|s| s.3.clone()).collect();
+        assert!(!open.iter().any(|m| m.contains("dana.gone") || m.contains("tides")), "{open:?}");
+        for id in [&early, &topic] { assert_eq!(ops.store.row_of(id).unwrap().unwrap().mode, "sealed"); }
         // What h.bob's add knew of, h.bob has handed on: dana's computer does so once more for nobody.
         let sent = count(&pod, "kind = 'grant'");
         age();

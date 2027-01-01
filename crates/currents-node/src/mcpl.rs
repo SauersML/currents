@@ -113,6 +113,8 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
           "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "description": "How many recent letters to check (default 20, at most 100)" } } } },
         { "name": "check", "description": "Check whether a computer may have lost a key for private letters. Use sent to see affected letters.",
           "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "resend", "description": "Send one of your own private letters again, with its files, to all its original readers. Only for a letter that the tool sent or a notice names as one that may stay shut, and only once the reader's computer has a new key.",
+          "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "description": "The letter's id" } }, "required": ["id"] } },
         { "name": "waiting", "description": "Questions that nobody has answered: which letters wait for your answer, and your own questions to others, oldest first, with who has received and read them. It reminds nobody.",
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "get", "description": "One message in full, by its id (any unique prefix of it).",
@@ -1114,6 +1116,12 @@ impl Conn {
                 let lines: Vec<_> = mine.into_iter().filter_map(|r| risks.get(&r.env_id).map(|readers|
                     format!("{}{}", currents_core::short_id(&r.env_id), lost_key_warning(r, readers)))).collect();
                 Ok(if lines.is_empty() { "No lost key reported for your recent letters.".into() } else { lines.join("\n") })
+            }
+            "resend" => {
+                let p = n.from_agent(me, &json!({ "resend": args["id"] }))?;
+                let (new, to) = (currents_core::short_id(&p.row.env_id), crate::node::shown_names(&p.row.recipient));
+                if p.repeated { return Ok(format!("Already sent again as {new} to {to} at {}.{}", p.row.ts, delivery_warning(&p))); }
+                Ok(format!("Sent {} again as {new} to {to}.{}", args["id"].as_str().map(shown_name).unwrap_or_default(), sealed_note(&p)))
             }
             "check" => {
                 let hosts = n.shut_hosts();

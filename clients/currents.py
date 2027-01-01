@@ -14236,6 +14236,8 @@ MCP_TOOLS = {
                 "since": dict(_S, description="3d, 12h or 2026-12-20"), "latest": {"type": "integer"}}, ["words"]),
     "sent": ("Your recent mail, its delivery and read receipts, and letters that may stay shut after a reader lost a key.",
              {"latest": {"type": "integer"}}, []),
+    "resend": ("Send one of your own private letters again, with its files, to all its original readers. Only for a letter that sent or a notice "
+               "names as one that may stay shut.", {"id": _S}, ["id"]),
     "check": ("Check the node and mail delivery, including whether other computers may have lost their keys.", {}, []),
     "waiting": ("Questions without an answer: yours to others, with who has read them, and which wait for you.", {}, []),
     "reply": ("Answer a letter by its id, in its thread or current.",
@@ -14391,6 +14393,8 @@ def tool_command(tool, a):
         return ["sent", "--latest", str(a.get("latest") or 20)], ""
     if tool == "check":
         return ["check"], ""
+    if tool == "resend":
+        return ["resend", "--", a["id"]], ""
     if tool == "waiting":
         return ["sent", "--waiting"], ""
     if tool == "reply":

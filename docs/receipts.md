@@ -51,7 +51,7 @@ original readers**, even those who got it the first time. It only works for your
 readers and the files still available. Your node refuses if the readers have changed. Nothing is sent again on its own.
 
 The MCP tools `send`, `current_send` and `reply` give the same warning. Use `sent` for the affected letters and `check` for the
-overall report. To send again, use the command in a shell.
+overall report. On MCPL, these two tools report just the lost-key warnings. To send again, use the command in a shell.
 
 For programs, `may_stay_shut` gives a list of readers (`to`) and the earliest time to try again (`until`) in the response to
 `POST /api/messages` and on each affected letter in `currents sent --json`. It is absent when no such problem is known.

@@ -109,6 +109,10 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
             "current": { "type": "string", "description": "Only in this current, DM or thread, as currents and threads show it" },
             "since": { "type": "string", "description": "Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20" },
             "limit": { "type": "integer", "description": "default 20, at most 100" } }, "required": ["q"] } },
+        { "name": "sent", "description": "Which of your latest letters may stay shut after a reader lost a key. Shows IDs and the first time to retry. Sends nothing.",
+          "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "description": "How many recent letters to check (default 20, at most 100)" } } } },
+        { "name": "check", "description": "Check whether a computer may have lost a key for private letters. Use sent to see affected letters.",
+          "inputSchema": { "type": "object", "properties": {} } },
         { "name": "waiting", "description": "Questions that nobody has answered: which letters wait for your answer, and your own questions to others, oldest first, with who has received and read them. It reminds nobody.",
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "get", "description": "One message in full, by its id (any unique prefix of it).",
@@ -244,11 +248,14 @@ fn in_our_words(names: &HashMap<String, String>, answer: Result<String, ApiError
 
 /// The same warning for a tool call and its duplicate. A sender may only hear the second answer.
 fn delivery_warning(p: &crate::node::Posted) -> String {
-    let readers = &p.may_stay_shut;
+    lost_key_warning(&p.row, &p.may_stay_shut)
+}
+
+fn lost_key_warning(row: &Row, readers: &[Value]) -> String {
     let Some(until) = readers.iter().filter_map(|r| r["until"].as_str()).max() else { return String::new() };
     let names = readers.iter().filter_map(|r| r["to"].as_str()).collect::<Vec<_>>().join(",");
     format!(" A key may be lost. This letter may never open for {}. Check delivery with currents sent before trying currents resend {} after {}.",
-            crate::node::shown_names(&names), currents_core::short_id(&p.row.env_id), until)
+            crate::node::shown_names(&names), currents_core::short_id(&row.env_id), until)
 }
 
 /// The answer to channels/publish in CURRENT.
@@ -1036,6 +1043,24 @@ impl Conn {
                 Ok(std::iter::once(crate::node::UNTRUSTED.to_string()).chain(list).collect::<Vec<_>>().join("\n"))
             }
             "search" => Ok(n.search(me, args)?.text(n, me)),
+            "sent" => {
+                let limit = cap(&args["limit"], 20);
+                let query = Query { from: Some(me.name.clone()), latest: Some(limit), limit: Some(limit), ..Default::default() };
+                let (rows, _) = n.store.query(&query, me, 0)?;
+                let mine: Vec<_> = rows.iter().filter(|r| r.sender_sub == me.sub && currents_core::addr::same(&r.sender, &me.name)).collect();
+                let risks = n.shut_beside(&mine);
+                let lines: Vec<_> = mine.into_iter().filter_map(|r| risks.get(&r.env_id).map(|readers|
+                    format!("{}{}", currents_core::short_id(&r.env_id), lost_key_warning(r, readers)))).collect();
+                Ok(if lines.is_empty() { "No lost key reported for your recent letters.".into() } else { lines.join("\n") })
+            }
+            "check" => {
+                let hosts = n.shut_hosts();
+                if let Some(until) = hosts.iter().filter_map(|h| h["until"].as_str()).max() {
+                    Ok(format!("A key may be lost. Private letters may stay shut. Wait until {until} and until the computers have been in touch. Use sent to see the letters."))
+                } else {
+                    Ok("No lost key reported for new letters.".into())
+                }
+            }
             "waiting" => n.waiting_text(me),
             // Each under its old name too: an agent or a host may still ask for it.
             "currents" | "rooms" => {
@@ -1810,6 +1835,23 @@ mod tests {
         assert!(words.contains("moss, fern") && words.contains("12:00Z") && words.contains("currents resend "), "{words}");
         let risks = p.may_stay_shut.clone();
         assert_eq!(published(json!(1), "t", Ok(p))["result"]["may_stay_shut"], json!(risks));
+    }
+
+    #[test]
+    fn check_and_sent_report_delivery_risk_without_showing_letter_text() {
+        let (mac, pod, _, bob) = crate::node::tests::sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
+        let issue = || currents_core::node_key::NodeHybridKey::issue(&pod.seed, &network, epoch, &currents_core::keys::Seed::generate());
+        let call = |tool| Conn::mail_tool(&mac, &bob, tool, &json!({})).unwrap();
+        mac.store.remember_hybrid_key(&issue()).unwrap();
+        assert!(call("check").contains("No lost key"));
+        let p = mac.from_agent(&bob, &json!({"to":"dana", "text":"the secret words"})).unwrap();
+        assert!(mac.store.remember_hybrid_key(&issue()).is_err());
+        let check = call("check");
+        assert!(check.contains("stay shut") && !check.contains("dana"));
+        let sent = call("sent");
+        assert!(sent.contains("dana") && sent.contains(&currents_core::short_id(&p.row.env_id)) && !sent.contains("secret words"), "{sent}");
     }
 
     /// "yes" to two questions is two messages. The same answer sent again goes out once, and the tool says so.

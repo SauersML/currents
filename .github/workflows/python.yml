@@ -1,0 +1,56 @@
+name: python
+
+# The client on the oldest and the newest Python that it is for; the round has only the one of each system. Only by hand: it holds up no release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+cache-mode: none
+
+jobs:
+  node:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup default 1.100.1
+      - run: cargo build --locked --release -p currents-node
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node
+          path: target/release/currents-node
+          retention-days: 1
+  client:
+    needs: node
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.15"]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: node
+          path: node
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: The client's packages, each a ready-made one, and the client without a warning
+        run: |
+          python -VV
+          python -m venv "$RUNNER_TEMP/python"
+          "$RUNNER_TEMP/python/bin/python" -m pip install --only-binary :all: -r clients/requirements.txt
+          "$RUNNER_TEMP/python/bin/python" -W error -m py_compile clients/currents.py
+      - name: What is mostly the client's
+        run: |
+          chmod 755 node/currents-node
+          "$RUNNER_TEMP/python/bin/python" tests/run.py --limit 25 --jobs 4 --bin node/currents-node client waking codex_turns hooks tool_calls go_between mistakes

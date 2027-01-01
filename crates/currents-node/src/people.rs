@@ -125,13 +125,21 @@ pub fn init(db: &Connection) -> Result<()> {
     note_added_before(db)
 }
 
-/// At the start of a node. If the disk has no room for the notes about older contacts, it starts all the same, and they are made with its
-/// regular duties (`look_at_unnoted`).
+/// At the start of a node. What contacts from before `people_added` let in is noted once the trust file is there (`look_at_start`). Here
+/// nothing is written that v0.5.27 did not write: on a nearly full disk the node has to start with no more room.
 pub fn open(db: &Connection) -> Result<()> {
     tables(db)?;
-    if let Err(e) = note_added_before(db) { tracing::error!("what contacts from before v0.5.9 let in could not be noted, and counts as before until that is done: {e:#}"); }
+    if db.prepare_cached("SELECT 1 FROM settings WHERE k = 'people_added'")?.exists([])? { return Ok(()); }
+    // All contacts there are now are older than the notes, also those from a time when the clock was ahead. The one setting is from when
+    // there are notes, the other says until when a contact counts as older, until that is looked at.
+    let last: Option<i64> = db.query_row("SELECT MAX(at) FROM (SELECT since AS at FROM people_contacts UNION ALL SELECT at FROM people_ended
+        UNION ALL SELECT at FROM people_last UNION ALL SELECT made FROM people_asks)", [], |r| r.get(0))?;
+    let now = now_millis();
+    db.execute("INSERT INTO settings (k, v) VALUES ('people_added', ?), ('people_added_joiner', ?)", [now.to_string(), format!("{OLDER}{}", last.map_or(now, |l| l.max(now)))])?;
     Ok(())
 }
+
+const OLDER: &str = "until ";
 
 fn tables(db: &Connection) -> Result<()> {
     db.execute_batch("
@@ -193,19 +201,21 @@ fn tables(db: &Connection) -> Result<()> {
 /// using its time, so a later contact with an invited agent cannot narrow the invite on restart.
 ///
 /// Nobody has heard of these notes yet: each has a mark beside it, for `look_at_unnoted`. A mark alone is for what only that can decide, with
-/// the trust file: signs of an earlier contact beside a newer one or an open ask, at a computer that was here before there were notes. A build that made them without marks wrote '1'
-/// for people_added_joiner. There what is noted gets its mark, and nothing more is noted: an invite may have lifted it since.
+/// the trust file: signs of an earlier contact beside a newer one or an open ask, at a computer that was here before there were notes.
+///
+/// A build that made the notes without marks wrote '1' for people_added_joiner. There what is noted gets its mark, and nothing more is noted: an invite may have lifted it since.
 fn note_added_before(db: &Connection) -> Result<()> {
-    if db.prepare_cached("SELECT 1 FROM settings WHERE k = 'people_added_joiner' AND v = '2' AND EXISTS (SELECT 1 FROM settings WHERE k = 'people_added')")?.exists([])? { return Ok(()); }
+    if noted_before(db)? { return Ok(()); }
     let tx = db.unchecked_transaction()?;
-    let first = tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? != 0;
+    let new = tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? != 0;
     let was: Option<String> = tx.query_row("SELECT v FROM settings WHERE k = 'people_added_joiner'", [], |r| r.get(0)).optional()?;
-    let noted = was.is_some() && !first;
+    let older: Option<i64> = was.as_deref().and_then(|w| w.strip_prefix(OLDER)).map(str::parse).transpose()?;
+    let noted = was.is_some() && older.is_none() && !new;
     tx.execute("INSERT OR REPLACE INTO settings (k, v) VALUES ('people_added_joiner', '2')", [])?;
     let since: String = tx.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0))?;
     // After an end from elsewhere only the time of the last word may be left. A pending or refused ask
     // by itself is no contact. On a direct upgrade every contact predates the migration, even after a clock change.
-    let until = if first { i64::MAX } else { since.parse()? };
+    let until = if new { i64::MAX } else { older.map_or_else(|| since.parse(), Ok)? };
     let contacts: Vec<(String, String, String)> = tx.prepare("SELECT node, them, me FROM (
             SELECT node, them, me FROM people_contacts WHERE since <= ?1
             UNION SELECT node, them, me FROM people_ended WHERE how IN ('end', 'block') AND at <= ?1
@@ -251,6 +261,15 @@ fn note_added_before(db: &Connection) -> Result<()> {
     // A failed write must leave the next start able to try the whole migration again.
     tx.commit()?;
     Ok(())
+}
+
+fn noted_before(db: &Connection) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM settings WHERE k = 'people_added_joiner' AND v = '2' AND EXISTS (SELECT 1 FROM settings WHERE k = 'people_added')")?.exists([])?)
+}
+
+/// Whether there are notes that nobody has heard of.
+fn untold(db: &Connection) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM people_added WHERE what IN ('untold name', 'untold share')")?.exists([])?)
 }
 
 /// Whether it is new.
@@ -299,13 +318,30 @@ struct Unnoted {
     tell: Vec<String>,
 }
 
-/// What `note_added_before` noted or marked, once, with the trust file at hand. A name of which something shows that the invite brought it counts as
-/// before: it is the one that the entry itself goes by, or a letter came from it before there were contacts. Any other counts as a
+/// So much room (bytes) has to be free for `look_at_unnoted`. With less all counts as before, and it is done once there is room.
+const LOOK_ROOM: u64 = 1 << 20;
+
+/// `look_at_unnoted`, before anybody can reach this node. Where no agent here ever had to do with one elsewhere it writes nothing, and leaves
+/// it to the regular duties to note that.
+pub(crate) fn look_at_start(node: &Node) -> Result<()> {
+    if signs_and_notes(&node.store.read())?.0.is_empty() { return Ok(()); }
+    look_at_unnoted(node)
+}
+
+/// What `note_added_before` noted or marked, once, with the trust file at hand. A name of which something shows that the invite brought it
+/// counts as before: it is the one that the entry itself goes by, or a letter came from it before there were contacts. Any other counts as a
 /// contact's: between it and those here who agreed with it or have written to it. Nobody is taken out of anything, what came before goes
 /// on as it was (`open_until`), and the agents concerned hear of it, with what lets it in as before (`take_off::keep`).
 ///
 /// If it can't be done, as with a full disk, the marks stay, and it is tried again with the node's regular duties.
 pub(crate) fn look_at_unnoted(node: &Node) -> Result<()> {
+    {
+        let db = node.store.read();
+        if noted_before(&db)? && !untold(&db)? { return Ok(()); }
+        if let Some(folder) = db.path().and_then(|p| std::path::Path::new(p).parent()).filter(|f| f.is_dir()) {
+            ensure!(crate::store::seems_room(folder, LOOK_ROOM), "less than {} KB are free in {}", LOOK_ROOM >> 10, folder.display());
+        }
+    }
     note_added_before(&node.store.conn())?;
     let (list, mine, agents) = (node.members.read().unwrap().clone(), me(node), here(node));
     let (mut names, mut shares): (Vec<Unnoted>, Vec<UnnotedShare>) = (vec![], vec![]);
@@ -313,7 +349,7 @@ pub(crate) fn look_at_unnoted(node: &Node) -> Result<()> {
     let mut not: Vec<(String, &str, String)> = vec![];
     let seen = {
         let db = node.store.read();
-        if !db.prepare_cached("SELECT 1 FROM people_added WHERE what IN ('untold name', 'untold share')")?.exists([])? { return Ok(()); }
+        if !untold(&db)? { return Ok(()); }
         let seen = signs_and_notes(&db)?;
         for (key, what, of) in &seen.1 {
             let entry = list.nodes.iter().find(|n| n.key == *key && n.key != mine);
@@ -5932,6 +5968,16 @@ mod tests {
     /// What can't be done at the start, as on a full disk, is done with the regular duties, whole and once: the node starts all the same.
     #[test]
     fn what_could_not_be_looked_at_is_looked_at_again_without_a_restart() {
+        // A store that no contact ever touched is not written to at the start, and the duties note once that there is nothing.
+        let (_, _, b, _) = tidepool();
+        b.store.conn().execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+        let writes = || b.store.conn().total_changes();
+        let before = writes();
+        open(&b.store.conn()).unwrap();
+        look_at_start(&b).unwrap();
+        assert_eq!(writes(), before);
+        b.look_at_old();
+        assert!(writes() > before && noted_before(&b.store.read()).unwrap());
         for (step, trigger) in [("the notes", "BEFORE INSERT ON settings WHEN NEW.k = 'people_added_joiner'"), ("the look", "BEFORE DELETE ON people_added WHEN OLD.what = 'untold name'")] {
             let (_, p, b) = invited_and_agreed(true, "yes");
             {
@@ -5954,10 +6000,40 @@ mod tests {
         }
     }
 
+    /// The way of a real start, from a store without any of this, its clock ahead when the two agreed: the contact counts as older, and one
+    /// that is made before there was room to look doesn't.
+    #[test]
+    fn a_start_from_before_there_were_notes_knows_which_contacts_are_older() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        {
+            let db = b.store.conn();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k IN ('people_added', 'people_added_joiner')", []).unwrap();
+            db.execute("UPDATE people_contacts SET since = ?", [now_millis() + 600_000]).unwrap();
+            open(&db).unwrap();
+        }
+        look_at_start(&b).unwrap();
+        assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+        assert_eq!(about_plum(&b, "bun"), 1);
+        let (_, p, b) = invited_and_agreed(false, "yes");
+        {
+            let db = b.store.conn();
+            for t in ["people_added", "people_contacts", "people_last"] { db.execute(&format!("DELETE FROM {t}"), []).unwrap(); }
+            db.execute("DELETE FROM settings WHERE k IN ('people_added', 'people_added_joiner')", []).unwrap();
+            open(&db).unwrap();
+        }
+        look_at_start(&b).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+        b.look_at_old();
+        assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "pickle", "bun"));
+        assert!(told(&b, "bun").iter().all(|t| !t.contains("currents allow")));
+    }
+
     /// An earlier contact is seen also where the two have agreed anew since there are notes, or where one has asked the other again.
     #[test]
     fn an_earlier_contact_counts_beside_a_newer_one_or_an_open_ask() {
-        for anew in [true, false] {
+        for anew in [false, true] {
             let (_, p, b) = invited_and_agreed(true, "yes");
             b.store.conn().execute("DELETE FROM people_added", []).unwrap();
             assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "plum", "biscuit"), "anew: {anew}");

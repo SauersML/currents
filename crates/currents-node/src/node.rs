@@ -727,7 +727,7 @@ impl Node {
         };
         node.refresh();
         node.note_guests();
-        node.look_at_unnoted();
+        node.said_unnoted(crate::people::look_at_start(&node));
         if let Err(e) = node.note_vouched() {
             tracing::warn!("who was vouched for before this version: {e:#}");
         }
@@ -749,8 +749,8 @@ impl Node {
         }
     }
 
-    fn look_at_unnoted(&self) {
-        if let Err(e) = crate::people::look_at_unnoted(self) {
+    fn said_unnoted(&self, looked: Result<()>) {
+        if let Err(e) = looked {
             tracing::error!("what a contact may have added before v0.5.9 could not be looked at, and counts as before until that is done: {e:#}");
         }
     }
@@ -758,7 +758,7 @@ impl Node {
     /// What a start could not do with what older versions left, again: with the regular duties.
     pub fn look_at_old(&self) {
         self.look_at_old_grants();
-        self.look_at_unnoted();
+        self.said_unnoted(crate::people::look_at_unnoted(self));
     }
 
     /// Recompute who this host accepts (now: any known revocation counts) and wake open sessions.

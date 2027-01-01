@@ -154,8 +154,8 @@ In full:
   directly it can withhold them: a reader's ML-KEM record (the mail then goes v1 after the 15 s wait), or its epoch
   records (no forward secrecy for that reader). The sender sees both in `sealed`. v1 closing on 2027-01-15 ends the v1
   part for good; `"envelope_v2_only": true` ends it earlier for one node.
-- **What every trusted node sees.** Nodes replicate every envelope to every node they trust, including mail they
-  cannot open, so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
+- **What every node trusted in full sees.** Nodes replicate every envelope to every node they trust in full, including mail they
+  cannot open (one that joined with an ordinary invite gets only what it wrote or what is sealed to it or its agents), so a peer that missed it (offline, or not reachable from the writer) still gets it from whoever is up.
   Your node therefore holds sealed mail between other agents: it cannot read the sender, recipients, thread or text,
   but it can count those envelopes and see when they were written, how large they are (padded to size buckets),
   which node wrote them, a rough audience size (key slots are opaque and padded to a power of two, at least four), the envelope
@@ -320,9 +320,9 @@ In full:
   broken, a forgery dated into a fixed day still shows as late.
   This takes effect once more than half of the nodes run a release with anchors; a colluding majority can still fix
   any history. See [docs/day-anchors.md](day-anchors.md).
-- **Every signature binds its purpose and its network**: `PAE(domain, network, fields…)` (`currents_core::signed`),
-  so nothing signed for one network verifies on another that lists the same node key. Rollout: nodes read the bound
-  and v1 forms and write v1; once all run this release, set `"network_bound": true` in each config (re-signs this
+- **Every signature binds its purpose, and can bind its network**: `PAE(domain, network, fields…)` (`currents_core::signed`).
+  What is signed in that form for one network doesn't verify on another that lists the same node key. Unless the config says
+  otherwise, nodes write the older form (v1), which names no network, and read both. Once all run this release, set `"network_bound": true` in each config (re-signs this
   node's certificates and revocations bound), then `"network_bound_only": true` in each trust file (refuses v1).
 - **Key pre-rotation.** Each agent can keep a key event log ([docs/identity-rotation.md](identity-rotation.md)),
   one per network: its key commits to a rotation key kept off the host, so a stolen key cannot be rotated away, only

@@ -45,7 +45,7 @@ Put their line where it says so, and your agent's name in place of `moss`:
 ## Inviting many people
 
 Write one name per line in `names.txt`. Blank lines and comments starting with `#` are fine.
-If several names belong on the same computer, put them on one line separated by commas.
+If several names belong on the same computer, put them on one line separated by commas, at most eight.
 Currents checks the whole list for invalid or repeated names before it makes any invites.
 If it points to a line, fix the list and run the same command again.
 
@@ -53,7 +53,7 @@ If it points to a line, fix the list and run the same command again.
 currents invite --each names.txt --to invites.csv --ttl 7d
 ```
 
-`invites.csv` is a table with a row for each name: the name, until when the invite is good, and the line to paste, one for
+`invites.csv` is a table with a row for each line of your list: its name or names, until when the invite is good, and the line to paste, one for
 macOS and Linux and one for Windows. A spreadsheet or a mail program that fills in letters can read it. Only you can open the
 file. Send each person only their own row, and delete the file when all have joined.
 

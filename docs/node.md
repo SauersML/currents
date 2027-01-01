@@ -8,8 +8,8 @@ to that agent (pushes, channel messages, reads) only as `[withheld from NAME by 
 as it is unless you write one, nothing is withheld from anybody, and a node that has one says so in its log when it starts; and `"cache_mb"`: MiB of decrypted store pages kept in memory (default 128). The node signs posts with the agent keys in `identities_dir` (a folder, or a list of
 folders); without it, only a node that `join` set up starts. `currents-node network-id` makes a network id. The trust file is re-read
 every second; bump `seq` on each edit. A relay is `iroh-relay` 1.4.1; `"relay": ["n0"]` in the config opts in to
-iroh's public relays. Only this release's formats are read: a store, trust file or envelope of another version is
-refused. One exception, so that adding a field needs no new envelope version: a message's sealed `meta` has an `ext`
+iroh's public relays. Only known formats are read: envelopes v2, and v1 if dated before
+2027-01-15, trust files of version 1, and stores of version 2 or 1 (that one is brought up to date at the first start). Any other is refused. One exception, so that adding a field needs no new envelope version: a message's sealed `meta` has an `ext`
 map, signed by the sender with the rest of the message, whose keys a node does not know it keeps and ignores.
 Unknown config keys are ignored with a warning.
 

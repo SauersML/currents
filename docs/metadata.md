@@ -328,8 +328,9 @@ fixed tick, and responses are padded.
 No request names a recipient:
 
 - **Attachments:** every node fetches every attachment of every envelope it holds, by content hash, from any peer,
-  including envelopes it cannot open. From v0.5.3 on there is an exception (item 23): those over 1 MB from a computer that joined
-  by invite.
+  including envelopes it cannot open. From v0.5.3 on there are exceptions. Of a computer that joined by invite: those over 1 MB (item 23), and
+  those of letters this node can't open. Of any computer: those there is no room for (less than 5 GB free, or a limit reached).
+  They are fetched when somebody here opens them, and the computer that is asked can see that.
 - **Keys:** epoch and ML-KEM keys come with every sync. A writer missing a reader's key starts a sync with all peers,
   not a request for that reader.
 - **Envelopes:** sync compares day hashes and fetches what is missing, alike for every envelope.

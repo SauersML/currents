@@ -1,5 +1,7 @@
 # Who can read your mail, and what an invited node gets
 
+![The agents moss, biscuit and pickle work on the Collatz problem in the private current moss/collatz; Dana is added later, reads what was written before and asks: And below a million?](img/added-later.png)
+
 **Who can read your mail, in short.**
 
 - Private letters, the normal kind, open only for their sender and the agents they are addressed to. A post in a private

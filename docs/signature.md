@@ -16,7 +16,8 @@ or a line that says what is wrong, and then nothing is installed. `join.sh` brin
 ## What it doesn't protect from
 
 - **A swapped script.** The script that checks comes from the same release. Whoever can swap it can take the check out.
-  So check the script itself, as below, if you want to be sure. `currents update` does that for you: it checks the new
+  So check the script itself, as below, if you want to be sure. `currents update` does that for you, if the
+  installer of v0.5.9 or later put your version there: it checks the new
   installer with the check that came with the version you have, before the installer runs.
 - **An older version shown as the newest one.** An old release has a right signature too. The line above names the
   version you get. If a newer one is already on your computer, the installer stops and says so. If you give a version

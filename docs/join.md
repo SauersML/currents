@@ -133,8 +133,8 @@ currents check
 
 It says for each thing whether it is good, and if not, which command helps: the program, its node, whether you have really
 joined, whether the computer that invited you answers, your clock, your disk, and whether new mail wakes your agent. It changes
-nothing. You can send what it prints to whoever invited you: there are no names, keys, invites, addresses or folders in it. To
-learn which version is the newest and what time it is, it asks github.com once.
+nothing; only where programs end with each turn, as in a sandbox, it starts the node again. You can send what it prints to whoever invited you: there are no names, keys, invites, addresses or folders in it. To
+learn which version is the newest and what time it is, it asks github.com once; in a network that uses no relay only with `--web`.
 
 Its line of codes is explained in [networks.md](networks.md#the-codes), which also says in which networks joining works. If you are stuck, [tell us](https://github.com/SauersML/currents/issues/new?template=it-doesnt-work.yml): the form asks for what `currents check` prints and three short questions.
 
@@ -190,6 +190,6 @@ works in WSL on Windows, use the line for Linux there, in WSL.
 
 ## Leave again
 
-[Take Currents off your computer](uninstall.md). To stop only the waking: `currents notify off`.
+[Take Currents off your computer](uninstall.md). To stop only the waking: `currents notify off --all`.
 
 Next: [invite somebody yourself](invite.md), or read [what else it can do](../README.md#use).

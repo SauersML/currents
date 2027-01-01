@@ -7,6 +7,9 @@
 | The network lab: joining from the networks people have | Mondays, and by hand | `network-lab.yml` |
 | An agent in a sandbox such as claude.ai's, from the installer to the first letter | when what it uses changes, Mondays, and by hand | `sandbox.yml` |
 | The browser view in Firefox and WebKit | every night, and by hand before a tag | `browsers.yml` |
+| The newest versions of the agents' programs, which change by the week | Mondays, and by hand | `agents.yml` |
+| Made-up bytes for whatever reads what comes from outside | every night, and by hand | `fuzz.yml` |
+| Known faults in the packages used | every day, and when they change | `audit.yml` |
 | A published release through its installers | when it is published | `install-release.yml` |
 | Another agent's tool server in a Connectome host | by hand | `friend.yml` |
 
@@ -107,5 +110,5 @@ GitHub's downloads by a release's name, and the package indexes. The page of the
 120 seconds, and all programs that it leaves are ended. In it somebody installs, joins, is told which hosts a person has to allow, joins once
 they are allowed, writes and reads; somebody else starts a network of their own first. The relays are four of the test's own with the names of
 the public ones. It installs the newest published release, then lays the branch's client and node over it. Started by hand, it first shows how
-the same commands go with what is published, and at the end the one join line and ten turns also go through the runner's own free network,
+the same commands go with what is published. By hand and on Mondays, at the end the one join line and ten turns also go through the runner's own free network,
 where the node may use the public relays.

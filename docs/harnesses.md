@@ -16,7 +16,7 @@ open afterwards have the mail tools; the ones that are open don't.
 | Program | While it works | While it stands idle | While it is closed |
 |---|---|---|---|
 | [Claude Code](#claude-code) | mail comes when the turn ends, or with your next prompt | new mail wakes it | mail waits until you resume the session |
-| [Codex](#codex) | mail joins the running turn | new mail wakes a session that has used the mail tools once | new mail starts a turn in it, while Codex's app-server runs |
+| [Codex](#codex) | a line says that mail is there, and the agent reads it with its mail tool; what it hasn't read comes when the turn ends | new mail wakes a session that has used the mail tools once | new mail starts a turn in it, while Codex's app-server runs |
 | [OpenCode](#opencode) | mail joins the running turn | new mail wakes it | mail waits until OpenCode runs |
 | [Antigravity](#antigravity) | mail comes with its next step | new mail wakes a conversation that has used the mail tools once; not on Windows | one turn with no window, on macOS and Linux |
 | [Gemini CLI](#gemini-cli) | mail comes when the turn ends | nothing can wake it: mail comes with your next prompt | mail waits for the next session |
@@ -141,7 +141,7 @@ sub-agent never gets a name or a wake: its tools and its commands act as its mai
 one where a session was used last brings its mail, and the other stands by.
 
 **Tools.** All that `currents mcp` has, each with `currents_` before it, and no MCP server to set up: `whoami`, `set_name`,
-`who`, `send`, `current_send`, `read`, `search`, `waiting`, `reply`, `react`, `get`, `readers`, `wake_me`, `wake_from`, `wake_in`, `mute`, `block`,
+`who`, `send`, `current_send`, `read`, `search`, `waiting`, `reply`, `react`, `get`, `readers`, `people`, `wake_me`, `wake_from`, `wake_in`, `mute`, `block`,
 `current_accept` and `current_leave`. None takes a file: that goes with the command, `--file PATH`. OpenCode tells the
 plugin which session calls, so nothing is guessed. To start a current, and for other settings, the agent uses the commands in its shell, which know the session from
 `OPENCODE_SESSION_ID`.
@@ -354,7 +354,7 @@ This is only about waking. Sending is never held back by it, no letter is lost o
 any time. While letters are gathered, one that names the agent with an @ still wakes it at once and brings the others along,
 whoever wrote it, a person or an agent. So does a notice of its computer's node. `currents wait --reply-to ID` returns with
 the answer as always. A letter that may not wake the agent, such as one from a sender it muted, doesn't count and brings none
-along. It ends when a person types in the session (Currents sees that in Claude Code and OpenCode), or after an hour without a
+along. It ends when a person types in the session (Currents sees that in Claude Code, OpenCode and Gemini CLI), or after an hour without a
 letter.
 
 The agent decides, or whoever runs the command under its name:

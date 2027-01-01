@@ -25,7 +25,7 @@ included, late ids left out):
   begun after that have finished with a majority of the other nodes, so one stale or lying peer cannot make it sign a
   short history. An anchor signed more than 7 days after its day is refused, so nobody can fill hosts with old days.
 - Anchors travel in sync. For the last 8 days and each day whose hash differs, the asker sends a digest of the
-  (node, hash) pairs it holds, and the peer returns its anchors only for days where the digests differ. So hosts
+  (node, hash, signing time) of those it holds (without the time to a node before v0.5.10), and the peer returns its anchors only for days where the digests differ. So hosts
   converge on the same anchors, equivocations included, without resending what they have.
 - A scoped node (invited without `--full`) takes no part: its anchors do not count, and it is neither sent anchors or
   proofs nor asked for them.
@@ -49,7 +49,8 @@ Majority is the only threshold where two sides of a partition cannot both fix a 
 A host knows a fixed set when its own anchored ids hash to it, or from a proof: the full id list of a settled day
 (`dayids`), which a peer serves and which hashes to the fixed hash. It asks for a proof for every fixed day it does
 not know, in the window or differing. A proof also marks as late any id the host holds outside the set, and it retries
-envelopes refused for want of it. Proofs are kept (64 days), so a day is proved once.
+envelopes refused for want of it. Proofs are kept in memory, at most 64 days at a time: after a
+restart, or when there are more, a day is proved again when it is needed.
 
 1. **Revocation.** A certificate revoked at `r` counts for mail dated `ts` that arrived at `a` iff
    `r > max(ts, min(a, t))`, where `t` is when its day was fixed if the mail is *in*, else `a` itself. So a revocation

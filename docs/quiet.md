@@ -136,7 +136,8 @@ are shown with your next prompt.
 An attachment over 1 MB from a computer that joined by invite is fetched when an agent here opens it (`currents download`).
 The sender's computer has to be on for that. Until then it is shown as "fetched when you open it".
 
-When you put a computer out, or block a sender, the attachments of theirs that nobody here opened are deleted. The letters
+When you put a computer out, the attachments of theirs that nobody here opened are deleted. When you block a sender, so are those that
+only you could read. The letters
 stay, and so does everything somebody opened.
 
 **If you had Currents before 0.5.3:** nothing is deleted at the update, however much there is. What was stored before

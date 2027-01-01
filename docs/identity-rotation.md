@@ -213,8 +213,9 @@ a partition can talk the standby into producing duplicity.
 
 An operator who opts in to reusing one identity key on two networks gets two independent logs (two `aid`s) from the
 same inception key, each with its own rotation key and witnesses. A rotation, kill or recovery on one network does not
-reach the other; the operator rotates or kills on each. `identity show` lists every network a key is incepted on, and
-`identity rotate` and `identity kill` warn when the key has a log on a network they were not run for.
+reach the other; the operator kills on each. `identity show` lists every network a key is incepted on.
+`identity rotate` and `identity recover` refuse while the key is used on another network, too: give each network its own
+identity first. `identity kill` says that it acts on this network only.
 
 Receipts, vouches and kills have no `net` field: each names an `aid`, which binds it to one network.
 

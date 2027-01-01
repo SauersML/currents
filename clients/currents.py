@@ -113,7 +113,7 @@ USUAL = "127.0.0.1:8787"  # where a node answers unless its config says somethin
 MAIL = env_var("URL", "http://" + USUAL).rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.27"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.29"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -1621,12 +1621,25 @@ def allow_to(name, to, config=None):
         if not any(_covers(e, n) for e in me.get("names") or []):
             raise Fail("%s is no agent of this computer. Those that are: currents name" % n)
     new = [n for n in to if not any(_covers(e, n) for e in entry(trust, me).get("share") or [])]
-    if new:
+    # The node does it: it may hold that one of them is in that list for a contact alone.
+    agents = ",".join(_addr(n) for n in to)
+    try:
+        r = owner_step("keep", config, "%s to %s" % (name, agents), {"name": name, "to": agents}, path="names/keep")
+    except Fail as e:
+        if not str(e).startswith(("404 ", "405 ")):
+            raise
+        r = None  # a node from before 0.5.28, which reads the trust file
+    if r:
+        new = r["changed"]
+    elif new:
         def widen(trust, me):
             s = entry(trust, me)
             s["share"] = list(s.get("share") or []) + [n for n in new if n not in (s.get("share") or [])]
         change_trust(path, widen)
     print("%s: %s can write to %s here; it hears of them within a minute" % ("allowed" if new else "already allowed", name, ", ".join(to)))
+    if r and r["alone"]:
+        print("that is for the others at %s's computer. %s itself counts for those alone who agreed with it: %s" % (
+            name, name, with_config(config, "currents", "allow", "--only", name)))
 
 
 def allow_guests(a):
@@ -1651,6 +1664,19 @@ def allow_guests(a):
         print("nothing to change")
 
 
+def allow_only(name, config):
+    # A name that counts for those alone who agreed with it counts as its computer's other names again.
+    want = _addr(name).lstrip("@")
+    try:
+        r = owner_step("keep", config, want, {"name": want}, path="names/keep")
+    except Fail as e:
+        if str(e).startswith(("404 ", "405 ")):
+            raise Fail("this computer's node is from before 0.5.28 and limits no name that way. Nothing was changed") from None
+        raise
+    to = "any agent on this computer" if r["to"] is None else ", ".join(_name(n) for n in r["to"]) or "nobody yet"
+    print("%s: %s can write to %s, and to those who agreed with it or wrote to it" % ("allowed" if r["changed"] else "already allowed", _name(r["name"]), to))
+
+
 def cmd_allow(a):
     # Names under a name another computer already has here: its other sessions. Nobody else may hold one of them.
     if a.config and env_var("URL") is None:
@@ -1659,8 +1685,12 @@ def cmd_allow(a):
         if a.prefix or a.to:
             raise Fail("usage: currents allow --guests [--yes]")
         return allow_guests(a)
+    if a.only:
+        if a.prefix or a.to:
+            raise Fail("usage: currents allow --only NAME")
+        return allow_only(a.only, a.config)
     if not a.prefix:
-        raise Fail("usage: currents allow NAME.   or: currents allow --guests")
+        raise Fail("usage: currents allow NAME.   or: currents allow --guests   or: currents allow --only NAME")
     if a.to:
         return allow_to(_addr(a.prefix).lstrip("@").rstrip("."), [_addr(n).lstrip("@") for n in a.to], a.config)
     prefix = _addr(a.prefix).lstrip("@")
@@ -9886,10 +9916,12 @@ def cmd_current_watch(a):
 def wait_mail(ident, after, timeout, match):
     # The first message after seq AFTER, not from you, that MATCH accepts; None once TIMEOUT seconds pass. Each request
     # waits at the node for new mail (wait=, up to LIST_WAIT s) and resumes after the node's `upto`, past the mail
-    # this agent may not see; an older node (no `upto`) is polled every 2 s.
-    deadline = time.monotonic() + timeout
+    # this agent may not see; an older node (no `upto`) is polled every 2 s. TIMEOUT is for what is still to come: the mail that was
+    # here at the last request before its end is looked through, and what comes during that isn't waited for.
+    deadline, here = time.monotonic() + timeout, None
     while True:
         left = deadline - time.monotonic()
+        in_time = left > 0 or here is None
         wait = max(0, min(LIST_WAIT, int(left)))
         try:
             page = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode({"after": after, "limit": 50, "wait": wait}),
@@ -9899,12 +9931,14 @@ def wait_mail(ident, after, timeout, match):
                 raise
             time.sleep(1)
             continue
+        if in_time:
+            here = page.get("last_seq") or 0
         for m in page["messages"]:
             after = max(after, m["seq"])
             if _addr(m["from"]) != _addr(ident["name"]) and not is_event(m) and match(m):
                 return m
         left = deadline - time.monotonic()
-        if left <= 0:
+        if left <= 0 and not (page.get("more") and page["messages"] and after < here):
             return None
         if page.get("more"):
             continue
@@ -18568,6 +18602,8 @@ def main():
     p.add_argument("--guests", action="store_true", help="instead: the names under each name of everybody who joined with an invite; "
                                                           "shows the list, and with --yes does it")
     p.add_argument("--yes", action="store_true", help="with --guests: do it")
+    p.add_argument("--only", metavar="NAME", help="instead: let in this name of another computer as that computer's other names, where it "
+                                                  "counted only for those who agreed with it")
     p.add_argument("--to", nargs="+", metavar="AGENT", help="instead: let NAME, somebody you invited, write to these agents of "
                                                             "this computer too: `allow bob --to heron`")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")

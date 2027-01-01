@@ -699,6 +699,7 @@ impl Node {
     /// `Store::waiting`, and the node's own notices about currents the agent set to never and about who reads along in the others.
     fn waiting_for(&self, agent: &str) -> Result<Vec<(String, String, String, i64)>> {
         let mut all = self.store.waiting(agent)?;
+        all.extend(self.store.refused_for_good(agent)?.into_iter().map(|(from, node, why, n)| (from, node, format!("{NOT_TAKEN}{why}"), n)));
         let held = self.notices_held(agent)?;
         if held > 0 { all.push((currents_core::wire::NOTICE_SENDER.into(), fmt_key(&self.me()), "about a current you set to never".into(), held)); }
         let held = self.readers_held(agent)?;
@@ -1282,6 +1283,9 @@ impl Node {
 }
 
 /// "9 from mallory, 3 from quince".
+/// How the reason begins for a letter that an MCPL host refused for good.
+const NOT_TAKEN: &str = "your program refused it: ";
+
 fn listed(waiting: &[(String, String, String, i64)]) -> String {
     let mut by: Vec<(String, i64)> = Vec::new();
     for (from, _, _, n) in waiting {
@@ -1321,7 +1325,13 @@ fn rules_text(v: &Value, waiting: &[(String, String, String, i64)]) -> String {
         format!("{} ({} unread)", shown_name(c), v["unread_never"][c.as_str()].as_i64().unwrap_or(0))
     }).collect();
     if !never.is_empty() { out.push(format!("Nothing wakes you in: {}. It waits there until you read it.", never.join(", "))); }
-    if !waiting.is_empty() { out.push(format!("Waiting unread, without having woken you: {}.", listed(waiting))); }
+    let (refused, waiting): (Vec<_>, Vec<_>) = waiting.iter().cloned().partition(|w| w.2.starts_with(NOT_TAKEN));
+    if !waiting.is_empty() { out.push(format!("Waiting unread, without having woken you: {}.", listed(&waiting))); }
+    if !refused.is_empty() {
+        let each: Vec<String> = refused.iter().take(8).map(|(from, _, why, n)| format!("{n} from {} ({})", who_shown(from), &why[NOT_TAKEN.len()..])).collect();
+        let more: i64 = refused.iter().skip(8).map(|r| r.3).sum();
+        out.push(format!("Your program refused these for good, and they are unread in your inbox: {}{}.", each.join(", "), if more > 0 { format!(", {more} more") } else { String::new() }));
+    }
     out.join("\n")
 }
 

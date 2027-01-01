@@ -1145,7 +1145,7 @@ old_command() {
     if [ -L "$f" ]; then
         [ "$(readlink "$f")" != "$2" ] || return 0
     elif [ ! -e "$f" ] || { [ -f "$f" ] && LC_ALL=C grep -aFqs "$3" "$f"; }; then
-        ln -sf "$2" "$f.new" && mv -f "$f.new" "$f"
+        ln -sf "$2" "$f.new" && mv -f "$f.new" "$f" || say "note: $f could not be led to $2"
         return
     fi
     say "note: $f is not the installer's, so it stays as it is"

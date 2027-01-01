@@ -145,6 +145,16 @@ impl Node {
         Ok(Some((currents_core::short_id(&row.env_id), self.store.receipts_for(&row.env_id)?)))
     }
 
+    /// Which of these letters their writer sent again, each with the new one's id and time. Nobody waits for the old one any more.
+    pub(crate) fn went_again<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> Result<HashMap<String, (String, String)>> {
+        let numbers: Vec<String> = rows.map(|r| again_number(&r.env_id)).collect();
+        let db = self.store.read();
+        let mut st = db.prepare_cached("SELECT substr(s.number, 8), m.env_id, m.ts FROM sent_with s JOIN messages m ON m.env_id = s.env_id
+            WHERE s.number IN (SELECT value FROM json_each(?)) AND m.env_id NOT IN (SELECT env_id FROM held WHERE why != '')")?;
+        let got = st.query_map([json!(numbers).to_string()], |r| Ok((r.get(0)?, (currents_core::short_id(&r.get::<_, String>(1)?), r.get(2)?))))?;
+        Ok(got.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn shut_beside(&self, rows: &[&Row]) -> HashMap<String, Vec<Value>> {
         let mut out = HashMap::<String, Vec<Value>>::new();
         if rows.is_empty() { return out; }
@@ -204,6 +214,7 @@ impl Node {
             // offering to resend it, and check for delivery receipts again at that point.
             if !self.store.not_out(risks.iter().map(|r| &r.env))?.is_empty() { continue; }
             for risk in risks {
+                if self.sent_again(&risk)?.is_some() { continue; }
                 letters.entry((risk.writer, risk.key)).or_default().push(currents_core::short_id(&risk.env));
             }
             let mut db = self.store.conn();

@@ -3670,7 +3670,7 @@ def put_letter(ident, body, files, anew=False):
                 raise
             r = api(ident, "POST", "/api/messages", numbered(letter_number(note, new=True)), timeout=sealing_time(files))
         forget_number(note)
-        if r.get("repeated"):
+        if r.get("repeated") and "resend" not in body:
             print("note: this letter had gone out already, as %s; it was not sent a second time" % _one_line(r["message"]["id"]), file=sys.stderr, flush=True)
         return r
     except (Refused, Barred):
@@ -10518,7 +10518,7 @@ def cmd_resend(a):
     ident = load_identity(a.as_, using="resend")
     old = message(ident, a.id)
     if (_addr(old["from"]) != _addr(ident["name"]) or old.get("mode") != "private" or old.get("kind") not in ("mail", "post")
-            or not shut_readers(old) or not re.fullmatch(r"[a-f0-9]{64}", old.get("env") or "")):
+            or not (shut_readers(old) or old.get("sent_again")) or not re.fullmatch(r"[a-f0-9]{64}", old.get("env") or "")):
         raise Fail("nothing was sent: resend takes one of your own private letters that may stay shut. Which ones: currents sent")
     files = old.get("files") or []
     if any(f.get("missing") for f in files):
@@ -10527,7 +10527,9 @@ def cmd_resend(a):
     # Never build a new send from the visible names: a current or a team may have other readers now.
     r = put_letter(ident, {"resend": old["env"]}, files)
     m = r["message"]
-    if not r.get("repeated"):
+    if r.get("repeated"):
+        print("%s was already sent again, as %s at %sZ. Nothing was sent now." % (_name(old["id"]), _name(m["id"]), _name(m["ts"][:16])), flush=True)
+    else:
         print("sent %s again as %s%s" % (_name(old["id"]), _name(m["id"]), who_reads(m, r.get("reaches"))), flush=True)
     sealed_note(r)
     until_there(ident, m)
@@ -10553,7 +10555,7 @@ def cmd_sent(a):
         except OverflowError:
             raise Fail("--unread-after takes minutes, not %d" % a.unread_after) from None
         stamp = cutoff.strftime("%Y-%m-%dT%H:%M:%S")
-        msgs = [m for m in msgs if m["ts"][:19] <= stamp and unread_by(m)]
+        msgs = [m for m in msgs if m["ts"][:19] <= stamp and unread_by(m) and not m.get("sent_again")]  # nobody waits for one that went again
     if a.json:
         print(json.dumps(msgs, indent=1))
         return

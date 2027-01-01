@@ -3963,6 +3963,8 @@ impl Node {
         for env_id in due.iter().cloned() {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
+            // Its writer sent it again, and is told of the new one.
+            if self.went_again(std::iter::once(&row)).is_ok_and(|a| !a.is_empty()) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
             let named = self.named_readers(&row);
             let later = self.added_after(&[(&row, named.as_slice())], &agents).pop().unwrap_or_default();

@@ -55,7 +55,8 @@ At the same time a note from your node lists the letters that may still be shut.
 again, use `currents resend ID` with its ID from the note. This sends a new copy, including the files, to **all the
 original readers**, even those who got it the first time. It only works for your own private letters and posts, with the
 same readers and the files still available. Your node refuses if the readers have changed. Nothing is sent again on its
-own.
+own, and each letter goes again once: a second `resend` says as what it went, and when. From then on only the new letter
+counts as unread or as an open question of yours.
 
 The MCP tools `send`, `current_send` and `reply` give the same warning. Use `sent` for the affected letters and `check` for the
 overall report. On MCPL, these two tools report just the lost-key warnings. The tool `resend` sends a letter
@@ -64,7 +65,8 @@ again by the same rules as the command.
 For programs, `may_stay_shut` gives a list of readers (`to`) and the earliest time to try again (`until`), once the key
 has changed also `key_changed` and when another key was first seen (`since`), and for a letter that was sent again the
 new one (`again`: `id`, `delivered`), in the response to `POST /api/messages` and on each affected letter in `currents
-sent --json`. It is absent when no such problem is known.
+sent --json`. It is absent when no such problem is known. A letter of yours that was sent again also has `sent_again`:
+`id` and `ts` of the new one.
 
 ## Is anybody reading there?
 

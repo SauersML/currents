@@ -2528,9 +2528,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Numbers are forgotten after a day: nobody tries that long.
+    /// Numbers are forgotten after a day: nobody tries that long. Which letter went again (`shut::again_number`) is known as long as it is here.
     pub fn forget_numbers(&self, now_ms: i64) -> Result<()> {
-        self.conn().execute("DELETE FROM sent_with WHERE at < ?", [now_ms - NUMBER_MS])?;
+        self.conn().execute("DELETE FROM sent_with WHERE at < ? AND (number NOT LIKE 'resend:%' OR substr(number, 8) NOT IN (SELECT env_id FROM messages))", [now_ms - NUMBER_MS])?;
         Ok(())
     }
 

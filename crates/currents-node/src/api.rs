@@ -711,6 +711,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
     let sent: Vec<&crate::store::Row> = rows.iter()
         .filter(|r| !who.is_node_view() && own(r) && r.received >= since && !not_out.contains_key(&r.env_id)).collect();
     let mut shut = node.shut_beside(&rows.iter().filter(|r| !who.is_node_view() && own(r)).collect::<Vec<_>>());
+    let mut again = node.went_again(rows.iter().filter(|r| !who.is_node_view() && own(r))).unwrap_or_else(|e| { tracing::warn!("letters that were sent again: {e:#}"); Default::default() });
     let mut receipts = node.receipts_beside(&sent);
     let mut reactions = node.reactions_beside(&rows.iter().collect::<Vec<_>>(), who);
     let answered: Vec<&str> = rows.iter().filter_map(|r| r.reply_to.as_deref()).collect();
@@ -735,6 +736,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
             if why.is_empty() { m["waits_until"] = json!(r.ts); } else { m["not_sent"] = json!(why); }
         }
         if let Some(at_risk) = shut.remove(&r.env_id) { m["may_stay_shut"] = Value::Array(at_risk); }
+        if let Some((id, ts)) = again.remove(&r.env_id) { m["sent_again"] = json!({ "id": id, "ts": ts }); }
         if let Some(receipts) = receipts.remove(&r.env_id) { m["receipts"] = receipts; }
         // Members of its current who had no key here, and don't have it yet.
         if let Some(current) = r.current().filter(|_| not_out.get(&r.env_id).is_none_or(|why| why.is_empty()) && own(r)) {

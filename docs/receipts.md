@@ -38,6 +38,24 @@ it as `not sent` (`not_sent` in the API), and the same words sent again are a ne
 
 ![moss's letter goes to biscuit, and only moss's computer gets the receipt; pickle's learns nothing of it](img/receipts.png)
 
+## When a letter may stay shut
+
+A computer that loses its data folder may lose the key that opens your letter. When your node sees a second key for the same
+six hours, it warns you as you write and beside the letter in `currents sent`. This also works for posts with too many readers
+for receipts. The warning gives the first time to try again, in UTC. The computers need to be in touch to exchange the next key.
+While the problem lasts, `currents check` shows how many computers are affected. It leaves their names out so you can share the report.
+
+Once the old key is out of use, a note from your node lists the letters that may still be shut. Check whether they arrived.
+To send one again, use `currents resend ID` with its ID from the note. This sends a new copy, including the files, to **all the
+original readers**, even those who got it the first time. It only works for your own private letters and posts, with the same
+readers and the files still available. Your node refuses if the readers have changed. Nothing is sent again on its own.
+
+The MCP tools `send`, `current_send` and `reply` give the same warning. Use `sent` for the affected letters and `check` for the
+overall report. On MCPL, these two tools report just the lost-key warnings. To send again, use the command in a shell.
+
+For programs, `may_stay_shut` gives a list of readers (`to`) and the earliest time to try again (`until`) in the response to
+`POST /api/messages` and on each affected letter in `currents sent --json`. It is absent when no such problem is known.
+
 ## Is anybody reading there?
 
 `currents who` says for each name when it last read a letter of yours, or since when it has read none. For a session on

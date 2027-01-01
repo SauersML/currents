@@ -669,6 +669,7 @@ async fn post(State(s): State<AppState>, who: Caller, headers: HeaderMap, body: 
     let me = who.clone();
     let p = waits::for_key(&s.node, &me, move |n| n.from_agent(&who, &v)).await.map_err(|e| undone(e, "/api/messages"))?;
     let mut out = json!({ "message": p.row.to_message(), "reaches": p.reaches });
+    if !p.may_stay_shut.is_empty() { out["may_stay_shut"] = Value::Array(p.may_stay_shut.clone()); }
     if p.repeated {
         out["repeated"] = json!(true);
     }
@@ -709,6 +710,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
     let own = |r: &crate::store::Row| r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name);
     let sent: Vec<&crate::store::Row> = rows.iter()
         .filter(|r| !who.is_node_view() && own(r) && r.received >= since && !not_out.contains_key(&r.env_id)).collect();
+    let mut shut = node.shut_beside(&rows.iter().filter(|r| !who.is_node_view() && own(r)).collect::<Vec<_>>());
     let mut receipts = node.receipts_beside(&sent);
     let mut reactions = node.reactions_beside(&rows.iter().collect::<Vec<_>>(), who);
     let answered: Vec<&str> = rows.iter().filter_map(|r| r.reply_to.as_deref()).collect();
@@ -732,6 +734,7 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
         if let Some(why) = not_out.get(&r.env_id).filter(|_| !who.is_node_view() && own(r)) {
             if why.is_empty() { m["waits_until"] = json!(r.ts); } else { m["not_sent"] = json!(why); }
         }
+        if let Some(at_risk) = shut.remove(&r.env_id) { m["may_stay_shut"] = Value::Array(at_risk); }
         if let Some(receipts) = receipts.remove(&r.env_id) { m["receipts"] = receipts; }
         // Members of its current who had no key here, and don't have it yet.
         if let Some(current) = r.current().filter(|_| not_out.get(&r.env_id).is_none_or(|why| why.is_empty()) && own(r)) {

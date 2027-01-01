@@ -3457,13 +3457,27 @@ def _hm(ts):
     return "" if not ts else clock(ts) if for_a_person() else _name(ts[11:16]) + "Z"
 
 
+def shut_readers(m):
+    # A reader may have lost the key for this letter. A receipt that came meanwhile settles it.
+    got = {_addr(r["to"]) for r in m.get("receipts") or [] if r.get("delivered") or r.get("read")}
+    return [w for w in m.get("may_stay_shut") or [] if _addr(w["to"]) not in got]
+
+
+def shut_line(m, readers):
+    # One copy goes to all of them, so wait for the last of their keys to change.
+    return ("For %s this letter may stay shut for good. Their computer may have lost its key. "
+            "After %s, once the computers have been in touch, send again to all the original readers with: currents resend %s" %
+            (_names([r["to"] for r in readers]), _name(max(r["until"] for r in readers)), _name(m["id"])))
+
+
 def receipt_line(m):
     # Your own mail: per reader, "delivered" (its node has it) and "read" (shown to it), from their signed receipts.
-    rs = m.get("receipts")
-    if not rs:
-        return ""
+    readers = shut_readers(m)
+    shut = {_addr(w["to"]) for w in readers}
     parts = []
-    for r in rs:
+    for r in m.get("receipts") or []:
+        if _addr(r["to"]) in shut:
+            continue
         who = _name(r["to"]) + (" via %s" % _name(r["host"]) if r.get("host") and not for_a_person() else "")
         if r.get("read"):
             parts.append("%s delivered %s, read %s" % (who, _hm(r.get("delivered")), _hm(r["read"])))
@@ -3485,7 +3499,8 @@ def receipt_line(m):
             parts.append("%s: no receipts from its node" % who)
         else:
             parts.append("%s not delivered yet" % who)
-    return "receipts: %s\n" % "; ".join(parts)
+    line = "receipts: %s\n" % "; ".join(parts) if parts else ""
+    return line + (shut_line(m, readers) + "\n" if readers else "")
 
 
 def _reaction(r):
@@ -3673,6 +3688,11 @@ def sealed_note(r):
     note = (r.get("sealed") or {}).get("note")
     if note:
         print("note: %s" % note, file=sys.stderr, flush=True)
+    if r.get("may_stay_shut"):
+        r["message"]["may_stay_shut"] = r["may_stay_shut"]
+    m = r.get("message") or {}
+    if readers := shut_readers(m):
+        print("note: " + shut_line(m, readers), file=sys.stderr, flush=True)
     for w in r.get("not_let_in") or []:
         print("note: %s" % not_let_in(r["message"]["from"], w["to"], w["as"]), file=sys.stderr, flush=True)
     for w in r.get("no_way") or []:
@@ -3701,6 +3721,11 @@ def until_there(ident, m):
     global _delivered
     if not may_end_soon():
         return
+    if shut_readers(m):
+        # Still give the other readers their mail before this turn ends, without saying never to send again.
+        with contextlib.suppress(Fail, OSError, ValueError, KeyError, TypeError):
+            sync_now(ident, 1, tell=False)
+        return
     goes = "It goes out %s. Don't send it a second time" % (
         "with the next Currents command here, whichever, for instance: currents read" if ephemeral() else
         "by itself as long as this computer's node runs, else with the next Currents command here")
@@ -3716,6 +3741,10 @@ def until_there(ident, m):
         while time.monotonic() - began < (25 if _woke else 10):
             got = sync_now(ident, 1, tell=False)
             it = message(ident, m["id"])
+            if readers := shut_readers(it):
+                m["may_stay_shut"] = readers
+                print("note: " + shut_line(m, readers), file=sys.stderr, flush=True)
+                return
             rs = it.get("receipts") or []
             if not rs:  # to oneself, or open to everybody: nobody's word is awaited
                 return
@@ -3905,7 +3934,10 @@ def told_as_json(a, send):
     except Held as e:
         print(json.dumps(dict(e.held, state="held")), flush=True)
         raise
-    print(json.dumps({"state": "sent", "id": m["id"], "thread": m["thread"], "names": m.get("reaches")}), flush=True)
+    out = {"state": "sent", "id": m["id"], "thread": m["thread"], "names": m.get("reaches")}
+    if readers := shut_readers(m):
+        out["may_stay_shut"] = readers
+    print(json.dumps(out), flush=True)
     return m
 
 
@@ -8439,6 +8471,16 @@ def check_waiting(ident):
         "currents sent --waiting" if letters else "currents people" if asks or offered else "currents currents")
 
 
+def check_shut(net):
+    # Like the rest of check, safe to share. Only sent, for the writer, names the readers.
+    keys = (net or {}).get("may_stay_shut")
+    if not keys:
+        return None
+    count = "one computer" if len(keys) == 1 else "%d computers" % len(keys)
+    return "note", ("A key may be lost on %s. Private letters may stay shut for good. Wait until %s and until the computers have been in touch. "
+                    "Which letters, and how to send them again" % (count, _name(max(k["until"] for k in keys)))), "currents sent"
+
+
 def check_again(ident):
     n = len(changes_again(ident)[0])
     return n and ("note", "%d of your changes to currents %s signed with an earlier key and may be missing on some computers. Which, and how to do %s again" % (
@@ -8554,6 +8596,9 @@ def cmd_check(a):
     row("old", check_old_name)
     row("again", lambda: None if closed or not ident else check_again(ident))
     checks = CHECKS + ((("old", "old name"),) if rows["old"] else ()) + ((("again", "changes"),) if rows["again"] else ())
+    row("delivery", lambda: check_shut(net))
+    if rows["delivery"]:
+        checks += (("delivery", "delivery"),)
     ok = not any(r and r[0] == "wrong" for r in rows.values())
     if a.json:
         print(json.dumps({"ok": ok, "checks": [dict(zip(("what", "state", "says", "do", "code"), (w,) + tuple(rows[w]) + (code_of(w, *rows[w][:2]),)))
@@ -9748,7 +9793,9 @@ def reply(a):
     to = ",".join({_addr(x): x for x in reversed(to)}[n] for n in dict.fromkeys(map(_addr, to))) or ident["name"]
     if m["mode"] == "private":
         check_folder(to)
-    r = post(ident, to, m["thread"], reply_text(), upload(ident, a.file), m["mode"], m["env"])["message"]
+    sent = post(ident, to, m["thread"], reply_text(), upload(ident, a.file), m["mode"], m["env"])
+    sealed_note(sent)
+    r = sent["message"]
     where, title = titled("thread", r["thread"])
     print("replied %s to %s in %s%s%s" % (r["id"], _names(r["to"]), where, who_reads(r, None), "\n" + title.rstrip("\n") if title else ""))
     if team:
@@ -10454,6 +10501,26 @@ def sent_waiting(ident, a):
         print("\n" + owed)
 
 
+def cmd_resend(a):
+    ident = load_identity(a.as_, using="resend")
+    old = message(ident, a.id)
+    if (_addr(old["from"]) != _addr(ident["name"]) or old.get("mode") != "private" or old.get("kind") not in ("mail", "post")
+            or not shut_readers(old) or not re.fullmatch(r"[a-f0-9]{64}", old.get("env") or "")):
+        raise Fail("nothing was sent: resend takes one of your own private letters that may stay shut. Which ones: currents sent")
+    files = old.get("files") or []
+    if any(f.get("missing") for f in files):
+        raise Fail("nothing was sent: a file of that letter is missing on this computer")
+    # Only the full envelope id. The node checks the readers and keys again and seals the stored letter and its files.
+    # Never build a new send from the visible names: a current or a team may have other readers now.
+    r = put_letter(ident, {"resend": old["env"]}, files)
+    m = r["message"]
+    if not r.get("repeated"):
+        print("sent %s again as %s%s" % (_name(old["id"]), _name(m["id"]), who_reads(m, r.get("reaches"))), flush=True)
+    sealed_note(r)
+    until_there(ident, m)
+    return m
+
+
 def cmd_sent(a):
     # Your sent mail (newest last) with its receipts; --unread-after N: only what some reader has not read N minutes on.
     # --waiting: your questions that nobody has answered, oldest first.
@@ -10466,7 +10533,7 @@ def cmd_sent(a):
         raise Fail("--since goes with --waiting")
     q = {"from": ident["name"], "latest": a.latest}
     got = api(ident, "GET", "/api/messages?" + urllib.parse.urlencode(q))["messages"]
-    msgs = [m for m in got if _addr(m["from"]) == _addr(ident["name"]) and any(m.get(k) for k in ("receipts", "reactions", "not_reached", "not_sent", "waits_until"))]
+    msgs = [m for m in got if _addr(m["from"]) == _addr(ident["name"]) and any(m.get(k) for k in ("receipts", "reactions", "not_reached", "not_sent", "waits_until", "may_stay_shut"))]
     if a.unread_after is not None:
         try:
             cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=a.unread_after)
@@ -14167,6 +14234,9 @@ MCP_TOOLS = {
                {"words": _S, "from": dict(_S, description="An exact name"),
                 "current": dict(_S, description="A current or thread; @NAME: your DM"),
                 "since": dict(_S, description="3d, 12h or 2026-12-20"), "latest": {"type": "integer"}}, ["words"]),
+    "sent": ("Your recent mail, its delivery and read receipts, and letters that may stay shut after a reader lost a key.",
+             {"latest": {"type": "integer"}}, []),
+    "check": ("Check the node and mail delivery, including whether other computers may have lost their keys.", {}, []),
     "waiting": ("Questions without an answer: yours to others, with who has read them, and which wait for you.", {}, []),
     "reply": ("Answer a letter by its id, in its thread or current.",
               {"id": _S, "text": _S, "open": {"type": "boolean", "description": "true: this is for everyone. Needed for your "
@@ -14214,10 +14284,10 @@ MCP_TOOLS = {
                 {"details": {"type": "boolean"}}, []),
 }
 # What a tool does, for programs that ask their user before some: Codex asks before every tool that says nothing. who,
-# search, waiting and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute,
+# search, sent, check, waiting and readers only look. read and get mark letters as read, which their senders see; whoami, set_name, wake_me, mute,
 # wake_from and wake_in set this session's own name and waking: a change, but none that loses anything. send, reply, current_send,
 # react and people reach others, and what comes during a block is lost: they say nothing.
-MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "waiting", "readers")},
+MCP_HINTS = dict({n: {"readOnlyHint": True} for n in ("who", "search", "sent", "check", "waiting", "readers")},
                  **{n: {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
                     for n in ("read", "get", "whoami", "set_name", "wake_me", "mute", "wake_from", "wake_in", "current_accept",
                               "current_leave")})
@@ -14317,6 +14387,10 @@ def tool_command(tool, a):
     if tool == "search":
         return (["search", "--latest", str(a.get("latest") or 20)] + ["--%s=%s" % (k, a[k]) for k in ("from", "current", "since") if a.get(k)] +
                 ["--", str(a["words"])]), ""
+    if tool == "sent":
+        return ["sent", "--latest", str(a.get("latest") or 20)], ""
+    if tool == "check":
+        return ["check"], ""
     if tool == "waiting":
         return ["sent", "--waiting"], ""
     if tool == "reply":
@@ -18019,6 +18093,7 @@ HELP = (
         ("dm NAME TEXT", "a letter in the private current of the two of you"),
         ("search WORDS", "find letters by the words in them"),
         ("sent", "your letters, who has received and read them; --waiting: your unanswered questions"),
+        ("resend ID", "after a reader loses a key, send the letter to the same readers again"),
         ("wait", "until a reply (--reply-to ID), a mention or the next letter comes"),
         ("watch", "print new letters as they come; --mine: those to you"),
         ("download ID", "a file that came with a letter"))),
@@ -18529,6 +18604,7 @@ def main():
     p.add_argument("--since", metavar="TIME", help="only this new: 3d, 12h, 30m, or a day or time in UTC such as 2026-12-20")
     p.add_argument("--latest", type=int, default=20, help="how many, the newest (default 20, at most 100)")
     p.add_argument("--json", action="store_true")
+    command(sub, "resend", cmd_resend, "id", help="after a reader loses a key: send a private letter that may stay shut, with its files, to the same readers again")
     p = command(sub, "sent", cmd_sent, help="your sent mail with receipts: delivered (its node has it) and read, per reader")
     p.add_argument("--latest", type=int, default=20)
     p.add_argument("--unread-after", type=int, metavar="MIN", help="only mail some reader has not read MIN minutes after you sent it")

@@ -208,15 +208,14 @@ fn tables(db: &Connection) -> Result<()> {
 fn note_added_before(db: &Connection) -> Result<()> {
     if noted_before(db)? { return Ok(()); }
     let tx = db.unchecked_transaction()?;
-    let new = tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? != 0;
+    let before = tx.total_changes();
+    let since: Option<String> = tx.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0)).optional()?;
     let was: Option<String> = tx.query_row("SELECT v FROM settings WHERE k = 'people_added_joiner'", [], |r| r.get(0)).optional()?;
     let older: Option<i64> = was.as_deref().and_then(|w| w.strip_prefix(OLDER)).map(str::parse).transpose()?;
-    let noted = was.is_some() && older.is_none() && !new;
-    tx.execute("INSERT OR REPLACE INTO settings (k, v) VALUES ('people_added_joiner', '2')", [])?;
-    let since: String = tx.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0))?;
+    let noted = was.is_some() && older.is_none() && since.is_some();
     // After an end from elsewhere only the time of the last word may be left. A pending or refused ask
     // by itself is no contact. On a direct upgrade every contact predates the migration, even after a clock change.
-    let until = if new { i64::MAX } else { older.map_or_else(|| since.parse(), Ok)? };
+    let until = match (&since, older) { (None, _) => i64::MAX, (_, Some(older)) => older, (Some(since), None) => since.parse()? };
     let contacts: Vec<(String, String, String)> = tx.prepare("SELECT node, them, me FROM (
             SELECT node, them, me FROM people_contacts WHERE since <= ?1
             UNION SELECT node, them, me FROM people_ended WHERE how IN ('end', 'block') AND at <= ?1
@@ -259,8 +258,19 @@ fn note_added_before(db: &Connection) -> Result<()> {
             if added(&tx, &node, "share")?.contains(&mine) { note_added(&tx, &node, "untold share", &mine)?; }
         }
     }
+    // Even one row takes pages of the log. Where nothing is to be noted nothing is written here, and only the regular duties write that it was
+    // looked at (`look_with`). No way out before this: what there is to note isn't only in `contacts`, nor only where nothing was noted yet.
+    if since.is_some() && tx.total_changes() == before { return Ok(()); }
+    if since.is_none() { tx.execute("INSERT INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])?; }
     // A failed write must leave the next start able to try the whole migration again.
+    looked(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// From now on no contact counts as older than the notes: also not one that is made later with the clock set back.
+fn looked(db: &Connection) -> Result<()> {
+    db.execute("INSERT OR REPLACE INTO settings (k, v) VALUES ('people_added_joiner', '2')", [])?;
     Ok(())
 }
 
@@ -348,11 +358,18 @@ fn room_to_look(node: &Node, folder: &Path, free: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// `look_at_unnoted`, before anybody can reach this node. Where no agent here ever had to do with one elsewhere it writes nothing, and leaves
-/// it to the regular duties to note that.
+/// `look_at_unnoted`, before anybody can reach this node. Where there is nothing to note it writes nothing, and leaves it to the regular
+/// duties to write that it was looked at.
 pub(crate) fn look_at_start(node: &Node) -> Result<()> {
     if signs_and_notes(&node.store.read())?.0.is_empty() { return Ok(()); }
-    look_at_unnoted(node)
+    look_with(node, room_at(node).as_ref().map(|(f, free)| (f.as_path(), *free)), false)
+}
+
+/// The folder of the store, if it has one, and how much is free there.
+fn room_at(node: &Node) -> Option<(std::path::PathBuf, Option<u64>)> {
+    let folder = node.store.read().path().and_then(|p| Path::new(p).parent()).filter(|f| f.is_dir()).map(Path::to_path_buf)?;
+    let free = crate::private_fs::free_space(&folder);
+    Some((folder, free))
 }
 
 /// What `note_added_before` noted or marked, once, with the trust file at hand. A name of which something shows that the invite brought it
@@ -362,12 +379,11 @@ pub(crate) fn look_at_start(node: &Node) -> Result<()> {
 ///
 /// If it can't be done, as with a full disk, the marks stay, and it is tried again with the node's regular duties.
 pub(crate) fn look_at_unnoted(node: &Node) -> Result<()> {
-    let folder = node.store.read().path().and_then(|p| Path::new(p).parent()).filter(|f| f.is_dir()).map(Path::to_path_buf);
-    look_with(node, folder.as_deref().map(|f| (f, crate::private_fs::free_space(f))))
+    look_with(node, room_at(node).as_ref().map(|(f, free)| (f.as_path(), *free)), true)
 }
 
-/// The same with the store's folder, if it has one, and how much is free there.
-fn look_with(node: &Node, at: Option<(&Path, Option<u64>)>) -> Result<()> {
+/// The same with `room_at`. With `last`, it is written down also if there was nothing to note.
+fn look_with(node: &Node, at: Option<(&Path, Option<u64>)>, last: bool) -> Result<()> {
     {
         let db = node.store.read();
         if noted_before(&db)? && !untold(&db)? { return Ok(()); }
@@ -381,7 +397,11 @@ fn look_with(node: &Node, at: Option<(&Path, Option<u64>)>) -> Result<()> {
             }
         }
     }
-    note_added_before(&node.store.conn())?;
+    {
+        let db = node.store.conn();
+        note_added_before(&db)?;
+        if last && !noted_before(&db)? { looked(&db)?; }
+    }
     let (list, mine, agents) = (node.members.read().unwrap().clone(), me(node), here(node));
     let (mut names, mut shares): (Vec<Unnoted>, Vec<UnnotedShare>) = (vec![], vec![]);
     // (node, what, entry): an invite's after all, or nothing that the trust file has.
@@ -6122,7 +6142,7 @@ mod tests {
         room_again(&b);
         assert!(!b.said_unnoted(look_at_unnoted(&b)) && tried() > first);
         for (free, why) in [(Some(LOOK_ROOM - 1), "less than 1 MB"), (None, "doesn't say")] {
-            let look = || look_with(&b, Some((&dir, free)));
+            let look = || look_with(&b, Some((&dir, free)), true);
             assert!(look().unwrap_err().to_string().contains(why));
             assert!(b.said_unnoted(look()) && !b.said_unnoted(look()), "once for each reason");
         }
@@ -6141,7 +6161,7 @@ mod tests {
         let (_, _, b, _) = tidepool();
         let (b, dir) = without_room(b);
         let before = b.store.conn().total_changes();
-        for free in [Some(LOOK_ROOM - 1), None] { assert!(!b.said_unnoted(look_with(&b, Some((&dir, free))))); }
+        for free in [Some(LOOK_ROOM - 1), None] { assert!(!b.said_unnoted(look_with(&b, Some((&dir, free)), true))); }
         assert_eq!(b.store.conn().total_changes(), before);
         b.look_at_old();
         let waits = b.look_waits.lock().unwrap();
@@ -6329,6 +6349,82 @@ mod tests {
             init(&b.store.conn()).unwrap();
             assert!(takes(&b, &p, "plum", "biscuit"));
         }
+    }
+
+    /// Once the duties have looked at older contacts and found none, a contact counts as newer also if the clock is set back then: what an
+    /// invite brought is not narrowed by it.
+    #[test]
+    fn a_contact_made_with_the_clock_set_back_does_not_count_as_older() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        {
+            let db = b.store.conn();
+            // As if the invite had brought plum's name, and nobody here had had to do with plum.
+            for t in ["people_added", "people_contacts", "people_last", "people_ended", "people_tell", "people_asks"] { db.execute(&format!("DELETE FROM {t}"), []).unwrap(); }
+            db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+        }
+        look_at_start(&b).unwrap();
+        assert!(!noted_before(&b.store.read()).unwrap(), "the start writes nothing for it");
+        b.look_at_old();
+        add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+        b.store.conn().execute("UPDATE people_contacts SET since = 100", []).unwrap();
+        look_at_start(&b).unwrap();
+        b.look_at_old();
+        assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+        assert_eq!(about_plum(&b, "bun"), 0);
+    }
+
+    /// Each part of the look by itself, as a way out before it would pass over it without a word: what is older than the first start with
+    /// notes, what a build noted without telling, a name and an agent that only the broader signs show, and marks that are there already.
+    #[test]
+    fn no_part_of_the_look_is_passed_over() {
+        let until = format!("{OLDER}{}", now_millis() + 600_000);
+        for (part, joiner) in [("the rest, left for later", Some(until.as_str())), ("noted without telling", Some("1")), ("only broader signs", None), ("only marks", Some("2"))] {
+            let (_, p, b) = invited_and_agreed(false, "yes");
+            let key = me(&p);
+            let marks = |what: &str| -> Vec<String> { let mut m: Vec<_> = added(&b.store.read(), &key, what).unwrap().into_iter().collect(); m.sort(); m };
+            {
+                let db = b.store.conn();
+                db.execute("DELETE FROM people_added", []).unwrap();
+                db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+                db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+                if let Some(v) = joiner { db.execute("INSERT INTO settings (k, v) VALUES ('people_added_joiner', ?)", [v]).unwrap(); }
+                // An invite of this computer's own, for pickle and by biscuit: with it, both the name plum and the share bun are open.
+                db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, full, spent_by) VALUES ('made up', 'pickle', '', 'biscuit', 0, 0, ?)", [&key]).unwrap();
+                match part {
+                    "noted without telling" => for (what, of) in [("name", "plum"), ("share", "bun")] { note_added(&db, &key, what, of).unwrap(); },
+                    "only marks" => for (what, of) in [("untold name", "plum"), ("untold share", "bun")] { note_added(&db, &key, what, of).unwrap(); },
+                    "only broader signs" => {
+                        said(&db, &key, "plum", "bun", now_millis()).unwrap();
+                        db.execute("UPDATE people_contacts SET since = ?", [now_millis() + 60_000]).unwrap();
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(3));
+                note_added_before(&db).unwrap();
+            }
+            // A contact is there still: then a name that v0.5.9 may have noted itself needs no mark (`note_added_before`).
+            let name: &[&str] = if part == "noted without telling" { &[] } else { &["plum"] };
+            assert_eq!((marks("untold name"), marks("untold share")), (name.iter().map(|n| n.to_string()).collect(), vec!["bun".to_string()]), "{part}");
+            look_at_start(&b).unwrap();
+            assert!(marks("untold name").is_empty() && marks("untold share").is_empty(), "{part}: nobody was told");
+            assert!(noted_before(&b.store.read()).unwrap(), "{part}");
+            assert!(!takes(&b, &p, "pickle", "bun") && takes(&b, &p, "plum", "bun"), "{part}");
+            assert!(told(&b, "bun").iter().any(|t| t.contains("currents allow plum --to bun")), "{part}: {:?}", told(&b, "bun"));
+        }
+    }
+
+    #[test]
+    fn checking_a_store_with_no_old_contacts_writes_nothing() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let db = b.store.conn();
+        db.execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+            UPDATE settings SET v = '100' WHERE k = 'people_added';
+            UPDATE people_contacts SET since = 101;
+            PRAGMA query_only = ON").unwrap();
+        note_added_before(&db).unwrap();
+        assert!(!db.prepare("SELECT 1 FROM settings WHERE k = 'people_added_joiner'").unwrap().exists([]).unwrap());
+        assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
+        db.execute_batch("PRAGMA query_only = OFF").unwrap();
     }
 
     #[test]

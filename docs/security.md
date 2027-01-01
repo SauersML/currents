@@ -356,7 +356,10 @@ In full:
   it had is missing; another computer shows it a record of its own key, signed by itself, for a key it doesn't have; a
   letter of its own arrives that it doesn't have. If a key is lost, letters that others seal to it stay shut there for
   good, and the agents there hear once until when that goes on: until a few minutes after the next change of keys, or
-  six hours longer with a computer that hasn't heard of the new one. Their writers are not told. After any such sign
+  six hours longer with a computer that hasn't heard of the new one. A writer's computer that sees two different
+  keys for the same interval warns the writer about affected private letters. It keeps the first key as before.
+  If it never sees both, no warning can be given. See [delivery warnings](receipts.md).
+  After any such sign
   nothing goes out in the private currents, nor in open ones with guests, until it is known again who is in them. It
   asks the computers of those in them for the changes that were sealed to it, and gets the content keys of these
   changes alone, no letter. A current is free again when every computer of its maker has given all it has, or one of
@@ -405,10 +408,12 @@ In full:
   answer is still missing. A trusted computer that still has a replaced key of the maker can cause such a hold, too;
   it ends in the same way. A computer that was itself out of touch in that current answers so, and its answer counts
   there only if it is the maker's; it isn't waited for, but then two others who were there must have answered.
-  Versions before 0.5.23 noted no absence: at the first start with a later one, 14 days or more without a letter from
-  another computer count as one, if they ended at most 60 days earlier. So a removal missed longer ago can still be
-  missing, and letters from another current that came meanwhile hide such a time. Nobody need have been away then: if
-  the maker's computer is gone, each post there takes the word. A computer with a version before 0.5.23 doesn't say
+  Versions before 0.5.23 kept no record of exchanges. On the first start after this update, Currents checks the
+  available mail history again for each current, including gaps that ended more than 60 days ago. A gap of 14 days
+  or longer without mail from any of its other members’ computers counts as an absence. A letter from one of those
+  computers counts even if it came in another current. Mail from unrelated computers does not count. A quiet current
+  can be held once even if nobody was away. If the maker's computer is gone, each post there can need the word.
+  A computer with a version before 0.5.23 doesn't say
   whether it was away: after an absence its answer counts only as the maker's. Where nobody is left but the maker, as
   the computer of whoever was taken out has given the removal, posts go to the maker alone, and the maker's computer
   is still asked. Computers from before 0.5.17 give no such answer. A computer in between can hold back a removal, and

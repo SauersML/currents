@@ -5050,6 +5050,88 @@ def the_inviter_lacks_the_key():
     print("ok: a join says when the inviter hasn't taken the key, and not where that isn't known")
 
 
+def letters_that_may_stay_shut():
+    im = load()
+    im.for_a_person = im.may_end_soon = lambda: False
+    until = "2027-01-01T12:00:00.000Z"
+    lost = [{"to": "otto", "until": until}]
+    old = {"from": "moss", "to": "otto", "id": "abcdefgh", "env": "ab" * 32, "thread": "dm:moss+otto", "kind": "post",
+           "text": "one", "ts": "2027-01-01T10:05:00.000Z", "mode": "private", "files": [], "may_stay_shut": lost}
+    got = {"to": "fern", "delivered": until}
+    line = im.receipt_line(dict(old, receipts=[{"to": "otto"}, got]))
+    assert "otto" in line and "may stay shut" in line and until in line and "currents resend abcdefgh" in line, line
+    assert "not delivered yet" not in line and "fern delivered" in line, line
+    assert "may stay shut" not in im.receipt_line(dict(old, receipts=[dict(got, to="otto")]))
+    assert "not delivered yet" in im.receipt_line({"receipts": [{"to": "otto"}]})
+    assert im.check_shut({}) is None
+    state, says, do = im.check_shut({"may_stay_shut": [{"host": "otto", "until": until}]})
+    assert (state, do) == ("note", "currents sent") and until in says and "otto" not in says, says
+    assert im.tool_command("sent", {"latest": 7}) == (["sent", "--latest", "7"], "")
+    assert im.tool_command("check", {}) == (["check"], "")
+    assert all(im.MCP_HINTS[t]["readOnlyHint"] for t in ("sent", "check"))
+
+    ident, posted = {"name": "moss", "id": "ours"}, []
+    im.load_identity = lambda name, using=None: ident
+    im.check_known = im.reader_notes = im.let_it_move = im.own_node = lambda *args: None
+    im.letter_number = lambda note: "n" * 16
+    im.forget_number = lambda note: None
+    shown = old
+
+    def api(author, method, path, body=None, **kw):
+        assert author == ident
+        if method == "GET":
+            if path.startswith("/api/messages?"):
+                return {"messages": [shown]}
+            assert path == "/api/messages/abcd", path
+            return {"message": shown}
+        assert (method, path) == ("POST", "/api/messages")
+        posted.append(body)
+        if "resend" in body:
+            if shown.get("changed"):
+                raise im.Fail("409 /api/messages: other readers now")
+            return {"message": dict(old, id="abcdefghz", may_stay_shut=[]), "reaches": ["otto"]}
+        return {"message": dict(old, may_stay_shut=[]), "reaches": ["otto"], "may_stay_shut": lost}
+
+    im.api = api
+
+    def run(*words, code=0):
+        real, out, err, rc = sys.argv, io.StringIO(), io.StringIO(), 0
+        try:
+            sys.argv = ["currents", *words]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                im.main()
+        except SystemExit as e:
+            rc = e.code
+        finally:
+            sys.argv = real
+        assert rc == code, (words, rc, out.getvalue(), err.getvalue())
+        return out.getvalue(), err.getvalue()
+
+    for words in (("send", "--to", "otto", "one"), ("send", "--to", "otto", "--thread", "tea", "one"),
+                  ("current", "send", "@otto", "one", "--json")):
+        out, err = run(*words)
+        assert "may stay shut" in err and until in err and "currents resend abcdefgh" in err, (words, err)
+        if "--json" in words:
+            assert json.loads(out)["may_stay_shut"] == lost
+    posted.clear()
+    assert "may stay shut" in run("sent")[0]  # also where a post has too many readers to get receipts
+    assert json.loads(run("sent", "--json")[0])[0]["may_stay_shut"] == lost
+    assert not posted
+    for change in ({"from": "other"}, {"mode": "members"}, {"kind": "event"}, {"may_stay_shut": []},
+                   {"env": "abcd"}, {"files": [{"missing": True}]}):
+        shown = dict(old, **change)
+        assert "nothing was sent" in run("resend", "abcd", code=1)[1]
+        assert not posted
+    # Only the full id, also where the current's readers have changed. No fallback to a new send on refusal.
+    shown = dict(old, changed=True)
+    assert "other readers now" in run("resend", "abcd", code=1)[1]
+    assert posted == [{"resend": old["env"], "number": "n" * 16}], posted
+    shown = dict(old, files=[{"name": "here.txt", "id": "stored"}])
+    assert "sent abcdefgh again" in run("resend", "abcd")[0]
+    assert posted[1:] == [{"resend": old["env"]}], posted
+    print("ok: a lost key is mentioned at once, without a name in check, and only the chosen letter is asked for again")
+
+
 def an_unconfirmed_letter():
     # In a sandbox a send waits for word that the letter arrived. Where none comes, it says that the same letter still goes out by itself.
     im = load()
@@ -8273,6 +8355,7 @@ if __name__ == "__main__":
     a_letter_with_a_large_file()
     the_inviter_lacks_the_key()
     the_refused_letter()
+    letters_that_may_stay_shut()
     an_unconfirmed_letter()
     nothing_wakes_a_shell()
     hosted_mail()

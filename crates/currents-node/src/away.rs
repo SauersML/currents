@@ -6,7 +6,7 @@
 //! every computer of its maker has said who was added and taken out, or one of each member; where the maker's can't be reached, one of each other member.
 //! And a removal that comes and doesn't count holds its current by itself (`note_ended_removal`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use currents_core::addr::norm;
@@ -36,8 +36,6 @@ const WRITER_BYTES: usize = 128;
 pub(crate) const SAYS_NOTHING: &str = "";
 /// Set once the table has its first rows.
 const BEGAN: &str = "last_exchange_began";
-/// A silence that ended longer ago than this (ms) before the first start with a version that notes exchanges holds nothing.
-const SILENCE_COUNTS: i64 = 60 * 86_400_000;
 /// A sign of this kind is for one current alone.
 pub(crate) const AWAY: &str = "away:";
 /// Whole exchanges come every few seconds: noted is one in so long (ms).
@@ -140,6 +138,9 @@ impl Store {
             tx.execute("INSERT INTO last_exchange (node, at) VALUES (?, ?) ON CONFLICT DO UPDATE SET at = excluded.at, stands = 0", params![node, at])?;
             // From here on what is noted counts. One that this computer never reaches itself, as others pass its letters on, would seem away for good.
             tx.execute("DELETE FROM last_exchange WHERE stands", [])?;
+            // A store that started with the first version of the absence check has now been checked
+            // per current. Save that fact with a real exchange, never at the cost of starting the node.
+            tx.execute("UPDATE settings SET v = '2' WHERE k = ? AND v = '1'", [BEGAN])?;
             if letters {
                 let now = now_millis();
                 let first = currents_core::ts_from_millis(now - crate::store::RELAY_DAYS as i64 * 86_400_000);
@@ -168,13 +169,6 @@ impl Store {
         })
     }
 
-    /// The last stretch of `long` ms or more in which no letter came from another computer than `me`, before one that did: its begin and its end.
-    fn last_silence(&self, me: &str, long: i64) -> Result<Option<(i64, i64)>> {
-        Ok(self.read().prepare("SELECT before, received FROM (SELECT received, lag(received) OVER (ORDER BY received) AS before FROM messages
-                WHERE day != 'local' AND NOT reads_as(node, ?1)) WHERE received - before >= ?2 ORDER BY received DESC LIMIT 1")?
-            .query_row(params![me, long], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
-    }
-
     /// When the first change of `current` came.
     fn first_change_came(&self, current: &str) -> Result<Option<i64>> {
         Ok(self.read().prepare_cached("SELECT min(received) FROM messages WHERE thread = ? AND kind = 'event'")?.query_row([current], |r| r.get(0))?)
@@ -182,30 +176,70 @@ impl Store {
 
     /// At the first start with a version that notes exchanges, the newest letter from another computer stands for each of `nodes`.
     fn begin_exchanges(&self, me: &str, nodes: &[String]) -> Result<()> {
-        if self.has_setting(BEGAN)? { return Ok(()); }
         let mut db = self.conn();
         let tx = db.transaction()?;
         let last: Option<i64> = tx.query_row("SELECT max(received) FROM messages WHERE day != 'local' AND NOT reads_as(node, ?)", [me], |r| r.get(0))?;
         if let Some(at) = last { for n in nodes { tx.execute("INSERT OR IGNORE INTO last_exchange (node, at, stands) VALUES (?, ?, 1)", params![n, at])?; } }
-        tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [BEGAN])?;
+        tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '2')", [BEGAN])?;
         tx.commit()?;
         Ok(())
     }
 }
 
 impl Node {
-    /// At each start, before anything is sent.
-    pub(crate) fn begin_exchanges(&self) -> Result<()> {
-        let me = self.me();
-        if !self.store.has_setting(BEGAN)? {
-            // An earlier version noted no absence. A long time without a letter from elsewhere can have been one, also if letters came since.
-            if let Some((since, until)) = self.store.last_silence(&fmt_key(&me), self.long_ms())?.filter(|(_, until)| *until >= now_millis() - SILENCE_COUNTS) {
-                for current in self.store.event_threads()? {
-                    if self.store.first_change_came(&current)?.is_none_or(|at| at >= until) || self.others_homes(&current)?.is_none() { continue; }
-                    self.store.away_sign(&current, since, now_millis())?;
+    /// Older nodes recorded the arrival of each letter but not every exchange. Merge the stretches of
+    /// contact with the other members' computers. Mail from outside the group cannot fill a gap.
+    fn earlier_absences(&self, now: i64) -> Result<()> {
+        let long = self.long_ms();
+        let mut times: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+        let mut groups = Vec::new();
+        for current in self.store.event_threads()? {
+            let Some(first) = self.store.first_change_came(&current)?.filter(|t| self.is_long(*t, now)) else { continue };
+            let Some(homes) = self.others_homes(&current)? else { continue };
+            let keys: Vec<String> = homes.iter().map(fmt_key).collect();
+            for key in &keys { times.entry(key.clone()).or_default(); }
+            groups.push((current, first, keys));
+        }
+        let Some(earliest) = groups.iter().map(|(_, first, _)| *first).min() else { return Ok(()) };
+        {
+            // Scan the store once. A writer shared by many currents costs one lookup per letter,
+            // and keeps at most one new stretch for each relay interval in the history.
+            let db = self.store.read();
+            let mut st = db.prepare("SELECT node, received FROM messages WHERE day != 'local' AND received >= ? ORDER BY received")?;
+            let mut rows = st.query([earliest])?;
+            while let Some(row) = rows.next()? {
+                let writer = row.get_ref(0)?.as_str()?;
+                let Some(spans) = times.get_mut(writer.trim_end_matches('=')) else { continue };
+                let at: i64 = row.get(1)?;
+                match spans.last_mut() {
+                    Some((_, last)) if at.saturating_sub(*last) < long => *last = at,
+                    _ => spans.push((at, at)),
                 }
             }
         }
+        for (current, first, keys) in groups {
+            let mut spans: Vec<_> = keys.iter().flat_map(|key| times[key].iter().copied()).collect();
+            spans.sort_unstable();
+            let (mut last, mut gap) = (first, None);
+            for (begin, end) in spans {
+                if begin.saturating_sub(last) >= long { gap = Some(last); }
+                last = last.max(end);
+            }
+            if self.is_long(last, now) { gap = Some(last); }
+            if let Some(since) = gap { self.store.away_sign(&current, since, now)?; }
+        }
+        Ok(())
+    }
+
+    /// Called before any exchange. A v1 store already records exchanges. Until one takes place,
+    /// checking it again is harmless: the same gap cannot hold a current twice.
+    pub(crate) fn begin_exchanges(&self) -> Result<()> {
+        let began: Option<String> = self.store.read().prepare_cached("SELECT v FROM settings WHERE k = ?")?
+            .query_row([BEGAN], |r| r.get(0)).optional()?;
+        if began.as_deref() == Some("2") { return Ok(()); }
+        self.earlier_absences(now_millis())?;
+        if began.is_some() { return Ok(()); }
+        let me = self.me();
         let nodes: Vec<String> = self.members.read().unwrap().node_keys().iter().filter(|k| **k != me).map(fmt_key).collect();
         self.store.begin_exchanges(&fmt_key(&me), &nodes)
     }
@@ -475,11 +509,11 @@ pub(crate) mod tests {
         let stands = mac.store.now();
         let at = now_millis();
         let (all, ()) = mac.store.counts.of(|| mac.note_exchange(&pod.me(), at).unwrap());
-        // Two writes are in it: the sign, which is there already (it adds no row, but its table counts on, AUTOINCREMENT), and the contact.
+        // The sign is there already. Only the contact needs a write.
         let (sign, new) = mac.store.counts.of(|| mac.store.away_sign("dana/plum", last, now_millis()).unwrap());
         // A later time: the same one once more changes nothing in the store, and nothing is written.
         let (contact, ()) = mac.store.counts.of(|| mac.store.note_exchange(&fmt_key(&pod.me()), at + 1, true).unwrap());
-        assert_eq!((new, contact.flushes), (false, 1), "the contact waits for the disk");
+        assert_eq!((new, sign.flushes, contact.flushes), (false, 0, 1), "only the contact waits for the disk");
         assert_eq!(all.flushes, sign.flushes + contact.flushes, "nothing else is written");
         assert_eq!(mac.store.now(), stands, "what is kept of the currents isn't made anew for a contact");
         assert!(held("dana/plum").is_some());
@@ -788,7 +822,7 @@ pub(crate) mod tests {
     /// The first start with this version, after letters have come again: what an earlier one did not note is seen by the silence before them.
     #[test]
     fn a_silence_before_the_first_start_holds_what_was_there_then() {
-        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, false)] {
+        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, true)] {
             let (mac, pod, _) = after(0);
             mac.store.conn().execute("DELETE FROM last_exchange", []).unwrap();
             mac.store.conn().execute("UPDATE messages SET received = received - ? WHERE NOT reads_as(node, ?)", params![days * DAY, fmt_key(&mac.me())]).unwrap();
@@ -797,11 +831,53 @@ pub(crate) mod tests {
             let row = pod.current_send(&dana, "dana/fir", json!({ "text": "made" }), Some(&create(&["h.bob", "ops.fig"]))).unwrap().row;
             mac.ingest(serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()).unwrap();
             mac.store.conn().execute("UPDATE messages SET received = received - ?", [ago * DAY]).unwrap();
+            // From the end of the gap to now there is word from dana at least every ten days.
+            for back in (0..ago).step_by(10) {
+                let row = pod.current_send(&dana, "dana/fir", json!({ "text": format!("day {back}") }), None).unwrap().row;
+                mac.ingest(serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()).unwrap();
+                mac.store.conn().execute("UPDATE messages SET received = received - ? WHERE env_id = ?", params![back * DAY, row.env_id]).unwrap();
+            }
             mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), false).unwrap(); // nothing is silent now
             mac.begin_exchanges().unwrap();
             assert_eq!(mac.put_back_hold("dana/plum").unwrap().is_some(), held, "{days} days, {ago} days ago");
             assert_eq!(mac.put_back_hold("dana/fir").unwrap(), None, "made after it");
             assert_eq!(mac.put_back_hold("h.bob/pear").unwrap(), None, "made here");
+        }
+    }
+
+    #[test]
+    fn an_old_store_without_a_gap_needs_no_write_until_an_exchange() {
+        let (mac, pod, _) = after(0);
+        let version = || mac.store.read().query_row("SELECT v FROM settings WHERE k = ?", [BEGAN], |r| r.get::<_, String>(0)).unwrap();
+        mac.store.conn().execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, '1')", [BEGAN]).unwrap();
+        mac.store.conn().execute_batch("PRAGMA query_only = ON").unwrap();
+        mac.begin_exchanges().unwrap();
+        assert_eq!(version(), "1");
+        mac.store.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
+        mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), false).unwrap();
+        assert_eq!(version(), "2");
+    }
+
+    #[test]
+    fn unrelated_mail_cannot_hide_an_absence_even_after_the_first_upgrade() {
+        for upgraded in [false, true] {
+            let (mac, pod, _) = after(0);
+            let now = now_millis();
+            {
+                let db = mac.store.conn();
+                db.execute("UPDATE messages SET received = ? WHERE thread = 'dana/plum'", [now - 15 * DAY]).unwrap();
+                db.execute("UPDATE messages SET node = ?, received = ? WHERE thread = 'h.bob/pear'", params![fmt_key(&stranger()), now - 7 * DAY]).unwrap();
+                if upgraded { db.execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, '1')", [BEGAN]).unwrap(); }
+            }
+            mac.begin_exchanges().unwrap();
+            assert_eq!(mac.put_back_hold("dana/plum").unwrap().unwrap().since, now - 15 * DAY);
+            let n = mac.asks_for_changes(&pod.me()).unwrap().unwrap();
+            mac.heard_changes(&pod.me(), n, now, now).unwrap();
+            assert!(mac.put_back_hold("dana/plum").unwrap().is_none());
+            mac.store.conn().execute_batch("PRAGMA query_only = ON").unwrap();
+            mac.begin_exchanges().unwrap();
+            mac.store.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
+            assert!(mac.put_back_hold("dana/plum").unwrap().is_none(), "a settled absence stays settled");
         }
     }
 

@@ -96,6 +96,15 @@ const MAX_RECEIPT_HINTS: usize = MAX_PULL_HINTS / 2;
 /// Receipts are collected for so long before such a hint: letters that arrive in one moment cost one.
 const RECEIPTS_GATHER: Duration = Duration::from_millis(1500);
 
+/// Only the receipt timer is stopped. The two endpoints and their network timeouts keep running.
+#[cfg(test)]
+#[derive(Debug)]
+struct ReceiptClock {
+    now: tokio::sync::watch::Sender<tokio::time::Instant>,
+    queued: AtomicU64,
+    gathered: AtomicU64,
+}
+
 /// By peer: when hints were followed at once, and when the one that waits is due.
 #[derive(Debug, Default)]
 pub(crate) struct PullBudget(HashMap<[u8; 32], Vec<std::time::Instant>>, HashMap<[u8; 32], std::time::Instant>);
@@ -805,6 +814,11 @@ pub async fn check(node: &Node) -> serde_json::Value {
     let joined = invited || block_in_place(|| crate::invite::joined(node, &keys)).unwrap_or(false);
     let mut out = serde_json::json!({ "joined": joined, "network": "up", "relay": "none", "peers": all.len(), "invited": invited,
                                       "tried": 0, "directly": 0, "relayed": 0, "refused": 0 });
+    // A check is safe to share. Keep only the expiry for each affected computer, even while offline.
+    let shut = block_in_place(|| node.shut_hosts());
+    if !shut.is_empty() {
+        out["may_stay_shut"] = serde_json::Value::Array(shut.iter().map(|h| serde_json::json!({ "until": h["until"] })).collect());
+    }
     let Some(d) = node.dialer.lock().unwrap().clone() else {
         out["network"] = if all.is_empty() { "resting" } else { "down" }.into();
         return out;
@@ -1064,6 +1078,8 @@ struct SyncProto {
     /// Who asked what, by the first word of the question.
     #[cfg(test)]
     asked: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
+    #[cfg(test)]
+    receipt_clock: Arc<std::sync::OnceLock<ReceiptClock>>,
     /// On this connection nothing is answered, as if its packets were lost.
     #[cfg(test)]
     silent: Arc<AtomicU64>,
@@ -1153,7 +1169,24 @@ impl SyncProto {
         SyncProto { node, slots: Arc::new(tokio::sync::Semaphore::new(PEER_ANSWERS)), each: Default::default(),
                     open: Default::default(), patience: IDLE_TIMEOUT, lines: Lines::default(), doubted: Default::default(),
                     back: Default::default(), said_on: SaidOn::default(),
+                    #[cfg(test)] receipt_clock: Default::default(),
                     #[cfg(test)] found: Default::default(), #[cfg(test)] asked: Default::default(), #[cfg(test)] silent: Default::default() }
+    }
+
+    fn receipt_now(&self) -> tokio::time::Instant {
+        #[cfg(test)]
+        if let Some(clock) = self.receipt_clock.get() { return *clock.now.borrow(); }
+        tokio::time::Instant::now()
+    }
+
+    async fn gather_until(&self, end: tokio::time::Instant) {
+        #[cfg(test)]
+        if let Some(clock) = self.receipt_clock.get() {
+            let mut time = clock.now.subscribe();
+            let _ = time.wait_for(|now| *now >= end).await;
+            return;
+        }
+        tokio::time::sleep_until(end).await;
     }
 
     async fn answer(&self, slot: tokio::sync::OwnedSemaphorePermit, peer: [u8; 32], req: Vec<u8>) -> Result<Vec<u8>> {
@@ -2184,7 +2217,12 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             }
             record.verify(&n, network, currents_core::now_millis())?;
             // The first of an interval stays. Another is no reason to ask for all records again.
-            if !node.store.peer_hybrid_keys(std::slice::from_ref(&record.node), record.epoch)?.is_empty() { return Ok(()); }
+            if let Some(first) = node.store.peer_hybrid_keys(std::slice::from_ref(&record.node), record.epoch)?.first() {
+                if first.x25519 != record.x25519 || first.mlkem != record.mlkem {
+                    crate::shut::conflict(&node.store.conn(), &record.node, record.epoch, 2)?;
+                }
+                return Ok(());
+            }
             node.store.remember_hybrid_key(record)
         });
         if let Err(e) = checked {
@@ -3744,23 +3782,29 @@ async fn open_with(builder: iroh::endpoint::Builder, cfg: &Config, node: Arc<Nod
         let mut sends = tokio::task::JoinSet::new();
         let busy = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::<[u8; 32]>::new()));
         let mut again = std::collections::BTreeSet::<[u8; 32]>::new();
-        let mut for_receipts = HashMap::<[u8; 32], Vec<std::time::Instant>>::new();
+        let mut for_receipts = HashMap::<[u8; 32], Vec<tokio::time::Instant>>::new();
         let mut gathered = None::<tokio::time::Instant>;
         loop {
             tokio::select! {
                 _ = sends.join_next(), if !sends.is_empty() => {}
                 // Receipts are no letters: no row says that they are there.
-                _ = c.node.receipts_new.notified() => { gathered.get_or_insert_with(|| tokio::time::Instant::now() + RECEIPTS_GATHER); }
-                _ = tokio::time::sleep_until(gathered.unwrap_or_else(tokio::time::Instant::now)), if gathered.is_some() => {
+                _ = c.node.receipts_new.notified() => {
+                    gathered.get_or_insert_with(|| c.sync.receipt_now() + RECEIPTS_GATHER);
+                    #[cfg(test)]
+                    if let Some(clock) = c.sync.receipt_clock.get() { clock.queued.fetch_add(1, Relaxed); }
+                }
+                _ = c.sync.gather_until(gathered.unwrap_or_else(tokio::time::Instant::now)), if gathered.is_some() => {
                     gathered = None;
                     let new = std::mem::take(&mut *c.node.receipts_for.lock().unwrap());
-                    let now = std::time::Instant::now();
+                    let now = c.sync.receipt_now();
                     for_receipts.retain(|_, told| { told.retain(|t| now.saturating_duration_since(*t) < PULL_WINDOW); !told.is_empty() });
                     let accepts = c.node.accepts_pull.lock().unwrap();
                     for key in new.into_iter().filter(|k| accepts.contains(k)) {
                         let told = for_receipts.entry(key).or_default();
                         if told.len() < MAX_RECEIPT_HINTS && again.insert(key) { told.push(now); }
                     }
+                    #[cfg(test)]
+                    if let Some(clock) = c.sync.receipt_clock.get() { clock.gathered.fetch_add(1, Relaxed); }
                 }
                 _ = c.node.nudge.notified() => again.extend(c.node.accepts_pull.lock().unwrap().iter().copied()),
                 event = rows.recv() => {
@@ -5389,6 +5433,7 @@ mod tests {
             let r = Resp { keys_mark: Some("m".into()), hybrid_keys: vec![NodeHybridKey::issue(&ops.seed, &list.network, epoch, &Seed::generate())], ..Default::default() };
             assert!(take_keys(&pod, peer, &list.network, &r, currents_core::now_millis(), None).is_some());
         }
+        assert_eq!(pod.shut_hosts().len(), 1, "two authenticated keys via a relay still warn the writer");
     }
 
     /// Somebody new brings its certificate and its keys in one answer, and may be gone after it. The keys come first in it,
@@ -6900,22 +6945,32 @@ mod tests {
         }
         // Many letters: those that arrive in one moment cost one hint, and of the others only some have one.
         tokio::time::sleep(RECEIPTS_GATHER * 2).await;
+        // Start a fresh minute. Wait for each notification before moving the clock, even on a slow machine.
+        let clock = net_c.sync.receipt_clock.get_or_init(|| ReceiptClock {
+            now: tokio::sync::watch::channel(tokio::time::Instant::now() + PULL_WINDOW).0,
+            queued: AtomicU64::new(0), gathered: AtomicU64::new(0),
+        });
         net_a.sync.asked.lock().unwrap().clear();
         let hints = || net_a.sync.asked.lock().unwrap().iter().filter(|(_, what)| what == "Pull").count();
         let mut ids = Vec::new();
         for n in 0..3 {
             ids.push(send(&na, &dana, "cara", format!("y{n}")).env_id);
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            until("the receipt is queued", || clock.queued.load(Relaxed) > n).await;
         }
         until("they are there", || ids.iter().all(|id| nc.store.has(id).unwrap())).await;
-        tokio::time::sleep(RECEIPTS_GATHER * 2).await;
+        assert_eq!(hints(), 0, "while gathering");
+        clock.now.send_modify(|now| *now += RECEIPTS_GATHER);
+        until("the hint arrived", || hints() > 0).await;
         assert_eq!(hints(), 1, "for what arrived in one moment");
         for n in 0..MAX_RECEIPT_HINTS + 2 {
             let id = send(&na, &dana, "cara", format!("z{n}")).env_id;
             until("it is there", || nc.store.has(&id).unwrap()).await;
-            tokio::time::sleep(RECEIPTS_GATHER + Duration::from_millis(300)).await;
+            until("the receipt is queued", || clock.queued.load(Relaxed) == n as u64 + 4).await;
+            clock.now.send_modify(|now| *now += RECEIPTS_GATHER);
+            until("the receipts are gathered", || clock.gathered.load(Relaxed) == n as u64 + 2).await;
+            until("all hints within the budget arrived", || hints() >= (n + 2).min(MAX_RECEIPT_HINTS)).await;
         }
-        assert!(hints() <= MAX_RECEIPT_HINTS, "{} hints for receipts", hints());
+        assert_eq!(hints(), MAX_RECEIPT_HINTS, "hints for receipts in a minute");
         net_c.shutdown().await?;
         net_a.shutdown().await
     }

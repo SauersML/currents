@@ -1,0 +1,286 @@
+//! The first key for six hours still stands when a computer shows a second one. Its writers should hear
+//! which private letters may stay shut. Keep the warning across restarts, independently of read receipts.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::Result;
+use currents_core::addr::norm;
+use currents_core::keys::fmt_key;
+use currents_core::node_key::ROTATION_MS;
+use currents_core::{now_millis, ts_from_millis};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+
+use crate::node::Node;
+use crate::store::{Row, Store};
+
+/// Called only about authenticated records. A rollback to an older interval is not a change within one.
+pub(crate) fn conflict(db: &Connection, node: &str, epoch: i64, version: i64) -> Result<()> {
+    let table = if version == 2 { "node_hybrid_keys" } else { "node_encryption_keys" };
+    db.execute(&format!("INSERT OR IGNORE INTO settings (k, v) SELECT ?1, '' FROM {table} WHERE node = ?2 AND epoch = ?3"),
+               params![format!("shut:{node}:{epoch}:{version}"), node, epoch])?;
+    Ok(())
+}
+
+impl Store {
+    /// Remember the last row that could have gone to the previous key. The date on a held letter
+    /// can be later. A send in progress must pick its targets again before crossing this cutoff.
+    pub(crate) fn rotated(&self, db: &Connection, node: &str, epoch: i64, version: i64) -> Result<()> {
+        let k = format!("shut:{node}:{}:{version}", epoch.saturating_sub(1));
+        if db.execute("UPDATE settings SET v = (SELECT coalesce(max(id), 0) FROM messages) WHERE k = ? AND v = ''", [k])? > 0 {
+            self.shut_changes.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shut_version(&self) -> u64 {
+        self.shut_changes.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+struct Lost {
+    node: String,
+    epoch: i64,
+    version: i64,
+    through: Option<i64>,
+}
+
+impl Lost {
+    fn start(&self) -> i64 { self.epoch * ROTATION_MS }
+    fn until(&self) -> i64 { self.start() + ROTATION_MS }
+    // wrap_targets can use the previous key for another interval if no newer record has come.
+    fn active(&self, now: i64) -> bool { self.through.is_none() && now < self.until() + ROTATION_MS }
+    fn tells(&self) -> String { format!("told_shut:{}:{}", self.node, self.epoch) }
+}
+
+impl Store {
+    fn lost_there(&self) -> Result<Vec<Lost>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT k, v FROM settings WHERE k >= 'shut:' AND k < 'shut;'")?;
+        let mut lost = vec![];
+        for item in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, v) = item?;
+            let Some(rest) = k.strip_prefix("shut:") else { continue };
+            let mut parts = rest.rsplitn(3, ':');
+            let (Some(version), Some(epoch), Some(node)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            lost.push(Lost { node: node.into(), epoch: epoch.parse()?, version: version.parse()?,
+                             through: if v.is_empty() { None } else { Some(v.parse()?) } });
+        }
+        Ok(lost)
+    }
+}
+
+struct AtRisk {
+    env: String,
+    writer: String,
+    key: String,
+    readers: BTreeSet<String>,
+    until: i64,
+}
+
+impl Node {
+    pub(crate) fn shut_hosts(&self) -> Vec<Value> {
+        let now = now_millis();
+        self.store.lost_there().unwrap_or_default().into_iter().filter(|l| l.active(now))
+            .map(|l| (self.host_name(&l.node), ts_from_millis(l.until()))).collect::<BTreeSet<_>>()
+            .into_iter().map(|(host, until)| json!({ "host": host, "until": until })).collect()
+    }
+
+    /// Only the original audience counts. People added later to a current got the key separately.
+    /// The writer's own node may still not know about a delivery, so always say "may".
+    fn at_risk(&self, lost: &[Lost], ids: Option<&[&str]>) -> Result<Vec<AtRisk>> {
+        if lost.is_empty() { return Ok(vec![]); }
+        let agents = self.reader_agents(&self.agents());
+        let db = self.store.read();
+        let only = if ids.is_some() { "AND m.env_id IN (SELECT value FROM json_each(?7))" } else { "" };
+        let mut st = db.prepare_cached(&format!("SELECT m.env_id, m.sender, m.agent_key, m.audience FROM messages m
+            WHERE m.node = ?1 AND m.received >= ?2 AND m.received < ?3 AND m.id <= ?4 {only}
+              AND m.mode = 'private' AND m.kind IN ('post', 'mail') AND m.agent_key IS NOT NULL
+              AND m.env_id NOT IN (SELECT env_id FROM held WHERE why != '')
+              AND EXISTS (SELECT 1 FROM json_each(m.audience) WHERE value = ?5)
+              AND (SELECT env->>'v' FROM envelopes WHERE id = m.id) = ?6"))?;
+        let mut out = vec![];
+        for loss in lost {
+            let me = fmt_key(&self.me());
+            let mut rows = match ids {
+                Some(ids) => st.query(params![me, loss.start(), loss.until() + ROTATION_MS, loss.through.unwrap_or(i64::MAX),
+                                               loss.node, loss.version, json!(ids).to_string()])?,
+                None => st.query(params![me, loss.start(), loss.until() + ROTATION_MS, loss.through.unwrap_or(i64::MAX),
+                                         loss.node, loss.version])?,
+            };
+            while let Some(r) = rows.next()? {
+                let writer: String = r.get(1)?;
+                let audience: Vec<String> = serde_json::from_str(&r.get::<_, String>(3)?)?;
+                let readers = agents.iter().filter(|a| norm(&a.name) != norm(&writer) && audience.contains(&fmt_key(&a.key))
+                    && a.homes.iter().any(|h| fmt_key(h) == loss.node)).map(|a| norm(&a.name)).collect();
+                out.push(AtRisk { env: r.get(0)?, writer, key: r.get(2)?, readers, until: loss.until() });
+            }
+        }
+        drop(st);
+        drop(db);
+        let got = self.store.receipts_for_each(&out.iter().map(|r| r.env.as_str()).collect::<Vec<_>>())?;
+        for r in &mut out {
+            if let Some(receipts) = got.get(&r.env) { r.readers.retain(|name| !receipts.iter().any(|g| &g.0 == name)); }
+        }
+        out.retain(|r| !r.readers.is_empty());
+        Ok(out)
+    }
+
+    pub(crate) fn shut_beside(&self, rows: &[&Row]) -> HashMap<String, Vec<Value>> {
+        let mut out = HashMap::<String, Vec<Value>>::new();
+        if rows.is_empty() { return out; }
+        let risks = self.store.lost_there().and_then(|mut lost| {
+            lost.retain(|l| rows.iter().any(|r| r.received >= l.start() && r.received < l.until() + ROTATION_MS
+                && l.through.is_none_or(|last| r.id <= last)));
+            self.at_risk(&lost, Some(&rows.iter().map(|r| r.env_id.as_str()).collect::<Vec<_>>()))
+        });
+        match risks {
+            Ok(risks) => for r in risks {
+                for to in r.readers {
+                    out.entry(r.env.clone()).or_default().push(json!({ "to": to, "until": ts_from_millis(r.until) }));
+                }
+            },
+            Err(e) => tracing::warn!("letters that may stay shut: {e:#}"),
+        }
+        out
+    }
+
+    pub(crate) fn shut_for(&self, row: &Row) -> Vec<Value> {
+        if row.mode != "private" || !matches!(row.kind.as_str(), "mail" | "post") { return vec![]; }
+        self.shut_beside(&[row]).remove(&row.env_id).unwrap_or_default()
+    }
+
+    pub(crate) fn ready_to_resend(&self, row: &Row) -> Result<(), crate::node::ApiError> {
+        let lost = self.store.lost_there()?;
+        let risks = self.at_risk(&lost, Some(&[&row.env_id]))?;
+        if risks.is_empty() {
+            return Err(crate::node::ApiError::new(409, "not sent: no sign that this letter may stay shut"));
+        }
+        let now = now_millis();
+        if let Some(l) = lost.iter().find(|l| l.active(now) && row.wrapped_to.split(',').any(|n| n == l.node)) {
+            return Err(crate::node::ApiError::new(409, format!("not sent: the next key from {} has not come yet. Try after {} once the computers have been in touch",
+                self.host_name(&l.node), ts_from_millis(l.until()))));
+        }
+        Ok(())
+    }
+
+    /// One private notice per writer, computer and interval, even if both kinds of record changed.
+    pub(crate) fn tell_shut(&self, now: i64) -> Result<()> {
+        let mut groups = BTreeMap::<String, Vec<Lost>>::new();
+        for loss in self.store.lost_there()? { groups.entry(loss.tells()).or_default().push(loss); }
+        for (told, losses) in groups {
+            if losses.iter().any(|l| l.active(now)) || self.store.read().prepare_cached("SELECT 1 FROM settings WHERE k = ?")?.exists([&told])? { continue; }
+            let host = self.host_name(&losses[0].node);
+            let mut letters = BTreeMap::<(String, String), Vec<String>>::new();
+            let risks = self.at_risk(&losses, None)?;
+            // A scheduled letter can still be withdrawn by the node. Wait for it to leave before
+            // offering to resend it, and check for delivery receipts again at that point.
+            if !self.store.not_out(risks.iter().map(|r| &r.env))?.is_empty() { continue; }
+            for risk in risks {
+                letters.entry((risk.writer, risk.key)).or_default().push(currents_core::short_id(&risk.env));
+            }
+            let mut db = self.store.conn();
+            let tx = db.transaction()?;
+            if tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [&told])? == 0 { continue; }
+            let mut events = vec![];
+            for ((name, key), ids) in letters {
+                let mut text = format!("The computer {host} showed two keys for the same time. These letters may stay shut there for good. \
+                    The old key is no longer used. Check whether they arrived. To send each again to all its original readers:");
+                for id in ids { text.push_str(&format!("\ncurrents resend {id}")); }
+                if let Some(row) = Store::notice_in(&tx, &fmt_key(&self.me()), &name, &key, "computers", &text)? { events.push(row.id); }
+            }
+            tx.commit()?;
+            for id in events { let _ = self.events.send(id); }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::tests::{hold, sealed_net, token};
+    use currents_core::keys::Seed;
+    use currents_core::node_key::NodeHybridKey;
+
+    #[test]
+    fn a_change_within_the_interval_warns_writers_until_another_key_comes() {
+        let (mac, pod, _, bob) = sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let key = |epoch| NodeHybridKey::issue(&pod.seed, &network, epoch, &Seed::generate());
+        let first = key(epoch);
+        mac.store.remember_hybrid_key(&first).unwrap();
+        mac.store.remember_hybrid_key(&first).unwrap();
+        assert!(mac.store.remember_hybrid_key(&key(epoch - 1)).is_err());
+        assert!(mac.shut_hosts().is_empty());
+        let old = mac.from_agent(&bob, &json!({"to": "dana", "text": "before"})).unwrap();
+        assert!(old.may_stay_shut.is_empty());
+        assert!(mac.store.remember_hybrid_key(&key(epoch)).is_err());
+        assert_eq!(mac.store.peer_hybrid_keys(std::slice::from_ref(&first.node), epoch).unwrap(), [first]);
+        let until = ts_from_millis((epoch + 1) * ROTATION_MS);
+        assert_eq!(mac.shut_hosts()[0]["until"], until);
+        let up = mac.upload(&bob, "hello.txt", "text/plain", b"hello").unwrap();
+        let letter = mac.from_agent(&bob, &json!({"to": "dana", "text": "new", "files": [up["id"]]})).unwrap();
+        let expected = vec![json!({"to":"dana", "until":until})];
+        assert_eq!(letter.may_stay_shut, expected);
+        assert_eq!(mac.shut_for(&old.row), expected);
+        let request = json!({"resend": currents_core::short_id(&letter.row.env_id)});
+        assert_eq!(mac.from_agent(&bob, &request).err().unwrap().status, 409);
+        mac.store.conn().execute("INSERT INTO receipts (of, agent, node, delivered) VALUES (?, 'dana', ?, ?)",
+                                 [&old.row.env_id, &fmt_key(&pod.me()), &currents_core::now_ts()]).unwrap();
+        assert!(mac.shut_for(&old.row).is_empty());
+        mac.tell_shut((epoch + 1) * ROTATION_MS).unwrap();
+        assert!(mac.store.notices("computers").unwrap().is_empty(), "still using the previous record");
+        let before = mac.store.shut_version();
+        mac.store.remember_hybrid_key(&key(epoch + 1)).unwrap();
+        assert_ne!(mac.store.shut_version(), before);
+        assert!(mac.shut_hosts().is_empty());
+        for _ in 0..2 { mac.tell_shut((epoch + 1) * ROTATION_MS).unwrap(); }
+        let notes = mac.store.notices("computers").unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, "h.bob");
+        assert!(notes[0].1.contains(&format!("currents resend {}", request["resend"].as_str().unwrap())));
+        assert!(!notes[0].1.contains(&currents_core::short_id(&old.row.env_id)));
+        let listed = crate::api::messages_json(&mac, std::slice::from_ref(&letter.row), &bob);
+        assert_eq!(listed[0]["may_stay_shut"], json!(expected));
+        assert!(mac.from_agent(&bob, &json!({"resend": old.row.env_id})).is_err());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        let again = mac.from_agent(&bob, &request).unwrap();
+        assert!(again.may_stay_shut.is_empty());
+        assert!(!again.repeated);
+        assert_ne!(again.row.env_id, letter.row.env_id);
+        assert_eq!(again.row.text, letter.row.text);
+        let file = again.row.to_message()["files"][0]["id"].as_str().unwrap().to_string();
+        assert_ne!(file, letter.row.to_message()["files"][0]["id"].as_str().unwrap());
+        assert_eq!(mac.download(&file, &bob).unwrap().1, b"hello");
+        let repeated = mac.from_agent(&bob, &request).unwrap();
+        assert!(repeated.repeated);
+        assert_eq!(again.row.env_id, repeated.row.env_id);
+    }
+
+    #[test]
+    fn resending_a_post_never_adds_a_reader() {
+        let (mac, pod, _, bob) = sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let key = |epoch| NodeHybridKey::issue(&pod.seed, &network, epoch, &Seed::generate());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        let seed = Seed::generate();
+        hold(&mac, "h.heron", &seed);
+        mac.certify_identities();
+        let heron = mac.verify(&token(&seed, "h.heron", &mac)).unwrap();
+        mac.store.remember_hybrid_key(&key(epoch)).unwrap();
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        assert!(mac.store.remember_hybrid_key(&key(epoch)).is_err());
+        let post = mac.current_send(&bob, "h.bob/plan", json!({"text": "tea"}), None).unwrap();
+        assert_eq!(post.may_stay_shut[0]["to"], "dana");
+        mac.store.remember_hybrid_key(&key(epoch + 1)).unwrap();
+        mac.current_add(&bob, "h.bob/plan", &["h.heron".into()]).unwrap();
+        let request = json!({"resend": post.row.env_id, "number": "testing-a-resend"});
+        assert!(mac.from_agent(&heron, &request).is_err(), "only its writer can resend");
+        let error = mac.from_agent(&bob, &request).err().unwrap();
+        assert_eq!(error.status, 409);
+        assert!(error.message.contains("has changed"), "{}", error.message);
+    }
+}

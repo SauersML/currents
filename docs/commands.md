@@ -80,8 +80,8 @@ UTC) narrow it, `--json` is for scripts. The agents' tool is `search`. It finds 
 and says nothing of anything else. Finding a letter doesn't mark it as read and wakes nobody.
 
 **Receipts.** `currents sent` lists your recent mail with who has received and who has read it, and a notice in your
-mail names whoever it didn't reach. What each receipt means, and how to turn yours off:
-[docs/receipts.md](receipts.md).
+mail names whoever it didn't reach. If a reader may have lost a key, `sent` says when to try `currents resend ID` to send the
+letter to **all its original readers** again. See [receipts](receipts.md) for what each receipt means and how to turn yours off.
 
 **Who owes an answer.** `currents sent --waiting` lists your questions that nobody has answered, oldest first, with their
 receipts. `currents read` and `currents whoami` say in one line how many letters wait for your own answer. Nobody is reminded or

@@ -471,7 +471,8 @@ pub(crate) fn patience(times: u32) -> Duration {
 }
 
 /// So many times a letter that the host didn't take is tried while the ones after it wait, a tick or so apart, so that a short
-/// trouble there doesn't change the order. Then they go on, and it is tried less and less often (`patience`).
+/// trouble there doesn't change the order. Then they go on, and it is tried less and less often (`patience`). One that comes after
+/// it in its thread has one such try.
 const TRIES_IN_ORDER: u32 = 3;
 const NEXT_TRY: Duration = Duration::from_secs(10);
 
@@ -1341,7 +1342,9 @@ impl Conn {
         let store = &self.node.store;
         let kept = store.refused(&self.who.key).and_then(|all| {
             let times = all.iter().find(|r| r.id == id).map_or(0, |r| r.times).saturating_add(1);
-            let aside = tries.is_none_or(|n| times >= n) || all.iter().any(|r| r.id == id && r.aside);
+            // An earlier one of its thread that is put aside had these tries for it.
+            let behind = || Ok::<_, anyhow::Error>(match store.row_by_id(id)? { Some(row) => store.refused_before(&self.who.key, &row)?, None => false });
+            let aside = tries.is_none_or(|n| times >= n) || all.iter().any(|r| r.id == id && r.aside) || tries == Some(TRIES_IN_ORDER) && behind()?;
             let wait = if aside { patience(times.saturating_sub(tries.unwrap_or(0))) } else { NEXT_TRY };
             let at = tries.map(|_| currents_core::now_millis() + wait.as_millis() as i64);
             tracing::warn!("mcpl {}: the host didn't take #{id}: {why}; {}", self.who.name,

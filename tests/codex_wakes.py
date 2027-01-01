@@ -249,6 +249,12 @@ def set_up(dist, places, port):
         f.write('model = "gpt-6-sol"\nmodel_provider = "standin"\ncheck_for_update_on_startup = false\n\n[model_providers.standin]\n'
                 'name = "standin"\nbase_url = "http://127.0.0.1:%d/v1"\nwire_api = "responses"\n' % port
                 + "".join("\n[projects.'%s']\ntrust_level = \"trusted\"\n" % p for p in places))
+    # Codex's background server fetches the newest Codex five minutes after its start and goes on as that one: then this would play another
+    # version than it says, and an older window refuses the server.
+    state = os.path.join(CODEX, "app-server-daemon")
+    os.makedirs(state, mode=0o700, exist_ok=True)
+    with open(os.path.join(state, "settings.json"), "w") as f:
+        json.dump({"updater": {"autoUpdateEnabled": False}}, f)
     if WINDOWS:
         rc, out = run("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(REPO, "install.ps1"), "-From", dist)
         check("install.ps1", rc == 0, out)

@@ -6455,6 +6455,33 @@ mod tests {
         db.execute_batch("PRAGMA query_only = OFF").unwrap();
     }
 
+    /// A nearly full disk, and no contact here is older than the notes: the look writes nothing, and the time from which there were notes stays.
+    #[test]
+    fn little_room_and_no_old_contacts_write_nothing() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let before = {
+            let db = b.store.conn();
+            db.execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+                UPDATE settings SET v = '100' WHERE k = 'people_added';
+                UPDATE people_contacts SET since = 101;").unwrap();
+            db.total_changes()
+        };
+        let little = look_with(&b, Some((&std::env::temp_dir(), Some(LOOK_ROOM - 1))), true);
+        assert!(little.unwrap_err().to_string().contains("less than 1 MB"));
+        let db = b.store.conn();
+        assert_eq!(db.total_changes(), before);
+        assert!(!db.prepare("SELECT 1 FROM settings WHERE k = 'people_added_joiner'").unwrap().exists([]).unwrap());
+        assert_eq!(db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get::<_, String>(0)).unwrap(), "100");
+        assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
+        drop(db);
+        // With room it is looked at, and a contact that is newer than the notes changes nothing.
+        look_with(&b, None, true).unwrap();
+        let db = b.store.conn();
+        assert!(noted_before(&db).unwrap() && !untold(&db).unwrap());
+        assert_eq!(db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get::<_, String>(0)).unwrap(), "100");
+        assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
+    }
+
     #[test]
     fn a_failed_contact_migration_retries_without_reclassifying_new_contacts() {
         let (_, p, b) = invited_and_agreed(true, "yes");

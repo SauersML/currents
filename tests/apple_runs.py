@@ -39,7 +39,7 @@ class GitHub:
     """Each run is a list of looks: (try, status, the end of that try's job)."""
     def __init__(self, **runs):
         self.runs = {int(n[1:]): list(looks) for n, looks in runs.items()}
-        self.more, self.ends, self.store, self.minutes, self.started, self.refuses = {}, {}, {}, 0, [], 0
+        self.more, self.ends, self.store, self.minutes, self.started, self.refuses, self.unnamed = {}, {}, {}, 0, [], 0, 0
 
     def ask(self, path):
         m = re.match(r"actions/runs/(\d+)$", path)
@@ -49,8 +49,9 @@ class GitHub:
             attempt, status, end = looks.pop(0) if len(looks) > 1 else looks[0]
             if status == "completed":
                 self.ends[n, attempt] = end
+            self.unnamed -= 1
             return json.dumps({"id": n, "path": ".github/workflows/apple.yml", "event": "workflow_dispatch", "head_sha": COMMIT, "actor": {"login": "github-actions[bot]"},
-                               "display_title": "apple %d of build %s" % (n, BUILD), "run_attempt": attempt, "status": status, "html_url": "https://example.org/%d" % n,
+                               "display_title": "apple" if self.unnamed >= 0 else "apple %d of build %s" % (n, BUILD), "run_attempt": attempt, "status": status, "html_url": "https://example.org/%d" % n,
                                "conclusion": None if status != "completed" else "cancelled" if end == "dropped" else end, "run_started_at": "2026-12-29T10:00:00Z", **self.more}).encode()
         m = re.match(r"actions/runs/(\d+)/attempts/(\d+)/jobs", path)
         if m:
@@ -132,6 +133,20 @@ for what, more in (("of another commit", {"head_sha": "d" * 40}), ("of another w
     g = GitHub(r1=[(1, "completed", "success")])
     g.more = more
     check("a run %s is not taken" % what, refused(g.watch))
+# GitHub gives a run its title a moment after it is made. Until then it has the workflow's name (run 53218276613, asked for 2 s after its start).
+g = GitHub(r1=[queued, queued, (1, "completed", "success")])
+g.unnamed = 1
+said = refused(g.watch)
+check("a run that has no title of its own yet is looked at again", not said and g.minutes == 2, said or g.minutes)
+g = GitHub(r1=[queued, (1, "completed", "success")])
+g.unnamed = 2
+check("  but one that has ended without one is not taken", "not of this build" in refused(g.watch))
+g = GitHub(r1=[queued, queued])
+g.unnamed, g.more = 2, {"head_sha": "d" * 40}
+check("  nor one of another commit, at the first look", "head_sha" in refused(g.watch) and not g.minutes, g.minutes)
+g = GitHub(r1=[queued, queued])
+g.more = {"display_title": "apple 1 of build 177"}
+check("  nor one whose title is another build's, also while it runs", "not of this build" in refused(g.watch) and not g.minutes, g.minutes)
 
 
 # ---- what is taken

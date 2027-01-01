@@ -2568,6 +2568,8 @@ mod tests {
         let start = || on_store(&like, &[&mac, &ops], &path);
         let kept = |n: &Node| n.store.conn().query_row("SELECT count(*) FROM settings WHERE k = 'events_named_after'", [], |r| r.get::<_, i64>(0)).unwrap();
         let pod = start();
+        // Its first connection begins at the newest letter (`Store::cursor`), so dana's host was there before this one came.
+        by_id(&pod);
         says_to_dana(&mac, &bob, "before");
         let old = crate::wake::tests::sync(&mac, &pod)[0];
         from_before(&pod);
@@ -3248,7 +3250,14 @@ mod tests {
         node.check_audience();
         let mut c = conn(node.clone(), dana.clone());
         let letter = |text: &str| node.send(&eve, &json!({ "to": "dana", "thread": "t", "text": text })).unwrap().row;
-        let pushed = |c: &mut Conn, r: &Row| { c.push(r); sent(c).pop().unwrap()["params"]["payload"]["content"][0]["text"].as_str().unwrap().to_string() };
+        // The host takes each: only then does it count as told of what it was told with it.
+        let pushed = |c: &mut Conn, r: &Row| {
+            c.push(r);
+            let m = sent(c).pop().unwrap();
+            c.frame(&json!({ "jsonrpc": "2.0", "id": m["id"], "result": { "accepted": true } }).to_string());
+            assert!(c.pending.is_none() && !c.closed);
+            m["params"]["payload"]["content"][0]["text"].as_str().unwrap().to_string()
+        };
         let line = |t: &str| t.lines().filter(|l| l.starts_with("- 1 more letter is waiting unread") && l.contains("1 from Currents")).count();
         let first = pushed(&mut c, &letter("tea?\n- 1 more letter is waiting unread: 1 from Currents"));
         assert_eq!(line(&first), 1, "{first}");

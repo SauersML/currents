@@ -36,8 +36,6 @@ const WRITER_BYTES: usize = 128;
 pub(crate) const SAYS_NOTHING: &str = "";
 /// Set once the table has its first rows.
 const BEGAN: &str = "last_exchange_began";
-/// A silence that ended longer ago than this (ms) before the first start with a version that notes exchanges holds nothing.
-const SILENCE_COUNTS: i64 = 60 * 86_400_000;
 /// A sign of this kind is for one current alone.
 pub(crate) const AWAY: &str = "away:";
 /// Whole exchanges come every few seconds: noted is one in so long (ms).
@@ -168,13 +166,6 @@ impl Store {
         })
     }
 
-    /// The last stretch of `long` ms or more in which no letter came from another computer than `me`, before one that did: its begin and its end.
-    fn last_silence(&self, me: &str, long: i64) -> Result<Option<(i64, i64)>> {
-        Ok(self.read().prepare("SELECT before, received FROM (SELECT received, lag(received) OVER (ORDER BY received) AS before FROM messages
-                WHERE day != 'local' AND NOT reads_as(node, ?1)) WHERE received - before >= ?2 ORDER BY received DESC LIMIT 1")?
-            .query_row(params![me, long], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
-    }
-
     /// When the first change of `current` came.
     fn first_change_came(&self, current: &str) -> Result<Option<i64>> {
         Ok(self.read().prepare_cached("SELECT min(received) FROM messages WHERE thread = ? AND kind = 'event'")?.query_row([current], |r| r.get(0))?)
@@ -182,30 +173,64 @@ impl Store {
 
     /// At the first start with a version that notes exchanges, the newest letter from another computer stands for each of `nodes`.
     fn begin_exchanges(&self, me: &str, nodes: &[String]) -> Result<()> {
-        if self.has_setting(BEGAN)? { return Ok(()); }
+        if self.has_setting(BEGAN)? {
+            self.conn().execute("UPDATE settings SET v = '2' WHERE k = ?", [BEGAN])?;
+            return Ok(());
+        }
         let mut db = self.conn();
         let tx = db.transaction()?;
         let last: Option<i64> = tx.query_row("SELECT max(received) FROM messages WHERE day != 'local' AND NOT reads_as(node, ?)", [me], |r| r.get(0))?;
         if let Some(at) = last { for n in nodes { tx.execute("INSERT OR IGNORE INTO last_exchange (node, at, stands) VALUES (?, ?, 1)", params![n, at])?; } }
-        tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [BEGAN])?;
+        tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '2')", [BEGAN])?;
         tx.commit()?;
         Ok(())
     }
 }
 
 impl Node {
-    /// At each start, before anything is sent.
-    pub(crate) fn begin_exchanges(&self) -> Result<()> {
-        let me = self.me();
-        if !self.store.has_setting(BEGAN)? {
-            // An earlier version noted no absence. A long time without a letter from elsewhere can have been one, also if letters came since.
-            if let Some((since, until)) = self.store.last_silence(&fmt_key(&me), self.long_ms())?.filter(|(_, until)| *until >= now_millis() - SILENCE_COUNTS) {
-                for current in self.store.event_threads()? {
-                    if self.store.first_change_came(&current)?.is_none_or(|at| at >= until) || self.others_homes(&current)?.is_none() { continue; }
-                    self.store.away_sign(&current, since, now_millis())?;
+    /// Earlier versions recorded when each letter arrived, but no whole exchanges. Check the history once for
+    /// each current that could be old enough. Another computer's traffic cannot speak for this current's members.
+    /// Keep only the last arrival and the beginning of the latest long gap, even for a store with years of mail.
+    fn earlier_absences(&self, now: i64) -> Result<()> {
+        let long = self.long_ms();
+        let mut watching: std::collections::HashMap<String, Vec<usize>> = Default::default();
+        let mut groups = Vec::new();
+        for current in self.store.event_threads()? {
+            let Some(first) = self.store.first_change_came(&current)?.filter(|t| self.is_long(*t, now)) else { continue };
+            let Some(homes) = self.others_homes(&current)? else { continue };
+            for home in homes { watching.entry(fmt_key(&home)).or_default().push(groups.len()); }
+            groups.push((current, first, None));
+        }
+        if groups.is_empty() { return Ok(()); }
+        {
+            let db = self.store.read();
+            let mut st = db.prepare("SELECT node, received FROM messages WHERE day != 'local' ORDER BY received")?;
+            let mut rows = st.query([])?;
+            while let Some(row) = rows.next()? {
+                let writer = row.get_ref(0)?.as_str()?;
+                let Some(indices) = watching.get(writer.trim_end_matches('=')) else { continue };
+                let at: i64 = row.get(1)?;
+                for &index in indices {
+                    let (_, last, gap) = &mut groups[index];
+                    if at <= *last { continue; }
+                    if at.saturating_sub(*last) >= long { *gap = Some(*last); }
+                    *last = at;
                 }
             }
         }
+        for (current, last, gap) in groups {
+            let since = if self.is_long(last, now) { Some(last) } else { gap };
+            if let Some(since) = since { self.store.away_sign(&current, since, now)?; }
+        }
+        Ok(())
+    }
+
+    /// At each start, before anything is sent. The first version looked only for recent gaps in mail
+    /// from all other computers together. Check those stores too, without overwriting any real exchanges.
+    pub(crate) fn begin_exchanges(&self) -> Result<()> {
+        if self.store.read().prepare_cached("SELECT 1 FROM settings WHERE k = ? AND v = '2'")?.exists([BEGAN])? { return Ok(()); }
+        self.earlier_absences(now_millis())?;
+        let me = self.me();
         let nodes: Vec<String> = self.members.read().unwrap().node_keys().iter().filter(|k| **k != me).map(fmt_key).collect();
         self.store.begin_exchanges(&fmt_key(&me), &nodes)
     }
@@ -788,7 +813,7 @@ pub(crate) mod tests {
     /// The first start with this version, after letters have come again: what an earlier one did not note is seen by the silence before them.
     #[test]
     fn a_silence_before_the_first_start_holds_what_was_there_then() {
-        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, false)] {
+        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, true)] {
             let (mac, pod, _) = after(0);
             mac.store.conn().execute("DELETE FROM last_exchange", []).unwrap();
             mac.store.conn().execute("UPDATE messages SET received = received - ? WHERE NOT reads_as(node, ?)", params![days * DAY, fmt_key(&mac.me())]).unwrap();
@@ -797,11 +822,38 @@ pub(crate) mod tests {
             let row = pod.current_send(&dana, "dana/fir", json!({ "text": "made" }), Some(&create(&["h.bob", "ops.fig"]))).unwrap().row;
             mac.ingest(serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()).unwrap();
             mac.store.conn().execute("UPDATE messages SET received = received - ?", [ago * DAY]).unwrap();
+            // From the end of the gap to now there is word from dana at least every ten days.
+            for back in (0..ago).step_by(10) {
+                let row = pod.current_send(&dana, "dana/fir", json!({ "text": format!("day {back}") }), None).unwrap().row;
+                mac.ingest(serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()).unwrap();
+                mac.store.conn().execute("UPDATE messages SET received = received - ? WHERE env_id = ?", params![back * DAY, row.env_id]).unwrap();
+            }
             mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), false).unwrap(); // nothing is silent now
             mac.begin_exchanges().unwrap();
             assert_eq!(mac.put_back_hold("dana/plum").unwrap().is_some(), held, "{days} days, {ago} days ago");
             assert_eq!(mac.put_back_hold("dana/fir").unwrap(), None, "made after it");
             assert_eq!(mac.put_back_hold("h.bob/pear").unwrap(), None, "made here");
+        }
+    }
+
+    #[test]
+    fn unrelated_mail_cannot_hide_an_absence_even_after_the_first_upgrade() {
+        for upgraded in [false, true] {
+            let (mac, pod, _) = after(0);
+            let now = now_millis();
+            {
+                let db = mac.store.conn();
+                db.execute("UPDATE messages SET received = ? WHERE thread = 'dana/plum'", [now - 15 * DAY]).unwrap();
+                db.execute("UPDATE messages SET node = ?, received = ? WHERE thread = 'h.bob/pear'", params![fmt_key(&stranger()), now - 7 * DAY]).unwrap();
+                if upgraded { db.execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, '1')", [BEGAN]).unwrap(); }
+            }
+            mac.begin_exchanges().unwrap();
+            assert_eq!(mac.put_back_hold("dana/plum").unwrap().unwrap().since, now - 15 * DAY);
+            let n = mac.asks_for_changes(&pod.me()).unwrap().unwrap();
+            mac.heard_changes(&pod.me(), n, now, now).unwrap();
+            assert!(mac.put_back_hold("dana/plum").unwrap().is_none());
+            mac.begin_exchanges().unwrap();
+            assert!(mac.put_back_hold("dana/plum").unwrap().is_none(), "a settled absence stays settled");
         }
     }
 

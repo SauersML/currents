@@ -1237,6 +1237,7 @@ impl Node {
             if let Err(e) = self.note_ended_removal(env, o, members) { tracing::warn!("a removal that doesn't count here can't be noted: {e:#}"); }
         })?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.only_the_two(o)?;
         self.keep_to_invited(env, o, members, granted)?;
         self.mark_earlier(env, o, members)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
@@ -3549,6 +3550,7 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.only_the_two(&o)?;
         self.keep_to_current(env, &mut o, &meta, &mut g.keys)?;
         Ok((o, v, g))
     }

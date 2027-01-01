@@ -384,6 +384,15 @@ impl Node {
         }
     }
 
+    /// Refuses a post or an event in a DM by anybody but its two agents, whichever computer brings it.
+    pub(crate) fn only_the_two(&self, o: &Opened) -> Result<()> {
+        let Some((a, b)) = current::dm_pair(&o.header.thread) else { return Ok(()) };
+        let from = &o.header.from;
+        let posted = Meta::parse(&o.body.meta).is_ok_and(|m| m.current.as_ref() == Some(&o.header.thread));
+        ensure!(!posted || same(&a, from) || same(&b, from), "{from} is not one of the two in {}", o.header.thread);
+        Ok(())
+    }
+
     /// Keeps a letter that a guest's node wrote to the readers here it may write to. Refused if none is left.
     pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList, granted: &mut Vec<String>) -> Result<()> {
         let writer = parse_key(&env.node)?;

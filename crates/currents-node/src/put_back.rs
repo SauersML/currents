@@ -415,7 +415,7 @@ impl Node {
         if now_millis() >= end.saturating_add(ROTATION_MS) { return Ok(()); }
         let until = format!("{}Z", &currents_core::ts_from_millis(end)[..16]);
         let text = format!("this computer's mail was put back from an earlier copy, it seems, and a key of it is lost. Letters that others wrote to it after \
-                            that copy was made, or write until {until}, may stay shut here for good, and neither you nor their writers are told of each. A computer \
+                            that copy was made, or write until {until}, may stay shut here for good. Writers whose computers notice the change can get a warning. A computer \
                             that isn't in touch with this one by then can use the lost key up to six hours longer. If you miss something, ask its writer \
                             to send it again a few minutes after {until}");
         let to: Vec<(String, String)> = self.held().into_iter().map(|(n, s)| (n, fmt_key(&s.public()))).collect();

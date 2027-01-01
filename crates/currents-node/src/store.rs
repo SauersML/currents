@@ -342,6 +342,8 @@ pub struct Extra {
     pub held: Option<crate::held::Waits>,
     /// The number its agent gave it, which goes into no letter.
     pub number: Option<Number>,
+    /// On a private send, the set of lost keys must not have rotated while sealing.
+    pub shut_version: Option<u64>,
 }
 
 /// `number`: what the client calls one letter in all its tries. `what`: a hash of the letter's words, readers and place.
@@ -803,6 +805,7 @@ pub struct Store {
     undropped: std::sync::atomic::AtomicU64,
     /// How often a key record of another node or identity was stored or replaced.
     key_records: std::sync::atomic::AtomicU64,
+    pub(crate) shut_changes: std::sync::atomic::AtomicU64,
     /// How often `keep_identity_kems` deleted some.
     kems_dropped: std::sync::atomic::AtomicU64,
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
@@ -1397,7 +1400,7 @@ impl Store {
         let mut wal = full.into_os_string();
         wal.push("-wal");
         let mut store = Store { readers, trust: Mutex::new(trust), db: Mutex::new(db), wal: wal.into(), wal_stuck: Default::default(), room: Default::default(), opened: currents_core::now_millis(), changed: Default::default(), newest: Default::default(), reads: Default::default(), kept_steps: Default::default(), kept_rows: Default::default(),
-                                kept_firsts: Default::default(), marks: Default::default(), marks_changed: Default::default(), undropped: Default::default(), key_records: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock,
+                                kept_firsts: Default::default(), marks: Default::default(), marks_changed: Default::default(), undropped: Default::default(), key_records: Default::default(), shut_changes: Default::default(), kems_dropped: Default::default(), ck_key, consent, aliases, grants_count: grants, withhold: Default::default(), lock,
                                 #[cfg(test)] counts: Box::leak(Box::default()) };
         #[cfg(test)]
         {
@@ -1654,6 +1657,9 @@ impl Store {
     ) -> Result<Option<Row>> {
         let json = serde_json::to_string(env)?;
         let mut db = self.conn();
+        // Under the same writer lock that records the cutoff at rotation. The writer retries
+        // with fresh targets if a lost key went out of use during sealing.
+        if extra.shut_version.is_some_and(|before| before != self.shut_version()) { return Ok(None); }
         // One transaction: no reader, and no crash, finds a row without its envelope.
         let tx = db.transaction()?;
         // A row this node cannot open keeps only what the wire shows (time, size, writer): no sender, thread or text.
@@ -2565,7 +2571,10 @@ impl Store {
         if changed == 0 {
             let matches = db.prepare("SELECT 1 FROM node_encryption_keys WHERE node=? AND epoch=? AND record->>'x25519'=?")?
                 .exists(params![key.node, key.epoch, key.x25519])?;
+            if !matches { crate::shut::conflict(&db, &key.node, key.epoch, 1)?; }
             anyhow::ensure!(matches, "peer encryption key rolled back or changed within an interval");
+        } else {
+            self.rotated(&db, &key.node, key.epoch, 1)?;
         }
         Ok(())
     }
@@ -2585,7 +2594,10 @@ impl Store {
         if changed == 0 {
             let matches = db.prepare("SELECT 1 FROM node_hybrid_keys WHERE node=? AND epoch=? AND record->>'x25519'=?
                 AND record->>'mlkem'=?")?.exists(params![key.node, key.epoch, key.x25519, key.mlkem])?;
+            if !matches { crate::shut::conflict(&db, &key.node, key.epoch, 2)?; }
             anyhow::ensure!(matches, "peer hybrid encryption key rolled back or changed within an interval");
+        } else {
+            self.rotated(&db, &key.node, key.epoch, 2)?;
         }
         Ok(())
     }

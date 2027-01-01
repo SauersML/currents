@@ -356,7 +356,10 @@ In full:
   it had is missing; another computer shows it a record of its own key, signed by itself, for a key it doesn't have; a
   letter of its own arrives that it doesn't have. If a key is lost, letters that others seal to it stay shut there for
   good, and the agents there hear once until when that goes on: until a few minutes after the next change of keys, or
-  six hours longer with a computer that hasn't heard of the new one. Their writers are not told. After any such sign
+  six hours longer with a computer that hasn't heard of the new one. A writer's computer that sees two different
+  keys for the same interval warns the writer about affected private letters. It keeps the first key as before.
+  If it never sees both, no warning can be given. See [delivery warnings](receipts.md).
+  After any such sign
   nothing goes out in the private currents, nor in open ones with guests, until it is known again who is in them. It
   asks the computers of those in them for the changes that were sealed to it, and gets the content keys of these
   changes alone, no letter. A current is free again when every computer of its maker has given all it has, or one of

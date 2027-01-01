@@ -242,6 +242,15 @@ fn in_our_words(names: &HashMap<String, String>, answer: Result<String, ApiError
     answer.map(clean).map_err(|e| ApiError { message: clean(e.message), ..e })
 }
 
+/// The same warning for a tool call and its duplicate. A sender may only hear the second answer.
+fn delivery_warning(p: &crate::node::Posted) -> String {
+    let readers = &p.may_stay_shut;
+    let Some(until) = readers.iter().filter_map(|r| r["until"].as_str()).max() else { return String::new() };
+    let names = readers.iter().filter_map(|r| r["to"].as_str()).collect::<Vec<_>>().join(",");
+    format!(" A key may be lost. This letter may never open for {}. Check delivery with currents sent before trying currents resend {} after {}.",
+            crate::node::shown_names(&names), currents_core::short_id(&p.row.env_id), until)
+}
+
 /// The answer to channels/publish in CURRENT.
 fn published(id: Value, current: &str, r: Result<crate::node::Posted, ApiError>) -> Value {
     match r {
@@ -250,6 +259,7 @@ fn published(id: Value, current: &str, r: Result<crate::node::Posted, ApiError>)
             if p.row.mode == "private" && p.row.recipient != format!("room:{current}") {
                 r["to"] = json!(p.row.recipient); // one agent alone reads it: a DM, or the answer to a private letter
             }
+            if !p.may_stay_shut.is_empty() { r["may_stay_shut"] = json!(p.may_stay_shut); }
             if let Some(sealed) = &p.sealed {
                 r["sealed"] = sealed.json();
             }
@@ -940,7 +950,8 @@ impl Conn {
             p.waits.iter().map(|(to, names)| format!(" {}.", crate::node::not_let_in_text(&p.row.sender, to, names)))
                 .chain(p.no_way.iter().map(|(to, why)| format!(" The letter to {} waits here: {why}.", crate::node::shown_name(to))))
                 .chain(Some(crate::called::words(&p.also)).filter(|w| !w.is_empty()).map(|w| format!(" Note: {w}.")))
-                .chain(p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}."))).collect()
+                .chain(p.sealed.as_ref().and_then(|s| s.note()).map(|n| format!(" Note: {n}.")))
+                .chain(std::iter::once(delivery_warning(p))).collect()
         }
         let cap = |v: &Value, d: i64| v.as_i64().unwrap_or(d).clamp(1, 100);
         let int = |v: &Value| v.as_i64().filter(|&x| x >= 0);
@@ -954,8 +965,8 @@ impl Conn {
                 let m = &p.row;
                 if p.repeated {
                     return Ok(format!(
-                        "Already sent as {} to {} in thread \"{}\" at {}; this identical message wasn't sent again.",
-                        currents_core::short_id(&m.env_id), m.recipient, m.thread, m.ts
+                        "Already sent as {} to {} in thread \"{}\" at {}; this identical message wasn't sent again.{}",
+                        currents_core::short_id(&m.env_id), m.recipient, m.thread, m.ts, delivery_warning(&p)
                     ));
                 }
                 let reach = if let Some(ts) = p.waits_until().filter(|_| !p.reaches.is_empty()) {
@@ -1085,8 +1096,8 @@ impl Conn {
                 let current = crate::api::named_current(args).unwrap_or("").to_string();
                 let p = n.current_send(me, &current, json!({ "text": args["text"], "reply_to": args["reply_to"], "open": args["open"], "to_these": args["to_these"] }), None)?;
                 if p.repeated {
-                    return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.",
-                                      currents_core::short_id(&p.row.env_id), current, p.row.ts));
+                    return Ok(format!("Already posted as {} in current {} at {}; this identical message wasn't sent again.{}",
+                                      currents_core::short_id(&p.row.env_id), current, p.row.ts, delivery_warning(&p)));
                 }
                 let all = if p.row.mode == "members" { " Every trusted agent and node can read it." } else { "" };
                 let waits = p.waits_until().map(|ts| format!(" It waits here until {ts} and only then goes out.")).unwrap_or_default();
@@ -1786,6 +1797,19 @@ mod tests {
         assert!(read.is_ok(), "no pong within 20 s");
         let sent = tokio::time::timeout(Duration::from_secs(20), out.recv()).await;
         assert!(matches!(sent, Ok(Some(_))), "the message was not sent");
+    }
+
+    #[test]
+    fn a_sender_hears_when_a_lost_key_can_keep_a_letter_shut() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
+        let mut p = node.current_send(&who, "t", json!({ "text": "test", "open": true }), None).unwrap();
+        assert_eq!(delivery_warning(&p), "");
+        p.may_stay_shut = vec![json!({"to":"moss","until":"2027-01-01T12:00Z"}), json!({"to":"fern","until":"2027-01-01T06:00Z"})];
+        let words = delivery_warning(&p);
+        assert!(words.contains("moss, fern") && words.contains("12:00Z") && words.contains("currents resend "), "{words}");
+        let risks = p.may_stay_shut.clone();
+        assert_eq!(published(json!(1), "t", Ok(p))["result"]["may_stay_shut"], json!(risks));
     }
 
     /// "yes" to two questions is two messages. The same answer sent again goes out once, and the tool says so.

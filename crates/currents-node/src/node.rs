@@ -156,6 +156,8 @@ struct By<'a> {
     word: Option<&'a str>,
     /// What the node adds to something that was let through with such a word: for whom the word was.
     passed: Option<&'a crate::put_back::Pass>,
+    /// On a resend the audience must still be exactly the original one, on every try after the guard.
+    resend: Option<&'a [String]>,
 }
 
 pub struct Posted {
@@ -168,6 +170,8 @@ pub struct Posted {
     pub waits: Vec<(String, Vec<String>)>,
     /// Who of its readers it can't reach, and why (`net::no_way`).
     pub no_way: Vec<(String, String)>,
+    /// A reader's computer showed two keys for the same interval.
+    pub may_stay_shut: Vec<Value>,
     /// What only guests call its readers' keys, who get no copy by that.
     pub also: Vec<crate::called::Called>,
     /// It went out by the word after a folder was put back, for these (`put_back`).
@@ -1668,6 +1672,13 @@ impl Node {
     /// whatever would be refused now; the same words with another number are a new letter.
     pub fn from_agent(&self, who: &Caller, body: &Value) -> Result<Posted, ApiError> {
         if !self.active(who) { return Err(ApiError::new(401, "session expired or membership changed")); }
+        if let Some(id) = body.get("resend") {
+            if body.as_object().is_some_and(|v| v.keys().any(|k| k != "resend" && k != "number")) {
+                return Err(ApiError::new(400, "resend takes just the ID of the original letter"));
+            }
+            let id = id.as_str().filter(|id| !id.is_empty()).ok_or_else(|| ApiError::new(400, "resend needs a letter ID"))?;
+            return self.resend(who, id);
+        }
         let mut body = body.clone();
         if let Some(b) = body.as_object_mut() { b.remove("numbered"); }
         if let Some(n) = body.get("number").filter(|n| !n.is_null()) {
@@ -1684,6 +1695,31 @@ impl Node {
             Some(current) => self.current_send(who, &current, body, None),
             None => self.send(who, &body),
         }
+    }
+
+    /// Only a letter written here by this agent. Take its words and files, with none of its old bookkeeping.
+    /// As with a numbered send, a second try at the same ID gets the same answer, also if there were files.
+    fn resend(&self, who: &Caller, id: &str) -> Result<Posted, ApiError> {
+        let mut r = crate::api::resolve(self, id, who)?;
+        if r.sender_sub != who.sub || !currents_core::addr::same(&r.sender, &who.name) || r.writer != fmt_key(&self.me())
+            || r.mode != "private" || !matches!(r.kind.as_str(), "post" | "mail") || r.local
+            || !self.store.not_out([&r.env_id])?.is_empty() || !self.store.screen_rows(who, std::slice::from_mut(&mut r))?.is_empty() {
+            return Err(ApiError::new(409, "not sent: only your own private letters already sent from here can go again"));
+        }
+        let n = crate::store::Number { agent: who.key.clone(), number: format!("resend:{}", r.env_id), what: r.env_id.clone() };
+        if let Some(row) = self.sent_already(who, &n)? { return Ok(self.answered_again(who, row, vec![])); }
+        self.ready_to_resend(&r)?;
+        let original = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default();
+        let by = By { resend: Some(&original), ..Default::default() };
+        let files: Vec<Value> = serde_json::from_str(&r.files).map_err(anyhow::Error::from)?;
+        let mut body = json!({ "numbered": n, "text": r.text, "reply_to": r.reply_to,
+                               "files": files.iter().map(|f| &f["id"]).collect::<Vec<_>>() });
+        if r.kind == "post" {
+            return self.current_send_by(who, &r.thread, body, None, by);
+        }
+        body["thread"] = json!(r.thread);
+        body["to"] = json!(r.recipient);
+        self.post_by(who, &body, None, by)
     }
 
     /// The letter that WHO sent with this number.
@@ -1703,7 +1739,7 @@ impl Node {
             Some(current) => self.current_reaches(&current, who),
             None => self.reaches(&row.recipient, &who.sub, Mode::Members),
         };
-        Posted { reaches, no_way: self.without_way(&row, &agents), row, repeated: true, sealed: None, waits: vec![], also, pass: None }
+        Posted { may_stay_shut: self.shut_for(&row), reaches, no_way: self.without_way(&row, &agents), row, repeated: true, sealed: None, waits: vec![], also, pass: None }
     }
 
     /// A letter as an agent addresses it (POST /api/messages with `to`, the tool `send`). Any thread is `post`ed as it is
@@ -1790,8 +1826,8 @@ impl Node {
         Err(ApiError::new(409, "not sent: who can read it changed each time while your guard looked at it. Send it again"))
     }
 
-    /// None: the guard has said yes just now.
-    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent, joins, word, passed }: By) -> Result<Option<Posted>, ApiError> {
+    /// None: the guard has said yes just now, or a lost key rotated while sealing.
+    fn post_once(&self, who: &Caller, body: &Value, keys: Option<&Keys>, By { own, lent, joins, word, passed, resend }: By) -> Result<Option<Posted>, ApiError> {
         if !self.active(who) {
             return Err(ApiError::new(401, "session expired or membership changed"));
         }
@@ -1925,6 +1961,12 @@ impl Node {
             giveback();
             Err(e)
         };
+        if let Some(original) = resend {
+            let keys: HashSet<_> = recipients.iter().map(fmt_key).collect();
+            if mode != Mode::Private || keys.len() != original.len() || original.iter().any(|k| !keys.contains(k)) {
+                return refuse(ApiError::new(409, "not sent: who would get this letter has changed. Check its readers and write a new letter"));
+            }
+        }
         // An open letter isn't sealed to guests, save to those in its current. One to or for a guest would be lost without a word.
         if mode == Mode::Members && meta.event.is_none() {
             let without = Self::no_open_mail(&members, &agents);
@@ -1964,7 +2006,7 @@ impl Node {
                 return Ok(None);
             }
         }
-        let repeatable = file_ids.is_empty() && meta.event.is_none() && meta.grant.is_empty();
+        let repeatable = (file_ids.is_empty() || resend.is_some()) && meta.event.is_none() && meta.grant.is_empty();
         // A resend while the first try is still being sealed waits here, then finds it stored.
         let sending = repeatable.then(|| self.sending.lock().unwrap());
         // Of two tries at the same moment the second waited above and finds the first here (`from_agent` looked before that). Without a
@@ -1978,9 +2020,10 @@ impl Node {
                 .filter(|r| r.mode == mode.as_str() && self.store.visible(r, who) && r.sealed_to(&recipients)) {
                 // Often sent again because no answer came.
                 let no_way = self.without_way(&row, &agents);
-                return Ok(Some(Posted { reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub, mode), row, repeated: true, sealed: None, waits: vec![], no_way, also, pass: None }));
+                return Ok(Some(Posted { may_stay_shut: self.shut_for(&row), reaches: self.reaches(narrowed.as_deref().unwrap_or(&row.recipient), &who.sub, mode), row, repeated: true, sealed: None, waits: vec![], no_way, also, pass: None }));
             }
         }
+        let shut_version = (mode == Mode::Private && !bookkeeping).then(|| self.store.shut_version());
         let mut hybrid = true;
         let mut targets = self.wrap_targets(&members, &agents, &recipients, true)?;
         let label = |key: &PublicKey| members.node_by_key(key).map(|n| format!("node {}", n.name))
@@ -2137,19 +2180,23 @@ impl Node {
             hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide,
             // In one step with the letter. One that nobody owes a receipt for is passed over when it is due.
             alarm: (!bookkeeping && mode == Mode::Private).then(|| t + self.undelivered_minutes() as i64 * 60_000),
-            held: held.map(|h| crate::held::Waits { due: t, ..h }), number, ..extra };
+            held: held.map(|h| crate::held::Waits { due: t, ..h }), number, shut_version, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         if ahead { self.store.note_sent_ahead(&env.id)?; }
         let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
             Some(row) => row,
+            None if shut_version.is_some_and(|before| before != self.store.shut_version()) => {
+                giveback();
+                return Ok(None);
+            }
             None => {
                 let Attest { sig, .. } = &o.header.attest;
                 // Not here at all: the sender was revoked, and the roster learns of it at the end of a refresh.
                 let row = self.store.by_agent_sig(sig)?.ok_or_else(|| ApiError::new(401, "session expired or membership changed"))?;
                 if !self.store.visible(&row, who) { return Err(ApiError::new(409, "signed message already stored")); }
                 let reaches = self.reaches(narrowed.as_deref().unwrap_or(&to), &who.sub, mode);
-                return Ok(Some(Posted { row, reaches, repeated: true, sealed: None, waits: vec![], no_way: vec![], also, pass: None }));
+                return Ok(Some(Posted { may_stay_shut: self.shut_for(&row), row, reaches, repeated: true, sealed: None, waits: vec![], no_way: vec![], also, pass: None }));
             }
         };
         drop(sending);
@@ -2177,7 +2224,7 @@ impl Node {
         };
         let waits = if bookkeeping { vec![] } else { self.waits_for(&row, &agents) };
         let no_way = if bookkeeping { vec![] } else { self.without_way(&row, &agents) };
-        Ok(Some(Posted { row, reaches, repeated: false, sealed: Some(sealed), waits, no_way, also, pass }))
+        Ok(Some(Posted { may_stay_shut: self.shut_for(&row), row, reaches, repeated: false, sealed: Some(sealed), waits, no_way, also, pass }))
     }
 
     /// The fields of an add or a create, with the key and the computers that it means for each name.
@@ -3914,6 +3961,7 @@ impl Node {
                     let n = self.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         n.check_alarms(); n.tell_waiting(); n.tell_answers(now_millis()); n.tell_left_out();
+                        if let Err(e) = n.tell_shut(now_millis()) { tracing::warn!("letters that may stay shut: {e:#}"); }
                         // So that the first search doesn't have to.
                         if let Err(e) = n.store.note_words().map(drop) { tracing::warn!("the words of the letters here: {e:#}"); }
                     }).await;

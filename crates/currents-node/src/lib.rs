@@ -31,6 +31,7 @@ mod away;
 mod free_again;
 mod given_again;
 mod put_back;
+mod shut;
 pub mod questions;
 pub mod reactions;
 mod refusals;

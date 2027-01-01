@@ -814,6 +814,11 @@ pub async fn check(node: &Node) -> serde_json::Value {
     let joined = invited || block_in_place(|| crate::invite::joined(node, &keys)).unwrap_or(false);
     let mut out = serde_json::json!({ "joined": joined, "network": "up", "relay": "none", "peers": all.len(), "invited": invited,
                                       "tried": 0, "directly": 0, "relayed": 0, "refused": 0 });
+    // A check is safe to share. Keep only the expiry for each affected computer, even while offline.
+    let shut = block_in_place(|| node.shut_hosts());
+    if !shut.is_empty() {
+        out["may_stay_shut"] = serde_json::Value::Array(shut.iter().map(|h| serde_json::json!({ "until": h["until"] })).collect());
+    }
     let Some(d) = node.dialer.lock().unwrap().clone() else {
         out["network"] = if all.is_empty() { "resting" } else { "down" }.into();
         return out;
@@ -2212,7 +2217,12 @@ fn take_keys(node: &Node, peer: EndpointId, network: &str, trust: &Resp, now: i6
             }
             record.verify(&n, network, currents_core::now_millis())?;
             // The first of an interval stays. Another is no reason to ask for all records again.
-            if !node.store.peer_hybrid_keys(std::slice::from_ref(&record.node), record.epoch)?.is_empty() { return Ok(()); }
+            if let Some(first) = node.store.peer_hybrid_keys(std::slice::from_ref(&record.node), record.epoch)?.first() {
+                if first.x25519 != record.x25519 || first.mlkem != record.mlkem {
+                    crate::shut::conflict(&node.store.conn(), &record.node, record.epoch, 2)?;
+                }
+                return Ok(());
+            }
             node.store.remember_hybrid_key(record)
         });
         if let Err(e) = checked {
@@ -5421,6 +5431,7 @@ mod tests {
             let r = Resp { keys_mark: Some("m".into()), hybrid_keys: vec![NodeHybridKey::issue(&ops.seed, &list.network, epoch, &Seed::generate())], ..Default::default() };
             assert!(take_keys(&pod, peer, &list.network, &r, currents_core::now_millis(), None).is_some());
         }
+        assert_eq!(pod.shut_hosts().len(), 1, "two authenticated keys via a relay still warn the writer");
     }
 
     /// Somebody new brings its certificate and its keys in one answer, and may be gone after it. The keys come first in it,

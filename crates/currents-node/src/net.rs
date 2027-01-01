@@ -6143,6 +6143,25 @@ mod tests {
         Ok(())
     }
 
+    /// What a computer may have missed before an update can't be looked at while its store takes nothing. It has its network all the same, sends
+    /// nothing into private currents until it has looked, and looks again by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_without_room_at_the_start_keeps_no_node_from_its_network() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let nodes = stopped(&[list.clone(), list], &seeds, &[])?;
+        let node = nodes[0].0.clone();
+        node.store.conn().execute_batch("CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'last_exchange_began' BEGIN SELECT RAISE(ABORT, 'no room'); END")?;
+        let up = kept(nodes, CLOSELY).await?;
+        until("the peer is found", || node.synced.lock().unwrap().contains_key(&seeds[1].public())).await;
+        assert!(node.put_back_hold("dana/plum").is_err(), "it isn't known whether it is held");
+        node.store.conn().execute_batch("DROP TRIGGER no_room")?;
+        until("it has looked", || node.store.has_setting("last_exchange_began").unwrap()).await;
+        assert_eq!(node.put_back_hold("dana/plum").unwrap(), None);
+        for (_, keeper) in up { keeper.shutdown().await; }
+        Ok(())
+    }
+
     /// The one who joins hears that it is their own computer, and which port; once the port is free, the same join goes on.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_join_says_which_port_of_this_computer_is_taken() -> Result<()> {

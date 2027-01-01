@@ -822,7 +822,7 @@ pub(crate) mod tests {
     /// The first start with this version, after letters have come again: what an earlier one did not note is seen by the silence before them.
     #[test]
     fn a_silence_before_the_first_start_holds_what_was_there_then() {
-        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, true)] {
+        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, false)] {
             let (mac, pod, _) = after(0);
             mac.store.conn().execute("DELETE FROM last_exchange", []).unwrap();
             mac.store.conn().execute("UPDATE messages SET received = received - ? WHERE NOT reads_as(node, ?)", params![days * DAY, fmt_key(&mac.me())]).unwrap();
@@ -840,6 +840,7 @@ pub(crate) mod tests {
             mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), false).unwrap(); // nothing is silent now
             mac.begin_exchanges().unwrap();
             assert_eq!(mac.put_back_hold("dana/plum").unwrap().is_some(), held, "{days} days, {ago} days ago");
+            assert_eq!(mac.asks_for_changes(&pod.me()).unwrap().is_some(), days > 14, "longer ago it is asked all the same");
             assert_eq!(mac.put_back_hold("dana/fir").unwrap(), None, "made after it");
             assert_eq!(mac.put_back_hold("h.bob/pear").unwrap(), None, "made here");
         }
@@ -858,8 +859,9 @@ pub(crate) mod tests {
         assert_eq!(version(), "2");
     }
 
+    /// Mail from others goes on, and only those in dana/plum wrote nothing: nobody need have been away. So they are asked, and nothing is held.
     #[test]
-    fn unrelated_mail_cannot_hide_an_absence_even_after_the_first_upgrade() {
+    fn unrelated_mail_hides_no_quiet_time_even_after_the_first_upgrade() {
         for upgraded in [false, true] {
             let (mac, pod, _) = after(0);
             let now = now_millis();
@@ -870,14 +872,13 @@ pub(crate) mod tests {
                 if upgraded { db.execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, '1')", [BEGAN]).unwrap(); }
             }
             mac.begin_exchanges().unwrap();
-            assert_eq!(mac.put_back_hold("dana/plum").unwrap().unwrap().since, now - 15 * DAY);
-            let n = mac.asks_for_changes(&pod.me()).unwrap().unwrap();
+            assert_eq!(mac.put_back_hold("dana/plum").unwrap(), None);
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("it is asked");
             mac.heard_changes(&pod.me(), n, now, now).unwrap();
-            assert!(mac.put_back_hold("dana/plum").unwrap().is_none());
             mac.store.conn().execute_batch("PRAGMA query_only = ON").unwrap();
             mac.begin_exchanges().unwrap();
             mac.store.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
-            assert!(mac.put_back_hold("dana/plum").unwrap().is_none(), "a settled absence stays settled");
+            assert_eq!(mac.asks_for_changes(&pod.me()).unwrap(), None, "once it has answered it isn't asked again");
         }
     }
 
@@ -1019,45 +1020,111 @@ pub(crate) mod tests {
         assert!((now_millis() - DAY - at(&mac)).abs() < DAY / 2);
     }
 
-    /// A current in which nobody wrote for 20 days is held by the first start after the update, though every computer was reached today. Whether that
-    /// ends by itself hangs on who still answers. Where the maker's computer is gone it takes two others, on two computers, and nobody missing.
+    /// A current of dana's with h.bob and `members`, in which nobody wrote for 20 days, though nobody was away. fourth has the agents of a.
+    fn quiet_for_20_days(members: &[&str]) -> (Node, Node, Node, PublicKey) {
+        let (mac, pod, ops, _) = sealed_net();
+        let fourth = currents_core::keys::Seed::generate();
+        for n in [&mac, &pod] {
+            n.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "fourth".into(), key: fmt_key(&fourth.public()), names: vec!["a.".into()], addrs: vec![] });
+        }
+        for (by, name) in [(ops.own_seed(), "ops.wren"), (ops.own_seed(), "ops.moss"), (&fourth, "a.fern")] { // ops.fig has no key here
+            let cert = currents_core::cert::Cert::issue(by, None, name, &currents_core::keys::Seed::generate().public(), &currents_core::now_ts());
+            for n in [&mac, &pod] { n.take_cert(&cert).unwrap(); }
+        }
+        let all: Vec<&str> = std::iter::once("h.bob").chain(members.iter().copied()).collect();
+        comes(&mac, &change(&pod, create(&all)));
+        mac.store.conn().execute("UPDATE messages SET received = received - ?", [20 * DAY]).unwrap();
+        for node in [pod.me(), ops.me(), fourth.public()] { mac.store.note_exchange(&fmt_key(&node), now_millis(), false).unwrap(); }
+        assert_eq!(mac.out_of_touch("dana/plum").unwrap(), None, "nobody was away");
+        (mac, pod, ops, fourth.public())
+    }
+
+    /// What dana does in dana/plum on `pod`.
+    fn change(pod: &Node, event: Event) -> Envelope {
+        let row = pod.current_send(&pod.caller_for_tests("dana"), "dana/plum", json!({ "text": "x" }), Some(&event)).unwrap().row;
+        serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()
+    }
+
+    fn comes(to: &Node, env: &Envelope) { to.ingest(env.clone()).unwrap().expect("it is new"); }
+
+    /// After the update every computer of a quiet current is asked until it has answered, and nothing is held, whoever answers or is gone.
     #[test]
-    fn what_ends_the_hold_of_a_quiet_current_after_the_update() {
-        let mut out = Vec::new();
+    fn a_quiet_current_is_asked_after_the_update_and_never_held() {
         for (members, answer) in [(&["ops.wren"][..], &["pod"][..]), (&[], &[]), (&["ops.wren"], &["ops"]), (&["ops.wren", "a.fern"], &["ops", "fourth"]),
                                   (&["ops.wren", "ops.moss"], &["ops"]), (&["ops.wren", "a.fern"], &["ops"]), (&["ops.fig"], &["ops"])] {
-            let (mac, pod, ops, _) = sealed_net();
-            let fourth = currents_core::keys::Seed::generate();
-            mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "fourth".into(), key: fmt_key(&fourth.public()), names: vec!["a.".into()], addrs: vec![] });
-            for (by, name) in [(ops.own_seed(), "ops.wren"), (ops.own_seed(), "ops.moss"), (&fourth, "a.fern")] { // ops.fig has no key here
-                mac.take_cert(&currents_core::cert::Cert::issue(by, None, name, &currents_core::keys::Seed::generate().public(), &currents_core::now_ts())).unwrap();
-            }
-            let all: Vec<&str> = std::iter::once("h.bob").chain(members.iter().copied()).collect();
-            let row = pod.current_send(&pod.caller_for_tests("dana"), "dana/plum", json!({ "text": "made" }), Some(&create(&all))).unwrap().row;
-            mac.ingest(serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()).unwrap();
-            mac.store.conn().execute("UPDATE messages SET received = received - ?", [20 * DAY]).unwrap();
-            let computer = |name: &str| match name { "pod" => pod.me(), "ops" => ops.me(), _ => fourth.public() };
-            for name in ["pod", "ops", "fourth"] { mac.store.note_exchange(&fmt_key(&computer(name)), now_millis(), false).unwrap(); }
-            assert_eq!(mac.out_of_touch("dana/plum").unwrap(), None, "nobody was away");
+            let (mac, pod, ops, fourth) = quiet_for_20_days(members);
             mac.begin_exchanges().unwrap();
-            let held = || mac.put_back_hold("dana/plum").unwrap().is_some();
-            let before = held();
-            for name in answer {
-                if let Some(n) = mac.asks_for_changes(&computer(name)).unwrap() { mac.heard_changes(&computer(name), n, now_millis(), now_millis()).unwrap(); }
-                mac.note_exchange(&computer(name), now_millis()).unwrap();
+            let case = format!("besides dana and bob: {members:?}, answered: {answer:?}");
+            let free = || {
+                assert_eq!(mac.put_back_hold("dana/plum").unwrap(), None, "{case}");
+                assert!(mac.may_seal_in("dana/plum", None, None, &[mac.me()], None, None).is_ok(), "{case}: no post takes a word");
+            };
+            free();
+            let computers = [("pod", pod.me()), ("ops", ops.me()), ("fourth", fourth)];
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("it is asked");
+            assert!(computers.iter().all(|(_, key)| mac.asks_for_changes(key).unwrap() == Some(n)), "{case}: all are asked");
+            for (name, key) in &computers {
+                if answer.contains(name) { mac.heard_changes(key, n, now_millis(), now_millis()).unwrap(); }
+                mac.note_exchange(key, now_millis()).unwrap();
             }
-            let after = held();
-            if after {
-                // Each post takes the word, and one that had it frees none after it.
-                let post = |word: Option<&str>| mac.may_seal_in("dana/plum", None, None, &[mac.me()], word, None);
-                let said = post(None).unwrap_err().message;
-                let word = said.split("--to-these ").nth(1).unwrap()[..8].to_string();
-                assert!(post(Some(&word)).unwrap().is_some() && post(None).is_err());
-            }
-            println!("HOLD besides dana and bob: {members:?}, answered: {answer:?}, held after the update: {before}, held after the answers: {after}");
-            out.push((before, after));
+            free();
+            // However long it takes.
+            mac.store.conn().execute("UPDATE put_back SET at = at - ?", [400 * DAY]).unwrap();
+            mac.begin_exchanges().unwrap();
+            for (name, key) in &computers { assert_eq!(mac.asks_for_changes(key).unwrap().is_none(), answer.contains(name), "{case}: {name}"); }
+            free();
         }
-        assert_eq!(out, [(true, false), (false, false), (true, true), (true, false), (true, true), (true, true), (true, true)]);
+    }
+
+    /// The removal that was missed in a quiet time comes with an answer, or before it with the mail: those here who are in that current hear once who
+    /// is out, since when, and which posts went to them after it. No post takes a word.
+    #[test]
+    fn a_removal_missed_in_a_quiet_time_is_told_when_an_answer_brings_it() {
+        for answered in [true, false] {
+            let (mac, pod, _ops, _) = quiet_for_20_days(&["ops.wren"]);
+            let bob = mac.caller_for_tests("h.bob");
+            let post = |text: &str| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let id = mac.current_send(&bob, "dana/plum", json!({ "text": text }), None).unwrap().row.env_id;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                id
+            };
+            let before = post("before it");
+            let removal = change(&pod, Event::Remove { members: vec!["ops.wren".into()] });
+            let old = post("after it");
+            mac.begin_exchanges().unwrap();
+            let new = post("after the update");
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("it is asked");
+            comes(&mac, &removal);
+            if answered { mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap(); }
+            let waiting = mac.say_late_changes(&[]).unwrap();
+            mac.say_late_changes(&waiting).unwrap();
+            let told: Vec<String> = mac.store.read().prepare("SELECT text FROM messages WHERE thread = 'put-back' AND recipient = 'h.bob'").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(told.len(), 1, "{told:?}");
+            let has = |t: &str| told[0].contains(t);
+            assert!(has("dana/plum") && has(&format!("No longer in it: ops.wren (since {}Z)", &removal.ts[..16])), "{told:?}");
+            assert!(has(&currents_core::short_id(&old)) && has(&currents_core::short_id(&new)) && !has(&currents_core::short_id(&before)), "{told:?}");
+            assert_eq!(has("as far as known here"), !answered, "{told:?}");
+            assert_eq!(mac.put_back_hold("dana/plum").unwrap(), None);
+            post("without a word");
+        }
+    }
+
+    /// Whoever was away there itself may learn of a removal later. As nothing waits for it, it is asked again once an hour, not at each contact.
+    #[test]
+    fn who_was_away_in_a_quiet_current_is_asked_again_each_hour_until_its_maker_has_answered() {
+        let (mac, pod, ops, _) = quiet_for_20_days(&["ops.wren"]);
+        mac.begin_exchanges().unwrap();
+        let n = mac.asks_for_changes(&ops.me()).unwrap().unwrap();
+        let unsure: HashSet<String> = ["dana/plum".to_string()].into();
+        let mut asks = |ago: i64| {
+            mac.heard_changes_but(&ops.me(), n, now_millis(), now_millis() - ago, Some(&unsure)).unwrap();
+            mac.asks_for_changes(&ops.me()).unwrap().is_some()
+        };
+        assert_eq!((asks(0), asks(2 * 3_600_000)), (false, true));
+        mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap();
+        assert!(!asks(2 * 3_600_000), "the maker knows");
     }
 
     fn stranger() -> PublicKey { currents_core::keys::Seed::from_bytes([7; 32]).public() }

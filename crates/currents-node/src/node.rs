@@ -3430,8 +3430,22 @@ impl Node {
 
     /// Fills in the row of an envelope that was kept sealed and opens now, as `store_opened` would have. A private letter is for
     /// the agents too whom a key grant lets read it (`granted`). If all who could read it here block its sender, nobody's words
-    /// are kept.
+    /// are kept. If it is a key grant, what it opens opens now.
     fn open_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &Granted) -> Result<()> {
+        self.fill_stored(env, o, v, agents, granted)?;
+        let meta = currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default();
+        if meta.grant.is_empty() { return Ok(()) }
+        // Its letter is open and isn't tried here again. `retake_grants` does that (`Store::fill_opened`).
+        match self.apply_grant(env, &o.header, &meta, &self.agents()) {
+            Ok(()) => self.store.grant_taken(&env.id)?,
+            Err(e) => tracing::warn!("the key grant {}, which has opened only now: {e:#}", currents_core::short_id(&env.id)),
+        }
+        Ok(())
+    }
+
+    /// The same without what a key grant opens. `apply_grant` uses this one: a chain of grants, each with the key to the next one's
+    /// letter, would have it call itself once for each.
+    fn fill_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &Granted) -> Result<()> {
         let h = &o.header;
         let (mut files, meta, mut extra, mut readers) = opened_fields(&env.id, o, &self.reader_agents(agents))?;
         self.change_opens(env, &meta)?;
@@ -5065,7 +5079,7 @@ impl Node {
                 let mut granted = self.granted(&env, &o)?;
                 let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted.keys) else { return Ok(None) };
                 if crate::people::check_mail(self, &env, &mut o, &mut granted.keys).is_err() { return Ok(None) }
-                self.open_stored(&env, &o, &v, agents, &granted)?;
+                self.fill_stored(&env, &o, &v, agents, &granted)?;
                 // Membership and vouches decide which refused envelopes may now be taken.
                 learned |= currents_core::current::Meta::parse(&o.body.meta).is_ok_and(|m| m.event.is_some());
                 return Ok(None);
@@ -5104,10 +5118,38 @@ impl Node {
 
     /// A second look at stored key grants, each once and GRANTS_PER_ROUND a round: a crash or a full disk came between
     /// a grant's letter and its keys, or mail arrived in the same moment as its grant and was kept sealed. Returns how
-    /// many it looked at.
+    /// many it looked at. First come those whose letter opened late and which aren't taken yet, until they are.
     pub fn retake_grants(&self) -> Result<usize> {
-        let new = self.retake_new_grants()?;
-        Ok(new + self.retake_waiting()?)
+        let (late, new) = (self.retake_late_grants()?, self.retake_new_grants()?);
+        Ok(late + new + self.retake_waiting()? + self.retake_older_grants()?)
+    }
+
+    fn retake_late_grants(&self) -> Result<usize> {
+        let mut taken = 0;
+        for (row, id) in self.store.grants_again(GRANTS_PER_ROUND)? {
+            match self.retake(&id, true) {
+                Ok(()) => { self.store.grant_taken(&id)?; taken += 1; }
+                Err(e) => {
+                    tracing::warn!("the key grant in row {row}, whose letter opened late: {e:#}");
+                    self.store.grant_failed(row)?;
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Once: up to 0.5.30 a grant whose letter opened late was left unused, and nothing tells which ones those are. So each
+    /// from before is looked at, the newest first.
+    fn retake_older_grants(&self) -> Result<usize> {
+        let next = self.store.older_grants(GRANTS_PER_ROUND)?;
+        for (row, id) in &next {
+            if let Err(e) = self.retake(id, true) {
+                tracing::warn!("the key grant in row {row}, from before this version: {e:#}");
+                self.store.grant_again(*row)?;
+            }
+            self.store.older_looked_at(*row)?;
+        }
+        Ok(next.len())
     }
 
     /// Grants whose keys are held for mail that is still sealed here: its writer did not count yet, since a certificate, a
@@ -5153,14 +5195,22 @@ impl Node {
     /// mail (`stored_cut`).
     fn retake_grant(&self, row: i64) -> Result<()> {
         let Some(id) = self.store.unused_grant(row)? else { return Ok(()) };
-        let Some(raw) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { return Ok(()) };
-        let Some(ck) = self.store.content_key(&id)? else { return Ok(()) };
+        self.retake(&id, false)
+    }
+
+    /// The grant in letter `id`; OPEN: also for what is open here, as somebody else may read that by now.
+    fn retake(&self, id: &str, open: bool) -> Result<()> {
+        let Some(raw) = self.store.envelopes(&[id.to_string()])?.pop() else { return Ok(()) };
+        let Some(ck) = self.store.content_key(id)? else { return Ok(()) };
         let env: Envelope = serde_json::from_str(&raw)?;
         let Ok(mut o) = env.open_with(&ck) else { return Ok(()) };
         let members = self.members.read().unwrap().clone();
-        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut self.store.granted_keys(&id)?).is_err() { return Ok(()) }
+        let mut granted = self.store.granted_keys(id)?;
+        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted).is_err() { return Ok(()) }
+        // As on arrival: for nobody who has ended the contact with its writer.
+        if crate::people::check_mail(self, &env, &mut o, &mut granted).is_err() { return Ok(()) }
         let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(()) };
-        meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _)))));
+        if !open { meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _))))); }
         self.apply_grant(&env, &o.header, &meta, &self.agents())
     }
 

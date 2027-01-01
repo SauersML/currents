@@ -1393,6 +1393,8 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO settings (k, v)
                     SELECT 'receipts_since', CASE WHEN EXISTS (SELECT 1 FROM messages) THEN ? ELSE '0' END",
                    [currents_core::now_millis().to_string()])?;
+        // Up to which row grants get one more look (`older_grants`).
+        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('grants_late', COALESCE((SELECT max(id) FROM messages), 0))", [])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
             let mut st = db.prepare("SELECT name FROM ui_consent WHERE consent = 1")?;
@@ -3814,6 +3816,45 @@ impl Store {
             [row], |r| r.get(0)).optional()?)
     }
 
+    /// The next `limit` grants (row, envelope id) whose letter opened late and which aren't taken yet, those that failed least first.
+    pub fn grants_again(&self, limit: usize) -> Result<Vec<(i64, String)>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT m.id, m.env_id FROM settings s JOIN messages m ON m.id = CAST(substr(s.k, 13) AS INTEGER)
+            WHERE s.k >= 'grant_again:' AND s.k < 'grant_again;' ORDER BY CAST(s.v AS INTEGER), m.id LIMIT ?")?;
+        let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn grant_again(&self, row: i64) -> Result<()> {
+        self.conn().execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('grant_again:' || ?, '0')", [row])?;
+        Ok(())
+    }
+
+    pub fn grant_failed(&self, row: i64) -> Result<()> {
+        self.conn().execute("UPDATE settings SET v = CAST(v AS INTEGER) + 1 WHERE k = 'grant_again:' || ?", [row])?;
+        Ok(())
+    }
+
+    pub fn grant_taken(&self, env_id: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM settings WHERE k = 'grant_again:' || (SELECT id FROM messages WHERE env_id = ?)", [env_id])?;
+        Ok(())
+    }
+
+    /// The next `limit` of the grants that were here before this version and haven't been looked at since, the newest first. The setting
+    /// has the row up to which there are any; `Store::open` writes it.
+    pub fn older_grants(&self, limit: usize) -> Result<Vec<(i64, String)>> {
+        let db = self.read();
+        let mut st = db.prepare("SELECT id, env_id FROM messages INDEXED BY messages_kind WHERE kind = 'grant' AND id <=
+            (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_late') ORDER BY id DESC LIMIT ?")?;
+        let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    pub fn older_looked_at(&self, row: i64) -> Result<()> {
+        self.conn().execute("UPDATE settings SET v = ? WHERE k = 'grants_late'", [(row - 1).to_string()])?;
+        Ok(())
+    }
+
     /// The grants up to this row have had their second look.
     pub fn grants_checked(&self, row: i64) -> Result<()> {
         self.conn().execute("INSERT INTO settings (k, v) VALUES ('grants_checked', ?) ON CONFLICT DO UPDATE SET v = excluded.v",
@@ -3837,11 +3878,13 @@ impl Store {
 
     /// A row this node could not open, opened through a grant: fill in its header and body. A row whose sender
     /// signature is already here under another envelope stays sealed (a replay). Without a text its words are kept for nobody,
-    /// as in `insert_with`; one like that is filled in later when somebody here may read it.
+    /// as in `insert_with`; one like that is filled in later when somebody here may read it. Of a key grant it is written down
+    /// that what it grants isn't taken yet (`grants_again`).
     pub fn fill_opened(&self, env_id: &str, read: Read<'_>, readers: Option<&str>, text: Option<&str>, files: &str, extra: &Extra) -> Result<()> {
-        let db = self.conn();
+        let mut db = self.conn();
+        let tx = db.transaction()?;
         let Read { header: h, v, ck } = read;
-        db.execute("UPDATE OR IGNORE messages SET sender = ?, sender_sub = ?, recipient = ?, thread = ?, mode = ?, \
+        tx.execute("UPDATE OR IGNORE messages SET sender = ?, sender_sub = ?, recipient = ?, thread = ?, mode = ?, \
                     parents = ?, audience = ?, agent_key = ?, agent_sig = ?, readers = ?, text = ?, files = ?, kind = ?, \
                     meta = ?, mentions = ?, reply_to = ?, ck = ? \
                     WHERE env_id = ? AND (mode = 'sealed' OR (text IS NULL AND mode = 'private'))",
@@ -3849,6 +3892,9 @@ impl Store {
                            audience(h, extra)?, h.attest.key.trim_end_matches('='), h.attest.sig, readers,
                            text, files, extra.kind, extra.meta, extra.mentions, extra.reply_to,
                            seal_ck(&self.ck_key, env_id, ck)?, env_id])?;
+        tx.execute("INSERT OR IGNORE INTO settings (k, v) SELECT 'grant_again:' || id, '0' FROM messages
+                    WHERE env_id = ? AND kind = 'grant' AND mode != 'sealed'", [env_id])?;
+        tx.commit()?;
         Ok(())
     }
 

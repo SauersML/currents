@@ -2013,6 +2013,29 @@ mod tests {
         assert!(sent.contains("dana") && sent.contains(&currents_core::short_id(&p.row.env_id)) && !sent.contains("secret words"), "{sent}");
     }
 
+    /// An agent whose host gives it no shell sends such a letter again with a tool, by the same rules as the command.
+    #[test]
+    fn a_letter_that_may_stay_shut_goes_again_with_a_tool() {
+        let (mac, pod, _, bob) = crate::node::tests::sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
+        let issue = |epoch| currents_core::node_key::NodeHybridKey::issue(&pod.seed, &network, epoch, &currents_core::keys::Seed::generate());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.store.remember_hybrid_key(&issue(epoch)).unwrap();
+        let old = mac.from_agent(&bob, &json!({ "to": "dana", "text": "the tide is low" })).unwrap().row;
+        let id = currents_core::short_id(&old.env_id);
+        let again = || Conn::mail_tool(&mac, &bob, "resend", &json!({ "id": id }));
+        assert!(again().unwrap_err().message.contains("no sign that this letter may stay shut"));
+        assert!(mac.store.remember_hybrid_key(&issue(epoch)).is_err());
+        assert!(again().unwrap_err().message.contains("has not come yet"));
+        mac.store.remember_hybrid_key(&issue(epoch + 1)).unwrap();
+        let said = again().unwrap();
+        assert!(said.starts_with(&format!("Sent {id} again as ")) && said.contains("to dana"), "{said}");
+        assert!(again().unwrap().starts_with("Already sent again as "), "once");
+        assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE text = 'the tide is low'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert!(tools("h.bob").iter().any(|t| t["name"] == "resend"));
+    }
+
     /// "yes" to two questions is two messages. The same answer sent again goes out once, and the tool says so.
     #[test]
     fn the_same_answer_to_two_messages_goes_out_twice() {

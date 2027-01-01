@@ -1117,6 +1117,7 @@ def current_wake():
     im.show_compact(dict(got[0], sub="s", ts="2026-01-01T00:00:00Z", reactions=[{"from": "pickle", "text": "thanks"}]), "alice", out)
     assert out.getvalue().splitlines().count('reactions: pickle "thanks"') == 2, out.getvalue()
     assert im.tool_command("react", {"id": "m1", "words": "--none"}) == (["react", "--", "m1", "--none"], "")
+    assert im.tool_command("resend", {"id": "--all"}) == (["resend", "--", "--all"], "")
     assert im.tool_command("react", {"id": "m1", "none": True}) == (["react", "--none", "--", "m1"], "")
     many_quiet(im, ident)
 

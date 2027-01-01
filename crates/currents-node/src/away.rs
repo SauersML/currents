@@ -1066,12 +1066,12 @@ pub(crate) mod tests {
     fn quiet_for_20_days(members: &[&str]) -> (Node, Node, Node, PublicKey) {
         let (mac, pod, ops, _) = sealed_net();
         let fourth = currents_core::keys::Seed::generate();
-        for n in [&mac, &pod] {
-            n.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "fourth".into(), key: fmt_key(&fourth.public()), names: vec!["a.".into()], addrs: vec![] });
-        }
+        // pod's doesn't know that one: it has shown no key that a letter could be sealed to.
+        mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "fourth".into(), key: fmt_key(&fourth.public()), names: vec!["a.".into()], addrs: vec![] });
         for (by, name) in [(ops.own_seed(), "ops.wren"), (ops.own_seed(), "ops.moss"), (&fourth, "a.fern")] { // ops.fig has no key here
             let cert = currents_core::cert::Cert::issue(by, None, name, &currents_core::keys::Seed::generate().public(), &currents_core::now_ts());
-            for n in [&mac, &pod] { n.take_cert(&cert).unwrap(); }
+            mac.take_cert(&cert).unwrap();
+            if !name.starts_with("a.") { pod.take_cert(&cert).unwrap(); }
         }
         let all: Vec<&str> = std::iter::once("h.bob").chain(members.iter().copied()).collect();
         comes(&mac, &change(&pod, create(&all)));

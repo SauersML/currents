@@ -6103,6 +6103,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("currents-no-room-{}", b64u(&currents_core::random_bytes::<9>())));
         std::fs::create_dir_all(dir.join(crate::store::LOOKS_FOR_ROOM)).unwrap();
         std::fs::rename(&path, dir.join("mail.sqlite")).unwrap();
+        std::fs::rename(path.with_extension("nobackup"), dir.join("mail.nobackup")).unwrap();
         let opts = Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
         (Node::new(crate::store::Store::open(&dir.join("mail.sqlite")).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0), dir)
     }

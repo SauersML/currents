@@ -10160,6 +10160,62 @@ pub(crate) mod tests {
         mac.post(bob, &json!({ "to": to, "thread": thread, "mode": "private", "meta": meta, "text": "key grant" })).unwrap();
     }
 
+    /// A grant's letter that opens late lets in whom it would have let in when it came, and brings no key back. An agent whose key was
+    /// rotated meanwhile reads by its new one. If the key was revoked, whoever has the name by now doesn't. A grant that came after its
+    /// writer's key was revoked lets nobody in.
+    #[test]
+    fn a_grant_that_opens_late_brings_no_old_key_back() {
+        for (meanwhile, want) in [("nothing", true), ("rotated", true), ("revoked", false), ("its writer was revoked before", false), ("its writer was revoked after", true)] {
+            let (mac, pod, bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+            let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+            mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+            let revoke_writer = || {
+                wait();
+                for r in mac.revoke(&revoke_request(&mac, "h.bob")).unwrap() { pod.take_revocation(&r).unwrap(); }
+                wait();
+            };
+            // The pod lacks the key of this interval when the grant comes.
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            if meanwhile == "its writer was revoked before" { revoke_writer(); }
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            assert!(reads(&pod, "dana", &id) && !reads(&pod, "dana.lab", &id));
+            if meanwhile == "its writer was revoked after" { revoke_writer(); }
+
+            let (old, new) = (pod.held().into_iter().find(|h| h.0 == "dana.lab").unwrap().1, Seed::generate());
+            if meanwhile == "rotated" {
+                use crate::kel::tests::{incept, rotate};
+                let (next, w) = (Seed::generate(), currents_core::kel::Witnesses::default());
+                let first = incept(&pod, "dana.lab", "agent:dana.lab", &old, &next, w.clone());
+                let second = rotate(&first, Some(&old), &next, &new, &Seed::generate(), w, now_millis() as u64);
+                for e in [&first, &second] { pod.take_kel(&e.encode(), true).unwrap(); }
+            } else if meanwhile == "revoked" {
+                wait();
+                assert_eq!(pod.revoke(&revoke_request(&pod, "dana.lab")).unwrap().len(), 1);
+            }
+            let replaced = ["rotated", "revoked"].contains(&meanwhile);
+            if replaced {
+                pod.opts.identities.write().unwrap().retain(|h| h.0 != "dana.lab");
+                hold(&pod, "dana.lab", &new);
+                pod.certify_identities();
+            }
+
+            *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+            assert!(pod.rekey_before_retire(&keys.retiring(now + 15 * 86_400_000).unwrap()).unwrap() > 0);
+            while pod.retake_grants().unwrap() > 0 {}
+            assert_eq!(reads(&pod, "dana.lab", &id), want, "{meanwhile}");
+            assert!(reads(&pod, "dana", &id));
+            let keys_of = |name: &str| members::named(&pod.agents(), name).map(|a| a.key).collect::<Vec<_>>();
+            assert_eq!(keys_of("dana.lab"), [if replaced { new.public() } else { old.public() }], "{meanwhile}");
+            assert_eq!(pod.verify(&token(&old, "dana.lab", &pod)).is_err(), replaced, "{meanwhile}");
+            assert_eq!(keys_of("h.bob").is_empty(), meanwhile.starts_with("its writer"), "{meanwhile}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,
     /// however the letter opens and whichever comes first. It takes no right one with it and stands in the way of none.
     #[test]

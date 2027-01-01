@@ -2375,7 +2375,7 @@ def one(story, a, root):
             r = json.load(f)
     except (OSError, ValueError):
         r = {"seed": story["seed"], "falls": [["the test itself", "it did not end well: " + out[-850:]]], "told": [], "secs": 0}
-    if r["falls"] and a.keep:
+    if (r["falls"] or getattr(a, "keep_all", False)) and a.keep:  # keep_all: who called looks at the story, too, and clears what it finds good
         to = os.path.join(a.keep, "%s-%s" % (story.get("plant") or "seed", story["seed"] if not story.get("plant") else "x"))
         os.makedirs(to, exist_ok=True)
         for name, text in (("story.json", json.dumps(story, indent=1)), ("told.txt", tell(story) + "\n\n" + "\n".join(r["told"]) + "\n"), ("falls.json", json.dumps(r["falls"], indent=1))):

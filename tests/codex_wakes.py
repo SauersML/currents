@@ -221,7 +221,8 @@ class Window:
         self.write(line.encode())
         time.sleep(0.7)
         self.write(b"\r")
-        answer = lambda: [a for a in asked if a["thread"] not in others and re.search(r"You are \S+ in Currents", a["text"])]
+        # Codex 0.157 gives a letter to a thread of its own, too, for a title, and that says "You are" as well: the window's is the one with LINE.
+        answer = lambda: [a for a in asked if a["thread"] not in others and line in a["text"] and re.search(r"You are \S+ in Currents", a["text"])]
         question = "Allow the currents MCP server"
         until(lambda: answer() or question in self.shown(), 60)
         if not check("Codex runs the tool without asking the user", question not in self.shown(), self.shown()[-400:]):

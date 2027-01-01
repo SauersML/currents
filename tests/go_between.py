@@ -29,7 +29,7 @@ class Between:
         while self.open:
             try:
                 near = self.server.accept()[0]
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):  # two of them before Python 3.10
                 continue
             near.setblocking(True)
             far = socket.create_connection(("127.0.0.1", self.target))

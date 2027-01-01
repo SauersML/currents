@@ -3506,7 +3506,7 @@ def reset_before_the_answer():
         while not over.is_set():
             try:
                 c, _ = s.accept()
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):  # two of them before Python 3.10
                 continue
             with c:
                 c.settimeout(5)

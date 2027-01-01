@@ -209,7 +209,7 @@ def main():
         try:
             port.accept()[0].close()
             asked = True
-        except TimeoutError:
+        except (TimeoutError, socket.timeout):  # two of them before Python 3.10
             asked = False
         check("  a session of Claude Code has that name now: %s leaves it its mail" % program, rc == 0 and out == "{}" and not asked, out)
     port.close()

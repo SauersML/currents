@@ -24,7 +24,10 @@ jobs:
           # The contrast was right on the old page, too: here three colours are made too weak.
           sed 's/--faint: #6e675b/--faint: #9a9284/; s/--faint: #948c7d/--faint: #5a5448/; s/#7a6420/#b89a40/' "$RUNNER_TEMP/old.html" > "$RUNNER_TEMP/pale.html"
           ! cmp -s "$RUNNER_TEMP/old.html" "$RUNNER_TEMP/pale.html"
+      - name: The new page, on the same machine and by the same way
+        run: google-chrome --version; PAGE=crates/currents-node/src/ui.html "$RUNNER_TEMP/venv/bin/python" -u tests/page.py --bin target/debug/currents-node --currents clients/currents.py --workdir "$RUNNER_TEMP/c"
       - name: The old page
+        if: success() || failure()
         run: PAGE="$RUNNER_TEMP/old.html" "$RUNNER_TEMP/venv/bin/python" -u tests/page.py --bin target/debug/currents-node --currents clients/currents.py --workdir "$RUNNER_TEMP/a"
       - name: The old page with weak colours
         if: success() || failure()

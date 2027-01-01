@@ -397,6 +397,8 @@ pub struct Node {
     pub net_fault: Mutex<Option<String>>,
     /// How many changes of the trust file have waited for a second or more, as another program has it open (`invite::edit_trust_for`).
     pub(crate) trust_held: std::sync::atomic::AtomicUsize,
+    /// Why older contacts could not be looked at yet (`people::look_at_unnoted`).
+    pub(crate) look_waits: Mutex<crate::people::LookWaits>,
     /// A peer can ask us to pull from itself, never to dial a third party.
     pub pull: Mutex<HashSet<PublicKey>>,
     pub(crate) pull_budget: Mutex<crate::net::PullBudget>,
@@ -661,6 +663,7 @@ impl Node {
             net_way: Mutex::default(),
             net_fault: Mutex::new(None),
             trust_held: Default::default(),
+            look_waits: Default::default(),
             pull: Mutex::new(HashSet::new()),
             pull_budget: Mutex::default(),
             pull_due: tokio::sync::Notify::new(),
@@ -749,10 +752,16 @@ impl Node {
         }
     }
 
-    fn said_unnoted(&self, looked: Result<()>) {
-        if let Err(e) = looked {
-            tracing::error!("what a contact may have added before v0.5.9 could not be looked at, and counts as before until that is done: {e:#}");
+    /// Once for each reason, not every minute: a disk without room has none for that either. Whether it was said now.
+    pub(crate) fn said_unnoted(&self, looked: Result<()>) -> bool {
+        let why = looked.err().map(|e| format!("{e:#}"));
+        let mut waits = self.look_waits.lock().unwrap();
+        if waits.said == why { return false; }
+        if let Some(why) = &why {
+            tracing::error!("what a contact may have added before v0.5.9 could not be looked at, and counts as before until that is done: {why}");
         }
+        waits.said = why;
+        waits.said.is_some()
     }
 
     /// What a start could not do with what older versions left, again: with the regular duties.

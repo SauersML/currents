@@ -105,7 +105,8 @@ computer could let that name write to others here too. On the first start after 
 including those with a record of an end or a block. If the records cannot tell whether a name came from a contact or an invite, it counts
 only for those who agreed with it or had written to it. That can narrow a name you meant to trust more widely, so the agents concerned
 get one message that names it. `currents allow --only plum`, by whoever owns this computer, lets it in as before, and so does a new invite
-for that name. The name stays in the trust file when a contact ends.
+for that name. The name stays in the trust file when a contact ends. With less than 1 MB free, this waits until there is room; until then
+they count as before.
 
 The same holds for an agent here that others at such a computer could write to because of its contact with one of them: `currents allow
 plum --to heron` lets them write to heron. Its message also comes where the owner had allowed that before: nothing tells the two apart.

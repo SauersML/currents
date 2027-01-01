@@ -16,6 +16,7 @@
 //! (guest.rs, `check_mail`), and the other node is told no keys but those it needs.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -320,6 +321,32 @@ struct Unnoted {
 
 /// So much room (bytes) has to be free for `look_at_unnoted`. With less all counts as before, and it is done once there is room.
 const LOOK_ROOM: u64 = 1 << 20;
+/// A quota or a limit shows only when so much is written. Where it didn't fit, it is tried again after this time.
+const ROOM_AGAIN: Duration = Duration::from_secs(600);
+
+/// Why `look_at_unnoted` waits.
+#[derive(Default)]
+pub(crate) struct LookWaits {
+    /// The last reason in the log.
+    pub(crate) said: Option<String>,
+    /// From when on room is tried again, and why there was none.
+    no_room: Option<(std::time::Instant, String)>,
+}
+
+/// Whether FOLDER, with so many bytes FREE, has room for the look.
+fn room_to_look(node: &Node, folder: &Path, free: Option<u64>) -> Result<()> {
+    let free = free.with_context(|| format!("the system doesn't say how much is free in {}", folder.display()))?;
+    ensure!(free >= LOOK_ROOM, "less than 1 MB is free in {}", folder.display());
+    let mut waits = node.look_waits.lock().unwrap();
+    if let Some((_, why)) = waits.no_room.as_ref().filter(|w| std::time::Instant::now() < w.0) { anyhow::bail!("{why}"); }
+    waits.no_room = None;
+    if let Err(e) = crate::store::room_for(folder, LOOK_ROOM as usize) {
+        let why = format!("1 MB can't be written in {}: {e}", folder.display());
+        waits.no_room = Some((std::time::Instant::now() + ROOM_AGAIN, why.clone()));
+        anyhow::bail!("{why}");
+    }
+    Ok(())
+}
 
 /// `look_at_unnoted`, before anybody can reach this node. Where no agent here ever had to do with one elsewhere it writes nothing, and leaves
 /// it to the regular duties to note that.
@@ -335,11 +362,23 @@ pub(crate) fn look_at_start(node: &Node) -> Result<()> {
 ///
 /// If it can't be done, as with a full disk, the marks stay, and it is tried again with the node's regular duties.
 pub(crate) fn look_at_unnoted(node: &Node) -> Result<()> {
+    let folder = node.store.read().path().and_then(|p| Path::new(p).parent()).filter(|f| f.is_dir()).map(Path::to_path_buf);
+    look_with(node, folder.as_deref().map(|f| (f, crate::private_fs::free_space(f))))
+}
+
+/// The same with the store's folder, if it has one, and how much is free there.
+fn look_with(node: &Node, at: Option<(&Path, Option<u64>)>) -> Result<()> {
     {
         let db = node.store.read();
         if noted_before(&db)? && !untold(&db)? { return Ok(()); }
-        if let Some(folder) = db.path().and_then(|p| std::path::Path::new(p).parent()).filter(|f| f.is_dir()) {
-            ensure!(crate::store::seems_room(folder, LOOK_ROOM), "less than {} KB are free in {}", LOOK_ROOM >> 10, folder.display());
+        let (signs, notes) = signs_and_notes(&db)?;
+        if let Some((folder, free)) = at {
+            if !signs.is_empty() || !notes.is_empty() {
+                room_to_look(node, folder, free)?;
+            } else if free.is_none_or(|f| f < LOOK_ROOM) {
+                // Nothing to look at, and that can be noted any time.
+                return Ok(());
+            }
         }
     }
     note_added_before(&node.store.conn())?;
@@ -6038,9 +6077,77 @@ mod tests {
         assert!(!noted_before(&b.store.read()).unwrap() && added(&b.store.read(), &me(&p), "name").unwrap().is_empty());
         assert!(takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"), "as before");
         limit(libc::RLIM_INFINITY);
+        room_again(&b);
         b.look_at_old();
         assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
         assert_eq!(about_plum(&b, "bun"), 1);
+    }
+
+    /// As if `ROOM_AGAIN` had gone by.
+    fn room_again(b: &Node) {
+        b.look_waits.lock().unwrap().no_room.as_mut().unwrap().0 = std::time::Instant::now();
+    }
+
+    /// `b` started anew in a folder of its own, where no room can be tried: what should be a file there is a folder.
+    fn without_room(b: Node) -> (Node, std::path::PathBuf) {
+        let path = {
+            let db = b.store.conn();
+            db.execute("DELETE FROM people_added", []).unwrap();
+            db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
+            db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+            db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        let (list, seed, held) = (b.members.read().unwrap().clone(), b.own_seed().clone(), b.held());
+        drop(b);
+        let dir = std::env::temp_dir().join(format!("currents-no-room-{}", b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir_all(dir.join(crate::store::LOOKS_FOR_ROOM)).unwrap();
+        std::fs::rename(&path, dir.join("mail.sqlite")).unwrap();
+        let opts = Opts { identities: std::sync::RwLock::new(held), ..Default::default() };
+        (Node::new(crate::store::Store::open(&dir.join("mail.sqlite")).unwrap(), list, seed, opts, tokio::sync::mpsc::channel(32).0), dir)
+    }
+
+    /// While there is no room for the look, the log says so once and not every minute, and room is tried by writing only now and then. The
+    /// reason is the right one.
+    #[test]
+    fn little_room_for_older_contacts_is_said_once_and_tried_seldom() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let (b, dir) = without_room(b);
+        let tried = || b.look_waits.lock().unwrap().no_room.as_ref().unwrap().0;
+        let (first, said) = (tried(), b.look_waits.lock().unwrap().said.clone());
+        assert!(said.is_some_and(|s| s.contains("can't be written")), "said at the start");
+        let again = (0..3).filter(|_| { std::thread::sleep(Duration::from_millis(5)); b.said_unnoted(look_at_unnoted(&b)) }).count();
+        assert_eq!((again, tried() == first), (0, true), "said again, and not tried again");
+        room_again(&b);
+        assert!(!b.said_unnoted(look_at_unnoted(&b)) && tried() > first);
+        for (free, why) in [(Some(LOOK_ROOM - 1), "less than 1 MB"), (None, "doesn't say")] {
+            let look = || look_with(&b, Some((&dir, free)));
+            assert!(look().unwrap_err().to_string().contains(why));
+            assert!(b.said_unnoted(look()) && !b.said_unnoted(look()), "once for each reason");
+        }
+        assert!(takes(&b, &p, "plum", "biscuit"), "as before");
+        std::fs::remove_dir(dir.join(crate::store::LOOKS_FOR_ROOM)).unwrap();
+        room_again(&b);
+        assert!(!b.said_unnoted(look_at_unnoted(&b)));
+        assert!(!takes(&b, &p, "plum", "biscuit") && takes(&b, &p, "plum", "bun"));
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where no agent ever had a contact, little room is no reason to say or to try anything.
+    #[test]
+    fn a_node_without_contacts_says_nothing_of_little_room() {
+        let (_, _, b, _) = tidepool();
+        let (b, dir) = without_room(b);
+        let before = b.store.conn().total_changes();
+        for free in [Some(LOOK_ROOM - 1), None] { assert!(!b.said_unnoted(look_with(&b, Some((&dir, free))))); }
+        assert_eq!(b.store.conn().total_changes(), before);
+        b.look_at_old();
+        let waits = b.look_waits.lock().unwrap();
+        assert!(waits.said.is_none() && waits.no_room.is_none() && noted_before(&b.store.read()).unwrap());
+        drop(waits);
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The way of a real start, from a store without any of this, its clock ahead when the two agreed: the contact counts as older, and one

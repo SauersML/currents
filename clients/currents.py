@@ -593,6 +593,8 @@ def _load_identity(name, create=True):
     if moving():  # its folder may be on its way: nothing is made anew beside it
         let_it_move()
         return _load_identity(name, create)
+    if identities_here() != have:  # a move ended after the names were read, or another command just made one: they are read again
+        return _load_identity(name, create)
     if not create and not name:
         raise Fail("no agent has a name here. " + (NO_NODE if env_var("URL") is None and not os.path.exists(default_config()) else
                                                    "The first command for mail makes one: currents whoami"))

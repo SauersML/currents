@@ -13503,6 +13503,8 @@ def cmd_rule(a):
     if not a.name:
         return cmd_notify_limits(a)
     word = getattr(a, "word", None)
+    if a.name == "for" and word and a.time is None and re.fullmatch(r"\d+[smhd]?", word.lower()):  # `mute for 2h`
+        raise Fail("whom? currents %s moss for %s" % (a.cmd, word))
     if word and word != "for" and a.time is None and re.fullmatch(r"\d+[smhd]?", word.lower()):  # `mute moss 2h`
         word, a.time = "for", span(word)
     if word and (word != "for" or a.time is None):
@@ -18223,7 +18225,7 @@ EXAMPLES = {
     "current leave": "current leave picnic", "current new": "current new picnic @moss", "current read": "current read picnic",
     "current remove": "current remove picnic @moss", "current send": "current send picnic 'hello'", "current vouch": "current vouch picnic",
     "current watch": "current watch picnic", "dm": "dm moss 'hello'", "download": "download ID", "exchange": "exchange moss", "get": "get ID",
-    "guard": "guard status", "join": "join 'im1...'", "live join": "live join moss/talk", "live offer": "live offer talk --to moss",
+    "guard": "guard status", "identity": "identity show", "join": "join 'im1...'", "live join": "live join moss/talk", "live offer": "live offer talk --to moss",
     "live open": "live open talk --to moss", "live read": "live read talk", "live write": "live write talk 'hello'", "live close": "live close talk",
     "one-computer": "one-computer moss", "notify": "notify status", "notify attach": "notify attach codex THREAD", "notify from": "notify from known", "react": "react ID thanks",
     "receipts": "receipts status", "remove": "remove moss", "reply": "reply ID 'your answer'", "search": "search ferry", "send": "send --to moss 'hello'",
@@ -18241,6 +18243,7 @@ class Words(argparse.ArgumentParser):
     def error(self, message):
         # After argparse's own words, which stay as they are: a line that works.
         name = self.prog.partition("currents ")[2]
+        message = re.sub(r"(?<=arguments are required: )(\w+_cmd|idcmd)$", "a command", message)
         if message.startswith("the following arguments are required") and name in EXAMPLES:
             message += ". For example: currents " + EXAMPLES[name]
         m = re.fullmatch(r"argument \w+_cmd: invalid choice: '([^']*)'.*", message, re.S)
@@ -18283,6 +18286,10 @@ def left_over(before, words, a, extra):
             rest.append(word)
         if body == [text] + extra:
             return "a text of several words stands in quotes. Nothing was sent. Write: " + as_typed("currents", *before, *rest, " ".join(body))
+    if name and text is None and len(extra) == 1 and extra[0].startswith("-") and name != ("live", "write"):
+        rest = [w for w in words if w != extra[0]]
+        return "currents %s has no option %s, so nothing was sent. Is it the text? Then -- stands before it: %s" % (
+            " ".join(name), said, as_typed("currents", *before, *rest, "--", extra[0]))
     if words[0] == "read" and not extra[0].startswith("-"):
         x = extra[0]
         return "read alone shows what is new. One letter: %s. All from somebody: %s. A current: %s" % (
@@ -18941,6 +18948,9 @@ def main():
     asked = words[0] if words else ""
     if asked and not asked.startswith("-") and asked not in sub.names:
         sys.stderr.write("currents: %s\n" % no_such_command(asked, [c for c in sub.names if c not in ("run-node", "service-proxy", "old-paths", "installed")]))
+        sys.exit(2)
+    if not words and before and re.fullmatch("--as?", before[-1]) and before[-2:-1] not in (["--a"], ["--as"]):
+        sys.stderr.write("currents: --as takes one of your names, and a command follows: currents --as moss read\n")
         sys.exit(2)
     if words in ([], ["help"]):
         print(__doc__.strip() + "\n\nEvery command: currents --help. More about one: currents send --help")

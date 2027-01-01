@@ -5159,6 +5159,52 @@ mod tests {
         assert!(open_until(&b, &me(&p), "fig").unwrap() > 0);
     }
 
+    /// The owner takes a name off and the store finds only at the end that it can write no more, as on a disk that is full or has a limit: the
+    /// trust file is still the one from before, and the owner reads that nothing could be written. Before this was looked at first, the name was
+    /// gone from the trust file, and the store knew nothing of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_taken_off_leaves_the_trust_file_when_the_store_can_write_no_more() {
+        const ALONE: &str = "CURRENTS_TEST_FILE_LIMIT";
+        if std::env::var_os(ALONE).is_none() {
+            // Such a limit is for the whole process, so this runs in one of its own.
+            let me = "people::tests::a_name_taken_off_leaves_the_trust_file_when_the_store_can_write_no_more";
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args([me, "--exact", "--nocapture"]).env(ALONE, "1").output().unwrap();
+            assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let limit = |bytes: libc::rlim_t| unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut now), 0);
+            now.rlim_cur = bytes.min(now.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &now), 0);
+        };
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        edit_trust(&b, |list, _, _| { list.nodes.iter_mut().find(|n| n.key == me(&p)).unwrap().names.push("fig".into()); Ok(()) }).unwrap();
+        let shown = step(&b, "fig", "").unwrap()["sum"].as_str().unwrap().to_string();
+        let log = {
+            let db = b.store.conn();
+            db.execute_batch("CREATE TABLE made_up (x); INSERT INTO made_up VALUES (randomblob(200000))").unwrap();
+            std::fs::metadata(format!("{}-wal", db.path().unwrap())).unwrap().len()
+        };
+        assert!(log > 200_000);
+        let file = || std::fs::read(b.opts.members_file.as_ref().unwrap()).unwrap();
+        let before = file();
+        // First nothing of any size fits, then all but one more page of the store's log.
+        for most in [8192, log] {
+            limit(most as libc::rlim_t);
+            let said = step(&b, "fig", &shown);
+            limit(libc::RLIM_INFINITY);
+            assert!(file() == before, "the trust file was changed, with files of at most {most} bytes");
+            assert!(said.unwrap_err().is_no_room());
+            assert!(b.members.read().unwrap().nodes.iter().any(|n| n.covers("fig")));
+        }
+        step(&b, "fig", &shown).unwrap();
+        assert!(!b.members.read().unwrap().nodes.iter().any(|n| n.covers("fig")));
+        assert!(open_until(&b, &me(&p), "fig").unwrap() > 0);
+    }
+
     /// An end that has not arrived is over once the two agree anew, and is kept while only an ask is on its way.
     #[test]
     fn an_end_on_its_way_does_not_end_the_next_contact() {

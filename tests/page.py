@@ -1281,6 +1281,8 @@ def for_eye_and_ear(d):
     got = d.js("[...document.querySelectorAll('.reader button')].map(b => b.innerText)")
     d.click("document.querySelector('.reader .nav button')")
     check("the list of everybody has a button that closes it", got == ["Close"] and d.js("!document.querySelector('.reader')"), got)
+    if d.js("!!document.querySelector('.reader')"):  # what comes next is looked at without it
+        d.key("Escape", 27)
     d.size(390, 800, True)
     d.thread(code, "and no code here") if d.js("!!S.cur && (closeCurrent(), true)") else None
     got = d.js("[...document.querySelectorAll('.filesbtn, .title .sub')].map(e => e.getBoundingClientRect().height)")
@@ -1297,7 +1299,7 @@ def for_eye_and_ear(d):
                "const out = [on('joined with your invite (node ed25519:' + 'A'.repeat(43) + ')'), on('is the kettle on?')]; S.waiting = was; return out; })()")
     check("where the newest letter says who is waited on, that somebody joined waits on nobody", got == [[], ["moss"]], got)
     d.size(390, 800, True)
-    got = d.js("(() => { const box = el('div', 'text'), at = el('div', 'msg'); at.append(box); renderText(box, '| Night | Clouds | Pictures | Note |\\n|---|---|---|---|\\n| Wednesday | few | 388 | the cat sat on the lens cap |'); "
+    got = d.js("(() => { const box = el('div', 'text'), at = el('div', 'msg'); at.append(box); renderText(box, '| Night | Sky | Pictures | Place | Note |\\n|---|---|---|---|---|\\n| Wednesday | thunderclouds | photographs | observatory | the cat sat on the lens cap |'); "
                "document.body.append(at); at.style.cssText = 'position: absolute; width: 390px'; const c = [...at.querySelectorAll('td')].pop(), w = at.querySelector('.wide'), h = c.getBoundingClientRect(), "
                "out = [Math.round(h.height / parseFloat(getComputedStyle(c).lineHeight)), at.offsetWidth - w.offsetLeft - w.offsetWidth >= 0]; at.remove(); return out; })()")
     check("on a phone the last column of a table keeps room for some words on a line", got[0] <= 3 and got[1], got)

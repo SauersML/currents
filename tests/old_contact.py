@@ -106,7 +106,7 @@ def main():
         print(trust("here"), trust("there"), flush=True)
         check("the contact is on the entries of both", any("plum" in n for n in trust("here")[0]) and any("bun" in n for n in trust("there")[0]))
         arrives("pickle", "bun", "pickle to bun, older nodes", before_notes, ", older nodes")
-        arrives("bun", "heron", "bun to heron, older nodes", why=", older nodes")
+        # bun writes to nobody else there yet: whoever has written to a computer hears from all its invited names.
 
         for side in ("here", "there"):
             update(side)

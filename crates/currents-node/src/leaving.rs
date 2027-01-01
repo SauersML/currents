@@ -724,7 +724,7 @@ mod tests {
         // The tools of MCPL and `currents mcp`: these ask, by the same functions, and the others say nothing to anybody.
         let ask = ["send", "current_send", "room_send", "current_new", "room_new", "current_accept", "current_leave", "react", "people", "live_open", "live_join", "live_write"];
         let quiet = [
-            "inbox", "thread", "threads", "who", "search", "waiting", "get", "currents", "ui_consent", "receipts", "readers",
+            "inbox", "thread", "threads", "who", "search", "sent", "check", "waiting", "get", "currents", "ui_consent", "receipts", "readers",
             "mute", "block", "wake_from", "wake_in", "live", "live_read", "live_wake", "live_close",
         ];
         let tools: Vec<Value> = crate::mcpl::tools("moss");

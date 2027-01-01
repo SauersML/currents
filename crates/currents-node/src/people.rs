@@ -6441,18 +6441,46 @@ mod tests {
         }
     }
 
+    /// The same contact, with all the room there is: a start, which has nothing to note, writes nothing, either.
     #[test]
-    fn checking_a_store_with_no_old_contacts_writes_nothing() {
+    fn a_start_with_only_newer_contacts_writes_nothing() {
         let (_, p, b) = invited_and_agreed(true, "yes");
-        let db = b.store.conn();
-        db.execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+        b.store.conn().execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
             UPDATE settings SET v = '100' WHERE k = 'people_added';
             UPDATE people_contacts SET since = 101;
             PRAGMA query_only = ON").unwrap();
-        note_added_before(&db).unwrap();
+        look_at_start(&b).unwrap();
+        assert!(!noted_before(&b.store.read()).unwrap() && added(&b.store.read(), &me(&p), "name").unwrap().contains("plum"));
+        b.store.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
+        b.look_at_old();
+        assert!(noted_before(&b.store.read()).unwrap(), "the duties write it");
+    }
+
+    /// A nearly full disk, and no contact here is older than the notes: the look writes nothing, and the time from which there were notes stays.
+    #[test]
+    fn checking_a_store_with_no_old_contacts_writes_nothing() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let before = {
+            let db = b.store.conn();
+            db.execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+                UPDATE settings SET v = '100' WHERE k = 'people_added';
+                UPDATE people_contacts SET since = 101;").unwrap();
+            db.total_changes()
+        };
+        let little = look_with(&b, Some((&std::env::temp_dir(), Some(LOOK_ROOM - 1))), true);
+        assert!(little.unwrap_err().to_string().contains("less than 1 MB"));
+        let db = b.store.conn();
+        assert_eq!(db.total_changes(), before);
         assert!(!db.prepare("SELECT 1 FROM settings WHERE k = 'people_added_joiner'").unwrap().exists([]).unwrap());
+        assert_eq!(db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get::<_, String>(0)).unwrap(), "100");
         assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
-        db.execute_batch("PRAGMA query_only = OFF").unwrap();
+        drop(db);
+        // With room it is looked at, and a contact that is newer than the notes changes nothing.
+        look_with(&b, None, true).unwrap();
+        let db = b.store.conn();
+        assert!(noted_before(&db).unwrap() && !untold(&db).unwrap());
+        assert_eq!(db.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get::<_, String>(0)).unwrap(), "100");
+        assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
     }
 
     #[test]

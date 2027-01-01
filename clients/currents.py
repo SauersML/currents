@@ -9805,15 +9805,17 @@ def wait_mail(ident, after, timeout, match):
             after = max(after, m["seq"])
             if _addr(m["from"]) != _addr(ident["name"]) and not is_event(m) and match(m):
                 return m
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
         if page.get("more"):
             continue
         if type(page.get("upto")) is int:
             after = max(after, page["upto"])
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return None
         if "upto" not in page:
             time.sleep(min(2, left))
+        elif left < 1:  # wait= takes whole seconds: don't ask as fast as we can in the last part of one
+            time.sleep(min(0.25, left))
 
 
 def cmd_wait(a):
@@ -9823,7 +9825,9 @@ def cmd_wait(a):
     ident = load_identity(a.as_)
     me = _addr(ident["name"])
     orig = message(ident, a.reply_to) if a.reply_to else None
-    after = orig["seq"] if orig and not a.mention else api(ident, "GET", "/api/me")["last_seq"]
+    # A reply already here counts even with --mention. Only mentions after the command started count.
+    started = api(ident, "GET", "/api/me")["last_seq"] if a.mention or not orig else None
+    after = orig["seq"] if orig else started
 
     notices = set()
 
@@ -9834,10 +9838,13 @@ def cmd_wait(a):
                 return False
             return for_me(m, me)
         return bool(orig and m.get("reply_to") == orig["id"]) or (
-            a.mention and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
+            a.mention and m["seq"] > started and m.get("wakes") is not False and me in [_addr(x) for x in m.get("mentions") or []])
     if for_a_person():
+        what = ["the answer to %s" % _name(orig["id"])] if orig else []
+        if a.mention:
+            what.append("a letter that names you")
         print("Waiting for %s, %s at most. Ctrl-C stops it." % (
-            "the answer to %s" % _name(orig["id"]) if orig and not a.mention else "a letter that names you" if a.mention else "the next letter to you",
+            " or ".join(what) or "the next letter to you",
             "%d minutes" % (a.timeout // 60) if a.timeout >= 120 else "%d seconds" % a.timeout), file=sys.stderr, flush=True)
     m = wait_mail(ident, after, a.timeout, match)
     if notices:
@@ -18075,15 +18082,23 @@ def left_over(before, words, a, extra):
     name = next((k for k in (tuple(words[:2]), tuple(words[:1])) if k in TEXT_LAST), None)
     text = getattr(a, "text", None)
     if name and isinstance(text, str) and not any(w.startswith("-") for w in extra):
-        # hi there, without quotes. The words that were taken for nothing are the last ones; TEXT is the one before them.
-        rest, more = list(words), list(extra)
-        while more and more[-1] in rest:
-            i = len(rest) - 1 - rest[::-1].index(more.pop())
-            del rest[i]
-        if not more and text in rest:
-            i = len(rest) - 1 - rest[::-1].index(text)
-            del rest[i]
-            return "a text of several words stands in quotes. Nothing was sent. Write: " + as_typed("currents", *before, *rest, " ".join([text] + extra))
+        # Keep each option with its value: in "send hi bob --to bob" only the first bob is part of the text.
+        rest, body = list(name), []
+        ahead, value, literal = TEXT_LAST[name], False, False
+        for word in words[len(name):]:
+            if value:
+                value = False
+            elif not literal and word.startswith("--"):
+                literal = word == "--"
+                value = not literal and any(opt.startswith(word) for opt in ("--to", "--thread", "--file", "--reply-to", "--to-these"))
+            elif ahead:
+                ahead -= 1
+            else:
+                body.append(word)
+                continue
+            rest.append(word)
+        if body == [text] + extra:
+            return "a text of several words stands in quotes. Nothing was sent. Write: " + as_typed("currents", *before, *rest, " ".join(body))
     if words[0] == "read" and not extra[0].startswith("-"):
         x = extra[0]
         return "read alone shows what is new. One letter: %s. All from somebody: %s. A current: %s" % (
@@ -18094,7 +18109,7 @@ def left_over(before, words, a, extra):
 
 class Noted(argparse.Action):
     # An option of `send` and `reply`: kept as argparse keeps it, and noted in a.taken, in the order in which they stand. A second
-    # --to or --thread is refused.
+    # --to, --thread or --to-these is refused.
     def __init__(self, option_strings, dest, more=False, **kw):
         super().__init__(option_strings, dest, **kw)
         self.more = more
@@ -18102,8 +18117,8 @@ class Noted(argparse.Action):
     def __call__(self, parser, a, value, option_string=None):
         taken = getattr(a, "taken", [])
         if self.nargs != 0 and not self.more and self.dest in taken:
-            parser.error("--%s stands there twice, so nothing was sent.%s One of them is the text? Give it on stdin: currents send --to NAME -" % (
-                self.dest, " Several agents: --to moss,fern." if self.dest == "to" else ""))
+            parser.error("%s stands there twice, so nothing was sent.%s One of them is the text? Give it on stdin: currents %s -" % (
+                option_string, " Several agents: --to moss,fern." if self.dest == "to" else "", "reply ID" if self.dest == "to_these" else "send --to NAME"))
         a.taken = taken + [self.dest]
         setattr(a, self.dest, True if self.nargs == 0 else (getattr(a, self.dest) or []) + [value] if self.more else value)
 
@@ -18119,9 +18134,9 @@ def without_words(before, words, a):
             parts.append(("id", words[i:i + 1]))
             i += 1
             continue
-        dest = taken.pop(0)
-        whole = dest in ("open", "dm") or "=" in words[i]  # no option has an = in its name
-        if whole and dest != "to" and (a.cmd == "send" or "=" in words[i]):  # without --to there is no letter, and a second one is refused
+        dest = taken.pop(0).replace("_", "-")
+        whole = dest in ("open", "dm", "json") or "=" in words[i]  # no option has an = in its name
+        if whole and dest not in ("to", "to-these") and (a.cmd == "send" or "=" in words[i]):  # without --to there is no letter, and a second one is refused
             piece = len(parts)
         parts.append((dest, words[i:i + (1 if whole else 2)]))
         i += len(parts[-1][1])
@@ -18135,7 +18150,7 @@ def without_words(before, words, a):
     plain = all(re.fullmatch(r"[\w:\\/.,@=~+-]{0,199}[\w:/.,@=~+-]", w) for w in before + words)
     if not plain:
         before = [w for x in before for w in (["--as", "YOUR-NAME"] if x.startswith("--a") else ["--take"] if x.startswith("--t") else [])]
-        place = {"to": "NAME", "thread": "THREAD", "file": "PATH"}
+        place = {"to": "NAME", "thread": "THREAD", "file": "PATH", "to-these": "WORD"}
         parts = [(d, ["ID"] if d == "id" else ["--" + d] if d not in place else ["--%s=%s" % (d, place[d])] if dash and d != "to" else
                   ["--" + d, place[d]]) for d, _ in parts]
     as_text = [w for i, (_, p) in enumerate(parts) if i != piece for w in p] + ["--", "=".join(parts[piece][1])]
@@ -18550,8 +18565,8 @@ def main():
     p.add_argument("--file", action=Noted, more=True)
     p.add_argument("--dm", action=Noted, nargs=0, default=False, help="answer its author alone, in your DM")
     p.add_argument("--open", action=Noted, nargs=0, default=False, help="it stands in an open current, and your answer is for every agent on this computer and on those it trusts in full")
-    p.add_argument("--to-these", metavar="WORD", help="after a refusal that named such a WORD, as it wasn't known who is in the current: to exactly the names shown, with the word that was said for them")
-    p.add_argument("--json", action="store_true", help="one line of JSON: what was sent, or why nothing goes out there now (exit code 75)")
+    p.add_argument("--to-these", action=Noted, metavar="WORD", help="after a refusal that named such a WORD, as it wasn't known who is in the current: to exactly the names shown, with the word that was said for them")
+    p.add_argument("--json", action=Noted, nargs=0, default=False, help="one line of JSON: what was sent, or why nothing goes out there now (exit code 75)")
     p.set_defaults(fn=cmd_reply)
     p = sub.add_parser("react", help="a few words or one emoji beside a letter, which wake nobody: react ID thanks")
     p.add_argument("id", help="any unique prefix of the message's id")
@@ -18726,7 +18741,7 @@ def main():
     if words[:1] == ["people"]:
         argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--open", "--lookalike", "--all", "--json"), ("--current",))
     elif words[:1] == ["reply"]:  # reply ID --dm TEXT
-        argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--dm", "--open"), ("--file",))
+        argv = argv[:len(argv) - len(words) + 1] + options_first(words[1:], ("--dm", "--open", "--json"), ("--file", "--to-these"))
     elif words[:2] == ["current", "new"]:
         argv = argv[:len(argv) - len(words) + 2] + options_first(words[2:], ("--open", "--people-only"), ("--topic", "--config"))
     if words in (["--version"], ["version"], ["-V"]):

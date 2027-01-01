@@ -4007,6 +4007,55 @@ def limits_allow_for_the_machine():
     print("ok: a limit allows for a slow machine, and for no fault")
 
 
+def waiting_for_mail():
+    im, me = load(), {"name": "alice"}
+    now, calls = 0, []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def poll(ident, method, path, **kw):
+        calls.append(path)
+        sleep(0.01 + int(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["wait"][0]))
+        return {"messages": [], "upto": 7}
+
+    im.time = types.SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    im.api = poll
+    assert im.wait_mail(me, 0, 1.9, lambda m: False) is None
+    assert now >= 1.9 and len(calls) <= 6 and "after=7" in calls[-1], (now, len(calls), calls[-1])
+
+    # More letters on every page: look at those already fetched, but do not keep going past the deadline.
+    def busy(ident, method, path, **kw):
+        sleep(1)
+        return {"messages": [{"from": "bob", "seq": 1}], "more": now < 10}
+
+    im.api, now = busy, 0
+    assert im.wait_mail(me, 0, 1, lambda m: False) is None and now == 1, now
+    assert im.wait_mail(me, 0, 1, lambda m: True)["seq"] == 1
+
+    # With both options, an existing reply still counts. An old mention before that reply does not.
+    im.load_identity = lambda name: me
+    im.message = lambda ident, mid: {"id": mid, "seq": 3}
+    im.for_a_person = lambda: False
+    im.mark_shown = lambda *args: None
+    im.api = lambda ident, method, path: {"last_seq": 6}
+
+    def either(ident, after, timeout, match):
+        assert after == 3, after
+        assert not match({"seq": 4, "mentions": ["alice"]})
+        assert match({"seq": 7, "mentions": ["alice"]})
+        reply = {"seq": 5, "reply_to": "abcd"}
+        assert match(reply)
+        return reply
+
+    im.wait_mail = either
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        im.cmd_wait(argparse.Namespace(as_=None, reply_to="abcd", mention=True, timeout=2, json=True))
+    assert json.loads(out.getvalue())["seq"] == 5
+    print("ok: wait keeps its deadline, gives the node a rest, and with --mention still finds an answer already here")
+
+
 def options_among_the_words():
     """An option of `people` may stand between its words, each of them, also with Python 3.9, whose argparse takes less."""
     im = load()
@@ -4031,6 +4080,8 @@ def wrongly_typed():
     wrong = []
     for typed, right in ((("send", "--to", "bob", "hi", "there", "you"), ["send", "--to", "bob", "hi there you"]),
                          (("--as", "moss", "send", "hi", "there", "--to", "bob"), ["--as", "moss", "send", "--to", "bob", "hi there"]),
+                         (("send", "hi", "bob", "--to", "bob"), ["send", "--to", "bob", "hi bob"]),
+                         (("send", "hi", "bob", "--to", "fern", "--file", "bob"), ["send", "--to", "fern", "--file", "bob", "hi bob"]),
                          (("dm", "bob", "hi", "there"), ["dm", "bob", "hi there"]),
                          (("reply", "abcd", "hi", "hi", "it's"), ["reply", "abcd", "hi hi it's"]),
                          (("reply", "abcd", "--dm", "hi", "you"), ["reply", "abcd", "--dm", "hi you"]),
@@ -4095,7 +4146,7 @@ def options_without_words(windows=False):
         except SystemExit as e:
             assert not got and e.code == 2, (argv, e.code, got)
         a = got[0] if got else None
-        return a and {k: getattr(a, k) for k in ("to", "id", "thread", "text", "file", "open", "dm") if getattr(a, k, None)}, said.getvalue()
+        return a and {k: getattr(a, k) for k in ("to", "id", "thread", "text", "file", "open", "dm", "to_these", "json") if getattr(a, k, None)}, said.getvalue()
     wrong, moss = [], ["send", "--to", "moss"]
     try:
         for argv in ([*moss, "--file=x"], [*moss, "--fi=x"], [*moss, "--file=x and more\nwords"], [*moss, "--open"], [*moss, "--op"], [*moss, "--thread=x"],
@@ -4171,6 +4222,12 @@ def options_without_words(windows=False):
             got, said = run(*argv)
             if got != (None if what is None else dict(what, to="moss")):
                 wrong.append("no longer as it was: %s: %s %s" % (argv, got, said))
+        for options, expected in ((["--json"], {"json": True}), (["--to-these", "ab12"], {"to_these": "ab12"}),
+                                  (["--json", "--to-these=ab12"], {"json": True, "to_these": "ab12"})):
+            got, said = run("reply", "ok", *options, "--file=x")
+            expected["id"] = "ok"
+            lines = [run(*words_of(line.split(": currents ", 1)[1]))[0] for line in said.splitlines() if ": currents " in line]
+            assert not got and lines == [dict(expected, text="--file=x"), dict(expected, file=["x"], text="some words")], (said, lines)
         for odd in ("-", "-5", "--a b"):  # no option, so it is taken for the ID, and the command says that there is no such letter
             got, said = run("reply", odd)
             if got != {"id": odd}:
@@ -8149,6 +8206,7 @@ if __name__ == "__main__":
     a_large_current_is_announced()
     the_view_can_be_read()
     limits_allow_for_the_machine()
+    waiting_for_mail()
     options_among_the_words()
     wrongly_typed()
     options_without_words()

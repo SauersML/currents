@@ -1160,7 +1160,7 @@ pub(crate) mod tests {
         mac.begin_exchanges().unwrap();
         let n = mac.asks_for_changes(&ops.me()).unwrap().unwrap();
         let unsure: HashSet<String> = ["dana/plum".to_string()].into();
-        let mut asks = |ago: i64| {
+        let asks = |ago: i64| {
             mac.heard_changes_but(&ops.me(), n, now_millis(), now_millis() - ago, Some(&unsure)).unwrap();
             mac.asks_for_changes(&ops.me()).unwrap().is_some()
         };

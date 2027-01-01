@@ -25,11 +25,12 @@ def steps_of(text):
 
 
 def runs(cond, system, asset, part):
-    """Whether a step with this `if` runs there. ValueError: it can't be read."""
+    """Whether a step with this `if` runs there, as long as nothing before it has failed. ValueError: it can't be read."""
     said = re.sub(r"\A\$\{\{(.*)\}\}\Z", r"\1", cond).strip()
     code, at = "", 0
     known = [(r"\s+", lambda m: " "), (r"&&", lambda m: " and "), (r"\|\|", lambda m: " or "), (r"[()]", lambda m: m[0]), (r"[!=]=", lambda m: m[0]), (r"!", lambda m: " not "),
              (r"'[^']*'", lambda m: repr(m[0][1:-1])), (r"runner\.os", lambda m: "system"), (r"inputs\.asset", lambda m: "asset"),
+             (r"success\(\)", lambda m: "True"), (r"steps\.\w+\.outcome", lambda m: "'success'"),
              (r"matrix\.part", lambda m: "part"), (r"startsWith\(matrix\.part, ('[^']*')\)", lambda m: "part.startswith(%s)" % m[1])]
     while at < len(said):
         m, to = next(((m, to) for rule, to in known for m in [re.compile(rule).match(said, at)] if m), (None, None))
@@ -46,6 +47,9 @@ def wrong(text):
     windows, elsewhere, steps = steps_of(text)
     said, where = [], [("Windows", "x86_64-windows.exe", p) for p in windows] + [(s, a + s.lower(), p) for s in ("Linux", "macOS") for a in ("x86_64-", "aarch64-") for p in elsewhere]
     for name, cond in steps:
+        for one in re.findall(r"steps\.(\w+)\.", cond):
+            if not re.search(r"^ +id: %s$" % one, text, re.M):
+                said.append("%s: there is no step %r" % (name, one))
         for start, part in re.findall(r"(startsWith\()?matrix\.part(?:, | [!=]= )'([^']*)'", cond):
             if not any(p.startswith(part) if start else p == part for p in windows + elsewhere):
                 said.append("%s: there is no part %r" % (name, part))
@@ -65,6 +69,7 @@ def main():
     said, parts, steps = wrong(text)
     # The check itself: each of these mistakes has to be seen.
     for a, b in () if said else (("matrix.part == 'update'", "matrix.part == 'updates'"), ("startsWith(matrix.part, 'after ')", "startsWith(matrix.part, 'since ')"),
+                 ("steps.little_room.outcome", "steps.little_rom.outcome"), ("(success() || steps.little_room.outcome == 'failure')", "steps.little_room.outcome == 'failure'"),
                  ("matrix.part == 'install'", "matrix.part == 'install' && matrix.part == 'update'"), ("matrix.part == 'install'", "contains(matrix.part, 'install')"),
                                     ("matrix.part != 'update' && !startsWith(matrix.part, 'after ')", "matrix.part == 'all'")):
         if a not in text or len(wrong(text.replace(a, b, 1))[0]) <= len(said):

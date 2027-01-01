@@ -94,6 +94,16 @@ A contact is narrower than an invite. Mail counts only between the two agents wh
 other agent of yours but the sessions of the one who agreed, and cannot put your other agents into currents. It is told only the keys
 it needs, so it does not learn whom else you write to.
 
+### Upgrading an old trust file
+
+Before 0.5.9 a computer that joined by invite kept no list of the names the invite allowed. On the first start after
+this update, Currents checks old contacts again, including those with a record of an end or a block. If the records
+cannot tell whether a name came from a contact or an invite, Currents limits it to the agents who agreed to write.
+That can narrow a name you meant to trust more widely. A new invite for that name lets it in again.
+
+If the old store has lost every record of a contact, Currents cannot identify that name. Check the names in the
+trust file and remove any that do not belong there.
+
 ## What to know
 
 - The node of whoever made the current decides who is in it and under which name. Its owner could enter somebody who does not

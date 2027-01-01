@@ -143,21 +143,41 @@ pub fn init(db: &Connection) -> Result<()> {
     note_added_before(db)
 }
 
-/// Stores from before `people_added`, once: what contacts, those that have ended too, put on the entries of computers invited
-/// here. The invites say which names and which agent were theirs. Of a computer whose own invite was used here, nothing says
-/// that, and nothing is noted.
+/// A store from before 0.5.9 can have contact names mixed in with the names of an invite. The computer that
+/// made the invite kept its terms. The one that joined kept only a nonce, so give an ambiguous name just the
+/// contact's rights until an explicit invite says otherwise. Revisit stores that ran the first migration too,
+/// using its time, so a later contact with an invited agent cannot narrow the invite on restart.
 fn note_added_before(db: &Connection) -> Result<()> {
-    if db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? == 0 { return Ok(()); }
-    let contacts: Vec<(String, String, String)> = db.prepare("SELECT node, them, me FROM (SELECT node, them, me FROM people_contacts
-            UNION SELECT node, them, me FROM people_ended WHERE how = 'end') WHERE node NOT IN (SELECT node FROM people_nodes)")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-    for (node, them, mine) in contacts {
-        let invites: Vec<(String, String)> = db.prepare("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?
-            .query_map([&node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-        if invites.is_empty() { continue; }
-        if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) { note_added(db, &node, "name", &them)?; }
-        if !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) { note_added(db, &node, "share", &mine)?; }
+    let tx = db.unchecked_transaction()?;
+    let first = tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? != 0;
+    if tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added_joiner', '1')", [])? == 0 && !first {
+        return Ok(());
     }
+    let since: String = tx.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0))?;
+    // After an end from elsewhere only the time of the last word may be left. A pending or refused ask
+    // by itself is no contact. On a direct upgrade every contact predates the migration, even after a clock change.
+    let until = if first { i64::MAX } else { since.parse()? };
+    let contacts: Vec<(String, String, String)> = tx.prepare("SELECT node, them, me FROM (
+            SELECT node, them, me FROM people_contacts WHERE since <= ?1
+            UNION SELECT node, them, me FROM people_ended WHERE how IN ('end', 'block') AND at <= ?1
+            UNION SELECT node, them, me FROM people_asks a WHERE state = 'yes' AND made <= ?1
+                AND NOT EXISTS (SELECT 1 FROM people_contacts c WHERE c.node = a.node AND c.them = a.them AND c.me = a.me)
+            UNION SELECT node, them, me FROM (
+                SELECT node, them, me FROM people_last WHERE at <= ?1
+                EXCEPT SELECT node, them, me FROM people_asks
+                EXCEPT SELECT node, them, me FROM people_contacts
+                EXCEPT SELECT node, them, me FROM people_ended
+            )
+        ) WHERE node NOT IN (SELECT node FROM people_nodes)")?
+        .query_map([until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    for (node, them, mine) in contacts {
+        let invites: Vec<(String, String)> = tx.prepare_cached("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?
+            .query_map([&node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        if !invites.iter().flat_map(|i| i.0.split(',')).any(|n| norm(n) == them) { note_added(&tx, &node, "name", &them)?; }
+        if !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) { note_added(&tx, &node, "share", &mine)?; }
+    }
+    // A failed write must leave the next start able to try the whole migration again.
+    tx.commit()?;
     Ok(())
 }
 
@@ -4798,6 +4818,71 @@ mod tests {
         assert!(b.members.read().unwrap().node_by_key(&p.me()).unwrap().covers("plum"));
         assert!(!takes(&b, &p, "plum", "bun") && !takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "pickle", "bun"));
         assert!(takes(&b, &p, "pickle", "biscuit"));
+    }
+
+    #[test]
+    fn old_contacts_on_the_computer_that_joined_stay_between_the_two_agents() {
+        for full in [true, false] {
+            for upgraded in [true, false] {
+                let (_, p, b) = invited_and_agreed(full, "yes");
+                {
+                    let db = b.store.conn();
+                    db.execute("INSERT INTO joined_with VALUES ('nonce')", []).unwrap();
+                    db.execute("DELETE FROM people_added", []).unwrap();
+                    db.execute("DELETE FROM settings WHERE k IN ('people_added', 'people_added_joiner')", []).unwrap();
+                    if upgraded {
+                        db.execute("INSERT INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()]).unwrap();
+                    }
+                    init(&db).unwrap();
+                }
+                assert!(takes(&b, &p, "pickle", "biscuit") && takes(&b, &p, "plum", "bun"));
+                assert!(!takes(&b, &p, "plum", "biscuit"));
+                assert_eq!(takes(&b, &p, "pickle", "bun"), full);
+                assert!(!may_exchange(&b, &p.me(), "biscuit", "plum").unwrap());
+                drop_contacts(&b, &[(me(&p), "plum".into(), "bun".into())]).unwrap();
+                assert!(!takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"));
+                assert_eq!(b.members.read().unwrap().node_by_key(&p.me()).unwrap().names, ["pickle"]);
+            }
+        }
+    }
+
+    #[test]
+    fn old_ends_are_restricted_once_and_a_later_invite_stands() {
+        for how in ["end", "block", "remote"] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            let key = me(&p);
+            {
+                let db = b.store.conn();
+                db.execute_batch("DELETE FROM people_contacts; DELETE FROM people_added;
+                    DELETE FROM settings WHERE k = 'people_added'").unwrap();
+                if how == "remote" { said(&db, &key, "plum", "bun", now_millis()).unwrap(); }
+                else { turn_away(&db, "bun", &key, "plum", how).unwrap(); }
+                init(&db).unwrap();
+            }
+            assert!(!takes(&b, &p, "plum", "biscuit") && !takes(&b, &p, "plum", "bun"));
+            edit_trust(&b, |list, _, db| Ok(invited(db, list, &key, &["plum".into()], &[])?)).unwrap();
+            init(&b.store.conn()).unwrap();
+            assert!(takes(&b, &p, "plum", "biscuit"));
+        }
+    }
+
+    #[test]
+    fn a_failed_contact_migration_retries_without_reclassifying_new_contacts() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let db = b.store.conn();
+        db.execute_batch("DELETE FROM people_added; DELETE FROM settings WHERE k = 'people_added_joiner';
+            UPDATE settings SET v = '100' WHERE k = 'people_added';
+            UPDATE people_contacts SET since = 10;
+            INSERT INTO people_contacts (node, them, me, grp, how, since) SELECT node, 'pickle', 'biscuit', grp, how, 101 FROM people_contacts;
+            INSERT INTO people_asks (mine, grp, me, them, node, addrs, words, state, made)
+                SELECT 1, grp, me, them, node, '[]', '', 'yes', 99 FROM people_contacts WHERE them = 'pickle';
+            CREATE TEMP TRIGGER fail_migration BEFORE INSERT ON people_added WHEN NEW.what = 'share'
+                BEGIN SELECT RAISE(ABORT, 'no room'); END;").unwrap();
+        assert!(init(&db).is_err());
+        assert!(added(&db, &me(&p), "name").unwrap().is_empty());
+        db.execute_batch("DROP TRIGGER fail_migration").unwrap();
+        init(&db).unwrap();
+        assert_eq!(added(&db, &me(&p), "name").unwrap(), HashSet::from(["plum".into()]));
     }
 
     /// A computer known by a contact is invited then: the invited name may write to whoever invited it, and the contact stays

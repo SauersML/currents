@@ -5241,6 +5241,29 @@ mod tests {
         }
     }
 
+    /// A grant to two agents of a computer, one of whom has ended the contact with its writer, counts for the other alone. So it does
+    /// when the disk was full as it came and it is looked at a second time.
+    #[test]
+    fn a_grants_second_look_lets_nobody_in_who_ended_the_contact() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(true, "yes");
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            let letter = forged(&p, &b, "pickle", &["bun"], "pickle/tea", Mode::Private, r#"{"room":"pickle/tea"}"#);
+            let ck = letter.open_for([&p.seed]).unwrap().unwrap().ck;
+            let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
+            let grant = forged(&p, &b, "pickle", &["biscuit", "bun"], "pickle/tea", Mode::Private, &meta);
+            if full { b.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants_due BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap(); }
+            assert_eq!(b.ingest(grant).is_err(), full);
+            if full { b.store.conn().execute_batch("DROP TRIGGER full").unwrap(); }
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(!b.store.grants_due(&letter.id).unwrap().is_empty(), "the grant waits for its letter");
+            b.ingest(letter.clone()).unwrap();
+            let readers = b.store.row_of(&letter.id).unwrap().unwrap().readers.unwrap();
+            assert!(readers.contains(",bun,") && !readers.contains(",biscuit,"), "full: {full}, {readers}");
+        }
+    }
+
     #[test]
     fn a_contact_on_an_invited_computer_ends_like_any_other() {
         for (full, how) in [(false, "yes"), (true, "yes"), (false, "open"), (true, "open")] {

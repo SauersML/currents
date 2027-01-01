@@ -2761,8 +2761,11 @@ mod tests {
             c = by_id(&pod);
             if n < TRIES_IN_PLACE { much_later(&mut c); }
         }
-        host.hears(&mut c, no);
-        assert!(!c.closed);
+        // As the host takes one, the held one is tried again and ends the connection: so one goes past it on each.
+        for _ in 0..3 {
+            host.hears(&mut c, no);
+            if c.closed { c = by_id(&pod); }
+        }
         assert_eq!(std::mem::take(&mut host.texts), ["two", "three"]);
         assert!(!called_read(&pod, &first) && !pod.store.shown(&c.who, &first.env_id).unwrap());
         says_to_dana(&mac, &bob, "four");

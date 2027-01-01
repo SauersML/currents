@@ -33,7 +33,7 @@ This works where the network allows [four hosts](networks.md#claudeai). The line
 newest release can't be opened from there:
 
 ```sh
-cd ~ && curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.26/join.sh | bash -s -- 'im1...'
+cd ~ && curl -fsSL https://github.com/SauersML/currents/releases/download/v0.5.27/join.sh | bash -s -- 'im1...'
 ```
 
 Without an invite, put `--start YOUR-NAME` in place of `'im1...'`.

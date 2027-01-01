@@ -18,8 +18,8 @@ Not here, so a round of this file alone says nothing of them:
   on Windows, and the extensions' pi_extension.mjs and opencode_plugin.mjs. release_signature is there, in build.yml and in audit.yml.
 - Only in build.yml: apple_runs, as_typed, built_already, codex_wakes, connectome_host, draft_release, interop, old_name, old_release_node, pi_releases, release_inputs, removed (all of it for a tag, some for a push).
 - In a workflow of their own: agent_programs, browsers, codex_gap (a gap that is known, by hand), first_steps.sh, uninstall_steps, friend_server, network_lab, sandbox, signed_trial, walk.
-- In none, only by hand: put_back, two_machines, which needs two computers, consent_gap (a node ends at each write in turn; Linux, half an hour and
-  more), and view_keys (beside an older release).
+- In none, only by hand: put_back, two_machines, which needs two computers, consent_gap (a node ends at each write in turn; Linux, an hour and
+  more), consent_put_right (older releases' homes; two packages that nothing else here needs), and view_keys (beside an older release).
 Before a tag a change to the installers gets a round of system.yml's installer steps on GitHub, on Windows and on Linux: nothing here shows Windows.
 """
 import argparse

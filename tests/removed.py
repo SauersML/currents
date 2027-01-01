@@ -162,7 +162,10 @@ def play_again(a, root):
                  and not (k in ("one too many reads it", "a letter is lost") and (int(re.match(r"#(\d+)", t).group(1)) < st["from"] or "pear" in t))]
         told = [line[7:].strip() for line in r["told"]]
         answers = [t for t in told if t.startswith("moss$ current remove")]
-        if c["pear"] and not any(t.startswith("fig knows #") for t in told):
+        added = [t for t in told if t.startswith("moss add: ")]
+        if c["late"] == "added" and not any(t.startswith("moss add: 200") for t in added):
+            falls.append(("the test itself", "moss could not add fig: %s" % added))
+        elif c["pear"] and not any(t.startswith("fig knows #") for t in told):
             falls.append(("fig's computer doesn't know the current", "; ".join(t for t in told if t.startswith("fig does not know #")) or "it wasn't asked"))
         if c["pear"] and not any(t.startswith("fig add: 200") for t in told):
             falls.append(("the test itself", "fig could not add pear: %s" % [t for t in told if t.startswith("fig add")]))

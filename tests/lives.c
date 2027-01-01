@@ -32,24 +32,26 @@ static _Atomic long looked;
 static _Atomic unsigned sent;
 
 int clock_gettime(clockid_t id, struct timespec *t) {
-    static _Atomic long read_at, off;
+    /* Each thread reads the file itself: if one read it for all and was held up over it, the others would go on with the old time. */
+    static _Thread_local long read_at, off;
     long r = syscall(SYS_clock_gettime, id, t);
     const char *path = id == CLOCK_REALTIME || id == CLOCK_REALTIME_COARSE ? getenv("LIVES_CLOCK") : NULL;
     if (r || !path) return (int)r;
     struct timespec m;
     syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &m);
-    long now = m.tv_sec * 1000 + m.tv_nsec / 1000000 + 1, was = atomic_load(&read_at);
-    if ((!was || now - was > 20) && atomic_compare_exchange_strong(&read_at, &was, now)) {
+    long now = m.tv_sec * 1000 + m.tv_nsec / 1000000 + 1;
+    if (!read_at || now - read_at > 20) {
+        read_at = now;
         char s[32] = "";
         int e = errno, fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-            if (read(fd, s, sizeof s - 1) > 0) atomic_store(&off, atol(s));
+            if (read(fd, s, sizeof s - 1) > 0) off = atol(s);
             close(fd);
         }
         errno = e;
     }
-    long long ns = t->tv_nsec + (atomic_load(&off) % 1000) * 1000000LL;
-    t->tv_sec += atomic_load(&off) / 1000 + (ns < 0 ? -1 : ns / 1000000000LL);
+    long long ns = t->tv_nsec + (off % 1000) * 1000000LL;
+    t->tv_sec += off / 1000 + (ns < 0 ? -1 : ns / 1000000000LL);
     t->tv_nsec = ns < 0 ? ns + 1000000000LL : ns % 1000000000LL;
     return 0;
 }

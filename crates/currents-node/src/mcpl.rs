@@ -1492,7 +1492,7 @@ impl Conn {
                 "content": [{ "type": "text", "text": text }], "metadata": meta, "tags": tags });
         if self.host.coalesces {
             m["eventId"] = json!(self.node.store.event_id(r.id, &r.env_id));
-            m["coalesce"] = json!({ "key": id });
+            m["coalesce"] = json!({ "key": r.env_id });
         }
         m
     }
@@ -1705,7 +1705,7 @@ impl Conn {
                                  "tags": tags, "payload": { "content": [{ "type": "text", "text": text }] } });
         // The key it has in a channel (`incoming_message`), where the host may find it as well.
         if self.host.coalesces_pushes {
-            params["coalesce"] = json!({ "key": currents_core::short_id(&r.env_id) });
+            params["coalesce"] = json!({ "key": r.env_id });
         }
         self.send(json!({ "jsonrpc": "2.0", "id": rpc, "method": "push/event", "params": params }));
         tracing::info!("mcpl {}: push/event {event_id}", self.who.name);

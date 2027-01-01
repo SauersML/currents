@@ -2838,7 +2838,7 @@ def trust_file_held():
     """A trust file that Windows lets nobody read is not taken for an empty one: whoever needs it waits a second at most, says that
     it is busy, and changes nothing. First with an open() that refuses; then, on Windows, with a file that another handle holds."""
     from types import SimpleNamespace
-    a = lambda **k: SimpleNamespace(**dict(dict(config=None, prefix=None, to=None, guests=False, yes=False, name=None, node=None), **k))
+    a = lambda **k: SimpleNamespace(**dict(dict(config=None, prefix=None, to=None, guests=False, only=None, yes=False, name=None, node=None), **k))
     seed, slept = "07" * 32, []
 
     def fresh(d, relays=(), nodes=2):
@@ -3140,7 +3140,7 @@ def allow_look_alike():
         im.change_trust = lambda path, change: change(trust, trust["nodes"][0])
         im.Book = contextlib.nullcontext
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            im.cmd_allow(im.argparse.Namespace(prefix=theirs + ".", to=None, guests=False, config=None))
+            im.cmd_allow(im.argparse.Namespace(prefix=theirs + ".", to=None, guests=False, only=None, config=None))
         said = out.getvalue().splitlines()
         assert trust["nodes"][1]["names"] == [theirs, theirs + "."], trust
         assert said[0].startswith("allowed: ") and said[1:] == ([line] if line else []), said

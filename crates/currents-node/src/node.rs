@@ -10216,6 +10216,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// The disk is full just when a grant's letter opens late, so that it is open and what it grants isn't written. That is made up for
+    /// once there is room, whether what it is for is shut here or open for somebody else. So it is where an older version left it so.
+    #[test]
+    fn a_grant_that_opens_late_on_a_full_disk_is_taken_once_there_is_room() {
+        for older in [false, true] {
+            for shut in [true, false] {
+                let (mac, mut pod, bob, mut id) = letter_beside();
+                let reader = if shut { "dana" } else { "dana.lab" };
+                if shut {
+                    mac.new_current(&bob, "tea", &[], "", false).unwrap();
+                    id = mac.current_send(&bob, "h.bob/tea", json!({ "text": "another" }), None).unwrap().row.env_id;
+                }
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+                let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+                let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+                mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+                mac.current_add(&bob, if shut { "h.bob/tea" } else { "h.bob/plan" }, &[reader.into()]).unwrap();
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                while pod.retake_grants().unwrap() > 0 {}
+
+                *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+                full_disk(&pod, true);
+                assert!(pod.rekey_before_retire(&keys.retiring(now + 15 * 86_400_000).unwrap()).unwrap() > 0);
+                full_disk(&pod, false);
+                let can = |pod: &Node| pod.store.row_of(&id).unwrap().unwrap().text.is_some() && reads(pod, reader, &id);
+                assert!(!can(&pod), "nothing of the grant is written, shut: {shut}");
+                if older {
+                    pod.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_late' OR k LIKE 'grant_again:%';
+                        INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_checked', max(id) FROM messages").unwrap();
+                    let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+                    let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+                    drop(pod);
+                    pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+                }
+                while pod.retake_grants().unwrap() > 0 {}
+                assert!(can(&pod), "older: {older}, shut: {shut}");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
     /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,
     /// however the letter opens and whichever comes first. It takes no right one with it and stands in the way of none.
     #[test]

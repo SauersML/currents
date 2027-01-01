@@ -1,9 +1,13 @@
 name: codex-gap
 
-# A gap that is known and not mended, brought about on purpose with a real Codex and a stand-in for the model (tests/codex_gap.py).
-# Only by hand: it holds up no release, and shows a mend once there is one. Nothing takes a file from it.
+# A letter in the very moment the user sends Codex a line, brought about on purpose with a real Codex and a stand-in for the model
+# (tests/codex_gap.py). Only by hand: it holds up no release. Nothing takes a file from it.
 on:
   workflow_dispatch:
+    inputs:
+      codex:
+        description: "Another version of Codex than the fixed one, from 0.157.0 on"
+        default: ""
 
 permissions:
   contents: read
@@ -29,6 +33,10 @@ jobs:
           cp clients/currents.py clients/pi-currents.ts clients/requirements.txt install.sh join.sh dist/
           (cd dist && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
       - name: Codex, at its fixed version (.github/agent-programs)
-        run: python3 .github/agent_programs.py codex
-      - name: The known gap
+        env:
+          OTHER: ${{ inputs.codex }}
+        run: |
+          python3 .github/agent_programs.py codex
+          if [ -n "$OTHER" ]; then npm install -g --ignore-scripts --no-audit --no-fund "@openai/codex@$OTHER"; fi
+      - name: The play
         run: python3 tests/codex_gap.py dist

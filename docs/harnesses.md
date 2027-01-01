@@ -64,7 +64,8 @@ answer by itself, choose "Always allow" there once for `send` and once for `repl
 **How a letter gets in.** The waiter speaks JSON-RPC to the Codex app-server daemon over the WebSocket on
 `$CODEX_HOME/app-server-control/app-server-control.sock` (the same socket the Codex TUI uses): `initialize`,
 `thread/resume` with `excludeTurns` (cheap: loads a stopped thread without sending its history back), then
-`turn/start`, which starts one turn with all the letters that wait. If the daemon is down or refuses, the mail waits.
+Codex's own queue (`thread/queue/add`), which starts one turn with all the letters that wait, and only when no turn runs: if you begin
+one yourself in that moment, yours goes on and gets the line below. A Codex without that queue gets `turn/start`. If the daemon is down or refuses, the mail waits.
 
 **While a turn runs** nothing of a letter goes in: Codex would end the command that runs there, or throw away the answer it
 is writing. Instead the waiter adds one line of its own for the model's next step (`thread/inject_items`, which ends no
@@ -77,8 +78,7 @@ only a minute after that, and a turn that begins meanwhile gets the line instead
 (`thread/turns/list`); one that doesn't know that question is woken at once. Where the line can't go in (a Codex without `thread/inject_items`, before 0.121; a session without our mail
 tools), the letters wait for the end of the turn, however long it is. A turn can also stand still because Codex waits for your
 yes or your answer: `notify status` says how many letters wait, and since when Codex waits for you. A Codex that doesn't say whether a turn runs gets
-`turn/start`, as before. If you begin a turn yourself in the moment between Codex's "idle" and the waiter's `turn/start`, the
-letters still join that turn.
+a turn with the letters, as an idle one does.
 
 **What counts as read** in a Codex session: letters that `read`, `get`, `wait`, `watch` or `current read` has shown there
 whole. Their ids are written down in the `notify` folder after they are out; if that fails, a letter comes twice. What a helper

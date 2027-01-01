@@ -2096,7 +2096,7 @@ def pushes():
         assert t["params"]["threadId"] == T1 and text(t).startswith(im.UNTRUSTED) and "aaaa1111" in text(t) \
             and "bbbb2222" in text(t) and "2 new messages" in text(t), t
         methods = [c.get("method") for c in calls]
-        assert [x for x in methods if x != "pong"] == ["initialize", "initialized", "thread/resume", "turn/start"] \
+        assert [x for x in methods if x != "pong"] == ["initialize", "initialized", "thread/resume", "thread/queue/add", "turn/start"] \
             and "pong" in methods, methods
         resume = [c for c in calls if c.get("method") == "thread/resume"][0]["params"]
         assert resume == {"threadId": T1, "excludeTurns": True}, resume

@@ -60,6 +60,8 @@ class Codex(AppServer):
         super().__init__(home)
         self.state, self.lines, self.open, self.refuse, self.asked, self.at_line = {"type": "idle"}, [], [], set(), [], lambda: None
         self.at_resume, self.turn, self.how, self.taken = lambda: None, 0, ("completed", 0), []
+        # Codex's own queue: None without one, else what stands in it. SELF_START: it starts an idle thread by itself, as it does unless somebody stopped the last turn.
+        self.queue, self.self_start, self.at_list, self.into = None, True, lambda: None, []
 
     def answer(self, m, f):
         method, params = m["method"], m.get("params") or {}
@@ -73,12 +75,39 @@ class Codex(AppServer):
             if f not in self.open:
                 self.open.append(f)
             return {"result": {"thread": dict({"id": params["threadId"]}, **({"status": self.state} if self.state else {}))}}
+        if method == "turn/start" and self.state and self.state["type"] == "active":
+            self.into.append(params["input"][0]["text"])  # into the turn that runs, whose command it ends
+        if method.startswith("thread/queue/") and self.queue is not None:
+            return self.of_queue(method.rpartition("/")[2], params, f)
         if method == "thread/turns/list":
+            self.at_list()
             return {"result": {"data": [{"id": "turn-%06d" % self.turn, "items": [], "status": self.how[0], "completedAt": self.how[1]}], "nextCursor": None}}
         if method == "thread/inject_items":
             self.at_line()
             self.lines.append(params["items"][0]["content"][0]["text"])
         return super().answer(m, f)
+
+    def of_queue(self, what, params, f):
+        busy = bool(self.state) and self.state["type"] == "active"
+        if what == "add":
+            self.queue.append(("q%d" % len(self.asked), params["input"]))
+            added = {"result": {"queuedSubmission": {"id": self.queue[-1][0], "input": params["input"], "clientUserMessageId": params["clientUserMessageId"]}}}
+            if self.self_start and not busy:
+                self.begin_queued(self.queue[0], f)
+            return added
+        mine = next((q for q in self.queue if q[0] == params["queuedSubmissionId"]), None)
+        if what == "delete":
+            self.queue = [q for q in self.queue if q is not mine]
+            return {"result": {"deleted": mine is not None}}
+        if mine is None or busy:
+            return {"error": {"code": -32600, "message": "thread already has an active or pending turn" if mine else "queued submission not found"}}
+        self.begin_queued(mine, f)
+        return {"result": {"turn": {"id": "turn-%06d" % self.turn, "items": [], "status": "inProgress"}}}
+
+    def begin_queued(self, one, f):
+        self.queue.remove(one)
+        self.turns.append((T, one[1][0]["text"]))
+        self.now("active", activeFlags=[])
 
     def times(self, method, since):
         # When METHOD was taken here, from SINCE on: a notice, or a wake. Not when this test got round to looking.
@@ -311,6 +340,35 @@ def main():
             out = (tool("get", newest["id"], **how) if how else cl("--as", me, "get", newest["id"]))[1]
             server.now("idle")
             check("what %s has read still wakes it" % who, "a stilt" in out and got(server.turns, 1) and "a stilt for " + who in server.turns[0][1], (out, server.turns))
+
+        # A turn of the user's that begins when the waiter has just heard that the thread is idle (tests/codex_gap.py has the real Codex).
+        for how in (True, False):
+            begin()
+            server.queue, server.self_start = [], how
+            server.now("idle")
+            letter("fern", "a prompt dotterel, %s" % how)
+            got(server.turns, 1)
+            server.now("idle")
+            time.sleep(6)
+            check("an idle thread is woken through Codex's queue, once (%s)" % ("it starts by itself" if how else "it has to be asked"),
+                  len(server.turns) == 1 and "a prompt dotterel, %s" % how in server.turns[0][1] and not server.queue and not server.into, (server.turns, server.queue, server.into))
+        begin()
+        server.queue = []
+
+        def user_types():
+            server.at_list = lambda: None
+            server.now("active", activeFlags=[])
+        server.at_list = user_types
+        server.now("idle")
+        letter("fern", "a sudden dotterel")
+        check("a turn began in that moment: it gets the line, and no command of it ends", got(server.lines, 1) and not server.turns and not server.into
+              and not server.queue and "dotterel" not in server.lines[0], (server.lines, server.turns, server.into, server.queue))
+        check("and the letter is there for the tool", "a sudden dotterel" in tool("read", "--batch", batch(server.lines[0]))[1] if server.lines else False)
+        server.now("idle")
+        time.sleep(6)
+        check("it comes once", not server.turns and not server.queue, (server.turns, server.queue))
+        server.queue, server.self_start = None, True
+        server.into.clear()
 
         # The waiter ends after its line and before the turn does.
         begin()

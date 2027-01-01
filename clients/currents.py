@@ -15769,6 +15769,36 @@ class CodexThread:
         self.call("turn/start", {"threadId": self.id, "clientUserMessageId": str(uuid.uuid4()),
                                  "input": [{"type": "text", "text": text, "text_elements": []}]})
 
+    def say_if_idle(self, text):
+        # Starts a turn with TEXT if none runs, and says whether it did. Between "idle" and turn/start a turn of the user's can begin, and
+        # turn/start would go into that one; what stands in Codex's own queue starts only an idle thread. Codex may start it as soon as it
+        # is in the queue, or is asked to; what it didn't start is taken out again. A Codex or a thread without a queue gets turn/start.
+        try:
+            got = self.call("thread/queue/add", {"threadId": self.id, "clientUserMessageId": str(uuid.uuid4()),
+                                                 "input": [{"type": "text", "text": text, "text_elements": []}]})
+        except Fail as e:
+            if not getattr(e, "by_codex", False):
+                raise
+            got = None
+        queued = got.get("queuedSubmission") if isinstance(got, dict) else None
+        if isinstance(queued, dict) and queued.get("id"):
+            which = {"threadId": self.id, "queuedSubmissionId": queued["id"]}
+            try:
+                self.call("thread/queue/start", which)
+                return True
+            except Fail as e:
+                if not getattr(e, "by_codex", False):
+                    raise
+            out = self.call("thread/queue/delete", which)
+            if not (isinstance(out, dict) and out.get("deleted")):
+                return True  # it was started before we asked
+            self.ended = False
+            self.ask("thread/read")
+            if self.status == "active":
+                return False
+        self.say(text)
+        return True
+
     def add(self, text):
         # For the model's next step in the turn that runs. It starts nothing and ends no command, only a `wait_agent`.
         self.call("thread/inject_items", {"threadId": self.id, "items": [
@@ -15820,7 +15850,6 @@ def codex_give(ident, got, claims, target, told, over):
     # turn. While a turn runs nothing of a letter goes in, for that would end the call that runs there: the claim goes back, so that
     # the agent's own tools find the letters, and one line says who wrote. Then this waits until that line is done with or the turn is
     # over, and the caller gathers anew. TOLD: {"ids": the letters of the notice that is open, "at": when it went in, "no": Codex refused it}.
-    # Between "idle" and turn/start a turn of the user's can begin: that gap is Codex's, and not closed here.
     # OVER: whether this waiter is to end. If it is killed, nothing is claimed meanwhile, and the next one begins here.
     # What is still in CLAIMS afterwards could not go back (a full disk): the caller comes again with the same GOT.
     name, thread = ident["name"], CodexThread(target)
@@ -15841,9 +15870,10 @@ def codex_give(ident, got, claims, target, told, over):
                 left = not_given(name, left)
             if left:
                 pace_woke(ident, left)
-                thread.say(notify_text(ident, left, got[1]))
-            claims.clear()  # it stays: they are with the session
-            return
+            if not left or thread.say_if_idle(notify_text(ident, left, got[1])):
+                claims.clear()  # it stays: they are with the session
+                return
+            # A turn has begun in this very moment: it gets the line.
         if not left:
             claims.clear()  # it stays: they were read
             return

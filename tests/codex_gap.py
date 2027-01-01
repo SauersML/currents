@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A KNOWN GAP, brought about on purpose: a letter comes in the very moment in which the user sends Codex a line. Our waiter has just heard that the
-thread is idle, and starts a turn with the letter; but by then a turn of the user's runs, so the letter goes into that one, and Codex hands the
-command that runs there back before it has ended. The model waits for it and goes on. No letter is lost.
+"""A letter comes in the very moment in which the user sends Codex a line, brought about on purpose. Our waiter has just heard that the thread is
+idle; but by then a turn of the user's runs. Up to v0.5.27 the letter went into that one, and Codex handed the command that runs there back before
+it had ended. Now the letter goes by Codex's own queue, which starts only an idle thread, and a turn that runs gets our line.
 
   python3 tests/codex_gap.py DIST
 
@@ -9,8 +9,7 @@ Only for a throwaway machine, like tests/codex_wakes.py, whose windows and stand
 way). By chance it was seen in 1 of 32 Linux jobs, so this uses a client in which one line is changed: while the file FORCE is there, a thread in which
 a turn runs is first taken for idle. What the client asks or hears after that is true, so a mend can be shown here.
 
-KNOWN says what is expected. As long as it is True, this is green if the gap shows each time, and red if it doesn't: whoever mends it sets it to
-False, and then it is green only if no command is handed back. The letter has to come in either case, and once.
+The letter has to come, and once; each command has to run to its end undisturbed.
 """
 import hashlib
 import os
@@ -22,7 +21,6 @@ import uuid
 
 import codex_wakes as w
 
-KNOWN = True
 TURNS = 3   # with the gap, and as many without
 FORCE = "/tmp/currents-codex-gap"
 IDLE = '        if thread.status != "active":\n            told.update('   # in codex_give
@@ -119,10 +117,7 @@ def play(dist):
         time.sleep(1)
     print("handed back: %d of %d with the gap, %d of %d without it" % (back[True], TURNS, back[False], TURNS), flush=True)
     w.check("without the gap no command is handed back", back[False] == 0, back)
-    if KNOWN:
-        w.check("KNOWN GAP, not mended: each command is handed back early (if not, look whether it is mended, and set KNOWN)", back[True] == TURNS, back)
-    else:
-        w.check("with the gap no command is handed back either", back[True] == 0, back)
+    w.check("with the gap no command is handed back either", back[True] == 0, back)
 
 
 def main():

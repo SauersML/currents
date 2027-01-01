@@ -2232,6 +2232,7 @@ impl Node {
         self.gone(leaves);
         if !meta.grant.is_empty() {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
+            self.store.grant_taken(&env.id)?;
         }
         self.take_bookkeeping(&row, &meta, &env.node);
         if says_yes {
@@ -3598,6 +3599,7 @@ impl Node {
         }
         if !meta.grant.is_empty() {
             self.apply_grant(env, h, &meta, &agents)?;
+            self.store.grant_taken(&env.id)?;
         }
         // Not for private mail: `who` would show every local agent when a sender mailed someone here.
         if h.mode == Mode::Members {
@@ -5118,7 +5120,7 @@ impl Node {
 
     /// A second look at stored key grants, each once and GRANTS_PER_ROUND a round: a crash or a full disk came between
     /// a grant's letter and its keys, or mail arrived in the same moment as its grant and was kept sealed. Returns how
-    /// many it looked at. First come those whose letter opened late and which aren't taken yet, until they are.
+    /// many it looked at. First come those that had it and aren't taken yet, until they are.
     pub fn retake_grants(&self) -> Result<usize> {
         let (late, new) = (self.retake_late_grants()?, self.retake_new_grants()?);
         Ok(late + new + self.retake_waiting()? + self.retake_older_grants()?)
@@ -5130,7 +5132,7 @@ impl Node {
             match self.retake(&id, true) {
                 Ok(()) => { self.store.grant_taken(&id)?; taken += 1; }
                 Err(e) => {
-                    tracing::warn!("the key grant in row {row}, whose letter opened late: {e:#}");
+                    tracing::warn!("the key grant in row {row}, which isn't taken yet: {e:#}");
                     self.store.grant_failed(row)?;
                 }
             }
@@ -5194,6 +5196,10 @@ impl Node {
     /// Applies a stored grant to what it names that is not open here, if its sender still counts by the rule for stored
     /// mail (`stored_cut`).
     fn retake_grant(&self, row: i64) -> Result<()> {
+        if let Some(id) = self.store.untaken_grant(row)? {
+            self.retake(&id, true)?;
+            return self.store.grant_taken(&id);
+        }
         let Some(id) = self.store.unused_grant(row)? else { return Ok(()) };
         self.retake(&id, false)
     }

@@ -1775,6 +1775,7 @@ impl Store {
         if n == 0 {
             return Ok(None);
         }
+        if !replay && extra.kind == "grant" { tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('grant_again:' || ?, '0')", [tx.last_insert_rowid()])?; }
         put_envelope(&tx, &json)?;
         if let Some(w) = &extra.held {
             tx.execute("INSERT INTO held (env_id, due, who) VALUES (?, ?, ?)", params![env.id, w.due, serde_json::to_string(&w.who)?])?;
@@ -3816,13 +3817,20 @@ impl Store {
             [row], |r| r.get(0)).optional()?)
     }
 
-    /// The next `limit` grants (row, envelope id) whose letter opened late and which aren't taken yet, those that failed least first.
+    /// The next `limit` grants (row, envelope id) that aren't taken yet though they had their second look, those that failed least
+    /// first: their letter opened late, or there was no room.
     pub fn grants_again(&self, limit: usize) -> Result<Vec<(i64, String)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT m.id, m.env_id FROM settings s JOIN messages m ON m.id = CAST(substr(s.k, 13) AS INTEGER)
-            WHERE s.k >= 'grant_again:' AND s.k < 'grant_again;' ORDER BY CAST(s.v AS INTEGER), m.id LIMIT ?")?;
+            WHERE s.k >= 'grant_again:' AND s.k < 'grant_again;' AND m.id <= COALESCE((SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_checked'), 0) ORDER BY CAST(s.v AS INTEGER), m.id LIMIT ?")?;
         let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// The envelope id of the grant in `row`, if it isn't taken yet.
+    pub fn untaken_grant(&self, row: i64) -> Result<Option<String>> {
+        Ok(self.read().query_row("SELECT env_id FROM messages WHERE id = ?1 AND EXISTS (SELECT 1 FROM settings WHERE k = 'grant_again:' || ?1)",
+                                 [row], |r| r.get(0)).optional()?)
     }
 
     pub fn grant_again(&self, row: i64) -> Result<()> {

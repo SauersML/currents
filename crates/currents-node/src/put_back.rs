@@ -143,7 +143,12 @@ impl Store {
 
     /// Keeps the sign that `current` was out of touch since `since`. False if it is known.
     pub(crate) fn away_sign(&self, current: &str, since: i64, at: i64) -> Result<bool> {
-        Ok(self.conn().execute("INSERT OR IGNORE INTO put_back (sign, at, current) VALUES (?, ?, ?)", params![format!("{AWAY}{since}:{current}"), at, current])? > 0)
+        let sign = format!("{AWAY}{since}:{current}");
+        let db = self.conn();
+        // INSERT OR IGNORE alone still advances sqlite_sequence. Rechecking an old absence on
+        // a restart should work even with no room for a single more write.
+        if db.prepare_cached("SELECT 1 FROM put_back WHERE sign = ?")?.exists([&sign])? { return Ok(false); }
+        Ok(db.execute("INSERT OR IGNORE INTO put_back (sign, at, current) VALUES (?, ?, ?)", params![sign, at, current])? > 0)
     }
 
     /// The last sign that the folder was put back: (its number, when it was seen).

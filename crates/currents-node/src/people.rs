@@ -89,6 +89,34 @@ const NAMED: usize = 2000;
 /// Taken out this soon after its join, by a version that did not look twice, somebody was still joining (`back_in`).
 const JUST_JOINED_MS: i64 = 5000;
 
+/// Two tables that are made with their first row (`make`), and not at the start: on a nearly full disk a node has to start with no more
+/// room than the version before it needed. Without one of them nothing of its kind was ever written here (`has`).
+///
+/// An entry (a name, or with a dot at its end all under it) that was let in for more than a contact, and when the owner took
+/// it off (take_off.rs). A contact made later is narrower: what came from that name before goes on as it was (`contacts_since`).
+const OFF: (&str, &str) = ("people_off", "CREATE TABLE IF NOT EXISTS people_off (node TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (node, name)) WITHOUT ROWID");
+/// Who at which computer has ended their contact with an agent here. Until the two agree again, or that name is let in by an
+/// invite, that agent gets no letters from there: it was told that neither can write to the other. told: and that one came since.
+const ENDED_THERE: (&str, &str) = ("people_ended_there", "CREATE TABLE IF NOT EXISTS people_ended_there (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL,
+    at INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (me, node, them)) WITHOUT ROWID");
+
+/// Whether the store has one of these two tables. Any error is one: it never means that nobody has ended anything.
+fn has(db: &Connection, table: (&str, &str)) -> Result<bool> {
+    Ok(db.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?")?.exists([table.0])?)
+}
+
+fn make(db: &Connection, table: (&str, &str)) -> Result<()> {
+    if !has(db, table)? { db.execute_batch(table.1)?; }
+    Ok(())
+}
+
+/// Writes down that the owner took the entry `name` of the computer `node` off.
+pub(crate) fn note_off(db: &Connection, node: &str, name: &str) -> Result<()> {
+    make(db, OFF)?;
+    db.execute("INSERT OR REPLACE INTO people_off (node, name, at) VALUES (?, ?, ?)", params![node, name, now_millis()])?;
+    Ok(())
+}
+
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
         CREATE TABLE IF NOT EXISTS people_lists (grp TEXT PRIMARY KEY, only INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL DEFAULT 0,
@@ -132,16 +160,9 @@ pub fn init(db: &Connection) -> Result<()> {
         -- here it may write to (what: share). It counts between those two alone, and goes with the last contact it is for.
         CREATE TABLE IF NOT EXISTS people_added (node TEXT NOT NULL, what TEXT NOT NULL, entry TEXT NOT NULL,
             PRIMARY KEY (node, what, entry)) WITHOUT ROWID;
-        -- An entry (a name, or with a dot at its end all under it) that was let in for more than a contact, and when the owner took
-        -- it off (take_off.rs). A contact made later is narrower: what came from that name before goes on as it was (`contacts_since`).
-        CREATE TABLE IF NOT EXISTS people_off (node TEXT NOT NULL, name TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (node, name)) WITHOUT ROWID;
         -- Whom at which computer an agent here has turned away, how (end, no, block) and when. While one is left, a card with
         -- open lets nobody from there in. The agent's own yes to that name, or its ask, takes that one out.
         CREATE TABLE IF NOT EXISTS people_ended (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL,
-            PRIMARY KEY (me, node, them)) WITHOUT ROWID;
-        -- Who at which computer has ended their contact with an agent here. Until the two agree again, or that name is let in by an
-        -- invite, that agent gets no letters from there: it was told that neither can write to the other. told: and that one came since.
-        CREATE TABLE IF NOT EXISTS people_ended_there (me TEXT NOT NULL, node TEXT NOT NULL, them TEXT NOT NULL, at INTEGER NOT NULL, told INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (me, node, them)) WITHOUT ROWID;")?;
     // 0: taken out by a version that did not look twice (`back_in`). Adding it again fails harmlessly.
     let _ = db.execute("ALTER TABLE people_out ADD COLUMN sure INTEGER NOT NULL DEFAULT 0", []);
@@ -190,9 +211,10 @@ fn by_contact(db: &Connection, list: &MemberList, node: &str, them: &str) -> Res
 /// The agents here whose contact with `them` at the computer `node` one of the two has ended, and who have not agreed to one since.
 /// An older version that agrees to one knows nothing of `people_ended_there`: the contact counts, not the row.
 fn ended_by(db: &Connection, node: &str, them: &str) -> Result<HashSet<String>> {
-    let mut st = db.prepare_cached("SELECT me FROM people_ended WHERE node = ?1 AND them = ?2 AND how = 'end'
+    let mut st = db.prepare_cached(if !has(db, ENDED_THERE)? { "SELECT me FROM people_ended WHERE node = ?1 AND them = ?2 AND how = 'end'" } else {
+        "SELECT me FROM people_ended WHERE node = ?1 AND them = ?2 AND how = 'end'
         UNION SELECT me FROM people_ended_there e WHERE node = ?1 AND them = ?2
-            AND NOT EXISTS (SELECT 1 FROM people_contacts c WHERE c.node = e.node AND c.them = e.them AND c.me = e.me)")?;
+            AND NOT EXISTS (SELECT 1 FROM people_contacts c WHERE c.node = e.node AND c.them = e.them AND c.me = e.me)" })?;
     let rows = st.query_map([node, &norm(them)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
     Ok(rows)
 }
@@ -247,6 +269,7 @@ pub(crate) fn contacts_since(node: &Node) -> Result<(HashSet<String>, i64)> {
 /// Until when the name `from` at the computer `key` was let in for more than a contact (`people_off`), or 0.
 pub(crate) fn open_until(node: &Node, key: &str, from: &str) -> Result<i64> {
     let db = node.store.read();
+    if !has(&db, OFF)? { return Ok(0); }
     let mut st = db.prepare_cached("SELECT name, at FROM people_off WHERE node = ?")?;
     let rows = st.query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, i64)>>>()?;
     Ok(rows.into_iter().filter(|(n, _)| entry_covers(n, from)).map(|r| r.1).max().unwrap_or(0))
@@ -270,9 +293,12 @@ pub(crate) fn agreed_with(node: &Node, key: &str, them: &str, who: &Caller) -> R
 /// The computer `node` is here by an invite now, for `names`, and may write to `share`. That is wider than a contact, which no
 /// longer limits it; what only contacts gave it beside that stays between the two who agreed.
 pub(crate) fn invited(db: &Connection, list: &mut MemberList, node: &str, names: &[String], share: &[String]) -> Result<()> {
+    let there = has(db, ENDED_THERE)?;
     let has = |by: &[String], e: &str| by.iter().any(|b| norm(b) == norm(e) || entry_covers(b, e));
-    let ends: Vec<String> = db.prepare("SELECT DISTINCT them FROM people_ended_there WHERE node = ?")?.query_map([node], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for them in ends.iter().filter(|t| has(names, t)) { db.execute("DELETE FROM people_ended_there WHERE node = ? AND them = ?", [node, them])?; }
+    if there {
+        let ends: Vec<String> = db.prepare("SELECT DISTINCT them FROM people_ended_there WHERE node = ?")?.query_map([node], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for them in ends.iter().filter(|t| has(names, t)) { db.execute("DELETE FROM people_ended_there WHERE node = ? AND them = ?", [node, them])?; }
+    }
     let was = db.execute("DELETE FROM people_nodes WHERE node = ?", [node])? > 0;
     if was {
         if let Some(s) = list.scoped.iter_mut().find(|s| s.key == node) {
@@ -1007,7 +1033,8 @@ fn add_contact(node: &Node, c: &Contact) -> Result<(), ApiError> {
         db.execute("INSERT OR REPLACE INTO people_contacts (node, them, me, grp, how, since, mark, seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                    params![c.node, them, mine, c.grp, c.how, now_millis(), c.mark, c.seen]).map_err(anyhow::Error::from)?;
         // Theirs: whoever asks, or says yes, wants it again. An end that has not arrived yet is over, too.
-        for sql in ["DELETE FROM people_ended_there WHERE me = ? AND node = ? AND them = ?", "DELETE FROM people_tell WHERE me = ? AND node = ? AND them = ? AND what = 'end'"] {
+        let ended = has(db, ENDED_THERE)?.then_some("DELETE FROM people_ended_there WHERE me = ? AND node = ? AND them = ?");
+        for sql in ended.into_iter().chain(["DELETE FROM people_tell WHERE me = ? AND node = ? AND them = ? AND what = 'end'"]) {
             db.execute(sql, [mine.as_str(), c.node, them.as_str()]).map_err(anyhow::Error::from)?;
         }
         if c.how != "open" { db.execute("DELETE FROM people_ended WHERE me = ? AND node = ? AND them = ?", [mine.as_str(), c.node, them.as_str()]).map_err(anyhow::Error::from)?; }
@@ -1094,6 +1121,7 @@ fn consequences(node: &Node, id: &str) {
 /// somebody else here gets: that one is taken.
 fn wrote_after_its_end(node: &Node, key: &str, them: &str, audience: &HashSet<&str>) {
     let news = || -> Result<Vec<String>> {
+        if !has(&node.store.read(), ENDED_THERE)? { return Ok(vec![]); }
         let rows: Vec<String> = node.store.read().prepare_cached("SELECT me FROM people_ended_there WHERE node = ? AND them = ? AND told = 0")?
             .query_map([key, &norm(them)], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         let mut out = Vec::new();
@@ -1469,8 +1497,13 @@ fn handle(node: &Node, key: &str, call: Call, at: i64) -> Result<Reply, ApiError
             let (from, to) = (norm(&from), norm(&to));
             let was = is_contact(&node.store.read(), key, &from, &to)?;
             if was {
-                // It counts from the moment that the contact is gone.
-                node.store.conn().execute("INSERT OR REPLACE INTO people_ended_there (me, node, them, at) VALUES (?, ?, ?, ?)", params![to, key, from, at])?;
+                // It counts from the moment that the contact is gone. If it can't be written down (a full disk), the contact stays, and the other
+                // computer, which reads no "ended", says it again.
+                {
+                    let db = node.store.conn();
+                    make(&db, ENDED_THERE)?;
+                    db.execute("INSERT OR REPLACE INTO people_ended_there (me, node, them, at) VALUES (?, ?, ?, ?)", params![to, key, from, at])?;
+                }
                 drop_contacts(node, &[(key.into(), from.clone(), to.clone())])?;
             }
             // What was asked or said before this counts no more, so a yes that is still on its way neither.
@@ -1653,9 +1686,12 @@ fn turned_away(db: &Connection, me: &str, node: &str, them: &str) -> Result<Opti
 /// Why no letter from the agent `mine` here is taken for `them` at one of the computers `homes` (none named: wherever), if one of the
 /// two has ended their contact: in words, with what to do. That computer need not say it.
 pub(crate) fn ended_here(node: &Node, mine: &str, them: &str, homes: &[String]) -> Result<Option<String>> {
-    let ends: Vec<(String, i64, bool)> = node.store.read().prepare_cached("SELECT node, at, 1 FROM people_ended WHERE me = ?1 AND them = ?2 AND how = 'end'
+    let db = node.store.read();
+    let ends: Vec<(String, i64, bool)> = db.prepare_cached(if !has(&db, ENDED_THERE)? {
+            "SELECT node, at, 1 FROM people_ended WHERE me = ?1 AND them = ?2 AND how = 'end' ORDER BY 2 DESC" } else {
+            "SELECT node, at, 1 FROM people_ended WHERE me = ?1 AND them = ?2 AND how = 'end'
             UNION ALL SELECT node, at, 0 FROM people_ended_there e WHERE me = ?1 AND them = ?2
-                AND NOT EXISTS (SELECT 1 FROM people_contacts c WHERE c.node = e.node AND c.them = e.them AND c.me = e.me) ORDER BY 2 DESC")?
+                AND NOT EXISTS (SELECT 1 FROM people_contacts c WHERE c.node = e.node AND c.them = e.them AND c.me = e.me) ORDER BY 2 DESC" })?
         .query_map([&norm(mine), &norm(them)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
     let Some((_, at, own)) = ends.into_iter().find(|e| homes.is_empty() || homes.contains(&e.0)) else { return Ok(None) };
     let (them, day) = (shown_name(them), ts_from_millis(at).chars().take(10).collect::<String>());
@@ -4968,7 +5004,7 @@ mod tests {
     #[test]
     fn an_end_from_the_other_side_holds_here_until_the_two_agree_again() {
         let end = |b: &Node, p: &Node| say_to(b, p, None, What::End { from: "plum".into(), to: "bun".into() });
-        let rows = |b: &Node, table: &str| b.store.read().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get::<_, i64>(0)).unwrap();
+        let rows = |b: &Node, table: &'static str| if has(&b.store.read(), (table, "")).unwrap() { count(b, table) } else { 0 };
         let again = |b: &Node, p: &Node, how: &str| add_contact(b, &Contact { node: &me(p), addrs: &[], them: "plum", me: "bun", grp: "", how, mark: "", seen: 0, meant: false }).unwrap();
         for full in [false, true] {
             for noted in [true, false] {
@@ -5032,6 +5068,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn count(n: &Node, table: &str) -> i64 {
+        n.store.read().query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    }
+
+    /// As on a full disk: N's store gets no page more. Or has room again.
+    fn full(n: &Node, full: bool) {
+        let db = n.store.conn();
+        // What is free inside the store would be room, too.
+        if full { db.execute_batch("VACUUM").unwrap(); }
+        let pages: i64 = if full { db.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap() } else { 1_000_000 };
+        db.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(())).unwrap();
+    }
+
+    /// A start makes neither of the two tables: a node on a nearly full disk starts with the room that the version before it needed. All that
+    /// asks for them or clears them does without, and makes none; only a first row does, and every reader sees it at once.
+    #[test]
+    fn a_start_makes_no_table_for_ends_and_what_asks_for_them_does_without() {
+        let both = |n: &Node| [OFF, ENDED_THERE].map(|t| has(&n.store.read(), t).unwrap());
+        for wide in [false, true] {
+            let (_, p, b) = invited_and_agreed(wide, "yes");
+            assert_eq!(both(&b), [false, false]);
+            assert!(takes(&b, &p, "plum", "bun") && takes(&b, &p, "pickle", "biscuit"));
+            assert!(may_exchange(&b, &p.me(), "bun", "plum").unwrap());
+            assert!(ended_here(&b, "bun", "plum", &[]).unwrap().is_none());
+            assert_eq!(open_until(&b, &me(&p), "plum").unwrap(), 0);
+            edit_trust(&b, |list, _, db| Ok(invited(db, list, &me(&p), &["pickle".to_string()], &["bun".to_string()])?)).unwrap();
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            // What an agent here ended by itself counts without the table.
+            part(&b, &who(&b, "bun"), "plum", "end").unwrap();
+            assert!(!takes(&b, &p, "plum", "bun") && ended_here(&b, "bun", "plum", &[]).unwrap().is_some());
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            assert_eq!(both(&b), [false, false], "none of this makes one");
+            assert!(takes(&b, &p, "plum", "bun"));
+            // The same readers see the table once it is there, and a later start leaves it.
+            assert_eq!(state(&say_to(&b, &p, None, What::End { from: "plum".into(), to: "bun".into() })), "ended");
+            assert!(!takes(&b, &p, "plum", "bun") && !may_exchange(&b, &p.me(), "bun", "plum").unwrap() && ended_here(&b, "bun", "plum", &[]).unwrap().is_some());
+            init(&b.store.conn()).unwrap();
+            assert_eq!((both(&b), count(&b, "people_ended_there")), ([false, true], 1));
+            assert!(!takes(&b, &p, "plum", "bun"));
+        }
+    }
+
+    /// The other computer ends a contact while the disk here is full: nothing is half done, it isn't told that the contact is ended, and when it
+    /// says it again with room here, it is.
+    #[test]
+    fn an_end_that_finds_no_room_changes_nothing_and_holds_when_it_comes_again() {
+        for made in [false, true] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            if made {
+                // The table is there, and the room is lacking for the row.
+                make(&b.store.conn(), ENDED_THERE).unwrap();
+                b.store.conn().execute_batch("CREATE TRIGGER no_room BEFORE INSERT ON people_ended_there BEGIN SELECT RAISE(ABORT, 'no room'); END").unwrap();
+            } else { full(&b, true); }
+            let trust = || (serde_json::to_string(&*b.members.read().unwrap()).unwrap(), std::fs::read(b.opts.members_file.as_ref().unwrap()).unwrap());
+            let before = trust();
+            let end = || serve(&b, &p.me(), &call_of(&p, None, What::End { from: "plum".into(), to: "bun".into() }));
+            let said = serde_json::from_slice::<Value>(&end()).unwrap();
+            assert!(said["state"].is_null(), "{said}");
+            assert!(is_contact(&b.store.read(), &me(&p), "plum", "bun").unwrap(), "the contact stays");
+            assert_eq!(has(&b.store.read(), ENDED_THERE).unwrap(), made);
+            if made { assert_eq!(count(&b, "people_ended_there"), 0); }
+            assert!(trust() == before);
+            if made { b.store.conn().execute_batch("DROP TRIGGER no_room").unwrap(); } else { full(&b, false); }
+            assert!(takes(&b, &p, "plum", "bun"), "and counts");
+            assert_eq!(serde_json::from_slice::<Value>(&end()).unwrap()["state"], "ended");
+            assert!(!takes(&b, &p, "plum", "bun") && !is_contact(&b.store.read(), &me(&p), "plum", "bun").unwrap());
+            assert_eq!(count(&b, "people_ended_there"), 1);
+        }
+    }
+
+    /// The owner takes a name off while the disk is full: the trust file and the store stay as they were, and the owner reads that nothing was
+    /// done. With room again the same command does it.
+    #[test]
+    fn a_name_taken_off_with_no_room_leaves_all_as_it_was() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        edit_trust(&b, |list, _, _| { list.nodes.iter_mut().find(|n| n.key == me(&p)).unwrap().names.push("fig".into()); Ok(()) }).unwrap();
+        let (trust, sum) = (|| (serde_json::to_string(&*b.members.read().unwrap()).unwrap(), std::fs::read(b.opts.members_file.as_ref().unwrap()).unwrap()), |v: Value| v["sum"].as_str().unwrap().to_string());
+        let shown = sum(step(&b, "fig", "").unwrap());
+        full(&b, true);
+        let before = trust();
+        let e = step(&b, "fig", &shown).unwrap_err();
+        assert!(e.is_no_room(), "{e:?}");
+        assert!(trust() == before && !has(&b.store.read(), OFF).unwrap());
+        full(&b, false);
+        step(&b, "fig", &shown).unwrap();
+        assert!(!b.members.read().unwrap().nodes.iter().any(|n| n.covers("fig")));
+        assert!(open_until(&b, &me(&p), "fig").unwrap() > 0);
     }
 
     /// An end that has not arrived is over once the two agree anew, and is kept while only an ask is on its way.
@@ -5157,6 +5282,7 @@ mod tests {
                 }
                 let v = step(&b, "plum", "").unwrap();
                 step(&b, "plum", v["sum"].as_str().unwrap()).unwrap();
+                make(&b.store.conn(), OFF).unwrap();
                 let off: Vec<String> = b.store.read().prepare("SELECT name FROM people_off ORDER BY name").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
                 assert_eq!(off, if alone { vec![] } else if wide { vec!["plum", "plum."] } else { vec!["plum"] }, "{what}");
                 agreed("plum.tests");

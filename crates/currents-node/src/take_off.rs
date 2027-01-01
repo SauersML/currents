@@ -114,6 +114,12 @@ pub fn take_off(node: &Node, body: &Value) -> Result<Value, ApiError> {
     let mut p = plan(&node.members.read().unwrap().clone(), &me, &node.store.read(), &name, &currents)?;
     let done = !sum.is_empty();
     if done {
+        // The trust file is written before the store says whether it has room for its part. So that is asked first, and what goes into
+        // the store is written out before the file is touched: without room, nothing is changed.
+        let store = node.store.conn().path().map(std::path::PathBuf::from);
+        if let Some(folder) = store.as_ref().and_then(|p| p.parent()).filter(|f| f.is_dir()) {
+            crate::store::room_for(folder, 64 << 10).map_err(anyhow::Error::from)?;
+        }
         edit_trust(node, |list, me, db| {
             // Afresh at each try: the file may be another one by now.
             p = plan(list, me, db, &name, &currents)?;
@@ -124,9 +130,10 @@ pub fn take_off(node: &Node, body: &Value) -> Result<Value, ApiError> {
             }
             // Each entry for itself: a session that is here by a contact alone was never let in for more.
             for e in &p.open {
-                db.execute("INSERT OR REPLACE INTO people_off (node, name, at) VALUES (?, ?, ?)", rusqlite::params![p.key, e, currents_core::now_millis()]).map_err(anyhow::Error::from)?;
+                crate::people::note_off(db, &p.key, e)?;
             }
             for e in &p.takes { db.execute("DELETE FROM people_added WHERE node = ? AND what = 'name' AND entry = ?", [&p.key, &norm(e)]).map_err(anyhow::Error::from)?; }
+            db.cache_flush().map_err(anyhow::Error::from)?;
             Ok(())
         })?;
         tracing::info!("the owner took {} off the entry of the computer {}", p.takes.join(", "), p.key);

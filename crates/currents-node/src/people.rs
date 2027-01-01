@@ -177,14 +177,11 @@ pub fn init(db: &Connection) -> Result<()> {
 /// using its time, so a later contact with an invited agent cannot narrow the invite on restart.
 fn note_added_before(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
-    let first = tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])? != 0;
-    if tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added_joiner', '1')", [])? == 0 && !first {
-        return Ok(());
-    }
-    let since: String = tx.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0))?;
+    let since: Option<String> = tx.query_row("SELECT v FROM settings WHERE k = 'people_added'", [], |r| r.get(0)).optional()?;
+    if since.is_some() && tx.prepare("SELECT 1 FROM settings WHERE k = 'people_added_joiner'")?.exists([])? { return Ok(()); }
     // After an end from elsewhere only the time of the last word may be left. A pending or refused ask
     // by itself is no contact. On a direct upgrade every contact predates the migration, even after a clock change.
-    let until = if first { i64::MAX } else { since.parse()? };
+    let until = since.as_deref().map(str::parse::<i64>).transpose()?.unwrap_or(i64::MAX);
     let contacts: Vec<(String, String, String)> = tx.prepare("SELECT node, them, me FROM (
             SELECT node, them, me FROM people_contacts WHERE since <= ?1
             UNION SELECT node, them, me FROM people_ended WHERE how IN ('end', 'block') AND at <= ?1
@@ -198,6 +195,12 @@ fn note_added_before(db: &Connection) -> Result<()> {
             )
         ) WHERE node NOT IN (SELECT node FROM people_nodes)")?
         .query_map([until], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+    // Even one unnecessary settings row takes two pages in the WAL. A store with no old contacts
+    // can do this read-only check again at its next start. Its original cutoff stays fixed.
+    if since.is_some() && contacts.is_empty() { return Ok(()); }
+    if since.is_none() {
+        tx.execute("INSERT INTO settings (k, v) VALUES ('people_added', ?)", [now_millis().to_string()])?;
+    }
     for (node, them, mine) in contacts {
         let invites: Vec<(String, String)> = tx.prepare_cached("SELECT name, from_ FROM join_invites WHERE spent_by = ?")?
             .query_map([&node], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -205,6 +208,7 @@ fn note_added_before(db: &Connection) -> Result<()> {
         if !invites.iter().any(|i| i.1.is_empty() || norm(&i.1) == mine) { note_added(&tx, &node, "share", &mine)?; }
     }
     // A failed write must leave the next start able to try the whole migration again.
+    tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('people_added_joiner', '1')", [])?;
     tx.commit()?;
     Ok(())
 }
@@ -5644,6 +5648,20 @@ mod tests {
             init(&b.store.conn()).unwrap();
             assert!(takes(&b, &p, "plum", "biscuit"));
         }
+    }
+
+    #[test]
+    fn checking_a_store_with_no_old_contacts_writes_nothing() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let db = b.store.conn();
+        db.execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+            UPDATE settings SET v = '100' WHERE k = 'people_added';
+            UPDATE people_contacts SET since = 101;
+            PRAGMA query_only = ON").unwrap();
+        note_added_before(&db).unwrap();
+        assert!(!db.prepare("SELECT 1 FROM settings WHERE k = 'people_added_joiner'").unwrap().exists([]).unwrap());
+        assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
+        db.execute_batch("PRAGMA query_only = OFF").unwrap();
     }
 
     #[test]

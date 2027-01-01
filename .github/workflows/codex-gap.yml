@@ -8,6 +8,10 @@ on:
       codex:
         description: "Another version of Codex than the fixed one, from 0.157.0 on"
         default: ""
+      servers:
+        description: "Instead: which background server of Codex runs before each window, with this client and with the one of v0.5.27"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,4 +43,21 @@ jobs:
           if [ -n "$OTHER" ]; then npm install -g --ignore-scripts --no-audit --no-fund "@openai/codex@$OTHER"
           else python3 .github/agent_programs.py codex; fi
       - name: The play
+        if: ${{ !inputs.servers }}
         run: python3 tests/codex_gap.py dist
+      # Each in a home of its own, and so with a Codex folder of its own. The node has one address, so the first one ends before the second starts.
+      - name: Which server runs, with the client of v0.5.27 and with this one
+        if: inputs.servers
+        run: |
+          git fetch -q --depth 1 origin tag v0.5.27
+          cp -r dist dist-old
+          git show v0.5.27:clients/currents.py > dist-old/currents.py
+          (cd dist-old && rm SHA256SUMS && sha256sum -- * | sed 's/ \*/  /' > SHA256SUMS)
+          end=0
+          for which in dist-old dist; do
+            echo "==== $which"
+            mkdir "$HOME/$which"
+            HOME="$HOME/$which" python3 tests/codex_gap.py "$which" --servers || end=1
+            HOME="$HOME/$which" "$HOME/$which/.local/bin/currents" stop || true
+          done
+          exit "$end"

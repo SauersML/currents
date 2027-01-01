@@ -4,6 +4,8 @@ idle; but by then a turn of the user's runs. Up to v0.5.27 the letter went into 
 it had ended. Now the letter goes by Codex's own queue, which starts only an idle thread, and a turn that runs gets our line.
 
   python3 tests/codex_gap.py DIST
+  python3 tests/codex_gap.py DIST --servers    with Codex's own updates on: one window after the other for some minutes, with a letter to each, and before
+                                               each one which background servers of Codex run. It says when a window is refused, and by which server.
 
 Only for a throwaway machine, like tests/codex_wakes.py, whose windows and stand-in for the model it uses (not on Windows, where letters go another
 way). By chance it was seen in 1 of 32 Linux jobs, so this uses a client in which one line is changed: while the file FORCE is there, a thread in which
@@ -149,6 +151,61 @@ def play(dist):
     w.check("with the gap no command is handed back either", back[True] == 0, back)
 
 
+def servers():
+    """Codex's background servers in this home, with Linux: {number: (seconds since its start, its program, its version, its words, who is above it)}."""
+    found = {}
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/environ" % pid, "rb") as f:
+                env = f.read().split(b"\0")
+            with open("/proc/%s/cmdline" % pid, "rb") as f:
+                words = f.read().decode("utf-8", "replace").split("\0")[:-1]
+            exe = os.readlink("/proc/%s/exe" % pid)
+            if ("HOME=" + w.HOME).encode() not in env or "codex" not in os.path.basename(exe) or "app-server" not in words:
+                continue
+            with open("/proc/%s/stat" % pid) as f:
+                stat = f.read().rpartition(")")[2].split()
+            with open("/proc/uptime") as f:
+                age = float(f.read().split()[0]) - int(stat[19]) / os.sysconf("SC_CLK_TCK")
+            with open("/proc/%s/cmdline" % stat[1], "rb") as f:
+                above = f.read().decode("utf-8", "replace").replace("\0", " ")[:120]
+            ours = sorted(e.decode("utf-8", "replace").partition("=")[0] for e in env if e.startswith((b"CURRENTS", b"CODEX")))
+        except OSError:
+            continue   # it has just ended
+        version = w.run("/proc/%s/exe" % pid, "--version")[1].strip()
+        found[int(pid)] = (age, exe, version, " ".join(words[1:])[:300], "%s %s; of its environment: %s" % (stat[1], above, " ".join(ours)))
+    return found
+
+
+def look_at_servers(dist):
+    model = w.ThreadingHTTPServer(("127.0.0.1", 0), w.Model)
+    w.threading.Thread(target=model.serve_forever, daemon=True).start()
+    places, start = [os.path.join(w.HOME, "work-one"), os.path.join(w.HOME, "work-two")], time.time()
+    if not w.set_up(dist, places, model.server_port, updates=True):
+        return
+    rc, out = w.run(w.CURRENTS, "name", "writer")
+    w.check("a name to write from", rc == 0, out)
+    for i in range(10):
+        for pid, (age, *what) in servers().items() or [("none", (0, ""))]:
+            print("SERVER before window %d, at %.0f s: %s, for %.0f s: %s" % (i + 1, time.time() - start, pid, age, " | ".join(what)), flush=True)
+        one = w.Window(places[0])
+        w.until(lambda: "Background server" in one.shown() or "for shortcuts" in one.shown(), 30)
+        time.sleep(5)
+        refused = lambda: "incompatible feature settings" in one.shown()
+        heard = None if refused() else one.say("CALL whoami {}")
+        if refused():
+            print("REFUSED: window %d, at %.0f s: %s" % (i + 1, time.time() - start, one.shown()[-900:]), flush=True)
+            return
+        name = heard and w.re.findall(r"You are (\S+) in Currents", heard["text"])
+        if not w.check("window %d has a name" % (i + 1), name, one.shown()[-900:]):
+            return
+        word = "letter" + uuid.uuid4().hex[:12]
+        w.run(w.CURRENTS, "--as", "alice.writer", "send", "--to", name[-1], word)
+        w.check("window %d is woken" % (i + 1), w.until(lambda: any(a["thread"] == heard["thread"] and word in a["text"] for a in list(w.asked)), 60), one.shown()[-900:])
+        one.end()
+    print("NEVER REFUSED: 10 windows in %.0f s" % (time.time() - start), flush=True)
+
+
 def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or w.WINDOWS:
         sys.exit("only for a throwaway machine such as GitHub's runners, with Linux or macOS")
@@ -156,7 +213,7 @@ def main():
         sys.exit("there is a Codex or Currents folder here already: this needs a machine of its own")
     print(w.run("codex", "--version")[1].strip(), flush=True)
     try:
-        play(os.path.abspath(sys.argv[1]))
+        (look_at_servers if "--servers" in sys.argv[2:] else play)(os.path.abspath(sys.argv[1]))
     finally:
         if w.failed or sys.exc_info()[0]:
             w.details()

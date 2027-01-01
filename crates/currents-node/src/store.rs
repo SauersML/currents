@@ -872,6 +872,7 @@ pub(crate) struct Known {
     /// Computers, by the trust list and the certificates that count. `UI_SHOWN` finds those that are no longer in either.
     pub nodes: HashSet<String>,
     /// Every key that a certificate, a key event log or the trust list gives to an agent, ever: such a key needs a yes, also if a computer has it, too.
+    /// Not among them: one that only the trust list gave to an agent and that is off it by now. `messages.agent_key` may have it, but has no index.
     pub agents: HashSet<String>,
 }
 

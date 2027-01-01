@@ -5405,16 +5405,22 @@ mod tests {
         assert!(log > 200_000);
         let file = || std::fs::read(b.opts.members_file.as_ref().unwrap()).unwrap();
         let before = file();
-        // First nothing of any size fits, then all but one more page of the store's log.
-        for most in [8192, log] {
+        // First nothing of any size fits, then one page more of the store's log each time, until it is enough: also all but the last.
+        let (mut most, mut tries) = (8192, 0);
+        loop {
             limit(most as libc::rlim_t);
             let said = step(&b, "fig", &shown);
             limit(libc::RLIM_INFINITY);
+            let Err(e) = said else { break };
             assert!(file() == before, "the trust file was changed, with files of at most {most} bytes");
-            assert!(said.unwrap_err().is_no_room());
+            assert!(e.is_no_room(), "{most}: {e:?}");
             assert!(b.members.read().unwrap().nodes.iter().any(|n| n.covers("fig")));
+            assert!(!has(&b.store.read(), OFF).unwrap());
+            tries += 1;
+            assert!(tries < 200, "with {most} bytes still too little");
+            most = if most < log { log } else { most + 4096 + 24 };
         }
-        step(&b, "fig", &shown).unwrap();
+        assert!(tries > 2, "{tries}: no page was the last one");
         assert!(!b.members.read().unwrap().nodes.iter().any(|n| n.covers("fig")));
         assert!(open_until(&b, &me(&p), "fig").unwrap() > 0);
     }

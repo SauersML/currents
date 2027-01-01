@@ -3337,6 +3337,8 @@ pub const TRUST_POLL: Duration = Duration::from_secs(1);
 pub(crate) fn take_trust(path: &std::path::Path, raw: &[u8], node: &Node) -> Result<Option<bool>> {
     // Nobody joins meanwhile, or a join that is newer than RAW would end with whom RAW leaves out (`invite::end_put_out`).
     let _still = crate::invite::trust_stands_still();
+    // An edit that the store had no room for has put the file from before back (`invite::try_edit_trust`).
+    if std::fs::read(path).is_ok_and(|now| now != raw) { return Ok(None); }
     match Config::parse_members(raw).and_then(|list| node.reload_members(&list)) {
         Err(_) if std::fs::read(path).is_ok_and(|now| now != raw) => Ok(None),
         r => r.map(Some),

@@ -677,10 +677,16 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
         list.seq = list.seq.max(cur) + 1;
         list.validate().map_err(|e| ApiError::new(409, format!("{e:#}")))?;
         // Dropped without a commit, `tx` takes back what `f` wrote.
-        if let Some(not) = replace_if_unchanged(path, &was, &serde_json::to_vec_pretty(&list).expect("JSON"))? { return Ok(not); }
-        tx.commit()
+        let data = serde_json::to_vec_pretty(&list).expect("JSON");
+        let before = Aside::write(path, &was).map_err(|e| anyhow::anyhow!("writing beside {}: {e}", path.display()))?;
+        if let Some(not) = replace_if_unchanged(path, &was, &data)? { return Ok(not); }
+        // The store can find only now that it has no room for the last of it. Then the file from before comes back, which needs none.
+        match tx.commit() {
+            Err(e) if before.put_back(path, &data) => return Err(anyhow::Error::from(e).into()),
+            r => r,
+        }
     };
-    // The file is written either way: adopt it, as the trust watcher would.
+    // The file is written: adopt it, as the trust watcher would.
     node.reload_members(&list).map_err(|e| ApiError::new(409, format!("{e:#}")))?;
     committed.map_err(anyhow::Error::from)?;
     // As when the trust watcher adopts a change: held identities newly in our names, and a sync with the new peer now.
@@ -689,13 +695,23 @@ fn try_edit_trust(node: &Node, f: &mut impl FnMut(&mut MemberList, &str, &rusqli
     Ok(Edit::Done(Box::new(list)))
 }
 
-/// Puts `data` in the place of the file at `path` if that still holds `was`. Else why it did not.
-fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<Option<Edit>, ApiError> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("tmp-{}", b64u(&currents_core::random_bytes::<6>())));
-    let r = (|| -> std::io::Result<Option<Edit>> {
+/// A file beside the trust file that can take its place. It goes when this is dropped, unless it did.
+struct Aside(std::path::PathBuf);
+
+impl Drop for Aside {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl Aside {
+    /// With `data`, for the trust file at `path`. It is on the disk then, and taking the file's place needs no more room.
+    fn write(path: &Path, data: &[u8]) -> std::io::Result<Aside> {
+        use std::io::Write;
+        let tmp = path.with_extension(format!("tmp-{}", b64u(&currents_core::random_bytes::<6>())));
         // Owner-only whatever the umask, so the node never writes a trust file it would then refuse.
         let mut f = crate::private_fs::options().write(true).create_new(true).open(&tmp)?;
+        let aside = Aside(tmp);
         // Keep who may read it (iroh-relay's allowlist, say); never group or other write.
         #[cfg(unix)]
         if let Ok(md) = std::fs::metadata(path) {
@@ -704,16 +720,39 @@ fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<Option<E
         }
         f.write_all(data)?;
         f.sync_all()?;
-        // Last, after all that takes time.
-        match std::fs::read(path).map(|now| now == was).and_then(|same| if same { std::fs::rename(&tmp, path).map(|()| true) } else { Ok(false) }) {
-            Ok(true) => Ok(None),
-            Ok(false) => Ok(Some(Edit::Changed)),
-            Err(e) if held_open(&e) => Ok(Some(Edit::Held(e))),
-            Err(e) => Err(e),
+        Ok(aside)
+    }
+
+    /// In the place of the file at `path`, if that still holds `was`: whether it did.
+    fn replace(&self, path: &Path, was: &[u8]) -> std::io::Result<bool> {
+        if std::fs::read(path)? != was { return Ok(false); }
+        std::fs::rename(&self.0, path).map(|()| true)
+    }
+
+    /// The same for one that has to come back in the place of `data`. Windows may refuse it for a moment, while another program reads the file.
+    fn put_back(self, path: &Path, data: &[u8]) -> bool {
+        let begun = std::time::Instant::now();
+        loop {
+            match self.replace(path, data) {
+                Ok(done) => return done,
+                Err(e) if held_open(&e) && begun.elapsed() < HELD => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => {
+                    tracing::error!("the trust file {} could not be put back as it was: {e}", path.display());
+                    return false;
+                }
+            }
         }
-    })();
-    if !matches!(r, Ok(None)) { let _ = std::fs::remove_file(&tmp); }
-    r.map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()).into())
+    }
+}
+
+/// Puts `data` in the place of the file at `path` if that still holds `was`. Else why it did not.
+fn replace_if_unchanged(path: &Path, was: &[u8], data: &[u8]) -> Result<Option<Edit>, ApiError> {
+    match Aside::write(path, data).and_then(|new| new.replace(path, was)) {
+        Ok(true) => Ok(None),
+        Ok(false) => Ok(Some(Edit::Changed)),
+        Err(e) if held_open(&e) => Ok(Some(Edit::Held(e))),
+        Err(e) => Err(anyhow::anyhow!("writing {}: {e}", path.display()).into()),
+    }
 }
 
 fn own_entry(node: &Node) -> Result<NodeEntry, ApiError> {

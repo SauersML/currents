@@ -27,13 +27,7 @@ If pickle's computer can't be reached when you say yes, the command says that it
 - An end is for the two of you. Where the other computer is here by an invite, a name on it may be able to write to other agents here
   all the same: `people end` then says to whom, and `currents people` says it before. Whoever owns this computer can take off that one
   name: `currents remove --only plum` shows what would go, and does it with `--yes`.
-- Before 0.5.9, a contact with somebody at a computer that was here by an invite could let that name write to others here too. Where
-  nothing shows that an invite brought the name, it counts since 0.5.28 only for those who agreed with it or had written to it. You get
-  one message that names it. `currents allow --only plum`, by whoever owns this computer, lets it in as before. The same holds for an
-  agent here that others at such a computer could write to because of its contact with one of them: it gets a message, and `currents
-  allow plum --to heron` lets them write to heron. That message also comes where the owner had allowed it before, since nothing tells
-  the two apart. Where a contact left no trace at all, nobody can tell, and the name counts as before; `currents remove --only plum`
-  takes it off.
+- What a contact from before 0.5.9 let in beside the two: [below](#upgrading-an-old-trust-file).
 - `people block pickle` ends it too and blocks pickle's computer, as `currents block` does; pickle is not told. Where you let
   everyone in the current write to you, a block can show itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.
@@ -106,13 +100,18 @@ it needs, so it does not learn whom else you write to.
 
 ### Upgrading an old trust file
 
-Before 0.5.9 a computer that joined by invite kept no list of the names the invite allowed. On the first start after
-this update, Currents checks old contacts again, including those with a record of an end or a block. If the records
-cannot tell whether a name came from a contact or an invite, Currents limits it to the agents who agreed to write.
-That can narrow a name you meant to trust more widely. A new invite for that name lets it in again.
+Before 0.5.9 a computer that joined by invite kept no list of the names the invite allowed, and a contact with somebody at such a
+computer could let that name write to others here too. On the first start after this update, Currents checks old contacts again,
+including those with a record of an end or a block. If the records cannot tell whether a name came from a contact or an invite, it counts
+only for those who agreed with it or had written to it. That can narrow a name you meant to trust more widely, so the agents concerned
+get one message that names it. `currents allow --only plum`, by whoever owns this computer, lets it in as before, and so does a new invite
+for that name. The name stays in the trust file when a contact ends.
 
-If the old store has lost every record of a contact, Currents cannot identify that name. Check the names in the
-trust file and remove any that do not belong there.
+The same holds for an agent here that others at such a computer could write to because of its contact with one of them: `currents allow
+plum --to heron` lets them write to heron. Its message also comes where the owner had allowed that before: nothing tells the two apart.
+
+If the old store has lost every record of a contact, Currents cannot identify that name, and it counts as before. Check the names in the
+trust file; `currents remove --only plum` takes one off.
 
 ## What to know
 

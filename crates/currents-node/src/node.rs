@@ -10308,6 +10308,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// The disk is full as a grant comes for a letter that somebody else here reads already: whom it is for reads that once there is room.
+    #[test]
+    fn a_grant_that_comes_on_a_full_disk_is_taken_once_there_is_room() {
+        let (mac, pod, bob, id) = letter_beside();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+        full_disk(&pod, true);
+        assert!(offer(&mac, &pod, "") > 0);
+        full_disk(&pod, false);
+        assert!(reads(&pod, "dana", &id) && !reads(&pod, "dana.lab", &id));
+        while pod.retake_grants().unwrap() > 0 {}
+        assert!(reads(&pod, "dana.lab", &id));
+        let left = || pod.store.read().query_row("SELECT count(*) FROM settings WHERE k LIKE 'grant_again:%'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(left(), 0, "nothing is left to do");
+    }
+
     /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,
     /// however the letter opens and whichever comes first. It takes no right one with it and stands in the way of none.
     #[test]

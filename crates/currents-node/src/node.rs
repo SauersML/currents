@@ -3582,6 +3582,9 @@ impl Node {
             if let Err(e) = self.store.note_shown(w, rows) {
                 self.unwritten("mail that was shown", &e);
             }
+            if let Err(e) = self.store.refused_done(&w.key, &rows.iter().map(|r| r.id).collect::<Vec<_>>()) {
+                self.unwritten("mail that an MCPL host didn't take", &e);
+            }
             if let Err(e) = self.store.held_read(&w.name, rows) {
                 self.unwritten("mail that waited", &e);
             }

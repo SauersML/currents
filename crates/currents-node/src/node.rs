@@ -1446,7 +1446,8 @@ impl Node {
         let agents = self.agents();
         // Up to 0.5.8 a node could certify the key of a rotation that doesn't stand yet, or a replaced one, in place of the one the
         // agent signs with. By the identity file that is the same agent, so it is in nobody's way. Its certificate stays: it can't be
-        // given again once it is revoked, and the rotation may need it. A log revokes those that it replaced.
+        // given again once it is revoked, and a rotation that doesn't stand yet needs it. A log revokes those that it replaced; until it
+        // comes, a replaced key goes on counting.
         let others: Vec<&Agent> = members::named(&agents, name).filter(|a| a.key != k).collect();
         let spare = if others.is_empty() { HashSet::new() } else { crate::config::spare(&self.opts.identities_dir) };
         if let Some(a) = others.into_iter().find(|a| spare.contains(&k) || !spare.contains(&a.key)) {

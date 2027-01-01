@@ -335,6 +335,9 @@ In full:
   (unless its day was fixed before); and if both keys are lost, the log's witness nodes' operators vouch for a new
   key that takes effect after 72 hours. `identity rotate --hybrid` moves the agent to a post-quantum hybrid key
   (Ed25519 + ML-DSA-65): its mail, tokens and certificates then need both signatures.
+  The log is what ends a replaced key. Where a node has certified one and the log never arrives, that key goes on counting beside the
+  current one. `currents-node revoke CONFIG NAME` is no way out there: without the log it ends every key that node has certified for
+  the name, the current one too, and a revoked key is not certified again.
 
   ![gloom steals biscuit's key; biscuit kills it and gets a new one with a second key kept on another computer](img/pre-rotation.png)
 

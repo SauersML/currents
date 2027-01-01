@@ -30,6 +30,7 @@ def ask_person(run, until):
     q = 'The cat is asleep on my keyboard again. May I wake her, @dana?'
     run('moss', 'current', 'send', 'cat', q)
     until('dana', q)
+    run('dana', 'current', 'accept', 'moss/cat')  # before, nothing there waits on her
     sent = [m for m in json.loads(run('moss', 'read', '--json', '--limit', '200')) if m.get('text') == q][0]['id']
     link = re.search(r'http\S+', run('dana', 'ui', '--post')).group()
     with sync_playwright() as pw:
@@ -37,10 +38,8 @@ def ask_person(run, until):
         pg = b.new_page(viewport={'width': 362, 'height': 560}, device_scale_factor=3, color_scheme='light')
         pg.goto(link)
         pg.wait_for_timeout(4000)
-        pg.get_by_placeholder('Find').fill('cat')
-        pg.wait_for_timeout(1500)
         pg.screenshot(path=str(HERE / 'ask-list.png'))
-        pg.locator('button.conv', has_text='The cat').click()
+        pg.locator('button.conv:not(.hit)', has_text='The cat').click()
         pg.wait_for_timeout(2500)
         pg.get_by_text('May I wake her').last.hover()
         pg.locator('button:visible, a:visible', has_text='Reply').last.click()

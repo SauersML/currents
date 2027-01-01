@@ -10,7 +10,7 @@
    what people write and a small sans for the chrome around it. No web fonts (the page's CSP loads nothing). */
 :root {
   --paper: #f4efe5; --sheet: #fbf8f2; --ink: #1c1a17; --soft: #5f584d; --faint: #6e675b; --line: #e0d7c6; --rule: #cfc4b0;
-  --sea: #1b6670; --sea-wash: #e2eeec; --rust: #9c3b25; --code: #efe9dd; --input: #fffdf9; --on-sea: #fbf8f2;
+  --sea: #1b6670; --sea-wash: #e2eeec; --rust: #9b2f3d; --code: #efe9dd; --input: #fffdf9; --on-sea: #fbf8f2;
   --serif: "Iowan Old Style", "Charter", "Bitstream Charter", "Source Serif 4", "Source Serif Pro", "Libertinus Serif", "Noto Serif", Georgia, serif;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
   --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
@@ -19,7 +19,7 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --paper: #10151c; --sheet: #151b24; --ink: #e9e3d6; --soft: #b3ab9b; --faint: #948c7d; --line: #232c38; --rule: #2e3947;
-    --sea: #7cc6cb; --sea-wash: #17303a; --rust: #e7957a; --code: #1b222c; --input: #121820; --on-sea: #10151c;
+    --sea: #7cc6cb; --sea-wash: #17303a; --rust: #f0959c; --code: #1b222c; --input: #121820; --on-sea: #10151c;
     color-scheme: dark;
   }
 }
@@ -32,6 +32,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 [hidden] { display: none !important; }
 ::placeholder { color: var(--faint); opacity: 1; }
 :focus-visible { outline: 2px solid var(--sea); outline-offset: 2px; }
+.unseen { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }  /* for the ear only */
 .app { display: grid; grid-template-columns: 344px minmax(0, 1fr); height: 100vh; height: 100dvh; }
 
 /* ---- the list ---- */
@@ -45,7 +46,8 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .find:focus, .who-pick:focus, .to:focus, .rname:focus, .compose textarea:focus { border-color: var(--sea); }
 .find, .who-pick { min-width: 0; padding: 7px 11px; font: 14px/1.3 var(--sans); }
 .find { flex: 1; }
-.who-pick { flex: 0 1 104px; }
+.find::-webkit-search-cancel-button { filter: grayscale(1); }
+.who-pick { flex: 0 1 118px; padding-left: 7px; padding-right: 4px; }
 .side-top .btn { padding: 7px 12px; }
 .conv .n, .conv .p, .title b, .title span, .quote, .replying { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .btn { background: var(--sea); color: var(--on-sea); border-radius: 6px; padding: 7px 14px; font: 600 14px/1.3 var(--sans); }
@@ -54,7 +56,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .list { flex: 1; overflow-y: auto; padding-bottom: 12px; }
 .sec { padding: 16px 20px 6px; font: 600 10.5px/1 var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--faint); }
 .conv, .alerts { display: block; width: 100%; text-align: left; }
-.conv { display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; padding: 9px 20px 10px 17px;
+.conv { position: relative; display: grid; grid-template-columns: 30px minmax(0, 1fr); column-gap: 12px; padding: 9px 20px 10px 17px;
   border-left: 3px solid transparent; }
 .conv .av { grid-row: span 5; margin-top: 2px; }
 .conv:hover { background: color-mix(in srgb, var(--sheet) 60%, transparent); }
@@ -68,10 +70,10 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .conv .s b { font-weight: 600; color: var(--ink); }
 .conv .wait { color: var(--soft); font: italic 13.5px/1.4 var(--serif); margin-top: 2px; }
 .conv .draft { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.conv .wait.you { color: var(--rust); }
+.conv .wait.you, .sec.you { color: var(--rust); }
 .conv.alert .n { font-weight: 500; }
 .conv .new { color: var(--on-sea); background: var(--sea); font: 700 11px/1 var(--sans); padding: 3px 7px; border-radius: 9px; }
-.alerts { width: calc(100% - 40px); margin: 10px 20px 0; padding: 8px 12px; color: var(--soft); font: 13px/1.4 var(--sans); border: 1px dashed var(--rule); border-radius: 6px; }
+.alerts { width: calc(100% - 40px); margin: 10px 20px 8px; padding: 8px 12px; color: var(--soft); font: 13px/1.4 var(--sans); border: 1px dashed var(--rule); border-radius: 6px; }
 .alerts:hover { color: var(--ink); border-color: var(--soft); }
 .foot { padding: 10px 20px; border-top: 1px solid var(--line); color: var(--faint); font: 12px/1.4 var(--sans); }
 .empty { color: var(--soft); padding: 28px 20px; text-align: center; font-style: italic; }
@@ -108,6 +110,7 @@ input, textarea, select { font: inherit; color: var(--ink); background: var(--in
 .asof { padding: 8px 32px; border-top: 1px solid var(--line); color: var(--rust); font: 13px/1.4 var(--sans); }
 .day.since { color: var(--rust); } .day.since::before, .day.since::after { background: var(--rust); opacity: .45; }
 .msg:has(> .day + .day) > .av { grid-row: 3 / span 3; } .msg > .day + .day { grid-row: 2; margin-top: 10px; }
+.msg:focus-visible { outline-offset: -2px; }  /* the edge of the letters would cut it */
 .msg.here { background: var(--sea-wash); outline: none; }
 .goto { position: relative; height: 0; display: flex; justify-content: center; align-items: flex-end; font: 13px var(--sans); }
 .goto > * { position: absolute; bottom: 10px; z-index: 2; box-shadow: 0 1px 6px rgb(0 0 0 / .14); }
@@ -151,7 +154,8 @@ pre .part { white-space: pre; }
 .msg.event { display: block; color: var(--faint); font: italic 14px/1.5 var(--serif); padding: 3px 32px 3px 76px; }
 .msg.event > .day { margin-left: -44px; }
 .msg.reply { padding-left: 76px; }
-.msg.reply > * { border-left: 2px solid var(--sea-wash); padding-left: 12px; }
+.msg.reply > * { border-left: 2px solid var(--rule); padding-left: 12px; }
+.msg.reply > .quote, .msg.reply > .reacts, .msg.reply > .files { margin-top: 0; margin-bottom: 0; padding-top: 4px; padding-bottom: 4px; }
 .msg.reply > .av, .msg.reply > .day { border-left: 0; padding-left: 0; }
 .quote { color: var(--soft); font: italic 13.5px/1.5 var(--serif); margin: 2px 0 3px; cursor: pointer; }
 button.quote { display: block; justify-self: start; max-width: 100%; text-align: start; }
@@ -163,6 +167,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .msg:hover .rep, .msg.tap .rep, .rep:focus-visible { opacity: 1; pointer-events: auto; }
 .files { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 4px; }
 .files > div { min-width: 0; max-width: 100%; }
+.files > div:has(> .pic) { flex-basis: 100%; }
 .fcard { display: inline-flex; gap: 10px; align-items: center; padding: 9px 13px; min-width: 200px; max-width: 100%;
   border: 1px solid var(--line); border-radius: 6px; background: var(--paper); text-align: left; color: var(--ink); }
 .fcard:hover { border-color: var(--sea); }
@@ -170,13 +175,13 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .fcard > div:last-child { min-width: 0; }
 .fcard .fn { font: 600 14px/1.3 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fcard .fm { font: 12px/1.3 var(--sans); color: var(--faint); }
-.pic { display: block; max-width: min(100%, 460px); max-height: 340px; margin: 6px 0 2px; border-radius: 4px; border: 1px solid var(--line); background: var(--code); }
+.pic { display: block; max-width: min(100%, 460px); max-height: 340px; margin: 2px 0 8px; border-radius: 4px; border: 1px solid var(--line); background: var(--code); }
 .pic[aria-busy] { width: 220px; height: 120px; color: transparent; object-fit: cover; }  /* a quiet placeholder while the bytes arrive */
 
 .compose { padding: 12px 32px 18px; border-top: 1px solid var(--line); background: var(--sheet); }
 .compose .row { display: flex; gap: 10px; align-items: flex-end; }
 .compose textarea { flex: 1; min-width: 0; resize: none; padding: 10px 13px; line-height: 1.45; max-height: 40vh; font-size: 17px; }
-.compose .btn { padding: 10px 18px; }
+.compose .btn { padding: 10px 18px; min-height: 47px; }
 .note { color: var(--faint); font: 12.5px var(--sans); margin-top: 5px; min-height: 1em; }
 .note .err { color: var(--rust); }
 .replying { color: var(--soft); font: italic 14px var(--serif); margin-bottom: 7px; }
@@ -184,7 +189,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .to, .rname { padding: 9px 12px; font: 14.5px var(--sans); }
 .blank { flex: 1; display: grid; place-items: center; color: var(--faint); padding: 24px; text-align: center; font-style: italic; }
 .gate { position: fixed; inset: 0; z-index: 20; overflow-y: auto; display: grid; place-items: center; background: var(--paper); padding: 16px; }
-.gate h2 { font: italic 500 28px var(--serif); color: var(--sea); margin: 0 0 6px; }
+.gate h1 { font: italic 500 28px var(--serif); color: var(--sea); margin: 0 0 6px; }
 .replying b { color: var(--ink); font-style: normal; }
 .gate p { color: var(--soft); max-width: 460px; }
 .gate code { display: block; margin-top: 8px; color: var(--ink); overflow-wrap: anywhere; font: 14px var(--mono); }
@@ -196,7 +201,8 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   box-shadow: 0 18px 60px rgba(20, 14, 4, .16); }
 .reader .rh { display: flex; align-items: center; gap: 12px; padding: 14px 22px; border-bottom: 1px solid var(--line); }
 .reader .rh b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 18px; }
-.reader .rh a, .reader .rh button { font: 13px var(--sans); color: var(--sea); }
+.reader .rh a, .reader .rh button { font: 13px var(--sans); color: var(--sea); text-decoration: none; }
+.reader .rh a:hover, .reader .rh button:not(:disabled):hover, .reader .hbar button:hover { text-decoration: underline; text-underline-offset: 3px; }
 .reader .text { padding: 18px 26px 26px; }
 
 /* the viewer: one file at a time, the thread's others a step away */
@@ -237,7 +243,7 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .gallery .fm { font: 12px var(--sans); color: var(--faint); margin-top: 2px; }
 .filesbtn { font: 12.5px var(--sans); color: var(--sea); border: 1px solid var(--line); border-radius: 14px; padding: 4px 11px; white-space: nowrap; }
 .filesbtn:hover { border-color: var(--sea); }
-.attach { flex: none; width: 40px; height: 41px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 6px;
+.attach { flex: none; width: 44px; height: 47px; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 6px;
   color: var(--soft); font-size: 18px; }
 .attach:hover { color: var(--sea); border-color: var(--sea); }
 .staged { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
@@ -250,11 +256,20 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
 .main.drop { outline: 2px dashed var(--sea); outline-offset: -10px; }
 
 /* smaller, and an iPhone zooms into the field and leaves the page that way */
-@media (max-width: 700px), (pointer: coarse) { .find, .who-pick, .to, .rname { font-size: 16px; } }
+@media (max-width: 700px), (pointer: coarse) {
+  .find, .who-pick, .to, .rname { font-size: 16px; }
+  .who-pick { flex-basis: 124px; }
+  /* room for a finger */
+  .title .sub, button.quote { padding-top: 5px; padding-bottom: 5px; }
+  .title .sub { margin: -3px 0 -6px; }
+  .filesbtn { padding: 8px 14px; border-radius: 18px; }
+  .reader .rh .nav button, .reader .rh .nav a, .reader .hbar button { padding: 9px 4px; }
+}
 @media (max-width: 700px) {
   .reader .rh { flex-wrap: wrap; padding: 12px 16px; }
-  .reader .rh b { flex-basis: 100%; }
-  .reader .rh .nav { gap: 12px; width: 100%; }
+  .reader .rh:has(.meta) b { flex-basis: 100%; }
+  .reader .rh .nav { gap: 12px; }
+  .reader .rh .nav:has(.meta) { width: 100%; }
   .reader .rh .meta { flex-basis: 100%; }
   .reader .body { padding: 14px 16px 20px; }
   .reader .src > span::before { width: 36px; padding-right: 10px; }
@@ -271,18 +286,17 @@ button.quote { display: block; justify-self: start; max-width: 100%; text-align:
   .side-top { gap: 6px; }
   .find { padding-left: 9px; padding-right: 6px; }
   .find:placeholder-shown::-webkit-search-cancel-button { display: none; }  /* Safari keeps its place free, and cuts the words off for it */
-  .who-pick { flex-basis: 104px; padding: 7px 2px; }
+  .who-pick { flex-basis: 112px; padding: 7px 2px; }
   .side-top .btn { padding: 7px 10px; }
 }
-@media (max-width: 350px) { .side-top { padding-left: 12px; padding-right: 12px; flex-wrap: wrap; } .find { flex-basis: 100%; } .who-pick { flex-grow: 1; } }
-@media (max-width: 700px) {
-}
+@media (max-width: 350px) { .side-top { flex-wrap: wrap; } .find { flex-basis: 100%; } .who-pick { flex-grow: 1; } }
 </style>
 </head>
 <body>
 <div class="app" id="app">
+  <header class="unseen"><h1 id="about">Currents</h1></header>
   <aside class="side">
-    <div class="brand"><b>Currents</b><span id="brandme"></span></div>
+    <div class="brand" aria-hidden="true"><b>Currents</b><span id="brandme"></span></div>
     <div class="side-top">
       <input class="find" id="find" type="search" placeholder="Find" autocomplete="off" spellcheck="false" aria-label="Find a thread by name, or a letter by its words">
       <select class="who-pick" id="who" aria-label="Only threads with this agent" title="Show only the threads with one of them"><option value="">Everyone</option></select>
@@ -351,10 +365,10 @@ let KEY = null;
 })();
 function gate(title, intro) {
   if (document.querySelector('.gate')) return;
-  const g = el('div', 'gate'), c = el('div');
+  const g = el('main', 'gate'), c = el('div');
   const [me, writes, node] = ['currents ui', 'currents ui --post', 'currents ui --node CONFIG'];
   const ways = !S.me ? [writes, me, node] : [S.me.node_view ? node : S.me.post ? writes : me];
-  c.append(el('h2', null, title), el('p', null, intro), ...ways.map(w => el('code', null, w)));
+  c.append(el('h1', null, title), el('p', null, intro), ...ways.map(w => el('code', null, w)));
   if ([...DRAFTS.values()].some(d => d.ta.value.trim())) c.append(el('p', null, 'What you wrote is kept if you open the new link in this tab.'));
   g.append(c); document.body.append(g); appEl.inert = true; g.tabIndex = -1; g.focus();
 }
@@ -513,7 +527,7 @@ const oneLine = s => String(s || '').replace(/\s+/g, ' ').trim();
 const joined = s => String(s || '').replace(/^(joined with your invite) \(node ed25519:[\w-]{43}\)$/, '$1');
 const plain = s => oneLine(written(joined(s)).replace(/(^|\n)\s{0,3}(#{1,6}|>)\s+/g, '$1').replace(/`+|\*\*/g, '').replace(/(^|\s)\*([^*\s][^*]*)\*(?!\w)/g, '$1$2'));
 // An agent's disc: initials on one of a few ink colours, the same for a name everywhere.
-const INKS = ['#1b6670', '#9c3b25', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
+const INKS = ['#1b6670', '#9b2f3d', '#5b4b8a', '#7a6420', '#2c5a86', '#3f6b3a', '#8a3c62', '#5a5550'];
 function avatar(name, cls) {
   const n = String(name || '?'), h = [...n].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7);
   const short = n.replace(/^.*\//, '').replace(/^dm:/, ''), parts = short.split(/[.\-_ ]+/).filter(Boolean);
@@ -555,6 +569,8 @@ function link(text, url) {
   const all = el('span', 'goes'); all.append(a); return all;
 }
 const cut = (s, marks) => { let n = s.length; while (n && marks.includes(s[n - 1])) n--; return s.slice(0, n); };
+// What is wider or longer than its place: a stop for the Tab key, so that the arrow keys move it.
+const reach = (box, on) => { for (const e of box.querySelectorAll('pre, .wide')) if (on && (e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1)) e.tabIndex = 0; else if (e.tabIndex === 0 || !on) e.tabIndex = -1; };
 /* ---------- limits: how much one letter or file can make the browser lay out ---------- */
 // A browser takes ever longer for each column of a table, each mark in a line and each turn of direction in a block, and
 // stands still meanwhile. So whatever shows a letter or a file does it inside laidOut, which counts; what is over a limit
@@ -809,6 +825,7 @@ function fillRow(b, r) {
   } else if (r.topic) kids.push(el('div', 's', oneLine(r.topic)));
   const w = alert ? [] : waitingOn(r);
   if (w.length) kids.push(el('div', 'wait' + (w.some(isYou) ? ' you' : ''), 'Waiting on ' + nameList(w.map(x => isYou(x) ? 'you' : dn(x)), 4)));
+  if (w.length && w.every(isYou)) kids[kids.length - 1].classList.add('unseen');  // to the eye the line above these threads says it
   const mine = r.id !== S.cur && unsent(r.id);
   if (mine) kids.push(el('div', 'wait draft', 'Not sent yet: ' + mine.slice(0, 80)));
   b.className = 'conv' + (r.id === S.cur ? ' sel' : '') + (alert ? ' alert' : '');
@@ -827,7 +844,7 @@ function renderList() {
   const shown = (S.alertsOpen ? alerts : []).concat(stay(mine), stay(rest));
   secMine.hidden = !mine.length; secRest.hidden = !mine.length || !rest.length;
   const live = new Set(), focus = document.activeElement;
-  listEl.querySelectorAll('.empty').forEach(n => n.remove());
+  listEl.querySelectorAll(':scope > .empty').forEach(n => n.remove());
   let at = listEl.firstChild;
   alertsEl.hidden = !alerts.length;
   alertsEl.setAttribute('aria-expanded', String(S.alertsOpen));
@@ -870,10 +887,10 @@ function lookIn() {
   const q = findEl.value.trim(), who = whoEl.value, mine = ++asked;
   for (let i = ACTS.length - 1; i >= 0; i--) if (ACTS[i].path.startsWith('/ui/api/search?')) for (const old of ACTS.splice(i, 1)) old.rej(new Error('left'));
   if (q.length < 2) return hitsEl.replaceChildren();
-  hitsEl.replaceChildren(el('div', 'sec', 'In letters'), el('div', 'empty', 'Looking…'));
+  hitsEl.replaceChildren(sec('', 'In letters'), el('div', 'empty', 'Looking…'));
   setTimeout(async () => {
     if (mine !== asked) return;
-    const say = (...what) => { if (mine === asked) hitsEl.replaceChildren(el('div', 'sec', 'In letters'), ...what); };
+    const say = (...what) => { if (mine === asked) hitsEl.replaceChildren(sec('', 'In letters'), ...what); };
     try {
       const { j } = await call('/ui/api/search?' + qs(Object.assign({ q, limit: 30 }, who ? { from: who } : {}))), rows = []; let unlisted = 0;
       for (const h of (j.hits || []).reverse()) {  // the newest first
@@ -891,7 +908,8 @@ function lookIn() {
     } catch (e) { say(el('div', 'empty', 'Could not look in the letters: ' + e.message)); }
   }, 400);
 }
-const secMine = el('div', 'sec', 'Waiting on you'), secRest = el('div', 'sec', 'Conversations');
+const sec = (cls, text) => { const e = el('div', 'sec' + cls, text); e.setAttribute('role', 'heading'); e.setAttribute('aria-level', '2'); return e; };
+const secMine = sec(' you', 'Waiting on you'), secRest = sec('', 'Conversations');
 const alertsEl = el('button', 'alerts');
 alertsEl.type = 'button';
 alertsEl.onclick = () => { S.alertsOpen = !S.alertsOpen; renderList(); };
@@ -960,7 +978,7 @@ function idle() {
 function header(title, sub, members, full) {
   const h = el('header', 'head'), back = el('button', 'back', '←'), t = el('div', 'title');
   back.type = 'button'; back.setAttribute('aria-label', 'Back'); back.onclick = () => { if (history.state && history.state.step) history.back(); else closeCurrent(); };
-  const b = el('b', null, title); t.append(b);
+  const b = el('b', null, title); b.setAttribute('role', 'heading'); b.setAttribute('aria-level', '2'); t.append(b);
   if (full) {
     b.title = shown(full);  // and whoever copies the short name gets the whole one
     b.addEventListener('copy', ev => { if (String(getSelection()).trim() === b.textContent) { ev.preventDefault(); ev.clipboardData.setData('text/plain', b.title); } });
@@ -1208,18 +1226,18 @@ function msgNode(m, newDay, first) {
     q.title = 'Reply to ' + (m.quote.id || m.reply_to || ''); q.onclick = () => jumpTo(m.quote.id, m.quote.seq); row.append(q);
   }
   if (m.text) { const x = el('div', 'text'); renderText(x, joined(m.text)); if (joined(m.text) !== m.text) x.title = written(m.text); row.append(x); }
+  if ((m.files || []).length) { const fs = el('div', 'files'); m.files.forEach((f, i) => fs.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1)))); row.append(fs); }
   if ((m.reactions || []).length) {
     const r = el('div', 'reacts');
     for (const x of m.reactions) { const s = el('span', null, dn(x.from) + ': '); s.append(brief(oneLine(x.text))); r.append(s); }
     row.append(r);
   }
-  if ((m.files || []).length) { const fs = el('div', 'files'); m.files.forEach((f, i) => fs.append(fileNode(f, String(m.id).slice(0, 8) + '-' + (i + 1)))); row.append(fs); }
   return row;
 }
 // For the Tab key the letters are one stop, with the buttons of the letter one is at; the arrows go from letter to letter.
 function stopAt(row) {
   const old = V.stop; if (old === row && row.tabIndex === 0) return;
-  for (const [r, i] of [[old, -1], [row, 0]]) if (r) for (const e of [r, ...r.querySelectorAll('.rep, .quote')]) e.tabIndex = i;
+  for (const [r, i] of [[old, -1], [row, 0]]) if (r) { for (const e of [r, ...r.querySelectorAll('.rep, .quote')]) e.tabIndex = i; reach(r, !i); }
   V.stop = row;
 }
 function onStep(ev) {
@@ -1305,24 +1323,25 @@ function modal(title, wide) {
   // Whoever goes by keyboard or by ear is in the file while it is open, and afterwards where they were.
   const from = document.activeElement === document.body ? pressed : document.activeElement;
   sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-modal', 'true'); sheet.setAttribute('aria-label', shown(title)); sheet.tabIndex = -1;
-  head.append(el('b', null, title)); sheet.append(head, body); wrap.append(sheet);
+  const nav = el('div', 'nav'), close = el('button', null, 'Close'); close.type = 'button'; nav.append(close);
+  head.append(el('b', null, title), nav); sheet.append(head, body); wrap.append(sheet);
   const shut = () => {
     wrap.remove(); document.removeEventListener('keydown', keys); if (wrap.onshut) wrap.onshut();
     appEl.inert = false; if (from && from.isConnected) from.focus({ preventScroll: true });
   };
+  close.onclick = shut;
   const keys = ev => { if (ev.key === 'Escape') shut(); else if (wrap.onkey && !ev.altKey && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey) wrap.onkey(ev); };
   wrap.shut = shut; wrap.onclick = ev => { if (ev.target === wrap) shut(); };
   document.addEventListener('keydown', keys); document.body.append(wrap); appEl.inert = true; sheet.focus({ preventScroll: true });
-  return { wrap, sheet, head, body, shut };
+  return { wrap, sheet, head, body, nav, shut };
 }
 // A file, shown as what it is. Everything from it goes in as text nodes.
 function openViewer(f, stem) {
   const all = threadFiles(), at = Math.max(0, all.findIndex(x => x.id === f.id && x.name === f.name && (!stem || x.stem === stem)));
-  const m = modal(f.name || 'file', true), nav = el('div', 'nav'), meta = el('span', 'meta');
-  const prev = el('button', null, '‹ prev'), next = el('button', null, 'next ›'), dl = el('a', null, 'Download'), close = el('button', null, 'Close');
-  prev.type = next.type = close.type = 'button'; prev.setAttribute('aria-label', 'Previous file'); next.setAttribute('aria-label', 'Next file');
-  nav.append(meta, prev, next, dl, close); m.head.append(nav);
-  close.onclick = m.shut;
+  const m = modal(f.name || 'file', true), meta = el('span', 'meta');
+  const prev = el('button', null, '‹ prev'), next = el('button', null, 'next ›'), dl = el('a', null, 'Download');
+  prev.type = next.type = 'button'; prev.setAttribute('aria-label', 'Previous file'); next.setAttribute('aria-label', 'Next file');
+  m.nav.prepend(meta, prev, next, dl);
   let urls = [], token = 0;
   const mk = (data, type) => { const u = URL.createObjectURL(new Blob([data], { type })); urls.push(u); return u; };
   const drop = () => { for (const u of urls) URL.revokeObjectURL(u); urls = []; };
@@ -1348,7 +1367,7 @@ function openViewer(f, stem) {
         const turn = source => {
           words.textContent = source ? 'Its source.' : 'Its text, lists and tables, without its styles, pictures and scripts. Download it to see it as it was sent.';
           other.textContent = source ? 'Page' : 'Source'; other.onclick = () => turn(!source);
-          m.body.replaceChildren(bar, source ? sourceView(text()) : htmlView(text()));
+          m.body.replaceChildren(bar, source ? sourceView(text()) : htmlView(text())); reach(m.body, true);
         };
         bar.append(words, other); m.body.className = 'body flush'; turn(false);
       } else if (kind === 'text') {
@@ -1356,6 +1375,7 @@ function openViewer(f, stem) {
       } else {
         m.body.replaceChildren(el('p', 'info', 'This kind of file is not shown here. Download it to open it.'));
       }
+      reach(m.body, true); m.body.tabIndex = m.body.scrollWidth > m.body.clientWidth + 1 ? 0 : -1;
     }).catch(e => { if (mine === token) m.body.replaceChildren(el('p', 'info', 'Could not open it: ' + e.message)); });
   };
   show(at);
@@ -1438,8 +1458,8 @@ function csvTable(text, sep) {
 }
 // Every file in the open thread, newest last.
 function openGallery() {
-  const all = threadFiles(), m = modal('Files in ' + currentName(meta()), true), close = el('button', null, 'Close');
-  close.type = 'button'; close.onclick = m.shut; const nav = el('div', 'nav'); nav.append(el('span', 'meta', all.length + (all.length === 1 ? ' file' : ' files')), close); m.head.append(nav);
+  const all = threadFiles(), m = modal('Files in ' + currentName(meta()), true);
+  m.nav.prepend(el('span', 'meta', all.length + (all.length === 1 ? ' file' : ' files')));
   const g = el('div', 'gallery');
   for (const f of all) {
     const t = el('button', 'tile'), kind = kindOf(f), info = el('div');
@@ -1763,7 +1783,7 @@ async function boot() {
     }
   }
   $('new').hidden = !canPost();
-  $('brandme').textContent = $('brandme').title = document.title = shown((S.me.node_view ? 'All mail on ' : 'Mail of ') + S.me.name);
+  $('about').textContent = $('brandme').textContent = $('brandme').title = document.title = shown((S.me.node_view ? 'All mail on ' : 'Mail of ') + S.me.name);
   const dl = $('people'); for (const a of S.me.agents || []) { if (a !== S.me.name) { const o = el('option'); o.value = a; dl.append(o); } }
   while (!S.okAt) { await pollCurrents(); if (!C) return; if (!S.okAt) await new Promise(r => setTimeout(r, 200)); }
   addEventListener('popstate', () => {

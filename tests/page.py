@@ -1236,9 +1236,61 @@ def where_from(d):
     d.size()
 
 
+def for_eye_and_ear(d):
+    """What the page says is there for whoever looks, listens, or has only keys or a finger, and nothing of it is cut off."""
+    code, asks, club = d.new("code"), d.new("asking"), d.new("four")
+    d.letter("heron", code, "run this\n\n```\n%s\n```" % ("a long line of code " * 30), d.file("plan.txt", "one"))
+    d.letter("heron", code, "and no code here")
+    d.letter("heron", asks, "is the kettle on?")
+    d.cl("moss", "current", "new", club, "@heron", "@basil")
+    d.cl("heron", "current", "accept", "moss/" + club)
+    d.cl("heron", "current", "send", "moss/" + club, "who is here?")
+    d.size()
+    d.open()
+    heads = "[...document.querySelectorAll('h1')].map(h => h.textContent)"
+    check("the page has one main heading: whose mail it is", d.js(heads) == ["Mail of moss"], d.js(heads))
+    d.until("!!" + d.row(asks))
+    got = d.js("(() => { const w = %s.querySelector('.wait'); return [w.innerText, w.offsetWidth, secMine.innerText.toLowerCase(), secMine.getAttribute('role')]; })()" % d.row(asks))
+    check("that threads wait on you stands once above them, and is still read out with each", got == ["Waiting on you", 1, "waiting on you", "heading"], got)
+    fit = ("(() => { const s = getComputedStyle(whoEl), c = document.createElement('canvas').getContext('2d'); c.font = s.font; "
+           "return whoEl.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight) - c.measureText('Everyone').width; })()")
+    room = []
+    for w, touch in ((1200, False), (820, True), (390, True), (320, True)):
+        d.size(w, 800, touch)
+        d.js("if (!whoEl.offsetWidth) closeCurrent(); 1")
+        room.append(round(d.js(fit)))
+    check("the word Everyone has its room beside the arrow at every width", min(room) >= 18, room)
+    d.size()
+    d.thread(code, "and no code here")
+    stops = "[...V.msgs.querySelectorAll('pre')].map(p => p.tabIndex)"
+    d.js("stopAt(V.msgs.querySelector('.msg:not(.event)')); 1")
+    at = d.js(stops)
+    d.js("stopAt([...V.msgs.querySelectorAll('.msg:not(.event)')].pop()); 1")
+    check("code that is wider than its letter is a stop for the Tab key in the letter one is at, and in no other", (at, d.js(stops)) == ([0], [-1]), (at, d.js(stops)))
+    got = d.js("(() => { const m = Object.assign({}, S.msgs[0], { env: 'e', id: 'e', reply_to: 'x', quote: { id: 'x', from: 'moss', text: 'before' }, reactions: [{ from: 'moss', text: 'yes' }] }), n = msgNode(m, false, true); "
+               "V.msgs.append(n); const parts = [...n.children].filter(e => !e.matches('.av, .day, .rep')), r = parts.map(e => e.getBoundingClientRect()), out = [parts.map(e => e.className), "
+               "Math.max(...r.slice(1).map((b, i) => Math.abs(b.top - r[i].bottom)))]; n.remove(); return out; })()")
+    check("what somebody answered with a word or a sign stands under the files, too, and the line beside an answer has no gaps", got[0] == ["", "quote", "text", "files", "reacts"] and got[1] < 1, got)
+    d.js("findEl.value = 'no such words at all'; find(); 1")
+    d.until("listEl.innerText.includes('No letter has these words.')", 12)
+    d.js("renderList(); 1")
+    check("that no letter was found stays, also when the list is drawn again", "No letter has these words." in d.js("listEl.innerText"), d.js("listEl.innerText")[:200])
+    d.js("findEl.value = ''; find(); 1")
+    d.thread(club, "who is here?")
+    d.click("V.head.querySelector('.sub')")
+    got = d.js("[...document.querySelectorAll('.reader button')].map(b => b.innerText)")
+    d.click("document.querySelector('.reader .nav button')")
+    check("the list of everybody has a button that closes it", got == ["Close"] and d.js("!document.querySelector('.reader')"), got)
+    d.size(390, 800, True)
+    d.thread(code, "and no code here") if d.js("!!S.cur && (closeCurrent(), true)") else None
+    got = d.js("[...document.querySelectorAll('.filesbtn, .title .sub')].map(e => e.getBoundingClientRect().height)")
+    check("on a phone what can be pressed above the letters is large enough for a finger", got and min(got) >= 24, got)
+    d.size()
+
+
 ONCE_WRONG = [whose_mail, short_names, what_is_written, fits, as_written, right_to_left, links_as_they_go, odd_files, nobody_waits, ways_back,
               without_a_mouse, on_a_phone, stays_put, begun, asks_somebody, as_in_safari, quiet_links, a_no_is_heard,
-              not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from]
+              not_held_up, in_a_long_thread, rows_keep_still, closed_before_it_was_seen, pressed_while_it_changes, from_letter_to_letter, finds_letters, where_from, for_eye_and_ear]
 
 
 def no_mail_yet(chrome, cl, at):

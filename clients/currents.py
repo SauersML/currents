@@ -113,7 +113,7 @@ USUAL = "127.0.0.1:8787"  # where a node answers unless its config says somethin
 MAIL = env_var("URL", "http://" + USUAL).rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.25"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.27"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -1725,7 +1725,38 @@ def put_out(path, key, drop):
     raise Fail("the node goes on letting it in")
 
 
+def remove_only(a):
+    # One name off another computer's entry. The node works it out and does it. Nothing else is tried if it can't: what `remove` does
+    # without --only puts out the whole computer.
+    if a.name:
+        raise Fail("one name: currents remove --only %s   (without --only: the whole computer)" % shlex.quote(a.only))
+    if a.config:
+        use_node(node_config(a.config)[1])
+    want = _addr(a.only).lstrip("@")
+
+    def step(total):
+        try:
+            return owner_step("names", a.config, "%s %s" % (want, total), {"name": want, "sum": total}, path="names/remove")
+        except Fail as e:
+            if str(e).startswith(("404 ", "405 ")):
+                raise Fail("this computer's node is from before 0.5.26 and can't take off one name. Nothing was changed. Update it first: currents update") from None
+            raise
+    r = step(a.yes or "")
+    if a.yes == "":  # --yes alone: what goes is said below, after it
+        r = step(r["sum"])
+    for line in r["words"]:
+        print(_one_line(line))
+    if not r["done"]:
+        print("Nothing was changed. To do this: currents remove --only %s --yes %s" % (_name(r["name"]), _one_line(r["sum"])))
+
+
 def cmd_remove(a):
+    if a.only:
+        return remove_only(a)
+    if not a.name:
+        a.words_of.error("the following arguments are required: name")
+    if a.yes is not None:
+        raise Fail("usage: currents remove NAME, for its whole computer.   or: currents remove --only NAME [--yes]")
     # Puts another computer out: its names leave the currents that agents here made, then its entry leaves the trust file.
     # In this order, so that the creator's vouch no longer names it when the trust file stops doing so.
     want = _addr(a.name).lstrip("@")
@@ -2447,7 +2478,7 @@ def wake_own_node():
         return False
     if runs_node(config) or service_file(config):
         if not room_to_start(config, 1 << 20):
-            raise Fail(NO_START + BY_ITSELF)
+            raise Fail(NO_START + by_itself(config))
         return False
     try:
         exe = node_program(None, config)
@@ -3414,8 +3445,12 @@ def receipt_line(m):
             parts.append(not_let_in(m["from"], r["to"], r["not_let_in"]))
         elif r.get("left"):
             parts.append("%s: their computer couldn't be reached; waiting with others, sealed" % who)
+        elif r.get("no_room"):
+            parts.append("%s: their computer has no room for it now; it waits here and gets there by itself once there is" % who)
         elif r.get("no_way"):
             parts.append("%s: waits here: %s" % (who, _one_line(r["no_way"])))
+        elif r.get("ended"):
+            parts.append("%s: %s" % (who, _one_line(r["ended"])))
         elif r.get("no_receipts"):
             parts.append("%s: no receipts from its node" % who)
         else:
@@ -4588,7 +4623,7 @@ def came_up(config):
         if time.monotonic() - began >= (60 if runs_node(config) else REFUSED_WAIT if may else 0):
             return False
         if time.monotonic() - began > 5 and not room_to_start(config, 1 << 20):
-            raise Fail(NO_START + BY_ITSELF)
+            raise Fail(NO_START + by_itself(config))
         time.sleep(0.2)
     return True
 
@@ -4793,7 +4828,10 @@ def make_room(config):
 NO_START = "this computer's disk is full, or this user has no room left on it, and without room the node can't start. The mail that is here is left as it is"
 
 
-BY_ITSELF = ". Make some room, and it starts by itself, after some minutes at most. To try at once: currents restart"
+def by_itself(config):
+    enough = ((waits_for_room(config) or b"").split() + [b""] * 3)[2]  # not of a node from before v0.5.26
+    return ". Make some room, and it starts by itself, after some minutes at most.%s To try at once: currents restart" % (
+        " %d MB are enough." % -(-int(enough) // 10 ** 6) if enough.isdigit() and int(enough) else "")
 
 
 def room_to_start(config, size=64 << 10):
@@ -4838,7 +4876,7 @@ def left_without_room(config, pids):
     if room_to_start(config, 1 << 20 if answers else 64 << 10):  # with less than that the new one might have to wait
         return
     if pids and not answers:  # it waits for room
-        raise Fail(NO_START + BY_ITSELF)
+        raise Fail(NO_START + by_itself(config))
     raise Fail(NO_START + ". " + ("So the one that runs was left as it is, and what is here can be read. " if pids else "")
                + "Make some room, then: currents restart")
 
@@ -4850,7 +4888,7 @@ def start_node(exe, config):
         raise Fail(MOVING if moving() else CUT_OFF)
     if not room_to_start(config):  # nor one that waits for room at each command: its number couldn't be noted
         if node_processes(config):
-            raise Fail(NO_START + BY_ITSELF)
+            raise Fail(NO_START + by_itself(config))
         raise NodeStopped(NO_START + ". Make some room first")
     before_it = waits_for_room(config)
     proc = spawn_node(exe, config)
@@ -4861,7 +4899,7 @@ def start_node(exe, config):
         if proc.poll() is None and time.monotonic() > look:
             look += 10
             if found_no_room(config, before_it):  # what the node waits for
-                raise Fail(NO_START + BY_ITSELF)
+                raise Fail(NO_START + by_itself(config))
         if proc.poll() is not None:
             raise NodeStopped(why_ended(proc, config))
         if own_node_up(config):
@@ -6459,7 +6497,7 @@ def restart_node(a, config):
         if time.monotonic() > look:
             look += 10
             if found_no_room(config, before_it):
-                raise Fail(NO_START + BY_ITSELF)
+                raise Fail(NO_START + by_itself(config))
         if time.monotonic() > until:
             other = others_node(config)
             if by and not other and not node_processes(config):
@@ -7104,7 +7142,7 @@ def start_moved(m, exe, back=False):
         if now - began > look:
             look += 10
             if found_no_room(config, before_it):  # it waits for that
-                raise Fail(NO_START + BY_ITSELF)
+                raise Fail(NO_START + by_itself(config))
         if now - began > 60 and not told:
             told = True
             sys.stderr.write("currents: the node is still starting; with much mail this can take minutes\n")
@@ -10610,6 +10648,9 @@ def show_people(v, find=""):
             print("and %d more: currents people find WORD, or --all" % (len(hits) - PEOPLE_SHOWN))
     for name in v["blocked"]:
         print("blocked: %s" % _name(name))
+    for c in v.get("contacts", []):
+        if c.get("open"):
+            print("you agreed to write with %s. %s" % (_name(c["name"]), _one_line(c["open"])))
     if not v["currents"]:
         print("\nyou are in no current with a list yet. One comes with an invite into a current for finding people. For a private current you "
               "are in: currents people CURRENT. To make one for finding people: currents current new NAME --people-only")
@@ -10681,6 +10722,8 @@ def cmd_people(a):
         print("%s is told no" % name)
     elif do == "end":
         print("ended: neither of you can write to the other now")
+        if out.get("open"):
+            print(_one_line(out["open"]))
     elif do == "block":
         print("blocked: nothing from %s's computer reaches you now, and %s is not told" % (name, name))
     else:
@@ -18284,10 +18327,13 @@ def main():
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
     p.set_defaults(fn=cmd_allow)
     p = sub.add_parser("remove", description="Put another computer out, by a name it has here: no more letters from it or to it, and "
-                       "its names leave the currents made here. In currents that others made it stays until their makers take it out.")
-    p.add_argument("name")
+                       "its names leave the currents made here. In currents that others made it stays until their makers take it out. "
+                       "With --only: take off one of its names, and the computer stays.")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--only", metavar="NAME", help="instead: take off just this name of another computer, with its sessions. Shows what would go; with --yes does it")
+    p.add_argument("--yes", nargs="?", const="", metavar="SUM", help="with --only: do it; with the sum that was shown, only if it is still the same")
     p.add_argument("--config", help="this node's config (default ~/.currents/node/config.json)")
-    p.set_defaults(fn=cmd_remove)
+    p.set_defaults(fn=cmd_remove, words_of=p)
     p = sub.add_parser("forget", help="a node of this computer that is gone for good: without --yes this shows what is left of it. It "
                                       "must not run, nor be started by the system. Nothing is deleted")
     p.add_argument("node", metavar="NAME-OR-PORT", nargs="?", help="a name that the node held, or its port; without it: the nodes seen here")

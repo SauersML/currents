@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every test: the client on its own, then each scenario on real nodes (loopback, throwaway keys and folders).
 
-  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--passed FILE] [--keep DIR] [--logs DIR] [ONLY ...]
+  python3 tests/run.py --bin target/debug/currents-node [--jobs N] [--part K/N] [--passed FILE] [--keep DIR] [--logs DIR] [--limit MINUTES] [ONLY ...]
   python3 tests/run.py --complete DIR SYSTEM ...
 
 Each suite has its own folders and free ports, so --jobs N runs N suites at once (most of their time is waiting on
@@ -9,14 +9,15 @@ timers); a suite's output is printed whole when it ends. Of a suite that passed 
 reads afterwards (work_folder.py). --part 1/2 and --part 2/2 on two machines are all of them.
 --passed notes the suites that passed, and --complete reads such notes (SYSTEM.partK) of all machines: each suite has to have
 passed on each system exactly once. A suite passed only if it ends with 0, came to its end (suite_end.py) and shows no line that begins with
-FAIL; tests/round.py plays that. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
+FAIL; tests/round.py plays that. With --limit a suite that takes longer is ended and has failed: the round goes on, and says which it was and
+what it had started that still ran. So has each Rust test there is on it, by the notes of tests/rust.py (SYSTEM.rustK).
 
 Not here, so a round of this file alone says nothing of them:
 - Only in system.yml, as they install into the home of the user, need a build's files, sudo or the system's own start at login: back_and_forth,
-  command_exe (Windows), full_disk (Windows, Linux), join_time, move_released, old_install.sh, other_disk (Linux), printed_commands, real_login, real_login_windows, restart_advice (Windows), signed_install, broken_off
+  command_exe (Windows), full_disk (Windows, Linux), join_time, little_room, move_released, old_install.sh, other_disk (Linux), printed_commands, real_login, real_login_windows, restart_advice (Windows), signed_install, broken_off
   on Windows, and the extensions' pi_extension.mjs and opencode_plugin.mjs. release_signature is there, in build.yml and in audit.yml.
 - Only in build.yml: apple_runs, as_typed, built_already, codex_wakes, connectome_host, draft_release, interop, old_name, old_release_node, pi_releases, release_inputs, removed (all of it for a tag, some for a push).
-- In a workflow of their own: agent_programs, browsers, first_steps.sh, uninstall_steps, friend_server, network_lab, sandbox, signed_trial, walk.
+- In a workflow of their own: agent_programs, browsers, codex_gap (a gap that is known, by hand), first_steps.sh, uninstall_steps, friend_server, network_lab, sandbox, signed_trial, walk.
 - In none, only by hand: put_back, and two_machines, which needs two computers.
 Before a tag a change to the installers gets a round of system.yml's installer steps on GitHub, on Windows and on Linux: nothing here shows Windows.
 """
@@ -54,6 +55,7 @@ SECONDS = {"client": 620, "invite_batch": 8, "people": 360, "guest": 290, "names
 # What measures how long a browser takes gets the machine for itself on a Mac: GitHub's have 4 processors, and four suites at once keep them busy.
 # On Windows, too, where eight at once run beside it.
 ALONE = {"page"} if sys.platform in ("darwin", "win32") else set()
+AFTER_ITS_END = 2   # minutes; with --limit, how long what a suite left may still have its output
 
 
 def longest_first(names):
@@ -112,6 +114,24 @@ def copy_logs(there, to):
                     print("a log could not be kept: %s" % str(e)[:300], flush=True)
 
 
+def still_there(pid, there):
+    """What runs of the suite PID with the folder THERE: what it started, and whatever names that folder."""
+    if os.name == "nt":
+        ask = ["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2:s} {3}' -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate, $_.CommandLine }"]
+    else:
+        ask = ["ps", "-axww", "-o", "pid=,ppid=,etime=,command="]
+    try:
+        said = subprocess.run(ask, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60).stdout.decode(errors="replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return ["what runs could not be asked: %s" % e]
+    all_ = {int(m[1]): (int(m[2]), m[0].strip()) for m in re.finditer(r"(?m)^\s*(\d+)\s+(\d+)\s.*$", said)}
+    its, more = set(), {pid}
+    while more:
+        its |= more
+        more = {p for p, (parent, _) in all_.items() if parent in its} - its
+    return [line[:400] for p, (_, line) in sorted(all_.items()) if p in its or there in line]
+
+
 def main():
     if sys.argv[1:2] == ["--complete"]:
         if len(sys.argv) < 4:
@@ -126,6 +146,7 @@ def main():
     ap.add_argument("--passed", metavar="FILE", help="write the names of the suites that passed here")
     ap.add_argument("--keep", metavar="DIR", help="copy the folder of each suite that fails here: its nodes' logs and stores")
     ap.add_argument("--logs", metavar="DIR", help="copy only the logs of each suite that fails here, those of hidden folders, too: no key, no store")
+    ap.add_argument("--limit", type=float, default=0, metavar="MINUTES", help="end a suite that takes longer: it has failed (0: no limit)")
     ap.add_argument("only", nargs="*", help="run only these suites")
     a = ap.parse_args()
     root = work_folder.make("currents-tests-")
@@ -164,7 +185,7 @@ def main():
             elif not rc:
                 work_folder.remove(there)
 
-    failed, running, over = [], set(), threading.Event()
+    failed, running, over, stood = [], set(), threading.Event(), []
 
     def play(name, show=False):
         """Plays a suite: why it did not pass, or "", and what it said. SHOW: as it says it."""
@@ -173,13 +194,38 @@ def main():
         running.add(p)
         if over.is_set():
             p.terminate()
-        out = []
-        for line in p.stdout:
-            out.append(line)
-            if show:
-                sys.stdout.buffer.write(line)
-                sys.stdout.buffer.flush()
-        p.wait()
+        out, whole, wrong, began, ended = [], threading.Event(), [], time.monotonic(), None
+
+        def read():
+            try:
+                while True:
+                    some = os.read(p.stdout.fileno(), 1 << 16)
+                    if not some:
+                        break
+                    out.append(some)
+                    if show and p not in stood:
+                        sys.stdout.buffer.write(some)
+                        sys.stdout.buffer.flush()
+            except BaseException as e:
+                wrong.append(e)
+            finally:
+                whole.set()
+        threading.Thread(target=read, daemon=True).start()
+        # Its output ends only when everybody who has it is gone, so also what the suite left running.
+        while True:
+            if wrong:   # nobody reads on, so not all of it is known, and the suite would wait for ever
+                raise wrong[0]
+            if p.poll() is not None:
+                if whole.is_set():
+                    break
+                ended = ended or time.monotonic()
+            now = time.monotonic()
+            if a.limit and (now - began > a.limit * 60 or ended and now - ended > min(AFTER_ITS_END, a.limit) * 60):
+                return stands(name, p, out, whole, show)
+            if whole.wait(0.2):
+                time.sleep(0.02)
+        if wrong:
+            raise wrong[0]
         p.stdout.close()
         running.discard(p)
         out, there = b"".join(out), os.path.exists(end)
@@ -194,6 +240,26 @@ def main():
         if fail:
             return "exit 0, but it says: %s" % fail[0].decode(errors="replace").strip()[:200], out
         return "" if there else "exit 0, but it did not come to its end", out
+
+    def stands(name, p, out, whole, show):
+        """The suite P took too long: it is ended, and what still has its output is not waited for."""
+        why = "not at its end after %g minutes" % a.limit if p.poll() is None else "exit %d, but %g minutes later something it started still has its output" % (p.returncode, min(AFTER_ITS_END, a.limit))
+        there = still_there(p.pid, os.path.join(root, name.replace(":", "-")))
+        if p.poll() is None:
+            p.terminate()   # it ends its nodes
+            try:
+                p.wait(30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        whole.wait(5)
+        running.discard(p)
+        stood.append(p)   # kept: if its pipe were closed here, the thread that still reads could get another suite's
+        said = ("\n%s: %s. What ran then:\n%s\n" % (name, why, "\n".join("  " + x for x in there) or "  nothing found that it started or that names its folder")).encode(errors="replace")
+        if show:
+            sys.stdout.buffer.write(said)
+            sys.stdout.buffer.flush()
+        return why, b"".join(out) + said
 
     def end_all():
         """This run is being ended: each suite ends its nodes and goes; one that doesn't is ended in half a minute."""

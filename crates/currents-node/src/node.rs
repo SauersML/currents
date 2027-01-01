@@ -330,7 +330,7 @@ pub struct Deferred(pub i64);
 
 impl std::fmt::Display for Deferred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "over its writer's share or room, or dated ahead; skipped until {}", currents_core::ts_from_millis(self.0))
+        write!(f, "put off until {}", currents_core::ts_from_millis(self.0))
     }
 }
 
@@ -477,6 +477,8 @@ pub struct Node {
     /// were refused at and, if deferred (`Deferred`), until when: sync skips a deferred one until then and a refused
     /// one until trust, certificates, held identities or a current's vouch change. Each is logged once.
     refused: Mutex<HashMap<String, (u64, i64)>>,
+    /// Of these the ones that wait for room here.
+    pub(crate) no_room: Mutex<HashMap<String, crate::guard::NoRoom>>,
     meter: Mutex<crate::meter::Meter>,
     /// Writing nodes whose sealed envelopes were logged (`note_sealed`).
     sealed_seen: Mutex<HashSet<String>>,
@@ -703,6 +705,7 @@ impl Node {
             touched: Mutex::new(HashMap::new()),
             auth_seen: Mutex::new(HashSet::new()),
             refused: Mutex::new(HashMap::new()),
+            no_room: Mutex::default(),
             meter: Mutex::default(),
             sealed_seen: Mutex::new(HashSet::new()),
             receipt_tx,
@@ -794,6 +797,11 @@ impl Node {
         self.refused.lock().unwrap().retain(|_, r| r.1 == i64::MAX);
     }
 
+    pub(crate) fn forget_refused(&self, keys: &HashSet<String>) {
+        let mut refused = self.refused.lock().unwrap();
+        for k in keys { refused.remove(k); }
+    }
+
     fn still_refused(&self, key: &str) -> bool {
         let generation = *self.trust.borrow();
         self.refused.lock().unwrap().get(key).is_some_and(|&(g, until)| if until < i64::MAX { now_millis() < until } else { g == generation })
@@ -803,8 +811,8 @@ impl Node {
     /// is
     /// `trust` from before it was judged: a change since then counts as the next one.
     pub fn note_refused(&self, id: &str, from: &str, generation: u64, e: &anyhow::Error) {
-        if e.downcast_ref::<rusqlite::Error>().is_some() {
-            // A local database failure says nothing about the envelope: fetch it again next time.
+        if e.downcast_ref::<rusqlite::Error>().is_some() || crate::store::no_room(e) {
+            // A local failure says nothing about the envelope: fetch it again next time.
             return tracing::warn!("{from}: could not store envelope {}: {e:#}", id.get(..12).unwrap_or(id));
         }
         if !currents_core::envelope::is_id(id) {
@@ -814,6 +822,11 @@ impl Node {
         let until = if matches!(copy, Some(OneCopy::Unproven)) { now_millis() + UNPROVEN_MS }
                     else { e.downcast_ref::<Deferred>().map_or(i64::MAX, |d| d.0) };
         let key = if copy.is_some() { format!("{from} {id}") } else { id.to_string() };
+        if let Some(r) = e.downcast_ref::<crate::guard::NoRoom>() {
+            let mut waits = self.no_room.lock().unwrap();
+            if waits.len() >= 10_000 { waits.clear(); }
+            waits.insert(key.clone(), r.clone());
+        }
         let mut refused = self.refused.lock().unwrap();
         if refused.len() >= 100_000 {
             refused.clear();
@@ -822,7 +835,7 @@ impl Node {
         drop(refused);
         let short = id.get(..12).unwrap_or(id);
         if first {
-            tracing::warn!("{from}: refused envelope {short}: {e:#} (skipped until trust changes; not logged again)");
+            tracing::warn!("{from}: refused envelope {short}: {e:#} ({}not logged again)", if until == i64::MAX { "skipped until trust changes; " } else { "" });
         } else {
             tracing::debug!("{from}: refused envelope {short} again: {e:#}");
         }
@@ -1147,7 +1160,7 @@ impl Node {
         let floor = [BURST * MAX_SLOTS as f64, BURST * MAX_BLOB as f64];
         match self.meter.lock().unwrap().charge(writer, cost, floor, &writers, now_millis()) {
             crate::meter::Verdict::Take => Ok(()),
-            crate::meter::Verdict::Later(at) => Err(Deferred(at).into()),
+            crate::meter::Verdict::Later(at) => Err(anyhow::Error::from(Deferred(at)).context("over its writer's share")),
             crate::meter::Verdict::Never => anyhow::bail!("costs more than any envelope or attachment can ({cost:?})"),
         }
     }
@@ -3103,7 +3116,7 @@ impl Node {
         env.check_frame(&members, now_millis().max(env.ts_ms())).map_err(|e| e.context(OneCopy::Unproven))?;
         let due = env.ts_ms() - currents_core::envelope::FUTURE_SKEW_MS;
         if due > now_millis() {
-            return Err(Deferred(due).into());
+            return Err(anyhow::Error::from(Deferred(due)).context("dated ahead"));
         }
         if parse_key(&env.node)? == self.me() { self.own_envelope(&env)?; }
         let standing = self.standing(&env)?;
@@ -3794,10 +3807,14 @@ impl Node {
                 "to": agent, "host": self.host_name(node), "delivered": delivered.clone().or_else(|| read.clone()), "read": read,
             })).collect();
             out.extend(missing.iter().zip(homes).map(|(n, (homes, sends))| {
+                let full = sends && self.no_room_at(&r.env_id, &homes);
+                let gone = homes.is_empty();
                 let left = !homes.is_empty() && homes.into_iter().all(|h| left.contains(&(h, r.env_id.clone())));
                 let mut one = json!({ "to": n, "host": null, "delivered": null, "read": null, "no_receipts": !sends, "left": left });
                 if later.contains(*n) { one["added_later"] = json!(true); }
+                if full { one["no_room"] = json!(true); }
                 if let Some(names) = self.not_let_in(&r.sender, n, &agents) { one["not_let_in"] = json!(names); }
+                if gone { if let Ok(Some(why)) = crate::people::ended_here(self, &r.sender, n, &[]) { one["ended"] = json!(why); } }
                 let why = ways.entry(*n).or_insert_with(|| self.no_way_to(n, &agents));
                 if let Some(why) = why.as_ref().filter(|_| !left) { one["no_way"] = json!(why); }
                 one
@@ -3837,16 +3854,23 @@ impl Node {
                 let (homes, sends) = self.receipt_homes(&agents, &firsts, &row, n);
                 (sends && !(many && self.has_listed(&env_id, &homes))).then(|| (n.to_string(), homes))
             }).collect();
-            if missing.is_empty() {
+            // Of those who are known here no more, whoever's contact with the sender one of the two has ended.
+            let over: Vec<(String, String)> = readers.iter().filter(|n| !many && !got.contains(**n) && self.receipt_homes(&agents, &firsts, &row, n).0.is_empty())
+                .filter_map(|n| Some((shown_name(n), crate::people::ended_here(self, &row.sender, n, &[]).ok()??))).collect();
+            if missing.is_empty() && over.is_empty() {
                 continue;
             }
             let Some(sender) = agents.iter().find(|a| norm(&a.name) == norm(&row.sender) && a.sub == row.sender_sub) else { continue };
-            let names = missing.iter().map(|m| shown_name(&m.0)).collect::<Vec<_>>().join(", ");
+            let names = missing.iter().map(|m| shown_name(&m.0)).chain(over.iter().map(|o| o.0.clone())).collect::<Vec<_>>().join(", ");
+            let over = over.iter().map(|(n, why)| format!("has no delivery receipt from {n}: {why}")).collect::<Vec<_>>().join(". It also ");
             let many = if readers.len() > MAX_RECEIPT_READERS {
                 let Some(many) = self.many_missing(&row, &missing, readers.len(), sender, &agents) else { continue };
                 Some(many)
             } else { None };
-            let what = many.as_ref().map_or_else(|| self.few_missing(&row, missing, sender, &agents), |m| m.0.clone());
+            let what = if missing.is_empty() { format!("{over}; there is no further notice") } else {
+                let others = many.as_ref().map_or_else(|| self.few_missing(&row, missing, sender, &agents), |m| m.0.clone());
+                if over.is_empty() { others } else { format!("{over}. It also {others}") }
+            };
             let text = undelivered(&row, minutes, &what);
             match self.store.insert_notice_about(&me, &row.sender, &fmt_key(&sender.key), UNDELIVERED_THREAD, &text, row.current()) {
                 Ok(Some(n)) => {
@@ -3876,7 +3900,7 @@ impl Node {
             tokio::select! {
                 _ = audience.tick() => {
                     let n = self.clone();
-                    let _ = tokio::task::spawn_blocking(move || { n.pass_on_late(); n.check_audience(); }).await;
+                    let _ = tokio::task::spawn_blocking(move || { n.ask_for_what_fits(); n.pass_on_late(); n.check_audience(); }).await;
                 }
                 owed = rx.recv() => {
                     let Some((of, name, kind)) = owed else { return };

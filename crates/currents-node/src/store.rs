@@ -745,6 +745,24 @@ pub fn no_room_to_start(e: &anyhow::Error, folder: &Path) -> bool {
     no_room(e) || of_the_store() && still_no_room(folder)
 }
 
+/// So much room is enough for the start of the node whose store is in FOLDER: the log beside the store is folded into it, which can make it
+/// longer by as much, and ROOM for the rest.
+pub fn enough_to_start(folder: &Path) -> u64 {
+    std::fs::metadata(folder.join("mail.sqlite-wal")).map_or(0, |m| m.len()) + ROOM as u64
+}
+
+/// Whether FOLDER seems to have BYTES of room: by the free space, and with ROOM written for a quota or a limit that is all used up.
+pub(crate) fn seems_room(folder: &Path, bytes: u64) -> bool {
+    crate::private_fs::free_space(folder).is_some_and(|free| free >= bytes) && room_in(folder).is_ok()
+}
+
+/// Whether FOLDER has BYTES of room, as far as can be told. A quota or a limit shows only when so much is written, which is done for the first
+/// 32 MB alone.
+pub(crate) fn surely_room(folder: &Path, bytes: u64) -> bool {
+    const TRIED: u64 = 32 << 20;
+    crate::private_fs::free_space(folder).is_some_and(|free| free >= bytes) && room_for(folder, bytes.min(TRIED) as usize).is_ok()
+}
+
 /// Whether FOLDER has no room. If it isn't there, as it couldn't be made or was taken away, the one it belongs in is asked. Any other error
 /// isn't one that room mends, so then the answer is no.
 pub fn still_no_room(folder: &Path) -> bool {
@@ -6212,6 +6230,9 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let file = dir.join("room.tmp");
         room_for(&dir, 2 * ROOM + 7).unwrap();
+        std::fs::write(dir.join("mail.sqlite-wal"), [0; 5000]).unwrap();
+        assert_eq!(enough_to_start(&dir), ROOM as u64 + 5000);
+        assert!(seems_room(&dir, 5000) && !seems_room(&dir, u64::MAX) && surely_room(&dir, 5000) && !surely_room(&dir, u64::MAX) && !dir.join(LOOKS_FOR_ROOM).exists());
         assert!(!file.exists());
         let store = dir.join("mail.sqlite");
         drop(Store::open(&store).unwrap());

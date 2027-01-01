@@ -123,7 +123,8 @@ nobody here invited, and that only somebody's current brought in, count as one c
 changes that of all who joined by invite, and `currents storage all 100G` sets one for all other computers together. Any agent
 of this computer may do this. A computer that was given room of its own no longer counts toward the 5 GB. At four fifths
 and when it is full, a letter from your node says so, and also when the disk has less than 8 GB left. A full computer's new
-letters wait on that computer until there is room. Nothing that is stored is deleted for it.
+letters wait on that computer until there is room; whoever wrote them reads that. Within seconds after there is room again,
+on the disk or by a new limit, they are asked for. Nothing that is stored is deleted for it.
 
 The last 5 GB of the disk stay free: below that, letters from computers that joined by invite wait, and attachments, also
 those from your own computers, come only when somebody opens them. Letters from your own computers still come, until the

@@ -62,7 +62,19 @@ const KEPT_FREE: u64 = 5 << 30;
 const SOON: u64 = 8 << 30;
 /// With less free than this, all mail waits.
 const LAST_DISK: u64 = 200 << 20;
-/// A computer whose room is full is asked for its mail again after this.
+/// What storing a letter can take on the disk beside twice its size, before the store's log is folded in. With 12 KB of text it was 130 KB in all.
+const BESIDE: u64 = 128 << 10;
+/// A letter put off, as there is no room here for BYTES more by the computer WRITER.
+#[derive(Debug, Clone)]
+pub(crate) struct NoRoom { writer: PublicKey, bytes: i64, /** Which one it was that was put off. */ nth: u64 }
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no room for it here now")
+    }
+}
+
+/// A computer whose room is full is asked for its mail again after this, if there isn't room before (`Node::ask_for_what_fits`).
 const FULL_RETRY_MS: i64 = 10 * 60_000;
 /// The rows of `guard_room` for the whole node and for all guests together.
 const ALL: &str = "all";
@@ -331,6 +343,22 @@ struct Rooms {
     guests_most: i64,
     each: HashMap<String, (i64, Option<i64>)>,
     free: u64,
+}
+
+impl Rooms {
+    /// Whether BYTES more by the computer KEY stay within what was set for it and for all, and what the disk keeps. For a guest without
+    /// room of its own `guests_have` says the rest.
+    fn has(&self, key: &str, guest: bool, bytes: i64, by_itself: bool) -> bool {
+        let (own, set) = self.each.get(key).copied().unwrap_or_default();
+        let most = set.or(guest.then_some(GUEST_ROOM));
+        if most.is_some_and(|m| own + bytes > m) || self.free < LAST_DISK { return false; }
+        !((guest || by_itself) && (self.all_most.is_some_and(|m| self.all + bytes > m) || self.free < KEPT_FREE + bytes as u64))
+    }
+
+    fn guests_have(&self, part: &str, bytes: i64) -> bool {
+        let others: Vec<i64> = self.guests.iter().filter(|(k, _)| **k != part).map(|(_, b)| *b).collect();
+        guest_fits(self.guests.get(part).copied().unwrap_or(0), bytes, &others, self.guests_most)
+    }
 }
 
 /// What a block leaves of a letter (`Node::screen`).
@@ -955,7 +983,44 @@ impl Node {
     pub(crate) fn room_for(&self, writer: &PublicKey, bytes: usize, members: &MemberList) -> Result<()> {
         if *writer == self.me() { return Ok(()); }
         if self.fits(writer, bytes as i64, members, false)? { return Ok(()); }
-        Err(self.full())
+        static PUT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Err(self.full().context(NoRoom { writer: *writer, bytes: bytes as i64, nth: PUT_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }))
+    }
+
+    /// What waited for room is asked for as soon as there is some for it, whatever made it: a file removed from the disk, or a limit.
+    pub(crate) fn ask_for_what_fits(&self) {
+        let mut waits: Vec<(String, NoRoom)> = self.no_room.lock().unwrap().iter().map(|(k, w)| (k.clone(), w.clone())).collect();
+        if waits.is_empty() { return; }
+        waits.sort_unstable_by_key(|(_, w)| w.nth);
+        let members = self.members.read().unwrap().clone();
+        let due = match self.room(&members) {
+            Ok(room) => self.fit_together(&waits, room, &members),
+            Err(e) => return tracing::debug!("whether there is room again: {e:#}"),
+        };
+        if due.is_empty() { return; }
+        self.no_room.lock().unwrap().retain(|k, _| !due.contains(k));
+        self.forget_refused(&due);
+        tracing::info!("there is room again; put off for lack of it and asked for now: {}", due.len());
+        self.resync.notify_one();
+    }
+
+    /// Which of WAITS, in this order, fit into ROOM together: what is asked for and then doesn't fit comes over the line for nothing.
+    fn fit_together(&self, waits: &[(String, NoRoom)], mut room: Rooms, members: &MemberList) -> HashSet<String> {
+        let (mut out, mut who) = (HashSet::new(), HashMap::new());
+        for (id, w) in waits {
+            if room.free < LAST_DISK + BESIDE { break; }
+            let on_disk = w.bytes as u64 * 2 + BESIDE;
+            if room.free < LAST_DISK + on_disk { continue; }
+            let (key, guest, part) = who.entry(w.writer).or_insert_with(|| { let k = fmt_key(&w.writer); (k.clone(), self.is_guest(members, &w.writer), part_of(members, &k)) });
+            let of_all = *guest && room.each.get(key).is_none_or(|r| r.1.is_none());
+            if !room.has(key, *guest, w.bytes, false) || of_all && !room.guests_have(part, w.bytes) { continue; }
+            room.each.entry(key.clone()).or_default().0 += w.bytes;
+            room.all += w.bytes;
+            if of_all { *room.guests.entry(part.clone()).or_default() += w.bytes; }
+            room.free -= on_disk;
+            out.insert(id.clone());
+        }
+        out
     }
 
     /// The same for a letter by `writer` with its key grants, which are kept beside it. Asked before either is stored.
@@ -1030,12 +1095,9 @@ impl Node {
         self.warn_disk(r.free)?;
         if let Some(most) = most { self.warn_room(&key, own + bytes, most)?; }
         if let Some(most) = r.all_most { self.warn_room(ALL, r.all + bytes, most)?; }
-        if most.is_some_and(|m| own + bytes > m) || r.free < LAST_DISK { return Ok(false); }
-        if (guest || by_itself) && (r.all_most.is_some_and(|m| r.all + bytes > m) || r.free < KEPT_FREE + bytes as u64) { return Ok(false); }
+        if !r.has(&key, guest, bytes, by_itself) { return Ok(false); }
         if !guest || set.is_some() { return Ok(true); }
-        let part = part_of(members, &key);
-        let others: Vec<i64> = r.guests.iter().filter(|(k, _)| **k != part).map(|(_, b)| *b).collect();
-        let fits = guest_fits(r.guests.get(&part).copied().unwrap_or(0), bytes, &others, r.guests_most);
+        let fits = r.guests_have(&part_of(members, &key), bytes);
         // It is full for this one, too, when only what is kept for the others is left.
         let used = r.guests.values().sum::<i64>() + bytes;
         self.warn_room(GUESTS, if fits { used } else { used.max(r.guests_most + 1) }, r.guests_most)?;
@@ -1680,6 +1742,82 @@ mod tests {
         let v = held.room_view().unwrap();
         let n1 = v["computers"].as_array().unwrap().iter().find(|c| c["name"] == "n1").unwrap();
         assert!(n1["most"] == 1 << 30 && n1["bytes"].as_i64().unwrap() > used, "{v}");
+    }
+
+    /// Room can come without a word to the node, as when somebody removes files. Then what waits for it is asked for at the next look and
+    /// not in ten minutes, and nothing else that was refused is.
+    #[test]
+    fn what_waits_for_room_is_asked_for_as_soon_as_there_is_some() {
+        let (node, _, b, ..) = setup();
+        let most = |bytes: i64| node.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET most = ?2", params![fmt_key(&b.public()), bytes]).unwrap();
+        let came = |env: &Envelope| {
+            if node.refused_from("n1", &env.id) { return false; }
+            let trust = *node.trust.borrow();
+            node.ingest(env.clone()).inspect_err(|e| { node.keep_refusal(&env.node, &env.id, e); node.note_refused(&env.id, "n1", trust, e); }).is_ok()
+        };
+        let (one, two, late) = (junk(&b, &throwaway(1), vec![]), junk(&b, &throwaway(1), vec![]), junk(&b, &throwaway(1), vec![]));
+        node.note_refused(&late.id, "n1", 0, &Deferred(now_millis() + 60_000).into());
+        most(10);
+        assert!(!came(&one) && !came(&two));
+        // Its writer is told, and what waits stays put off while nothing changes.
+        assert_eq!(node.refusals_for(&b.public()).into_values().collect::<Vec<_>>(), ["room", "room"]);
+        node.ask_for_what_fits();
+        assert!(node.refused_from("n1", &one.id) && node.refused_from("n1", &two.id));
+        most(1 << 30);
+        assert!(node.refused_from("n1", &one.id), "until the next look");
+        node.ask_for_what_fits();
+        assert!(came(&one) && came(&two) && node.no_room.lock().unwrap().is_empty());
+        assert!(node.refused_from("n1", &late.id), "one put off for something else waits on");
+        assert!(node.refusals_for(&b.public()).is_empty());
+        // The store or a file can't be written: that says nothing of the letter, and it is fetched again next time.
+        let failed = std::io::Error::from(std::io::ErrorKind::StorageFull);
+        node.note_refused(&two.id, "n1", *node.trust.borrow(), &anyhow::Error::from(failed).context("a file"));
+        assert!(!node.refused_from("n1", &two.id));
+        // A smaller one that fits brings nothing in a circle: what doesn't fit is put off once more, and then not asked for.
+        let used = node.store.rooms().unwrap()[&fmt_key(&b.public())].0;
+        let large = junk(&b, &throwaway(9), vec![]);
+        most(used + 10);
+        assert!(!came(&large));
+        for _ in 0..3 { node.ask_for_what_fits(); assert!(node.refused_from("n1", &large.id)); }
+    }
+
+    /// With little room only as many are asked for as fit together, the first that were put off first: else all come over the line at each look, and
+    /// nearly all for nothing.
+    #[test]
+    fn no_more_is_asked_for_than_fits_together() {
+        let (node, _, b, ..) = setup();
+        let key = fmt_key(&b.public());
+        let most = |bytes: i64| node.store.conn().execute("INSERT INTO guard_room (node, most) VALUES (?1, ?2) ON CONFLICT DO UPDATE SET most = ?2", params![key, bytes]).unwrap();
+        let refused = |env: &Envelope| node.refused_from("n1", &env.id);
+        let came = |env: &Envelope| node.ingest(env.clone()).inspect_err(|e| node.note_refused(&env.id, "n1", 0, e)).is_ok();
+        let all: Vec<Envelope> = (0..40).map(|_| junk(&b, &throwaway(1), vec![])).collect();
+        most(10);
+        for e in &all { assert!(!came(e)); }
+        let each = node.no_room.lock().unwrap().values().map(|w| w.bytes).max().unwrap();
+        let used = || node.store.rooms().unwrap()[&key].0;
+        for round in 0..3 {
+            most(used() + 3 * each + each / 2);
+            node.ask_for_what_fits();
+            let asked: Vec<usize> = (0..all.len()).filter(|i| !refused(&all[*i]) && !node.store.has(&all[*i].id).unwrap()).collect();
+            assert_eq!(asked, (round * 3..round * 3 + 3).collect::<Vec<_>>());
+            for i in asked { assert!(came(&all[i])); }
+            node.ask_for_what_fits();
+            assert_eq!(all.iter().filter(|e| refused(e)).count(), 37 - round * 3, "and nothing more until there is more room");
+        }
+        // The last of the disk is kept, whatever the limits say.
+        most(1 << 40);
+        let members = node.members.read().unwrap().clone();
+        let mut waits: Vec<_> = node.no_room.lock().unwrap().iter().map(|(k, w)| (k.clone(), w.clone())).collect();
+        waits.sort_by_key(|w| w.1.nth);
+        assert_eq!(waits.len(), 31);
+        let fit = |free: u64| node.fit_together(&waits, Rooms { free, ..node.room(&members).unwrap() }, &members).len();
+        assert_eq!((fit(LAST_DISK - 1), fit(LAST_DISK + 2 * (each as u64 * 2 + BESIDE) + 1000), fit(1 << 40)), (0, 2, 31));
+        // A guest's stay within the room of all guests, too, and one whose computer was given room of its own within that.
+        node.store.conn().execute("DELETE FROM guard_room WHERE node = ?", [&key]).unwrap();
+        node.members.write().unwrap().scoped = vec![ScopedNode { key: key.clone(), share: vec![] }];
+        let members = node.members.read().unwrap().clone();
+        let fit = |guests_most: i64| node.fit_together(&waits, Rooms { free: 1 << 40, guests_most, ..node.room(&members).unwrap() }, &members).len();
+        assert_eq!((fit(0), fit(4 * each), fit(1 << 40)), (0, 3, 31), "none takes more of the common room than it leaves");
     }
 
     #[test]

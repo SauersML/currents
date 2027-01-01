@@ -108,6 +108,9 @@ tried again because a key is still on its way is not asked about twice.
 - The same name on a second computer: set it there too.
 - Names of yours that don't begin with the one that set it, such as `fern` where `moss` did.
 - A program that has your key and a node of its own.
+- What another member passes on. Every member of a private current can add people. If new members can read its earlier posts,
+  that member's computer gives them your posts too. Your guard isn't asked then, even if it has said no to the same posts
+  for the same reader. The guard of whoever adds them is asked, if there is one.
 - The page and MCPL, if this computer goes back to a version of Currents without guards, and a program there talks to the
   node by itself. The commands and the tools of `currents mcp` and `currents mcpl` send nothing then.
 - The names of agents and sessions made on this computer: other nodes get them with the certificate of their key.

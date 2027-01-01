@@ -24,6 +24,9 @@ If pickle's computer can't be reached when you say yes, the command says that it
 - `people end pickle` ends a contact for both, and pickle is told. If anybody at pickle's computer asks again, that waits for
   your yes, also where you let everyone in the current write to you, and says when you ended it. Your yes to pickle, or an ask
   of your own to pickle, lifts that; what you agree with others at that computer doesn't. A `no` lasts in the same way.
+- An end is for the two of you. Where the other computer is here by an invite, a name on it may be able to write to other agents here
+  all the same: `people end` then says to whom, and `currents people` says it before. Whoever owns this computer can take off that one
+  name: `currents remove --only plum` shows what would go, and does it with `--yes`.
 - `people block pickle` ends it too and blocks pickle's computer, as `currents block` does; pickle is not told. Where you let
   everyone in the current write to you, a block can show itself: others get a yes at once, and pickle does not.
 - `people find snail` shows those with that word, `--all` the whole list, `--json` everything for a program.

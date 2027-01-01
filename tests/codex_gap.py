@@ -9,7 +9,8 @@ Only for a throwaway machine, like tests/codex_wakes.py, whose windows and stand
 way). By chance it was seen in 1 of 32 Linux jobs, so this uses a client in which one line is changed: while the file FORCE is there, a thread in which
 a turn runs is first taken for idle. What the client asks or hears after that is true, so a mend can be shown here.
 
-The letter has to come, and once; each command has to run to its end undisturbed.
+The letter has to come, and once; each command has to run to its end undisturbed. Before that, a letter to a window in which nothing runs: it goes by
+the queue, which the changed client notes in QUEUED, and the open window has to show it.
 """
 import hashlib
 import os
@@ -23,6 +24,8 @@ import codex_wakes as w
 
 TURNS = 3   # with the gap, and as many without
 FORCE = "/tmp/currents-codex-gap"
+QUEUED = "/tmp/currents-codex-queued"
+BY_QUEUE = '        if isinstance(queued, dict) and queued.get("id"):\n'   # in CodexThread.say_if_idle
 IDLE = '        if thread.status != "active":\n            told.update('   # in codex_give
 
 
@@ -35,6 +38,9 @@ def changed(dist):
         text = f.read()
     if text.count(IDLE) != 1:
         raise SystemExit("codex_give looks different now: this play has to be adapted (IDLE)")
+    if text.count(BY_QUEUE) != 1:
+        raise SystemExit("say_if_idle looks different now: this play has to be adapted (BY_QUEUE)")
+    text = text.replace(BY_QUEUE, BY_QUEUE + '            with open("%s", "a", encoding="utf-8") as noted:\n                noted.write(text)\n' % QUEUED)
     with open(path, "w", encoding="utf-8") as f:
         f.write(text.replace(IDLE, IDLE.replace('!= "active":', '!= "active" or os.path.exists("%s"):' % FORCE)))
     names = sorted(n for n in os.listdir(to) if n != "SHA256SUMS")
@@ -67,6 +73,24 @@ def window():
         return None
     time.sleep(3)
     return one, thread, name[-1]
+
+
+def shown(one, thread, name):
+    """A letter to a window in which nothing runs: by the queue, and the open window shows it, with nothing typed."""
+    word, n = "letter" + uuid.uuid4().hex[:12], len(w.asked)
+    before = len(one.shown())
+    rc, out = w.run(w.CURRENTS, "--as", "alice.writer", "send", "--to", name, word)
+    w.check("nothing runs: a letter is sent", rc == 0, out)
+    w.check("nothing runs: the letter starts a turn", w.until(lambda: any(a["thread"] == thread and word in a["text"] for a in list(w.asked)[n:]), 60),
+            one.shown()[-900:])
+    noted = ""
+    if os.path.exists(QUEUED):
+        with open(QUEUED, encoding="utf-8") as f:
+            noted = f.read()
+    w.check("nothing runs: it went by Codex's queue", word in noted, noted[-300:])
+    w.check("nothing runs: the open window shows it", w.until(lambda: word in one.shown(), 20), one.shown()[-900:])
+    time.sleep(3)
+    print("--- what the window has shown since then:\n%s\n---" % one.shown()[before:][-2500:], flush=True)
 
 
 def turn(one, thread, name, gap):
@@ -107,6 +131,11 @@ def play(dist):
         return
     rc, out = w.run(w.CURRENTS, "name", "writer")
     w.check("a name to write from", rc == 0, out)
+    got = window()
+    if not got:
+        return
+    shown(*got)
+    got[0].end()
     back = {True: 0, False: 0}
     for i in range(2 * TURNS):
         gap, got = i % 2 == 0, window()

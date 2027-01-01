@@ -4100,6 +4100,24 @@ def wrongly_typed():
         rc, said = run(*typed)
         if rc != 2 or what not in said or "unrecognized" in said:
             wrong.append("%s: %s" % (typed, said))
+    # A name that is missing isn't made up, and nothing is said to be done.
+    for typed, code, what in ((("--as",), 2, "--as takes one of your names"), (("mute", "for", "2h"), 1, "whom? currents mute moss for 2h"),
+                              (("block", "for", "2h"), 1, "whom? currents block moss for 2h")):
+        rc, said = run(*typed)
+        if rc != code or what not in said:
+            wrong.append("%s: %s %s" % (typed, rc, said))
+    # A text that begins with a dash: the line that is said instead is understood.
+    for typed, right in ((("send", "--to", "bob", "--dash"), ["send", "--to", "bob", "--", "--dash"]), (("reply", "abcd", "--dash"), ["reply", "abcd", "--", "--dash"])):
+        rc, said = run(*typed)
+        if rc != 2 or not said.endswith(": " + im.as_typed("currents", *right) + "\n"):
+            wrong.append("%s: %s" % (typed, said))
+        rc, said = run(*right)
+        if rc == 2 or "has no option" in said:
+            wrong.append("printed, and yet not understood: %s: %s" % (right, said))
+    for typed in (("identity",), ("notify",), ("current",)):
+        rc, said = run(*typed)
+        if rc != 2 or "required: a command. For example: " not in said or "cmd" in said:
+            wrong.append("%s: %s" % (typed, said))
     # What each command needs is shown with an example that it understands.
     for name, example in im.EXAMPLES.items():
         rc, said = run(*name.split())

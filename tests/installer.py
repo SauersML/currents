@@ -124,6 +124,8 @@ def shell(base, work):
     check("an older environment without uv and python3: said why, before anything is changed", rc != 0 and "needs Python" in out
           and not os.path.exists(os.path.join(there, "how")), (rc, out))
     compiled_once(work, script)
+    command_paths(work, script)
+    old_commands(work, script)
     one_environment(work, script)
     old_one_answers(work, script)
     programs_stay(work, script)
@@ -214,6 +216,51 @@ def compiled_once(work, script):
     line = re.search(r'(?m)^start="(.*)"$', script)[1]
     with open(os.path.join(REPO, "clients", "currents.py"), encoding="utf-8") as f:
         check("it is started as the hooks start it", line == "".join(re.findall(r'"(.*?)"', re.search(r"(?ms)^START = \((.*?)\)\n", f.read())[1])), line)
+
+
+def command_paths(work, script):
+    """The command and a new shell both need the literal name of the home folder."""
+    home = os.path.join(work, """Pat's "$HOME" [one]""")
+    bins, share = os.path.join(home, ".local", "bin"), os.path.join(home, ".local", "share", "currents")
+    os.makedirs(bins)
+    os.makedirs(os.path.join(share, "venv", "bin"))
+    os.symlink(sys.executable, os.path.join(share, "venv", "bin", "python"))
+    with open(os.path.join(share, "currents.py"), "w") as f:
+        f.write('import os\nprint(__file__)\nprint(os.environ["PATH"])\n')
+    command = re.search(r'(?ms)^start=.*?^EOF\nchmod 755 "\$new_command"\n', script)[0]
+    profile = re.search(r'(?ms)^case ":\$PATH:" in.*?^esac\n', script)[0]
+    body = ('set -euo pipefail\nsay() { :; }\nBIN_DIR="$HOME/.local/bin" SHARE="$HOME/.local/share/currents"\n'
+            'venv="$SHARE/venv" new_command="$BIN_DIR/currents"\n' + command + profile + profile)
+    env = dict(os.environ, HOME=home, SHELL="/bin/sh", PATH="/usr/bin:/bin")
+    subprocess.run(["bash", "-c", body], env=env, check=True, timeout=60)
+    p = subprocess.run(["/bin/sh", "-c", '. "$HOME/.profile" && currents'], env=env, capture_output=True, text=True, timeout=60)
+    check("a home with quotes and a dollar sign: the shell and the command each put the right folder on PATH once",
+          p.returncode == 0 and p.stdout.splitlines() == [os.path.join(share, "currents.py"), os.pathsep.join((bins, bins, env["PATH"]))],
+          (p.stdout, p.stderr))
+
+
+def old_commands(work, script):
+    """Only the old installer's own commands become links to Currents."""
+    part = re.search(r'(?ms)^# The old commands,.*?(?=^# Hooks, scripts)', script)[0]
+    body = 'set -euo pipefail\nsay() { echo "$*"; }\nBIN_DIR="$HOME/bin" old_or_new=currents\n' + part
+    for kind in ("link", "script", "installed"):
+        home = os.path.join(work, "old " + kind)
+        bins = os.path.join(home, "bin")
+        os.makedirs(bins)
+        names = (("islandmail", b"# installed by install.sh\n"), ("islandmail-node", b"\x00islandmail-node keygen SEED_FILE\n"))
+        for name, old in names:
+            path = os.path.join(bins, name)
+            if kind == "link":
+                os.symlink("mine", path)
+            else:
+                with open(path, "wb") as f:
+                    f.write(old if kind == "installed" else b"#!/bin/sh\necho mine\n")
+        p = subprocess.run(["bash", "-c", body], env=dict(os.environ, HOME=home), capture_output=True, text=True, timeout=60)
+        for name, _ in names:
+            path = os.path.join(bins, name)
+            want = {"link": "mine", "script": "#!/bin/sh\necho mine\n", "installed": name.replace("islandmail", "currents")}[kind]
+            got = os.readlink(path) if os.path.islink(path) else text_of(path)
+            check("%s: %s" % (name, kind), p.returncode == 0 and got == want, (got, p.stdout, p.stderr))
 
 
 def one_environment(work, script):

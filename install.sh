@@ -1079,10 +1079,15 @@ if [ -f "$tmp/$OPENCODE" ]; then  # OpenCode takes a plugin as a folder
 fi
 # As START in the client: Python compiles a program that it is given by its path anew each time, which takes longer than most commands.
 start="import sys,os,_frozen_importlib_external as f;del sys.argv[0];__file__=sys.argv[0];sys.path[0]=sys.path[0] or os.path.dirname(__file__);exec(f.SourceFileLoader('__main__',__file__).get_code('__main__'))"
+# A path in the command is one literal word for /bin/sh, even when the home folder's name has quotes or a dollar sign.
+literal() {
+    local apostrophe="'\\''"
+    printf "'%s'" "${1//\'/$apostrophe}"
+}
 cat > "$new_command" <<EOF || die "the command could not be written to $BIN_DIR. $unchanged"
 #!/bin/sh
 # Currents client, installed by install.sh: its own Python environment, and the node binary beside it on PATH.
-PATH="$BIN_DIR:\$PATH" exec "$venv/bin/python" -I -c "$start" "$SHARE/currents.py" "\$@"
+PATH=$(literal "$BIN_DIR"):"\$PATH" exec $(literal "$venv/bin/python") -I -c "$start" $(literal "$SHARE/currents.py") "\$@"
 EOF
 chmod 755 "$new_command"
 # The program has to run here before it takes the place of the one that does.
@@ -1132,17 +1137,19 @@ for f in "$BIN_DIR/islandmail" "$BIN_DIR/islandmail-node" "$HOME/.islandmail" "$
     if [ -e "$f" ] || [ -L "$f" ]; then before=1; fi
 done
 [ "$old_or_new" = currents ] || before=1
-f="$BIN_DIR/islandmail-node"
-if [ -z "$before" ]; then :
-elif [ ! -L "$f" ] || [ "$(readlink "$f")" = currents-node ]; then
-    ln -sf currents-node "$f.new" && mv -f "$f.new" "$f"
-fi
-f="$BIN_DIR/islandmail"
-if [ -z "$before" ]; then :
-elif [ -L "$f" ] && [ "$(readlink "$f")" != currents ] || [ -f "$f" ] && [ ! -L "$f" ] && ! grep -qs 'installed by install.sh' "$f"; then
+old_command() {
+    local f="$BIN_DIR/$1"
+    if [ -L "$f" ]; then
+        [ "$(readlink "$f")" != "$2" ] || return 0
+    elif [ ! -e "$f" ] || { [ -f "$f" ] && LC_ALL=C grep -aFqs "$3" "$f"; }; then
+        ln -sf "$2" "$f.new" && mv -f "$f.new" "$f"
+        return
+    fi
     say "note: $f is not the installer's, so it stays as it is"
-else
-    ln -sf currents "$f.new" && mv -f "$f.new" "$f"
+}
+if [ -n "$before" ]; then
+    old_command islandmail-node currents-node 'islandmail-node keygen SEED_FILE'
+    old_command islandmail currents 'installed by install.sh'
 fi
 
 # Hooks, scripts and open sessions of an install under the old name go on by its paths, with this version.
@@ -1168,8 +1175,8 @@ case ":$PATH:" in
             */bash) if [ "$os" = Darwin ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
             *) rc="$HOME/.profile" ;;
         esac
-        if ! grep -qs "$BIN_DIR" "$rc"; then
-            printf '\n# Added by the currents installer\nexport PATH="%s:$PATH"\n' "$BIN_DIR" >> "$rc"
+        if ! grep -Fqs -e "$BIN_DIR" -e 'export PATH="$HOME/.local/bin:$PATH"' "$rc"; then
+            printf '\n# Added by the currents installer\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
             say "added $BIN_DIR to PATH in $rc (new shells)"
         fi
         run=$(printf %q "$BIN_DIR/currents") ;;

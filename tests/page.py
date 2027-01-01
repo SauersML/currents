@@ -1286,7 +1286,7 @@ def for_eye_and_ear(d):
     got = d.js("[...document.querySelectorAll('.filesbtn, .title .sub')].map(e => e.getBoundingClientRect().height)")
     check("on a phone what can be pressed above the letters is large enough for a finger", got and min(got) >= 24, got)
     d.size()
-    side = "[document.getElementById('side').getAttribute('role'), [...document.querySelectorAll('main, [role=main]')].filter(e => e.offsetWidth).length]"
+    side = "[document.querySelector('.side').getAttribute('role'), [...document.querySelectorAll('main, [role=main]')].filter(e => e.offsetWidth).length]"
     got = []
     for w, touch, leave in ((1200, False, False), (390, True, False), (390, True, True), (1200, False, False)):
         d.size(w, 800, touch)

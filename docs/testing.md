@@ -10,7 +10,7 @@
 | The newest versions of the agents' programs, which change by the week | Mondays, and by hand | `agents.yml` |
 | Made-up bytes for whatever reads what comes from outside | every night, and by hand | `fuzz.yml` |
 | Known faults in the packages used | every day, and when they change | `audit.yml` |
-| A published release through its installers | when it is published | `install-release.yml` |
+| A published release through its installers | when it is published, and by hand | `install-release.yml` |
 | Another agent's tool server in a Connectome host | by hand | `friend.yml` |
 
 A build runs in parts, each on a machine of its own. It is green only when the parts together are every suite and every Rust test, once

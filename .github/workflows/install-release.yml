@@ -10,6 +10,11 @@ on:
       tag:
         description: The latest release's tag, such as v0.5.1
         required: true
+      systems:
+        description: "Which systems, as in build.yml: the Macs are few and shared"
+        type: choice
+        options: [all, linux, linux and windows]
+        default: all
 
 permissions:
   contents: read
@@ -20,7 +25,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-latest]
+        # A publication names no systems and takes all.
+        os: >-
+          ${{ fromJSON(inputs.systems == 'linux' && '["ubuntu-22.04", "ubuntu-22.04-arm"]'
+          || inputs.systems == 'linux and windows' && '["ubuntu-22.04", "ubuntu-22.04-arm", "windows-latest"]'
+          || '["ubuntu-22.04", "ubuntu-22.04-arm", "macos-15", "macos-15-intel", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     env:
       GH_TOKEN: ${{ github.token }}

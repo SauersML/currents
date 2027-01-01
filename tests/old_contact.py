@@ -14,7 +14,7 @@ import socket
 import subprocess
 import time
 
-from two_nodes import check, client_env, free_port, in_use, open_again, report, run_client, suite_args, wait_for
+from two_nodes import check, client_env, free_port, in_use, open_again, report, run, run_client, suite_args, wait_for
 
 HOST = {"moss": "moss", "biscuit": "here", "bun": "here", "pickle": "there", "plum": "there"}
 
@@ -24,7 +24,7 @@ def main():
     ports = {h: (free_port(), free_port(socket.SOCK_DGRAM)) for h in ("moss", "here", "there")}
     runs = {h: (a.old_bin, a.old_client) for h in ports}
     started = []
-    version = run_client(a.old_client, client_env(work, 1), "--version")[1].split()[-1]
+    version = run(a.old_bin, "--version").split()[-1]
     before_notes = tuple(int(n) for n in version.split(".")) < (0, 5, 9)
     print("the older release: %s" % version, flush=True)
 

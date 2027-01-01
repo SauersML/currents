@@ -5249,10 +5249,10 @@ mod tests {
             let (k, p, b) = invited_and_agreed(true, "yes");
             add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
             part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
-            let letter = forged(&p, &b, "pickle", &["bun"], "hello", Mode::Private, "");
+            let letter = forged(&p, &b, "pickle", &["bun"], "pickle/tea", Mode::Private, r#"{"room":"pickle/tea"}"#);
             let ck = letter.open_for([&p.seed]).unwrap().unwrap().ck;
             let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
-            let grant = forged(&p, &b, "pickle", &["biscuit", "bun"], "hello", Mode::Private, &meta);
+            let grant = forged(&p, &b, "pickle", &["biscuit", "bun"], "pickle/tea", Mode::Private, &meta);
             if full { b.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants_due BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap(); }
             assert_eq!(b.ingest(grant).is_err(), full);
             if full { b.store.conn().execute_batch("DROP TRIGGER full").unwrap(); }

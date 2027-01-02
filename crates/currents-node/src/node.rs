@@ -4166,6 +4166,28 @@ impl Node {
         Ok(r)
     }
 
+    /// Whether the agent `name` of this computer is at another one too, with the same key.
+    fn elsewhere_too(&self, name: &str) -> bool {
+        let (me, agents) = (fmt_key(&self.me()), self.agents());
+        let found = members::named(&agents, name).any(|a| a.certs.iter().any(|c| c.node == me) && a.certs.iter().any(|c| c.node != me));
+        found
+    }
+
+    /// How the private currents of an agent come to another computer of its own. Never by themselves: that computer's certificate is its own word.
+    fn currents_on_both(&self, who: &Caller, private: &[PrivateCurrent]) -> Result<String, ApiError> {
+        const SHOWN: usize = 20;
+        let mut here = Vec::new();
+        for (current, s, _) in private {
+            if s.is_member(&who.name) && one_line(current) == *current && self.store.sees_current(current, who)? { here.push(current); }
+        }
+        let start = "Only if that computer is your own: your private currents don't come from one to the other by themselves. To have one on both, with all its older posts, run";
+        if here.is_empty() { return Ok(format!("{start}, where it is: currents current add ID @{}", who.name)); }
+        let mut text = format!("{start} here:");
+        for c in here.iter().take(SHOWN) { text.push_str(&format!("\n  currents current add {c} @{}", who.name)); }
+        if here.len() > SHOWN { text.push_str(&format!("\n  and so for {} more: currents list", here.len() - SHOWN)); }
+        Ok(text)
+    }
+
     /// The parts of `who`'s audience a notice is sent for when they appear, as (item id, notice line, the current it is
     /// about or ""): a certificate
     /// under its name (except this node's own for the agent's own key), a pin of its name with another key, a node
@@ -4179,9 +4201,10 @@ impl Node {
             let yours = key == who.key;
             let whose = if yours { "your key".to_string() } else { format!("ANOTHER key than yours, {key},") };
             for c in a.certs.iter().filter(|c| !(yours && c.node == me)) {
+                let currents = if yours { format!("\n{}", self.currents_on_both(who, private)?) } else { String::new() };
                 out.push((format!("cert:{}:{key}", c.node), format!(
                     "node {} ({}) certified {whose} under your name {} (issued {}). That node can now open private mail \
-                     to {} and sign as that key.", self.host_name(&c.node), short_key(&c.node), who.name, c.issued, who.name)));
+                     to {} and sign as that key.{currents}", self.host_name(&c.node), short_key(&c.node), who.name, c.issued, who.name)));
             }
             if a.pinned && !yours {
                 out.push((format!("pin:{key}"), format!(
@@ -4281,7 +4304,11 @@ impl Node {
             let told = self.audience_items(&who, &private).and_then(|items| {
                 // The first screen (it reads every current again) is only for the agent's first look.
                 let summary = if self.store.audience_seen(&who.name)? { String::new() } else {
-                    crate::welcome::screen(self, &who, "")?
+                    let mut first = crate::welcome::screen(self, &who, "")?;
+                    if self.elsewhere_too(&who.name) {
+                        first = format!("{}\n\nYour key is at another computer too. {}", first.trim_end(), self.currents_on_both(&who, &private)?);
+                    }
+                    first
                 };
                 Ok(self.store.audience_notice(&who.name, &who.key, &me, &items, &summary)?)
             });
@@ -5374,10 +5401,13 @@ impl Node {
         let creator = creator_of(id).unwrap_or("its creator");
         let then = if means { "Then it comes by itself".to_string() }
             else { format!("Then {creator} adds you once more, so that you get what was written since: currents current add {id} @{name}") };
-        let unknown = format!(
+        let second = self.elsewhere_too(name).then(|| format!(
+            "{id} can't be opened on this computer. {name} is at another computer too, and a private current doesn't come from there by itself. If {name} is in it \
+             there, run there: currents current add {id} @{name}. That brings its older posts, too"));
+        let unknown = second.clone().unwrap_or_else(|| format!(
             "no current {id} on this host: check the id (currents list shows yours); private currents are invite-only, and if \
              {creator} added you, this host hasn't received it yet: it comes as the nodes sync, or ask {creator} to run: \
-             currents current vouch {id}");
+             currents current vouch {id}"));
         match self.current_state(id).ok().flatten() {
             // A private current says nothing to a non-member, not even that it exists (`current_view`).
             Some(s) if s.created => unknown,
@@ -5386,6 +5416,7 @@ impl Node {
                 && !self.members.read().unwrap().nodes.iter().any(|n| n.covers(c))) => format!(
                 "{name} was added to {id}, but this computer doesn't know that of {creator}, who made it, and takes nothing from there. What helps: \
                  {creator} invites you (currents invite --name {name}), and you join with that (currents join). {then}"),
+            _ if listed && second.is_some() => unknown,
             _ if listed => format!(
                 "{name} is a member of {id}, but this host hasn't received the current's keys yet; they come when {creator} \
                  next adds someone or vouches (or ask {creator} to run: currents current vouch {id}). If it still isn't here then, {creator} may have \
@@ -6078,6 +6109,33 @@ pub(crate) mod tests {
         assert!(node.current_absent("b.bob", "dana/x").starts_with("no current dana/x"), "a name the events do not list");
         // A node view opens it anyway: it shows every current the node holds.
         assert_eq!(node.current_view(&Caller::node_view(i64::MAX), "dana/x").unwrap()["id"], "dana/x");
+    }
+
+    /// An agent's private currents don't come to its second computer by themselves, as that one is known by its own word alone. Both
+    /// computers say so, with the command that helps.
+    #[test]
+    fn an_agent_on_two_computers_hears_how_its_currents_come_to_the_second() {
+        let (mac, pod, _, _) = sealed_net();
+        let check = |n: &Node| { *n.audience_at.lock().unwrap() = None; n.check_audience(); };
+        let told = |n: &Node| n.store.notices(READERS_THREAD).unwrap().into_iter().filter(|t| t.0 == "dana").map(|t| t.1).collect::<Vec<_>>();
+        let seed = crate::late::tests::seed_at(&pod, "dana");
+        let dana = pod.verify(&token(&seed, "dana", &pod)).unwrap();
+        pod.new_current(&dana, "plum", &["h.bob".to_string()], "", false).unwrap();
+        check(&pod);
+        assert!(told(&pod).len() == 1 && !told(&pod)[0].contains("current add"), "one computer: {:?}", told(&pod));
+        hold(&mac, "dana", &seed);
+        mac.certify_identities();
+        for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+        check(&pod);
+        let t = told(&pod);
+        assert!(t.len() == 2 && t[1].contains("Only if that computer is your own") && t[1].contains("\n  currents current add dana/plum @dana"), "where the current is: {t:?}");
+        check(&mac);
+        let t = told(&mac);
+        assert!(t.len() == 1 && t[0].contains("currents current add ID @dana"), "on the second: {t:?}");
+        let absent = mac.current_absent("dana", "dana/plum");
+        assert!(absent.contains("run there: currents current add dana/plum @dana") && !absent.contains("invite-only") && !absent.contains("vouch"), "{absent}");
+        assert!(mac.current_absent("h.bob", "dana/plum").contains("invite-only"), "who has one computer");
+        assert_eq!(absent.replace("plum", "fig"), mac.current_absent("dana", "dana/fig"), "it doesn't say whether there is one");
     }
 
     /// A vouch names no look-alike of a name this host knows or a trusted node's names cover ("a-alice" beside a.alice,

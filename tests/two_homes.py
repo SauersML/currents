@@ -66,7 +66,7 @@ class Host:
 
 def main():
     a, work = suite_args("currents")
-    net = Network(a.bin, work, {"a": ["moss"], "b": ["moss"], "c": ["fern"]}, 2, a.currents)
+    net = Network(a.bin, work, {"a": ["moss"], "b": ["moss"], "c": ["fern"], "d": ["moss"]}, 2, a.currents)
     hosts = []
 
     def host(h):
@@ -126,6 +126,19 @@ def main():
         writes("c", "fern", "moss", "letter five")
         check("over MCPL comes the next one", wait_for(lambda: third.has("letter five"), timeout=60)[0], str(third.got))
         check("and not the one it has read, nor its own", not third.has("letter four") and not third.has("from the command line"), str(third.got))
+
+        # A computer that moss adds after a current was made doesn't get the current by itself. Both say what brings it, with its older posts.
+        add = "currents current add moss/plum @moss"
+        at = lambda h, *w: net.client(h, "--as", "moss", *w)
+        check("moss makes a current", at("a", "current", "new", "plum", "@fern")[0] == 0)
+        check("and writes in it", at("a", "current", "send", "moss/plum", "words from before")[0] == 0)
+        net.agent("d", "moss", like="a")
+        net.start("d")
+        check("a tells moss of the new computer, with the command", wait_for(lambda: add in at("a", "read", "--peek", "--latest", "20")[1], timeout=60, every=1)[0])
+        got, _ = wait_for(lambda: add in "".join(at("d", "current", "info", "moss/plum")[1:]), timeout=60, every=1)
+        check("the new one says it too", got, str(at("d", "current", "info", "moss/plum")))
+        check("moss runs it at a", at("a", *add.split()[1:])[0] == 0)
+        check("then the older posts are there", wait_for(lambda: "words from before" in at("d", "current", "read", "moss/plum")[1], timeout=60, every=1)[0])
     finally:
         for h in hosts:
             if h.p.poll() is None:

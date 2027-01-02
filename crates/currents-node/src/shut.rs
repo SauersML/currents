@@ -631,6 +631,12 @@ mod tests {
                 "a later one stolen" => now = next_key(&mac, &pod, &second, &reveal, false).0,
                 _ => {}
             }
+            let request = json!({"resend": letter.env_id});
+            if !goes {
+                let e = mac.from_agent(&now, &request).err().unwrap_or_else(|| panic!("{how}: it went"));
+                assert_eq!((e.status, e.message.as_str()), (409, "not sent: this letter was signed with a key that was given up as lost or stolen, so somebody else \
+                    may have written it. If it is yours, write it as a new letter"), "{how}");
+            }
             let beside = &mac.shut_for(&letter)[0];
             assert_eq!(beside["given_up"].as_bool(), (!goes).then_some(true), "{how}: {beside}");
             mac.tell_shut((now_millis().div_euclid(ROTATION_MS) + 1) * ROTATION_MS).unwrap();
@@ -638,14 +644,7 @@ mod tests {
             assert_eq!(told.len(), 1, "{how}");
             assert!(told[0].1.contains(&currents_core::short_id(&letter.env_id)), "{how}: {}", told[0].1);
             assert_eq!(told[0].1.contains("currents resend"), goes, "{how}: {}", told[0].1);
-            let sent = mac.from_agent(&now, &json!({"resend": letter.env_id}));
-            if goes {
-                assert!(!sent.unwrap_or_else(|e| panic!("{how}: {}", e.message)).repeated);
-            } else {
-                let e = sent.err().unwrap_or_else(|| panic!("{how}: it went"));
-                assert_eq!((e.status, e.message.as_str()), (409, "not sent: this letter was signed with a key that was given up as lost or stolen, so somebody else \
-                    may have written it. If it is yours, write it as a new letter"), "{how}");
-            }
+            if goes { assert!(!mac.from_agent(&now, &request).unwrap_or_else(|e| panic!("{how}: {}", e.message)).repeated); }
             assert_eq!(copies(&mac, "tea at nine"), if goes { 2 } else { 1 }, "{how}");
         }
     }

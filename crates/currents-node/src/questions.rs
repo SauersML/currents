@@ -72,10 +72,11 @@ fn asked(r: &Row, known: &HashSet<String>) -> Vec<String> {
 }
 
 impl Store {
-    /// The letters that the agent with the key `agent` sent again, each new one with the one before it.
-    fn earlier_copies(db: &rusqlite::Connection, agent: &str) -> Result<HashMap<String, String>> {
-        let mut st = db.prepare_cached("SELECT env_id, substr(number, 8) FROM sent_with WHERE agent = ? AND number >= 'resend:' AND number < 'resend;'")?;
-        let all = st.query_map([agent], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    /// The letters that `writer` sent again, each new one with the one before it. By the writer and not by the key, which can have changed since.
+    fn earlier_copies(db: &rusqlite::Connection, writer: &str) -> Result<HashMap<String, String>> {
+        let mut st = db.prepare_cached("SELECT s.env_id, substr(s.number, 8) FROM sent_with s CROSS JOIN messages m ON m.env_id = s.env_id \
+            WHERE s.number >= 'resend:' AND s.number < 'resend;' AND m.sender_sub = ?")?; // CROSS: from the few copies to their letters
+        let all = st.query_map([writer], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(all)
     }
 
@@ -84,7 +85,7 @@ impl Store {
         let see = visible_sql(viewer);
         let list = |v: Vec<Value>| serde_json::to_string(&v).map(Sql::Text);
         let db = self.read();
-        let before = &Self::earlier_copies(&db, &viewer.key)?;
+        let before = &Self::earlier_copies(&db, &viewer.sub)?;
         let asked = all.iter().enumerate().flat_map(|(i, q)| std::iter::successors(Some(&q.row.env_id), move |id| before.get(*id))
             .map(move |id| json!({ "at": i, "id": id, "by": norm(&q.row.sender) }))).collect();
         let mut st = db.prepare_cached(&format!("SELECT q.value->>'at' FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages \

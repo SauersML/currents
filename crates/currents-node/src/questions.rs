@@ -283,16 +283,16 @@ mod tests {
         let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
         let k: &[&str] = &[&key];
         let open = || node.questions(&me, Side::Mine, None).unwrap().into_iter().map(|q| q.row.env_id).collect::<Vec<_>>();
-        let again = |old: &str, new: &str, ago: i64| {
+        let again = |old: &str, new: &str, ago: i64, agent: &str| {
             letter(&node, new, ago, "mail", ("a.alice", "moss"), "Who steers?", None, k);
             node.store.conn().execute("INSERT INTO sent_with (agent, number, what, env_id, at) VALUES (?, ?, '', ?, ?)",
-                                      rusqlite::params![key, crate::shut::again_number(old), new, now_millis()]).unwrap();
+                                      rusqlite::params![agent, crate::shut::again_number(old), new, now_millis()]).unwrap();
         };
         letter(&node, "first", 60, "mail", ("a.alice", "moss"), "Who steers?", None, k);
         // It had not opened there: what came before the second copy and names no letter is about something else.
         letter(&node, "else", 55, "mail", ("moss", "a.alice"), "Good morning", None, k);
-        again("first", "second", 50);
-        again("second", "third", 40);
+        again("first", "second", 50, "ed25519:the key that alice had before");
+        again("second", "third", 40, &key);
         letter(&node, "own", 35, "mail", ("a.alice", "moss"), "I mean the boat", Some("first"), k);
         letter(&node, "receipt", 34, "receipt", ("moss", "a.alice"), "yes", Some("first"), k);
         assert_eq!(open(), ["third"]);

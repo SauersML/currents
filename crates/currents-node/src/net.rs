@@ -2168,6 +2168,10 @@ fn take(node: &Node, env: Envelope, source: &str) -> Option<Arc<crate::store::Ro
 pub(crate) fn take_in_order(node: &Node, mut envs: Vec<Envelope>, source: &str) -> usize {
     envs.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
     let _one = node.storing.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = node.look_for_own(&envs) {
+        tracing::warn!("{} letters from {source} are left for the next exchange, as it can't be noted that this node lacks one of its own: {e:#}", envs.len());
+        return 0;
+    }
     envs.into_iter().filter_map(|e| take(node, e, source)).count()
 }
 

@@ -3183,18 +3183,24 @@ impl Node {
     /// A replicated envelope. Ok(None): already here. Err: refused (bad signature, token, member, shape).
     pub fn ingest(&self, env: Envelope) -> Result<Option<Arc<Row>>> { self.ingest_with(env, None) }
 
+    /// Whether its writer's node signed ENV, and its time has come.
+    pub(crate) fn proven(&self, env: &Envelope, members: &MemberList) -> Result<()> {
+        // Its own frame first: only what is proven may be put off for every peer, a date still to come included.
+        env.check_frame(members, now_millis().max(env.ts_ms())).map_err(|e| e.context(OneCopy::Unproven))?;
+        let due = env.ts_ms() - currents_core::envelope::FUTURE_SKEW_MS;
+        if due > now_millis() {
+            return Err(anyhow::Error::from(Deferred(due)).context("dated ahead"));
+        }
+        Ok(())
+    }
+
     /// `ingest`, with the content key of a change of a current from a peer (`put_back`), for one that nothing here opens.
     pub(crate) fn ingest_with(&self, env: Envelope, ck: Option<&[u8; 32]>) -> Result<Option<Arc<Row>>> {
         if self.store.has(&env.id)? {
             return Ok(None);
         }
         let members = self.members.read().unwrap().clone();
-        // Its own frame first: only what is proven may be put off for every peer, a date still to come included.
-        env.check_frame(&members, now_millis().max(env.ts_ms())).map_err(|e| e.context(OneCopy::Unproven))?;
-        let due = env.ts_ms() - currents_core::envelope::FUTURE_SKEW_MS;
-        if due > now_millis() {
-            return Err(anyhow::Error::from(Deferred(due)).context("dated ahead"));
-        }
+        self.proven(&env, &members)?;
         if parse_key(&env.node)? == self.me() { self.own_envelope(&env)?; }
         let standing = self.standing(&env)?;
         let writer = parse_key(&env.node)?;

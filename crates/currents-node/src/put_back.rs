@@ -454,6 +454,16 @@ impl Node {
         self.sign(&format!("envelope:{}", env.id))
     }
 
+    /// Notes the sign for letters of this node among `envs` that it lacks. Before any of them is stored: a post that is written between two
+    /// of the changes in them would go out by a list that is half old and half new.
+    pub(crate) fn look_for_own(&self, envs: &[Envelope]) -> Result<()> {
+        let (me, members) = (self.me(), self.members.read().unwrap().clone());
+        for env in envs.iter().filter(|e| currents_core::keys::parse_key(&e.node).is_ok_and(|k| k == me)) {
+            if !self.store.has(&env.id)? && self.proven(env, &members).is_ok() { self.own_envelope(env)?; }
+        }
+        Ok(())
+    }
+
     /// `peer` gets this node's key of the current interval now, or has it. Not called while there is none yet.
     pub(crate) fn key_goes_to(&self, peer: &PublicKey) {
         self.own_key_given.lock().unwrap().insert(*peer, now_millis());

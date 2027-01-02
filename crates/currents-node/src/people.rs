@@ -527,6 +527,11 @@ fn ended_by(db: &Connection, node: &str, them: &str) -> Result<HashSet<String>> 
     Ok(rows)
 }
 
+/// Whether an agent here has an ended contact with `them` at the computer `key`, as `ended_by` says.
+pub(crate) fn has_ended(node: &Node, key: &str, them: &str) -> Result<bool> {
+    Ok(!ended_by(&node.store.read(), &fmt_key(&currents_core::keys::parse_key(key)?), them)?.is_empty())
+}
+
 /// What the guest `scope`, the computer `node`, may do in a letter from `from`: what a contact added counts for its two agents.
 pub(crate) fn narrow(node: &Node, key: &str, from: &str, scope: &mut Scope) -> Result<()> {
     let list = node.members.read().unwrap().clone();

@@ -5130,7 +5130,8 @@ impl Node {
         let mut taken = 0;
         for (row, id) in self.store.grants_again(GRANTS_PER_ROUND)? {
             match self.retake(&id, true) {
-                Ok(()) => { self.store.grant_taken(&id)?; taken += 1; }
+                Ok(true) => { self.store.grant_taken(&id)?; taken += 1; }
+                Ok(false) => self.store.grant_failed(row)?,
                 Err(e) => {
                     tracing::warn!("the key grant in row {row}, which isn't taken yet: {e:#}");
                     self.store.grant_failed(row)?;
@@ -5145,10 +5146,11 @@ impl Node {
     fn retake_older_grants(&self) -> Result<usize> {
         let next = self.store.older_grants(GRANTS_PER_ROUND)?;
         for (row, id) in &next {
-            if let Err(e) = self.retake(id, true) {
+            let taken = self.retake(id, true).unwrap_or_else(|e| {
                 tracing::warn!("the key grant in row {row}, from before this version: {e:#}");
-                self.store.grant_again(*row)?;
-            }
+                false
+            });
+            if !taken { self.store.grant_again(*row)?; }
             self.store.older_looked_at(*row)?;
         }
         Ok(next.len())
@@ -5197,27 +5199,28 @@ impl Node {
     /// mail (`stored_cut`).
     fn retake_grant(&self, row: i64) -> Result<()> {
         if let Some(id) = self.store.untaken_grant(row)? {
-            self.retake(&id, true)?;
-            return self.store.grant_taken(&id);
+            return if self.retake(&id, true)? { self.store.grant_taken(&id) } else { self.store.grant_failed(row) };
         }
         let Some(id) = self.store.unused_grant(row)? else { return Ok(()) };
-        self.retake(&id, false)
+        self.retake(&id, false).map(|_| ())
     }
 
-    /// The grant in letter `id`; OPEN: also for what is open here, as somebody else may read that by now.
-    fn retake(&self, id: &str, open: bool) -> Result<()> {
-        let Some(raw) = self.store.envelopes(&[id.to_string()])?.pop() else { return Ok(()) };
-        let Some(ck) = self.store.content_key(id)? else { return Ok(()) };
+    /// The grant in letter `id`; OPEN: also for what is open here, as somebody else may read that by now. False if it can't be taken
+    /// now, as its writer doesn't count here or its key is missing. That may change; an ended contact is final.
+    fn retake(&self, id: &str, open: bool) -> Result<bool> {
+        let Some(raw) = self.store.envelopes(&[id.to_string()])?.pop() else { return Ok(false) };
+        let Some(ck) = self.store.content_key(id)? else { return Ok(false) };
         let env: Envelope = serde_json::from_str(&raw)?;
-        let Ok(mut o) = env.open_with(&ck) else { return Ok(()) };
+        let Ok(mut o) = env.open_with(&ck) else { return Ok(false) };
         let members = self.members.read().unwrap().clone();
         let mut granted = self.store.granted_keys(id)?;
-        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted).is_err() { return Ok(()) }
+        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted).is_err() { return Ok(false) }
         // As on arrival: for nobody who has ended the contact with its writer.
-        if crate::people::check_mail(self, &env, &mut o, &mut granted).is_err() { return Ok(()) }
-        let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(()) };
+        if crate::people::check_mail(self, &env, &mut o, &mut granted).is_err() { return crate::people::has_ended(self, &env.node, &o.header.from) }
+        let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(true) };
         if !open { meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _))))); }
-        self.apply_grant(&env, &o.header, &meta, &self.agents())
+        self.apply_grant(&env, &o.header, &meta, &self.agents())?;
+        Ok(true)
     }
 
     /// Content keys of a private current's messages the caller can read, to re-wrap for a new member (key grants).
@@ -10328,6 +10331,33 @@ pub(crate) mod tests {
         assert!(reads(&pod, "dana.lab", &id));
         let left = || pod.store.read().query_row("SELECT count(*) FROM settings WHERE k LIKE 'grant_again:%'", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(left(), 0, "nothing is left to do");
+    }
+
+    /// A grant isn't taken yet, and for a while its writer doesn't count here, as the trust file lacks its name. Once that is back, whom
+    /// the grant is for reads the letter. So it is for one from before this version.
+    #[test]
+    fn a_grant_waits_while_its_writer_does_not_count() {
+        for older in [false, true] {
+            let (mac, pod, bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            full_disk(&pod, true);
+            assert!(offer(&mac, &pod, "") > 0);
+            full_disk(&pod, false);
+            if older {
+                pod.store.conn().execute_batch("DELETE FROM settings WHERE k LIKE 'grant_again:%';
+                    INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_checked', max(id) FROM messages;
+                    INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_late', max(id) FROM messages").unwrap();
+            }
+            let names = std::mem::take(&mut pod.members.write().unwrap().nodes[0].names);
+            pod.refresh();
+            for _ in 0..3 { while pod.retake_grants().unwrap() > 0 {} }
+            assert!(!reads(&pod, "dana.lab", &id), "older: {older}");
+            pod.members.write().unwrap().nodes[0].names = names;
+            pod.refresh();
+            while pod.retake_grants().unwrap() > 0 {}
+            assert!(reads(&pod, "dana.lab", &id), "older: {older}");
+        }
     }
 
     /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,

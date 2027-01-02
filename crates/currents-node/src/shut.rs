@@ -438,4 +438,83 @@ mod tests {
         assert!(more.repeated && more.row.env_id == again.row.env_id);
         assert_eq!(copies(), 2);
     }
+
+    /// What `write` wrote, after the pod showed a second key for that time and then its next one: now it can be sent again.
+    fn may_be_shut(mac: &Node, pod: &Node, write: impl FnOnce() -> Row) -> Row {
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let key = |epoch| NodeHybridKey::issue(&pod.seed, &network, epoch, &Seed::generate());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.store.remember_hybrid_key(&key(epoch)).unwrap();
+        let row = write();
+        assert!(mac.store.remember_hybrid_key(&key(epoch)).is_err());
+        mac.store.remember_hybrid_key(&key(epoch + 1)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        row
+    }
+
+    fn copies(mac: &Node, text: &str) -> i64 {
+        mac.store.conn().query_row("SELECT count(*) FROM messages WHERE text = ?", [text], |r| r.get(0)).unwrap()
+    }
+
+    /// The readers are the same, and the writer is the same agent: a new key of theirs is in the way of nothing.
+    #[test]
+    fn a_writer_with_a_new_key_sends_a_letter_again() {
+        let (mac, pod, _, bob) = sealed_net();
+        let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row);
+        let renewed = crate::late::tests::new_key(&mac, &pod, now_millis() as u64, true);
+        let request = json!({"resend": letter.env_id});
+        let again = mac.from_agent(&renewed, &request).unwrap_or_else(|e| panic!("it goes: {}", e.message));
+        assert!(!again.repeated && again.row.env_id != letter.env_id);
+        let audience = |env: &str| mac.store.audiences(&[env]).unwrap().remove(env).unwrap().into_iter().collect::<BTreeSet<_>>();
+        let (old, new) = (audience(&letter.env_id), audience(&again.row.env_id));
+        assert_eq!(old.difference(&new).collect::<Vec<_>>(), [&bob.key]);
+        assert_eq!(new.difference(&old).collect::<Vec<_>>(), [&renewed.key]);
+        // The old letter says so, and it goes once.
+        assert_eq!(mac.shut_for(&letter)[0]["again"]["id"], json!(currents_core::short_id(&again.row.env_id)));
+        let more = mac.from_agent(&renewed, &request).unwrap();
+        assert!(more.repeated && more.row.env_id == again.row.env_id);
+        assert_eq!(copies(&mac, "tea at nine"), 2);
+    }
+
+    /// Who has the name of the writer, with a key that no log of the writer's leads to, isn't the writer, even if they can read the letter.
+    #[test]
+    fn who_only_has_the_writers_name_sends_nothing_again() {
+        let (mac, pod, _, bob) = sealed_net();
+        let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row);
+        let first = currents_core::keys::parse_key(&bob.key).unwrap();
+        mac.take_revocation(&currents_core::cert::Revocation::sign(&mac.seed, None, "h.bob", &first, &currents_core::now_ts())).unwrap();
+        mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        hold(&mac, "h.bob", &Seed::generate());
+        mac.certify_identities();
+        let other = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
+        assert!(other.key != bob.key && other.sub == bob.sub);
+        mac.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, '', 'grant', ?)",
+                                 [&letter.env_id, &other.key, &letter.thread]).unwrap();
+        assert!(crate::api::resolve(&mac, &letter.env_id, &other).is_ok(), "it reads the letter");
+        let e = mac.from_agent(&other, &json!({"resend": letter.env_id})).err().expect("not the writer");
+        assert!(e.status == 409 && e.message.contains("only your own"), "{}", e.message);
+        assert_eq!(copies(&mac, "tea at nine"), 1);
+    }
+
+    /// Who was taken out of the current in between gets no second copy, also if the writer has a new key since.
+    #[test]
+    fn who_was_taken_out_since_gets_no_second_copy() {
+        for renewed in [false, true] {
+            let (mac, pod, _, mut bob) = sealed_net();
+            hold(&mac, "h.heron", &Seed::generate());
+            mac.certify_identities();
+            let post = may_be_shut(&mac, &pod, || {
+                mac.new_current(&bob, "plan", &["dana".into(), "h.heron".into()], "", false).unwrap();
+                mac.current_send(&bob, "h.bob/plan", json!({"text": "tea at nine"}), None).unwrap().row
+            });
+            mac.current_op(&bob, &json!({"op": "remove", "current": "h.bob/plan", "members": ["h.heron"]})).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if renewed { bob = crate::late::tests::new_key(&mac, &pod, now_millis() as u64, true); }
+            let e = mac.from_agent(&bob, &json!({"resend": post.env_id})).err().expect("the readers have changed");
+            assert!(e.status == 409 && e.message.contains("has changed"), "{}", e.message);
+            assert_eq!(copies(&mac, "tea at nine"), 1);
+        }
+    }
 }

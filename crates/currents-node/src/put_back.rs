@@ -1610,6 +1610,47 @@ mod tests {
         assert_eq!(mac.asks_for_changes(&pod.me()).unwrap(), None);
     }
 
+    /// Letters are stored oldest first, and a letter of its own that this node lacks is often the last. Were it only noticed then, a post
+    /// written in between would go to those whose removal comes a moment later.
+    #[test]
+    fn a_letter_of_its_own_among_others_is_noticed_before_any_of_them_is_stored() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        for n in ["h.carol", "h.wren"] { crate::node::tests::hold(&mac, n, &Seed::generate()); }
+        mac.certify_identities();
+        for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+        for r in mac.kem_records(None) { pod.store.put_identity_kem(&r, false).unwrap(); }
+        let dana = pod.caller_for_tests("dana");
+        let env = |n: &Node, id: &str| -> Envelope { serde_json::from_str(&n.store.env_state(id).unwrap().unwrap().0).unwrap() };
+        let change = |text: &str, e: Event| {
+            let row = pod.current_send(&dana, "dana/plum", json!({ "text": text }), Some(&e)).unwrap().row;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            env(&pod, &row.env_id)
+        };
+        let made = change("made", Event::Create { private: true, history: Default::default(), topic: String::new(), members: vec!["h.bob".into(), "h.carol".into(), "h.wren".into()] });
+        crate::net::take_in_order(&mac, vec![made], "pod");
+        let out = ["h.carol", "h.wren"].map(|n| change("out", Event::Remove { members: vec![n.into()] }));
+        // Written after the copy, so the copy lacks it, and the others have it.
+        let lost = mac.current_send(&bob, "dana/plum", json!({ "text": "after the copy" }), None).unwrap().row;
+        let own = env(&mac, &lost.env_id);
+        crate::net::take_in_order(&mac, vec![own.clone()], "pod");
+        assert_eq!(mac.store.put_back_last().unwrap(), None, "it is here");
+        mac.store.conn().execute("DELETE FROM messages WHERE env_id = ?", [&lost.env_id]).unwrap();
+        let mut made_up = own.clone();
+        made_up.ts = currents_core::ts_from_millis(own.ts_ms() + 1);
+        crate::net::take_in_order(&mac, vec![made_up], "pod");
+        assert_eq!(mac.store.put_back_last().unwrap(), None, "this node didn't sign it");
+        // How many signs there were when each letter was stored.
+        mac.store.conn().execute_batch("CREATE TABLE seen (env_id TEXT, signs INTEGER); CREATE TRIGGER seen_in AFTER INSERT ON messages BEGIN \
+            INSERT INTO seen VALUES (NEW.env_id, (SELECT count(*) FROM put_back WHERE current IS NULL)); END;").unwrap();
+        let ids = out.clone().map(|e| e.id);
+        crate::net::take_in_order(&mac, out.into_iter().chain([own]).collect(), "pod");
+        let members = mac.current_state("dana/plum").unwrap().unwrap();
+        assert!(members.is_member("h.bob") && !members.is_member("h.carol") && !members.is_member("h.wren"));
+        let signs = ids.map(|id| mac.store.conn().query_row("SELECT signs FROM seen WHERE env_id = ?", [id], |r| r.get::<_, i64>(0)).unwrap());
+        assert_eq!(signs, [1, 1], "the sign is there before the first removal counts");
+        assert_eq!(mac.current_send(&bob, "dana/plum", json!({ "text": "is it held" }), None).err().expect("held").status, 409);
+    }
+
     #[test]
     fn which_shut_letters_ask_again() {
         let (mac, pod, _ops, _bob) = sealed_net();

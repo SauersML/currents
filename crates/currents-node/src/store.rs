@@ -297,6 +297,7 @@ pub struct Row {
 }
 
 /// That AGENT (normalized) has a letter ("delivered") or saw it ("read").
+#[derive(Debug, Clone)]
 pub struct Receipt {
     pub of: String,
     pub agent: String,
@@ -346,6 +347,8 @@ pub struct Extra {
     pub held: Option<crate::held::Waits>,
     /// The number its agent gave it, which goes into no letter.
     pub number: Option<Number>,
+    /// The receipts that are owed for it from the start.
+    pub receipts: Vec<Receipt>,
     /// On a private send, the set of lost keys must not have rotated while sealing.
     pub shut_version: Option<u64>,
 }
@@ -1132,6 +1135,36 @@ fn audience(h: &Header, extra: &Extra) -> Result<String> {
     Ok(serde_json::to_string(&h.audience.iter().filter(|k| !extra.hide.contains(k)).collect::<Vec<_>>())?)
 }
 
+/// Writes these receipts down, each where it goes. Those that are there stay as they are.
+fn write_receipts<'a>(db: &Connection, all: impl Iterator<Item = &'a Receipt> + Clone) -> Result<()> {
+    let now = currents_core::now_millis();
+    if all.clone().any(|r| r.to == ReceiptTo::Unknown) {
+        db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
+    }
+    for r in all {
+        match r.to {
+            ReceiptTo::Here => {
+                let (delivered, read) = if r.kind == "read" { (None, Some(&r.at)) } else { (Some(&r.at), None) };
+                db.prepare_cached("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
+                    SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)")?
+                    .execute(params![r.of, r.agent, r.node, delivered, read])?;
+                db.prepare_cached("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen")?
+                    .execute(params![r.node, now])?;
+                db.prepare_cached("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)")?.execute(params![r.node, now])?;
+            }
+            ReceiptTo::Fetched => {
+                db.prepare_cached("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)")?
+                    .execute(params![r.of, r.agent, r.kind, r.node, r.at, now])?;
+            }
+            ReceiptTo::Unknown => {
+                db.prepare_cached("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)")?
+                    .execute(params![r.of, r.agent, r.kind, r.node, now])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Keeps the envelope JSON of the row just inserted (`envelopes`).
 fn put_envelope(db: &Connection, json: &str) -> Result<()> {
     db.execute("INSERT INTO envelopes (id, env) VALUES (?, ?)", params![db.last_insert_rowid(), json])?;
@@ -1790,6 +1823,8 @@ impl Store {
         if let Some(due) = extra.alarm {
             tx.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env.id, due])?;
         }
+        // In one step with the letter: whoever wrote it would never hear that it arrived, if the computer stopped between the two.
+        if !replay { write_receipts(&tx, extra.receipts.iter())?; }
         // Read before the end of the transaction: an error after it would say "server error" of a letter that is stored.
         let row = if replay { None } else { row_by(&tx, "env_id = ?", params![MAX_TEXT, env.id])? };
         let said = extra.consent.filter(|_| !replay).map(|c| put_consent(&tx, &h.from, c, extra.consent_at.as_deref().unwrap_or(&env.ts)).map(|new| new.then_some(c))).transpose()?.flatten();
@@ -2505,9 +2540,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Numbers are forgotten after a day: nobody tries that long.
+    /// Numbers are forgotten after a day: nobody tries that long. Which letter went again (`shut::again_number`) is known as long as it is here.
     pub fn forget_numbers(&self, now_ms: i64) -> Result<()> {
-        self.conn().execute("DELETE FROM sent_with WHERE at < ?", [now_ms - NUMBER_MS])?;
+        self.conn().execute("DELETE FROM sent_with WHERE at < ? AND (number NOT LIKE 'resend:%' OR substr(number, 8) NOT IN (SELECT env_id FROM messages))", [now_ms - NUMBER_MS])?;
         Ok(())
     }
 
@@ -4705,35 +4740,9 @@ impl Store {
         };
         if new.is_empty() { return Ok(HashSet::new()); }
         let to_fetch = new.iter().filter(|r| r.to == ReceiptTo::Fetched).map(|r| r.node.clone()).collect();
-        let now = currents_core::now_millis();
         let mut db = self.conn();
         let db = db.transaction()?;
-        {
-            if new.iter().any(|r| r.to == ReceiptTo::Unknown) {
-                db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
-            }
-            for r in new {
-                match r.to {
-                    ReceiptTo::Here => {
-                        let (delivered, read) = if r.kind == "read" { (None, Some(&r.at)) } else { (Some(&r.at), None) };
-                        db.prepare_cached("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
-                            SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)")?
-                            .execute(params![r.of, r.agent, r.node, delivered, read])?;
-                        db.prepare_cached("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen")?
-                            .execute(params![r.node, now])?;
-                        db.prepare_cached("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)")?.execute(params![r.node, now])?;
-                    }
-                    ReceiptTo::Fetched => {
-                        db.prepare_cached("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)")?
-                            .execute(params![r.of, r.agent, r.kind, r.node, r.at, now])?;
-                    }
-                    ReceiptTo::Unknown => {
-                        db.prepare_cached("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)")?
-                            .execute(params![r.of, r.agent, r.kind, r.node, now])?;
-                    }
-                }
-            }
-        }
+        write_receipts(&db, new.iter().copied())?;
         db.commit()?;
         Ok(to_fetch)
     }
@@ -4779,9 +4788,19 @@ impl Store {
         db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
                    params![node, currents_core::now_millis()])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)", params![node, currents_core::now_millis()])?;
-        let mut st = db.prepare("DELETE FROM receipts_waiting WHERE node = ? RETURNING of, agent, kind")?;
+        let mut st = db.prepare("SELECT of, agent, kind FROM receipts_waiting WHERE node = ?")?;
         let rows = st.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// These receipts, which waited for what `node` says, don't wait any more: they are kept where they go.
+    pub fn waited_for(&self, node: &str, done: &[(String, String, String)]) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for (of, agent, kind) in done {
+            tx.prepare_cached("DELETE FROM receipts_waiting WHERE node = ? AND of = ? AND agent = ? AND kind = ?")?.execute(params![node, of, agent, kind])?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// Each node that sends receipts, with when it first said so (ms).

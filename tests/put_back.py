@@ -12,6 +12,8 @@ P, OUT = "moss/plum", ("wren", "dana")
 a, work = suite_args("currents")
 # The program of an earlier release, for a computer that hasn't been updated: given in the environment, else that scene isn't played.
 OLD, OLDEST = os.environ.get("CURRENTS_OLD_NODE"), os.environ.get("CURRENTS_OLDEST_NODE")
+# A folder that gets the logs and stores of each scene with a red check, whole: of the work folder only 40 MB stay.
+KEEP = os.environ.get("CURRENTS_PUT_BACK_KEEP")
 CLOCKS, SHIM = sys.platform == "linux", os.path.join(work, "lives.so")
 if CLOCKS:
     subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", SHIM, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lives.c"), "-ldl"], check=True)
@@ -26,6 +28,7 @@ class Scene:
     def __init__(self, name, keys=False, hours=0, open=False, old="", lark=False, release=None, vouched=False, two="", key=""):
         self.name, self.keys, self.hours, self.open, self.old, self.vouched, self.key = name, keys, hours, open, old, vouched, key
         self.who = dict(WHO, **({"e": "lark"} if lark else {}), **({"f": two} if two else {}))
+        self.red, self.began = False, time.monotonic()
         self.dir = os.path.join(work, name.replace(" ", "-").replace(",", ""))
         os.makedirs(os.path.join(self.dir, "home")); os.makedirs(os.path.join(self.dir, "n"))
         self.clock, now = os.path.join(self.dir, "clock"), int(time.time() * 1000)
@@ -52,7 +55,9 @@ class Scene:
         os.replace(self.clock + ".new", self.clock)
 
     def check(self, what, ok, *more):
-        return check("%s: %s" % (self.name, what), ok, *more)
+        now, self.red = time.time(), self.red or not ok
+        at = [time.strftime("%H:%M:%SZ", time.gmtime(x)) for x in (now, now + self.off / 1000)]
+        return check("%s: %s" % (self.name, what), ok, " ".join(["[%s, second %.0f, %s in the nodes' logs]" % (at[0], time.monotonic() - self.began, at[1]), *map(str, more)]))
 
     def cl(self, who, *w):
         return self.net.client(HOST[who], *w, timeout=150, **self.env)
@@ -69,8 +74,8 @@ class Scene:
     def has(self, who, t):
         return t in self.cl(who, "current", "read", "--latest", "90", P)[1] or t in self.cl(who, "read", "--peek", "--latest", "60")[1]
 
-    def members(self, who):
-        out = self.cl(who, "current", "info", P)[1]
+    def members(self, who, h=None):
+        out = self.net.client(h or HOST[who], "current", "info", P, timeout=150, **self.env)[1]
         return {n for n in HOST if n in out.split("members:")[-1].split("new members")[0]}
 
     def begin(self):
@@ -78,6 +83,10 @@ class Scene:
                                            and (self.vouched or "wren" in self.cl("fern", "who")[1]), timeout=90, every=1)[0]
         rc, out = self.cl("moss", "current", "new", "plum", *(["--open"] if self.open else []), "@fern", "@wren", "@dana")
         ok = ok and rc == 0 and wait_for(lambda: self.members("fern") == set(WHO.values()), timeout=60, every=1)[0]
+        if ok and "f" in self.who:  # the second computer of one of them has to have it as well, before anybody writes there
+            n = self.who["f"]
+            there, secs = wait_for(lambda: self.members(n, "f") == set(WHO.values()), timeout=60, every=1)
+            ok = self.check("%s's second computer knows who is in" % n, there, "after %.0f s%s" % (secs, "" if there else ": " + self.net.client("f", "current", "info", P, timeout=150, **self.env)[1]))
         self.send("words for all four")
         return self.check("all four read each other", ok and wait_for(lambda: all(self.has(n, "words for all four") for n in OUT), timeout=60, every=1)[0], out)
 
@@ -140,6 +149,10 @@ class Scene:
         if on:
             b.start()
 
+    def taken_back(self):
+        """What fern was told of letters that went to those who are out."""
+        return "".join(x + "\n" for x in self.told_all("fern").splitlines() if "can't be taken back: " in x)
+
     def nobody_else_reads(self, letters):
         # A held letter is written again, as `send` asks for it, until moss has it.
         for t in letters:
@@ -148,15 +161,21 @@ class Scene:
         time.sleep(10)
         for n in OUT:
             got = [t for t in letters if self.has(n, t)]
-            self.check("%s reads nothing of it" % n, not got, "read: %s" % got)
+            self.check("%s reads nothing of it" % n, not got, "read: %s%s" % (got, "\n" + self.taken_back() + self.cl("fern", "current", "read", "--latest", "6", P)[1] if got else ""))
         self.check("fern's computer knows who is in", self.members("fern") == {"moss", "fern"}, sorted(self.members("fern")))
 
     def run(self, story):
+        self.began = time.monotonic()
         try:
             if self.begin():
                 story(self)
+        except BaseException as e:  # in a thread: without this the suite would end green
+            self.check("played to its end", False, repr(e))
+            raise
         finally:
             self.net.stop()
+            if self.red and KEEP:
+                shutil.copytree(self.net.work, os.path.join(KEEP, os.path.basename(self.dir)), ignore=shutil.ignore_patterns("*.lock", "*.sock"), dirs_exist_ok=True)
 
 
 def came_back(s):
@@ -300,11 +319,27 @@ def nobody_there(s, first="acd"):  # fern writes before its computer has reached
         s.net.nodes[h].start()
     if first != "acd":  # wren's computer is there a minute before the others
         s.check("wren gets that letter", wait_for(lambda: s.has("wren", "while the others were off"), timeout=60, every=2)[0])
-        s.check("the next one is held", wait_for(lambda: s.send("only wren is there")[0] != 0, timeout=30, every=1)[0])
-        s.check("and wren doesn't get it", not s.has("wren", "only wren is there"))
+        tries = []  # other words each time: one from before this computer has noticed anything can go to wren, none after that
+
+        def held():
+            t = "only wren is there, try %d;" % (len(tries) + 1)
+            tries.append((t, *s.send(t)))
+            return tries[-1][1] != 0
+        s.check("the next one is held", wait_for(held, timeout=30, every=1)[0], tries[-1][2])
+        before = len(tries) - 1
+        for _ in range(3):
+            s.check("and so is each after it", held(), tries[-1][2])
         for h in "acd".replace(first, ""):
             s.net.nodes[h].start()
     s.nobody_else_reads(["letter one", "letter two"])
+    if first != "acd":
+        read = [t for t, *_ in tries[before:] if any(s.has(n, t) for n in OUT)]
+        s.check("wren and dana get none of those that were held", not read, read)
+        told = s.taken_back()
+        # "posted ID in moss/plum, private, for dana, moss, wren"
+        untold = [t for t, rc, out in tries[:before] if (any(n in out.split("posted ")[-1] for n in OUT) or any(s.has(n, t) for n in OUT))
+                  and out.split("posted ")[-1][:8] not in told]
+        s.check("fern hears of each that went before", not untold, "%d went before; not told of: %s\n%s" % (before, untold, told))
     got = [n for n in OUT if s.has(n, "while the others were off")]
     print("%s: sent %s, read by %s" % (s.name, rc == 0, got), flush=True)
     s.check("fern hears of the letter that went to them", rc == 0 and got and s.told("fern", "can't be taken back: " + out.split("posted ")[-1][:8]), s.cl("fern", "read", "--peek", "--latest", "4")[1][-1200:])

@@ -411,6 +411,8 @@ pub struct Node {
     pub(crate) own_key_given: Mutex<HashMap<PublicKey, i64>>,
     /// Changes from a peer that opened and don't count here, each with when that was first seen (`put_back`).
     pub(crate) looked_at: Mutex<HashMap<(PublicKey, String), i64>>,
+    /// What is looked at once after an update (`away::begin_exchanges`) failed at the start, and is still to be done.
+    pub(crate) begin_due: std::sync::atomic::AtomicBool,
     pub accepts_pull: Mutex<HashSet<PublicKey>>,
     /// Peers whose sync with this node ends with their question for receipts, which says that it is through: none with receipts off at either end.
     pub(crate) says_end: Mutex<HashSet<PublicKey>>,
@@ -549,6 +551,10 @@ fn sealed_bytes(env: &Envelope) -> usize {
 
 /// A receipt to send: (envelope id, the agent that owes it, "delivered" or "read").
 pub type Owed = (String, String, &'static str);
+
+/// What is owed for some letters: receipts the store keeps, and those that go out as mail, to a node of an older build.
+#[derive(Default)]
+struct Owing { kept: Vec<Receipt>, mailed: Vec<Owed> }
 /// Mail to more readers than this gets no receipts (and no undelivered notice).
 pub const MAX_RECEIPT_READERS: usize = 8;
 pub const RECEIPTS_THREAD: &str = "receipts";
@@ -673,6 +679,7 @@ impl Node {
             pull_due: tokio::sync::Notify::new(),
             own_key_given: Default::default(),
             looked_at: Default::default(),
+            begin_due: Default::default(),
             accepts_pull: Mutex::new(HashSet::new()),
             says_end: Mutex::new(HashSet::new()),
             nudge: tokio::sync::Notify::new(),
@@ -1728,7 +1735,7 @@ impl Node {
             || !self.store.not_out([&r.env_id])?.is_empty() || !self.store.screen_rows(who, std::slice::from_mut(&mut r))?.is_empty() {
             return Err(ApiError::new(409, "not sent: only your own private letters already sent from here can go again"));
         }
-        let n = crate::store::Number { agent: who.key.clone(), number: format!("resend:{}", r.env_id), what: r.env_id.clone() };
+        let n = crate::store::Number { agent: who.key.clone(), number: crate::shut::again_number(&r.env_id), what: r.env_id.clone() };
         if let Some(row) = self.sent_already(who, &n)? { return Ok(self.answered_again(who, row, vec![])); }
         self.ready_to_resend(&r)?;
         let original = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default();
@@ -2214,10 +2221,13 @@ impl Node {
             held: held.map(|h| crate::held::Waits { due: t, ..h }), number, shut_version,
             // Nobody has to wait for that date to withdraw: the no counts here from now on, as of two with one date the no does.
             consent_at: far, ..extra };
+        let now = now_millis();
+        let owing = if bookkeeping { Owing::default() } else { self.owed_from_the_start(&env, &o.header, &v, Some(&text), readers.clone(), &extra, now)? };
+        let extra = crate::store::Extra { receipts: owing.kept, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         if ahead { self.store.note_sent_ahead(&env.id)?; }
-        let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now_millis(), &extra)? {
+        let row = match self.store.insert_with(&env, Some(read), Some(&text), &files_json, readers.as_deref(), now, &extra)? {
             Some(row) => row,
             None if shut_version.is_some_and(|before| before != self.store.shut_version()) => {
                 giveback();
@@ -2241,9 +2251,7 @@ impl Node {
         if says_yes {
             self.audience_again.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if !bookkeeping {
-            self.owe_receipts(std::slice::from_ref(&row), "delivered", None);
-        }
+        self.say_owed(&extra.receipts, owing.mailed);
         let _ = self.events.send(row.id);
         if hold_ms == 0 {
             let _ = self.outbound.try_send(env);
@@ -3578,7 +3586,12 @@ impl Node {
         let read = Read { header: h, v: &v, ck: &o.ck };
         let text = (!screened.gone).then_some(o.body.text.as_str());
         self.store.settle_due(&env.id, &h.audience, &granted.fit)?;
-        let Some(row) = self.store.insert_with(env, Some(read), text, &files_json, readers.as_deref(), now_millis(), &extra)?
+        // Its writer hears of those it was sealed to, not of whom a grant let in.
+        let owe_for = readers.as_deref().map(|r| format!(",{},", r.split(',').filter(|n| !n.is_empty() && sealed_to.contains(&format!(",{n},"))).collect::<Vec<_>>().join(",")));
+        let now = now_millis();
+        let owing = self.owed_from_the_start(env, h, &v, text, owe_for, &extra, now)?;
+        extra.receipts = owing.kept;
+        let Some(row) = self.store.insert_with(env, Some(read), text, &files_json, readers.as_deref(), now, &extra)?
         else {
             return Ok(None);
         };
@@ -3594,10 +3607,7 @@ impl Node {
         }
         self.take_bookkeeping(&row, &meta, &env.node);
         self.settle_reactions(&env.id);
-        // Its writer hears of those it was sealed to, not of whom a grant let in.
-        let mut owed = row.clone();
-        if let Some(r) = &mut owed.readers { *r = format!(",{},", r.split(',').filter(|n| !n.is_empty() && sealed_to.contains(&format!(",{n},"))).collect::<Vec<_>>().join(",")); }
-        self.owe_receipts(std::slice::from_ref(&owed), "delivered", None);
+        self.say_owed(&extra.receipts, owing.mailed);
         let row = Arc::new(row);
         let _ = self.events.send(row.id);
         Ok(Some(row))
@@ -3632,9 +3642,22 @@ impl Node {
         names
     }
 
-    /// Queues the receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
-    /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
-    /// With no room to write, the reader gets the letters all the same; their receipts may be lost, and the sender never learns of it.
+    /// That a letter arrived, for those of this node's agents that READERS names, as `owed_for`: worked out before the letter is stored,
+    /// so that `insert_with` stores both in one step.
+    #[allow(clippy::too_many_arguments)]
+    fn owed_from_the_start(&self, env: &Envelope, h: &Header, v: &currents_core::Verified, text: Option<&str>, readers: Option<String>,
+                           extra: &crate::store::Extra, received: i64) -> Result<Owing> {
+        let row = Row {
+            id: 0, env_id: env.id.clone(), ts: env.ts.clone(), sender: h.from.clone(), sender_sub: v.sender_sub.clone(), recipient: h.to.clone(),
+            thread: h.thread.clone(), mode: h.mode.as_str().into(), text: text.map(|_| String::new()), len: 0, files: "[]".into(), readers,
+            wrapped_to: h.audience.iter().filter(|k| !extra.hide.contains(k)).cloned().collect::<Vec<_>>().join(","),
+            kind: if extra.kind.is_empty() { "mail" } else { extra.kind }.into(), meta: None, mentions: None, reply_to: None, received,
+            writer: env.node.clone(), late: false, local: false,
+        };
+        self.owed_for(std::slice::from_ref(&row), "delivered", None)
+    }
+
+    /// Queues the receipts of `kind` this node's agents owe for `rows` (`owed_for`). With no room to write, the reader gets the letters all the same; their receipts may be lost, and the sender never learns of it.
     pub fn owe_receipts(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) {
         if let Some(w) = reader.filter(|_| kind == "read") {
             if let Err(e) = self.store.note_shown(w, rows) {
@@ -3647,17 +3670,29 @@ impl Node {
                 self.unwritten("mail that waited", &e);
             }
         }
-        if self.opts.no_receipts {
-            return;
+        let owing = self.owed_for(rows, kind, reader).and_then(|o| Ok((self.store.keep_receipts(&o.kept)?, o)));
+        match owing {
+            Ok((new, mut o)) => {
+                o.kept.retain(|r| kind == "delivered" && new.contains(&r.node));
+                self.say_owed(&o.kept, o.mailed);
+            }
+            Err(e) => self.unwritten("receipts", &e),
         }
-        let Ok(since) = self.store.receipts_since() else { return };
-        let off = self.store.receipts_off().unwrap_or_default();
+    }
+
+    /// The receipts of `kind` this node's agents owe for `rows` (only `reader`'s, when given): for mail received
+    /// since this node sends receipts, written by a node that reads them (this one, or one that said so in sync).
+    fn owed_for(&self, rows: &[Row], kind: &'static str, reader: Option<&Caller>) -> Result<Owing> {
+        let mut owed = Owing::default();
+        if self.opts.no_receipts { return Ok(owed); }
+        let since = self.store.receipts_since()?;
+        let off = self.store.receipts_off()?;
         let held_now = || -> HashSet<String> { self.held().into_iter().map(|(n, _)| norm(&n)).collect() };
         let mut held = held_now();
         let mut reloaded = false;
         let me = fmt_key(&self.seed.public());
         let mut capable: Option<HashSet<String>> = None;
-        let (fetches, agents, mut owed) = (self.store.fetches_receipts().unwrap_or_default(), self.agents(), Vec::new());
+        let (fetches, agents) = (self.store.fetches_receipts()?, self.agents());
         for r in rows.iter().filter(|r| r.received >= since && r.text.is_some()) {
             for name in self.receipt_readers(r) {
                 // An agent with receipts off sends no read receipts; delivered ones still go out (a node fact, and
@@ -3674,27 +3709,30 @@ impl Node {
                     held = held_now();
                     if !held.contains(&name) { continue; }
                 }
-                let nodes = capable.get_or_insert_with(|| self.store.receipt_nodes().unwrap_or_default());
+                if capable.is_none() { capable = Some(self.store.receipt_nodes()?); }
+                let writer_reads = r.writer == me || capable.as_ref().is_some_and(|nodes| nodes.contains(&r.writer));
                 let kinds: &[&'static str] = if kind == "read" { &["delivered", "read"] } else { &[kind] };
                 for k in kinds.iter().filter(|k| !(read_off && **k == "read")) {
-                    if r.writer == me || nodes.contains(&r.writer) {
+                    if writer_reads {
                         self.owe(r, &name, k, &fetches, &agents, &mut owed);
                     } else {
-                        owed.push(Receipt { of: r.env_id.clone(), agent: name.clone(), kind: k, node: r.writer.clone(), at: String::new(), to: ReceiptTo::Unknown });
+                        owed.kept.push(Receipt { of: r.env_id.clone(), agent: name.clone(), kind: k, node: r.writer.clone(), at: String::new(), to: ReceiptTo::Unknown });
                     }
                 }
             }
         }
-        match self.store.keep_receipts(&owed) {
-            Ok(nodes) if nodes.is_empty() => {}
-            // Only that letters arrived is said at once: whoever watches the line saw them pass. When somebody reads is not to be seen there,
-            // so that waits for the next sync, with a "delivered" that is written down only now. Nor is anything said where letters wait.
-            Ok(nodes) => if kind == "delivered" && self.opts.send_delay_s == 0 {
-                self.receipts_for.lock().unwrap().extend(nodes.iter().filter_map(|n| parse_key(n).ok()));
-                self.receipts_new.notify_one();
-            }
-            Err(e) => self.unwritten("receipts", &e),
-        }
+        Ok(owed)
+    }
+
+    /// The store has the receipts KEPT now. Only that letters arrived is said at once: whoever watches the line saw them pass. When somebody
+    /// reads is not to be seen there, so that waits for the next sync, with a "delivered" that is written down only then. Nor is anything
+    /// said where letters wait.
+    fn say_owed(&self, kept: &[Receipt], mailed: Vec<Owed>) {
+        for m in mailed { let _ = self.receipt_tx.send(m); }
+        let nodes: Vec<_> = kept.iter().filter(|r| r.to == ReceiptTo::Fetched).filter_map(|r| parse_key(&r.node).ok()).collect();
+        if nodes.is_empty() || self.opts.send_delay_s > 0 { return; }
+        self.receipts_for.lock().unwrap().extend(nodes);
+        self.receipts_new.notify_one();
     }
 
     /// WHAT wasn't written down, and nobody waits for it: a line in the log, but only one for a full disk.
@@ -3707,13 +3745,22 @@ impl Node {
         match self.store.note_receipt_node(node) {
             Ok(waiting) if waiting.is_empty() => {}
             Ok(waiting) => {
-                let (fetches, agents, mut owed) = (self.store.fetches_receipts().unwrap_or_default(), self.agents(), Vec::new());
-                for (of, agent, kind) in waiting {
-                    if let Ok(Some(r)) = self.store.row_of(&of) {
-                        self.owe(&r, &agent, if kind == "read" { "read" } else { "delivered" }, &fetches, &agents, &mut owed);
+                // They wait until they are kept where they go: nothing is lost if the computer stops in the middle.
+                let kept = || -> Result<Vec<Owed>> {
+                    let (fetches, agents, mut owed) = (self.store.fetches_receipts()?, self.agents(), Owing::default());
+                    for (of, agent, kind) in &waiting {
+                        if let Some(r) = self.store.row_of(of)? {
+                            self.owe(&r, agent, if kind == "read" { "read" } else { "delivered" }, &fetches, &agents, &mut owed);
+                        }
                     }
+                    self.store.keep_receipts(&owed.kept)?;
+                    self.store.waited_for(node, &waiting)?;
+                    Ok(owed.mailed)
+                };
+                match kept() {
+                    Ok(mailed) => self.say_owed(&[], mailed),
+                    Err(e) => self.unwritten("receipts", &e),
                 }
-                if let Err(e) = self.store.keep_receipts(&owed) { tracing::warn!("receipts: {e:#}"); }
             }
             Err(e) => tracing::warn!("receipts: {e:#}"),
         }
@@ -3721,11 +3768,11 @@ impl Node {
 
     /// A receipt goes only to the sender's home nodes: recorded here when this is one, held for each that fetches
     /// receipts in sync (FETCHES), so no other node learns it exists. A writer of an older build gets it as mail. Whoever
-    /// calls this keeps what it adds to OWED.
-    fn owe(&self, r: &Row, name: &str, kind: &'static str, fetches: &HashSet<String>, agents: &[Agent], owed: &mut Vec<Receipt>) {
+    /// calls this keeps what it adds to OWED, and then sends the mail in it (`say_owed`).
+    fn owe(&self, r: &Row, name: &str, kind: &'static str, fetches: &HashSet<String>, agents: &[Agent], owed: &mut Owing) {
         let (me, at) = (fmt_key(&self.seed.public()), now_ts());
         if r.writer != me && !fetches.contains(&r.writer) {
-            let _ = self.receipt_tx.send((r.env_id.clone(), name.to_string(), kind));
+            owed.mailed.push((r.env_id.clone(), name.to_string(), kind));
             return;
         }
         let mut homes: HashSet<String> = members::named(agents, &r.sender).filter(|a| a.sub == r.sender_sub)
@@ -3733,7 +3780,7 @@ impl Node {
         homes.insert(r.writer.clone());
         for h in homes {
             let to = if h == me { ReceiptTo::Here } else if fetches.contains(&h) { ReceiptTo::Fetched } else { continue };
-            owed.push(Receipt { of: r.env_id.clone(), agent: norm(name), kind, node: h, at: at.clone(), to });
+            owed.kept.push(Receipt { of: r.env_id.clone(), agent: norm(name), kind, node: h, at: at.clone(), to });
         }
     }
 
@@ -3922,6 +3969,8 @@ impl Node {
         for env_id in due.iter().cloned() {
             let Ok(Some(row)) = self.store.row_of(&env_id) else { continue };
             if self.told_turned_away(&env_id) { continue }
+            // Its writer sent it again, and is told of the new one.
+            if self.went_again(std::iter::once(&row)).is_ok_and(|a| !a.is_empty()) { continue }
             let got: HashSet<String> = self.store.receipts_for(&env_id).unwrap_or_default().into_iter().map(|g| g.0).collect();
             let named = self.named_readers(&row);
             let later = self.added_after(&[(&row, named.as_slice())], &agents).pop().unwrap_or_default();
@@ -8002,7 +8051,7 @@ pub(crate) mod tests {
         node.store.cursor(&d.key).unwrap(); // it had an MCPL connection once
         for i in 0..40 {
             let (work, _) = node.store.counts.of(|| node.send(&e, &json!({ "to": "dana", "thread": "t", "text": format!("letter {i}") })).unwrap());
-            assert_eq!(work.flushes, 2, "letter {i}: itself, and the receipt that it reached dana");
+            assert_eq!(work.flushes, 1, "letter {i}: itself together with the receipt that it reached dana");
         }
         let rows = node.store.query(&crate::store::Query { to_me: true, ..Default::default() }, &d, MAX_TEXT).unwrap().0;
         let first = rows.iter().filter(|r| r.sender == "h.eve").cloned().collect::<Vec<_>>();
@@ -9199,6 +9248,39 @@ pub(crate) mod tests {
         mac.check_alarms();
         assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE thread = 'undelivered'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         assert_eq!(receipt_rows(&ops), 0);
+    }
+
+    /// A letter and the word that it arrived are stored in one step, here and where it was written: if the computer stops between the two, or
+    /// the store takes only one of them, there is neither, and the letter comes once more. Else its writer would never hear that it arrived.
+    #[test]
+    fn a_letter_is_stored_together_with_its_receipt() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let (mac_key, pod_key) = (fmt_key(&mac.me()), fmt_key(&pod.me()));
+        let breaks = |n: &Node, table: &str| n.store.conn().execute_batch(&format!("CREATE TEMP TRIGGER breaks BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'stopped'); END")).unwrap();
+        let mends = |n: &Node| n.store.conn().execute_batch("DROP TRIGGER breaks").unwrap();
+        // Until mac's node has said that it reads receipts, they wait here for that.
+        for (text, table) in [("one", "receipts_waiting"), ("two", "receipts_out")] {
+            if table == "receipts_out" { pod.store.set_fetches_receipts(&mac_key).unwrap(); pod.receipt_node(&mac_key); }
+            let p = mac.post(&bob, &json!({"to": "dana", "mode": "private", "text": text})).unwrap();
+            breaks(&pod, table);
+            assert!(pod.ingest(stored(&mac, &p)).is_err(), "{table}");
+            assert!(pod.store.row_of(&p.row.env_id).unwrap().is_none(), "{table}: the letter alone is not there");
+            mends(&pod);
+            pod.ingest(stored(&mac, &p)).unwrap().expect("it comes once more");
+            assert_eq!(pod.store.conn().query_row(&format!("SELECT count(*) FROM {table} WHERE of = ?"), [&p.row.env_id], |r| r.get::<_, i64>(0)).unwrap(), 1, "{table}");
+        }
+        let got = pod.store.fetch_receipts(&mac_key, &[], 100).unwrap();
+        mac.take_receipts(&pod_key, &got);
+        // Between two agents of one computer.
+        mac.opts.identities.write().unwrap().push(("h.heron".into(), Seed::generate()));
+        mac.certify_identities();
+        let letter = json!({"to": "h.heron", "mode": "private", "text": "three"});
+        breaks(&mac, "receipts");
+        assert!(mac.post(&bob, &letter).is_err());
+        mends(&mac);
+        assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE text = 'three'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let p = mac.post(&bob, &letter).unwrap();
+        assert!(!p.repeated && mac.receipts_json(&p.row)[0]["delivered"].is_string());
     }
 
     /// A peer is told at once that its letter arrived, but never that it was read, and nothing where letters wait here ("send_delay_s").

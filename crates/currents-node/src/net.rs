@@ -3512,7 +3512,7 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     let keys = crate::encryption_keys::EncryptionKeys::new(&cfg.data_dir)?;
     let network = node.members.read().unwrap().network.clone();
     node.look_for_missing_keys(&keys)?;
-    node.begin_exchanges()?;
+    node.begin_exchanges_or_later();
     rotate(node, &keys, &network, currents_core::now_millis())?;
     let mut tasks = Vec::new();
 
@@ -3543,8 +3543,12 @@ fn chores(cfg: &Config, node: &Arc<Node>) -> Result<Vec<tokio::task::JoinHandle<
     let late = node.clone();
     tasks.push(tokio::spawn(async move {
         let mut seen = Vec::new();
-        loop {
+        for round in 1u64.. {
             tokio::time::sleep(Duration::from_secs(3)).await;
+            if round.is_multiple_of(10) {
+                let n = late.clone();
+                if let Ok(Err(e)) = tokio::task::spawn_blocking(move || n.begin_if_due()).await { tracing::debug!("{e:#}"); }
+            }
             let (n, before) = (late.clone(), std::mem::take(&mut seen));
             match tokio::task::spawn_blocking(move || n.say_late_changes(&before)).await {
                 Ok(Ok(now)) => seen = now,
@@ -6139,6 +6143,25 @@ mod tests {
         up.extend(kept(vec![off], CLOSELY).await?);
         until("the peer is found", || node.synced.lock().unwrap().contains_key(&peer)).await;
         until("it is lost no more", || node.lost.lock().unwrap().is_empty()).await;
+        for (_, keeper) in up { keeper.shutdown().await; }
+        Ok(())
+    }
+
+    /// What a computer may have missed before an update can't be looked at while its store takes nothing. It has its network all the same, sends
+    /// nothing into private currents until it has looked, and looks again by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_without_room_at_the_start_keeps_no_node_from_its_network() -> Result<()> {
+        let seeds = [Seed::generate(), Seed::generate()];
+        let list = on_loopback(&[&seeds[0], &seeds[1]], "dana");
+        let nodes = stopped(&[list.clone(), list], &seeds, &[])?;
+        let node = nodes[0].0.clone();
+        node.store.conn().execute_batch("CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k = 'last_exchange_began' BEGIN SELECT RAISE(ABORT, 'no room'); END")?;
+        let up = kept(nodes, CLOSELY).await?;
+        until("the peer is found", || node.synced.lock().unwrap().contains_key(&seeds[1].public())).await;
+        assert!(node.put_back_hold("dana/plum").is_err(), "it isn't known whether it is held");
+        node.store.conn().execute_batch("DROP TRIGGER no_room")?;
+        until("it has looked", || node.store.has_setting("last_exchange_began").unwrap()).await;
+        assert_eq!(node.put_back_hold("dana/plum").unwrap(), None);
         for (_, keeper) in up { keeper.shutdown().await; }
         Ok(())
     }

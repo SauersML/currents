@@ -120,7 +120,8 @@ impl Node {
         match side {
             Side::Mine => {
                 let kept = self.store.kept_back(rows.iter().map(|r| &r.env_id))?;
-                rows.retain(|r| r.sender_sub == who.sub && !kept.contains_key(&r.env_id));
+                let again = self.went_again(rows.iter())?; // the new one asks
+                rows.retain(|r| r.sender_sub == who.sub && !kept.contains_key(&r.env_id) && !again.contains_key(&r.env_id));
             }
             // Not from the node itself, not from whom the agent muted, and not in a current it was added to and hasn't accepted
             // or that it set to never (both: `wakes_by`).

@@ -5296,6 +5296,7 @@ mod tests {
             let (k, p, b) = invited_and_agreed(true, "open");
             add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
             part(&b, &who(&b, "biscuit"), "plum", "end").unwrap();
+            let made = forged(&p, &b, "plum", &["bun"], "plum/tea", Mode::Private, &event("plum/tea", json!({ "op": "create", "private": true, "members": ["bun"] })));
             let letter = forged(&p, &b, "plum", &["bun"], "plum/tea", Mode::Private, r#"{"room":"plum/tea"}"#);
             untaken_grant(&p, &b, &["biscuit", "bun"], &letter, older);
             let list = |ts: String| {
@@ -5309,6 +5310,8 @@ mod tests {
             list(now_ts());
             while b.retake_grants().unwrap() > 0 {}
             assert!(!b.store.grants_due(&letter.id).unwrap().is_empty(), "the grant waits for its letter, older: {older}");
+            // The current comes only now: to its members the contact's list would not matter.
+            b.ingest(made).unwrap();
             b.ingest(letter.clone()).unwrap();
             let readers = b.store.row_of(&letter.id).unwrap().unwrap().readers.unwrap();
             assert!(readers.contains(",bun,") && !readers.contains(",biscuit,"), "older: {older}, {readers}");

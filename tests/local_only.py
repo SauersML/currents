@@ -126,7 +126,10 @@ def main():
         stop(was)
         with open(path("a", "mail", "node", "node.log"), "ab") as log:
             by_hand = subprocess.Popen([node, "run", config], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env("a"))
-        up, _ = wait_for(lambda: cl("a", "whoami")[0] == 0, timeout=30, every=1)
+        # It notes itself once it answers. No command is given before that: one that finds no node starts one itself, and of two that
+        # start at once either can be the one that stays.
+        wait_for(lambda: noted("a") == by_hand.pid or by_hand.poll() is not None, timeout=60)
+        up = cl("a", "whoami")[0] == 0
         check("the note of its process is the one that runs now", up and noted("a") == by_hand.pid != was, "%s, %s" % (noted("a"), by_hand.pid))
         second = subprocess.run([node, "run", config], capture_output=True, text=True, env=env("a"), timeout=60)
         check("a second one, which can't run, leaves the note alone", second.returncode != 0 and noted("a") == by_hand.pid, second.stderr[-300:])

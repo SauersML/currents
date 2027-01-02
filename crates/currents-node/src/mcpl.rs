@@ -1853,11 +1853,16 @@ pub fn readers_text(r: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn conn(node: Arc<Node>, who: Caller) -> Conn {
         Conn::new(node, who, mpsc::unbounded_channel().0)
+    }
+
+    /// What the tool `name` answers `who`, asked without arguments.
+    pub(crate) fn mail_tool(node: &Node, who: &Caller, name: &str) -> String {
+        Conn::mail_tool(node, who, name, &json!({})).unwrap_or_else(|e| panic!("{name}: {}", e.message))
     }
 
     /// A host waits 15 s for its featureSets/update reply. The reply goes out before the scan of the currents the new

@@ -10592,7 +10592,7 @@ def cmd_ui_consent(a):
         r = api(ident, "GET", "/api/ui-consent")
         mine = [c for c in r["consents"] if _addr(c["name"]) == _addr(ident["name"])]
         yes = mine[0] if mine and mine[0]["consent"] else None
-        by = ", said with the key %s" % yes["key"] if yes and yes.get("key") else ""  # a node before 0.5.30 doesn't say
+        by = ", said with the key %s" % yes["key"] if yes and yes.get("key") else ""  # a node before 0.5.31 doesn't say
         if yes and yes.get("key_is_current") is False:
             print("%s: does not consent (its mail is hidden from the node view). A yes under this name since %sZ%s, counts only for what that key wrote"
                   % (ident["name"], yes["at"][:16], by))

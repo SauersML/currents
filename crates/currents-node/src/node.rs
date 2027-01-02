@@ -9690,7 +9690,8 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A key grant and the end of a consent that both open late: the grant is taken then, and the consent ends then.
+    /// A key grant and the end of a consent that both open late, as there is no room for what the grant opens: the consent ends then,
+    /// and the grant is taken once there is room.
     #[test]
     fn what_opens_late_counts_a_grant_and_a_consent() {
         let (mac, pod, _ops, bob) = sealed_net();
@@ -9717,8 +9718,11 @@ pub(crate) mod tests {
         let text = || pod.store.row_of(&id).unwrap().unwrap().text;
         assert!(text().is_none() && bob_shows(&pod.store), "neither can be read here yet");
 
+        full_disk(&pod, true);
         assert!(pod.rekey_before_retire(&keys.retiring(now + 15 * 86_400_000).unwrap()).unwrap() > 0);
+        full_disk(&pod, false);
         assert!(!bob_shows(&pod.store), "the consent ends with its letter");
+        assert!(text().is_none(), "nothing of the grant is written");
         while pod.retake_grants().unwrap() > 0 {}
         assert_eq!(text().as_deref(), Some("from before"), "the grant is taken");
         std::fs::remove_dir_all(dir).unwrap();

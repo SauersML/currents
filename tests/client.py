@@ -5103,6 +5103,9 @@ def letters_that_may_stay_shut():
     assert "currents resend abcdefgh" in line and "not delivered yet" not in line and "After" not in line, line
     assert "since" not in im.receipt_line(dict(old, may_stay_shut=[dict(lost[0], key_changed=True)]))
     assert "probably" not in im.receipt_line(dict(old, receipts=[dict(got, to="otto")], may_stay_shut=[gone]))
+    for one in (dict(gone, given_up=True), dict(lost[0], given_up=True)):  # its key was given up as stolen: nothing offers to send it again
+        line = im.receipt_line(dict(old, may_stay_shut=[one]))
+        assert "resend" not in line and "given up as lost or stolen" in line, line
     for came, says in ((None, "otto not delivered yet"), ("2027-01-01T12:09:00.000Z", "otto has that one since 12:09Z")):
         line = im.receipt_line(dict(old, may_stay_shut=[dict(gone, again={"id": "abcdefghz", "delivered": came})]))
         assert "You sent it again as abcdefghz: " + says in line and "currents resend" not in line, line

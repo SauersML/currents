@@ -3466,6 +3466,9 @@ def shut_readers(m):
 
 
 def shut_line(m, readers):
+    if readers[0].get("given_up") and not readers[0].get("again"):
+        return "%s may never be able to open this letter. It was signed with a key that was given up as lost or stolen, so it doesn't go again. If it is yours, write it as a new letter." % (
+            _names([r["to"] for r in readers]))
     if all(r.get("key_changed") for r in readers):
         # The key is out of use, so nobody waits for this one any more. Known is only that another key was shown and that no receipt came.
         since = min((r["since"] for r in readers if r.get("since")), default=None)

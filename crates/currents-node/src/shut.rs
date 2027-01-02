@@ -165,10 +165,12 @@ impl Node {
         });
         match risks {
             Ok(risks) => for r in risks {
+                let given_up = self.given_up_key(&r.writer, &r.key);
                 let again = self.sent_again(&r).unwrap_or_else(|e| { tracing::warn!("whether a letter was sent again: {e:#}"); None });
                 for to in r.readers {
                     let mut one = json!({ "to": to, "until": ts_from_millis(r.until) });
                     if r.changed { one["key_changed"] = json!(true); }
+                    if given_up { one["given_up"] = json!(true); } // it doesn't go again (`Node::resend`)
                     if let Some(since) = r.since.as_ref().filter(|_| r.changed) { one["since"] = json!(since); }
                     if let Some((id, got)) = &again {
                         let delivered = got.iter().filter(|g| g.0 == to).filter_map(|g| g.2.as_ref().or(g.3.as_ref())).min();
@@ -208,23 +210,30 @@ impl Node {
         for (told, losses) in groups {
             if losses.iter().any(|l| l.active(now)) || self.store.read().prepare_cached("SELECT 1 FROM settings WHERE k = ?")?.exists([&told])? { continue; }
             let host = self.host_name(&losses[0].node);
-            let mut letters = BTreeMap::<(String, String), Vec<String>>::new();
+            let mut letters = BTreeMap::<(String, String), (bool, Vec<String>)>::new();
             let risks = self.at_risk(&losses, None)?;
             // A scheduled letter can still be withdrawn by the node. Wait for it to leave before
             // offering to resend it, and check for delivery receipts again at that point.
             if !self.store.not_out(risks.iter().map(|r| &r.env))?.is_empty() { continue; }
             for risk in risks {
                 if self.sent_again(&risk)?.is_some() { continue; }
-                letters.entry((risk.writer, risk.key)).or_default().push(currents_core::short_id(&risk.env));
+                let given_up = self.given_up_key(&risk.writer, &risk.key);
+                letters.entry((risk.writer, risk.key)).or_insert((given_up, vec![])).1.push(currents_core::short_id(&risk.env));
             }
             let mut db = self.store.conn();
             let tx = db.transaction()?;
             if tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [&told])? == 0 { continue; }
             let mut events = vec![];
-            for ((name, key), ids) in letters {
+            for ((name, key), (given_up, ids)) in letters {
                 let mut text = format!("The computer {host} showed two keys for the same time. These letters may stay shut there for good. \
-                    The old key is no longer used. Check whether they arrived: whoever could open one before gets it twice. To send each again to all its original readers:");
-                for id in ids { text.push_str(&format!("\ncurrents resend {id}")); }
+                    The old key is no longer used. ");
+                if given_up {
+                    text.push_str(&format!("They were signed with a key of yours that was given up as lost or stolen, so somebody else may have written them, \
+                        and they don't go again. What is yours, write as a new letter: {}", ids.join(", ")));
+                } else {
+                    text.push_str("Check whether they arrived: whoever could open one before gets it twice. To send each again to all its original readers:");
+                    for id in ids { text.push_str(&format!("\ncurrents resend {id}")); }
+                }
                 if let Some(row) = Store::notice_in(&tx, &fmt_key(&self.me()), &name, &key, "computers", &text)? { events.push(row.id); }
             }
             tx.commit()?;
@@ -586,5 +595,58 @@ mod tests {
         assert!(e.status == 409 && e.message.contains("went again already"), "{}", e.message);
         assert!(!e.message.contains(&currents_core::short_id(&copy.env_id)), "{}", e.message);
         assert_eq!(copies(&mac, "tea at nine"), 2);
+    }
+
+    /// Whoever had a key that was given up as lost or stolen may have written the letter: it doesn't go out under the good key, and nothing
+    /// offers that. A letter from a key that was replaced in order goes, also if a later one was stolen.
+    #[test]
+    fn a_letter_of_a_key_that_was_given_up_does_not_go_again() {
+        use crate::late::tests::{new_key_with, seed_at};
+        use currents_core::kel::{Event, Kill, Witnesses};
+        use currents_core::sigs::KeyPair;
+        let next_key = |mac: &Node, pod: &Node, last: &Event, reveal: &Seed, cosigned: bool| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (old, key, next) = (seed_at(mac, "h.bob"), Seed::generate(), Seed::generate());
+            let rot = crate::kel::tests::rotate(last, Some(&old).filter(|_| cosigned), reveal, &key, &next, Witnesses::default(), now_millis() as u64);
+            mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
+            hold(mac, "h.bob", &key);
+            for n in [mac, pod] { n.take_kel(&rot.encode(), true).unwrap(); }
+            mac.certify_identities();
+            let bob = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
+            assert_eq!(bob.key, fmt_key(&key.public()));
+            (bob, rot, next)
+        };
+        for (how, goes) in [("killed", false), ("replaced without its own signature", false), ("replaced with it", true), ("a later one stolen", true)] {
+            let (mac, pod, _, _) = sealed_net();
+            let (bob, first, reveal) = new_key_with(&mac, &pod, now_millis() as u64, true);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row);
+            let key = seed_at(&mac, "h.bob");
+            let (mut now, second, reveal) = next_key(&mac, &pod, &first, &reveal, how != "replaced without its own signature");
+            match how {
+                "killed" => {
+                    let at = now_millis() as u64;
+                    mac.take_kel(&Kill::sign(&KeyPair::ed25519(key), &first, at, at).unwrap().encode(), true).unwrap();
+                }
+                "a later one stolen" => now = next_key(&mac, &pod, &second, &reveal, false).0,
+                _ => {}
+            }
+            let beside = &mac.shut_for(&letter)[0];
+            assert_eq!(beside["given_up"].as_bool(), (!goes).then_some(true), "{how}: {beside}");
+            mac.tell_shut((now_millis().div_euclid(ROTATION_MS) + 1) * ROTATION_MS).unwrap();
+            let told = mac.store.notices("computers").unwrap();
+            assert_eq!(told.len(), 1, "{how}");
+            assert!(told[0].1.contains(&currents_core::short_id(&letter.env_id)), "{how}: {}", told[0].1);
+            assert_eq!(told[0].1.contains("currents resend"), goes, "{how}: {}", told[0].1);
+            let sent = mac.from_agent(&now, &json!({"resend": letter.env_id}));
+            if goes {
+                assert!(!sent.unwrap_or_else(|e| panic!("{how}: {}", e.message)).repeated);
+            } else {
+                let e = sent.err().unwrap_or_else(|| panic!("{how}: it went"));
+                assert_eq!((e.status, e.message.as_str()), (409, "not sent: this letter was signed with a key that was given up as lost or stolen, so somebody else \
+                    may have written it. If it is yours, write it as a new letter"), "{how}");
+            }
+            assert_eq!(copies(&mac, "tea at nine"), if goes { 2 } else { 1 }, "{how}");
+        }
     }
 }

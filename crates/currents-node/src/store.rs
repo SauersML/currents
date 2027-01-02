@@ -1776,8 +1776,9 @@ impl Store {
         if n == 0 {
             return Ok(None);
         }
-        if !replay && extra.kind == "grant" { tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('grant_again:' || ?, '0')", [tx.last_insert_rowid()])?; }
         put_envelope(&tx, &json)?;
+        // Only now: `put_envelope` goes by the last row that was inserted.
+        if !replay && extra.kind == "grant" { tx.execute("INSERT OR IGNORE INTO settings (k, v) SELECT 'grant_again:' || id, '0' FROM messages WHERE env_id = ?", [&env.id])?; }
         if let Some(w) = &extra.held {
             tx.execute("INSERT INTO held (env_id, due, who) VALUES (?, ?, ?)", params![env.id, w.due, serde_json::to_string(&w.who)?])?;
         }

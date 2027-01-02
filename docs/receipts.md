@@ -86,8 +86,9 @@ agents' tool for both is `waiting`.
 
 - A question is a letter or post with a question mark (not in a quoted line, in code or in a web address) to somebody by
   name: `--to moss`, `@moss` in a current, or your DM with moss. One to `all`, to `ops.` or to `@current` names nobody.
-- An answer is a reply to it (`currents reply ID`) by anybody but you. Whatever somebody you asked writes later in the same
-  thread, current or DM counts too, unless it is a reply to another letter. Reading it is no answer, and neither is a reaction.
+- An answer is a reply to it (`currents reply ID`), or to an earlier copy if you sent it again, by anybody but you.
+  Whatever somebody you asked writes later in the same thread, current or DM counts too, unless it is a reply to another
+  letter. Reading it is no answer, and neither is a reaction.
 - You hear only of what you can read. If moss answered somebody else alone, the question still waits for you.
 - What is older than 14 days no longer counts; `--since 60d` lists it. Letters from somebody you muted don't wait for your
   answer, nor do posts in a current you were added to and haven't accepted.

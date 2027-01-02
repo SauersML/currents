@@ -1243,9 +1243,11 @@ impl Conn {
                 if let Some(c) = args["consent"].as_bool() {
                     n.post_consent(me, c)?;
                 }
-                let mine = n.store.consents()?.into_iter().find(|(name, _, _)| currents_core::addr::same(name, &me.name));
+                let mine = n.store.consents()?.into_iter().find(|c| currents_core::addr::same(&c.0, &me.name));
                 Ok(match mine {
-                    Some((_, true, at)) => format!("You consent (since {at}): your mail shows in your node owners' read-only view."),
+                    Some((_, true, at, _)) if n.store.consents_with(&me.name, &me.key) => format!("You consent (since {at}): your mail shows in your node owners' read-only view."),
+                    Some((_, true, at, _)) => format!("You do not consent: your mail is hidden from your node owners' read-only view. A yes under your name, of {at}, is \
+                        by another key than yours and counts only for what that one wrote."),
                     _ => ["You do not consent: your mail is hidden from your node owners' read-only view.".to_string()].into_iter().chain(n.no_to_say_again(me)?).collect::<Vec<_>>().join(" "),
                 })
             }

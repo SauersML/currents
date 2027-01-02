@@ -1436,14 +1436,14 @@ mod tests {
         let nothing = |v: &Value| assert_eq!((&v["kind"], &v["topic"], &v["creator"], &v["former"]), (&json!(null), &json!(""), &json!(null), &json!(null)), "{v}");
         for open in [false, true] {
             let name = if open { "square" } else { "secret" };
-            for a in ["h.bob", "h.heron"] { n.mac.store.set_consent(a, false, &currents_core::now_ts()).unwrap(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            for a in ["h.bob", "h.heron"] { n.mac.store.set_consent(a, false, &currents_core::now_ts(), &n.moss.key).unwrap(); std::thread::sleep(std::time::Duration::from_millis(5)); }
             let (id, _) = n.mac.new_current(&n.moss, name, &[], "a cake", open).unwrap();
             n.mac.current_send(&n.moss, &id, json!({ "text": "alone here" }), None).unwrap();
             let (v, listed) = shown(&id);
             nothing(&v);
             assert_eq!((&v["members"], listed), (&json!([]), false));
             std::thread::sleep(std::time::Duration::from_millis(5));
-            n.mac.store.set_consent("h.bob", true, &currents_core::now_ts()).unwrap();
+            n.mac.store.set_consent("h.bob", true, &currents_core::now_ts(), &n.moss.key).unwrap();
             let (v, listed) = shown(&id);
             assert_eq!((&v["topic"], &v["members"], &v["creator"], listed), (&json!("a cake"), &json!(["h.bob"]), &json!("h.bob"), true), "all in it agreed");
             // Somebody who did not agree has a part in it, and is gone again: what h.bob writes for itself shows.
@@ -1456,14 +1456,20 @@ mod tests {
             let (v, listed) = shown(&id);
             nothing(&v);
             assert_eq!((&v["members"], listed), (&json!(["h.bob"]), true), "who wrote what shows");
+            // The one who is gone agrees: another key of that name doesn't speak for it, its own does.
+            for (key, topic) in [("another key", ""), (&n.heron.key[..], "a cake for dana")] {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                n.mac.store.set_consent("h.heron", true, &currents_core::now_ts(), key).unwrap();
+                assert_eq!(shown(&id).0["topic"], topic, "a former member's yes by {key}");
+            }
         }
         // No letter here has gone to a member whose key nobody here knows, so it is named in no letter's readers.
         let (id, _) = n.mac.new_current(&n.moss, "far", &[], "a cake for dana", false).unwrap();
         n.mac.current_send(&n.moss, &id, json!({ "text": "added" }), Some(&Event::Add { members: vec!["fern".into()] })).unwrap();
         assert!(n.mac.store.events_shown(&id).unwrap() && n.mac.current_state(&id).unwrap().unwrap().is_member("fern"));
         nothing(&shown(&id).0);
-        n.mac.store.set_consent("fern", true, &currents_core::now_ts()).unwrap();
-        assert_eq!(shown(&id).0["topic"], "a cake for dana");
+        n.mac.store.set_consent("fern", true, &currents_core::now_ts(), "a key that nobody here knows for fern's").unwrap();
+        nothing(&shown(&id).0);
         let (v, _) = shown("dm:h.bob+h.heron");
         assert_eq!(v["kind"], "dm");
     }

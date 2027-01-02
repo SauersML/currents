@@ -439,7 +439,7 @@ impl Node {
         // Its kind is shown to nobody by itself; whose keys it is sealed to decides as for a letter. The words are looked at
         // under the viewer's content rule, too.
         r.kind = "mail".into();
-        if !self.store.visible(&r, who) || (who.is_node_view() && !self.store.ui_shown(&r)) || self.store.rule_matches(who, &text) { return None; }
+        if !self.store.visible(&r, who) || (who.is_node_view() && !self.store.ui_shown(&r).unwrap_or(false)) || self.store.rule_matches(who, &text) { return None; }
         Some(Said { id: r.id, env: r.env_id, sender: r.sender, writer: r.writer, ts: r.ts, text })
     }
 

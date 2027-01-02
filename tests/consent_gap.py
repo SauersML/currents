@@ -226,7 +226,7 @@ def main():
             for h in "ba":
                 n = next(iter(found[h, "kill"]), None)
                 if n is None:
-                    print("nothing is wrong on %s after an end: nothing to put right" % h, flush=True)
+                    print("NOT PLAYED: no home of %s to put right, as this release went wrong there at no end" % h, flush=True)
                     continue
                 for _ in range(8):
                     hit, got, known, said = one(h, "kill", n)

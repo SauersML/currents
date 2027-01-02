@@ -136,6 +136,9 @@ CREATE INDEX IF NOT EXISTS receipts_out_node ON receipts_out (node, acked, since
 CREATE TABLE IF NOT EXISTS live_kept (me TEXT NOT NULL, id TEXT NOT NULL, other TEXT NOT NULL, key TEXT NOT NULL,
   PRIMARY KEY (me, id, other, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
+-- The key that said the yes of `ui_consent` with this date, '' where two did. By itself, as a release before 0.5.31 writes the other table alone:
+-- then the dates differ, and the key here says nothing of that yes.
+CREATE TABLE IF NOT EXISTS ui_consent_key (name TEXT PRIMARY KEY, at TEXT NOT NULL, key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Readers notices: what each local agent's audience held when last checked (certificates, pins, trusted nodes,
 -- private rooms; `Node::check_audience`), and when its baseline was taken (no notices for what was there then).
@@ -828,7 +831,7 @@ pub struct Store {
     /// The local store key (`<store>.key`, owner-only): the content keys of opened envelopes are kept under it, so
     /// they outlive the epoch keys that opened them (deleted at retention) without being kept in the clear.
     ck_key: zeroize::Zeroizing<[u8; 32]>,
-    /// Names that consent to the node view (`ui_consent`), for the `ui_shown` SQL function.
+    /// Who consents to the node view (`ui_consent`), for `UI_SHOWN`.
     consent: Consent,
     /// Each key event log's signing key and the keys it had before (`set_aliases`): one reader, for `reads_as`.
     aliases: Aliases,
@@ -852,7 +855,54 @@ pub fn withheld_stub(viewer: &str, sender: &str, env_id: &str) -> String {
 pub const LATE: &str = "arrived after a majority of nodes had anchored its day without it: its date is the writer's claim";
 
 type Aliases = std::sync::Arc<std::sync::RwLock<HashMap<String, HashSet<String>>>>;
-type Consent = std::sync::Arc<std::sync::RwLock<HashSet<String>>>;
+type Consent = std::sync::Arc<std::sync::RwLock<Consents>>;
+
+/// Who consents to the node view: a yes counts for the key that said it and those of the same key event log, a no for the name.
+#[derive(Default)]
+struct Consents {
+    /// Each name whose yes counts, and the key that said it.
+    yes: HashMap<String, String>,
+    /// The keys each of them counts for.
+    keys: HashMap<String, HashSet<String>>,
+    known: Known,
+}
+
+/// Which keys are whose. A letter is sealed to its readers' computers, too, and they agree to nothing.
+#[derive(Default, PartialEq)]
+pub(crate) struct Known {
+    /// Computers, by the trust list and the certificates that count. `UI_SHOWN` finds those that are no longer in either.
+    pub nodes: HashSet<String>,
+    /// Every key that a certificate, a key event log or the trust list gives to an agent, ever: such a key needs a yes, also if a computer has it, too.
+    /// Not among them: one that only the trust list gave to an agent and that is off it by now. `messages.agent_key` may have it, but has no index.
+    pub agents: HashSet<String>,
+}
+
+impl Consents {
+    fn look(&mut self, aliases: &Aliases) {
+        let aliases = aliases.read().unwrap();
+        self.keys = self.yes.iter().map(|(name, key)| {
+            let mut keys = HashSet::from([key.clone()]);
+            for (now, before) in aliases.iter().filter(|(now, before)| *now == key || before.contains(key)) {
+                keys.insert(now.clone());
+                keys.extend(before.iter().cloned());
+            }
+            (name.clone(), keys)
+        }).collect();
+    }
+
+    fn says_yes(&self, name: &str, key: &str) -> bool { self.keys.get(&norm(name)).is_some_and(|k| k.contains(key)) }
+
+    fn may_read(&self, key: &str) -> bool { self.known.nodes.contains(key) && !self.known.agents.contains(key) || self.keys.values().any(|k| k.contains(key)) }
+}
+
+/// Whether a node view may show a row of `messages`: its sender's yes counts for the key that wrote it, and of private mail every reader's name has
+/// a yes and every key it was sealed or granted to is one that a yes counts for. So a key that nobody here knows hides it. A computer's key needs
+/// none, also once it is off the trust list: it has written into the network or said that it takes receipts. (`audience` leaves out the keys whose agents
+/// here don't see the letter.) A notice of this node has no writer and needs its reader alone.
+const UI_SHOWN: &str = "((sender_sub LIKE 'node:%' OR says_yes(sender, agent_key)) AND (mode != 'private' OR (names_say_yes(readers) \
+    AND NOT EXISTS (SELECT 1 FROM (SELECT value AS k FROM json_each(audience) UNION ALL SELECT g.key FROM grants g WHERE g.env_id = messages.env_id) \
+        WHERE NOT may_read(k) AND (is_agents(k) OR NOT EXISTS (SELECT 1 FROM messages w WHERE w.node = k) \
+                                                   AND NOT EXISTS (SELECT 1 FROM receipt_nodes_first n WHERE n.node = k))))))";
 /// Whether the rows of `grants` count. Not as long as some of an older version are there that nobody looked at
 /// (`Node::sort_grants`): every query that lets somebody read by them asks this (`grants_count()`).
 type GrantsCount = std::sync::Arc<std::sync::atomic::AtomicBool>;
@@ -1022,8 +1072,9 @@ pub(crate) fn viewer_params(viewer: &Caller) -> [Value; 3] {
 /// node can read (the same three parameters, unused) whose sender and private readers all consent to it (`ui_consent`).
 pub(crate) fn visible_sql(viewer: &Caller) -> &'static str {
     if viewer.is_node_view() {
-        return "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') AND coalesce(?, ?, ?) IS NOT NULL \
-                 AND ui_shown(sender, sender_sub, mode, readers))";
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') \
+                 AND coalesce(?, ?, ?) IS NOT NULL AND {UI_SHOWN})"));
+        return &SQL;
     }
     "(text IS NOT NULL AND kind NOT IN ('grant', 'receipt', 'consent') \
       AND (mode = 'members' OR (mode = 'private' AND instr(readers, ?) > 0)) \
@@ -1435,14 +1486,17 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('grants_late', COALESCE((SELECT max(id) FROM messages), 0))", [])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
-            let (mut names, missed) = consents_by_letters(&db)?;
+            let (mut yes, missed) = consents_by_letters(&db)?;
             // No room to write it down is no reason not to start: the next start finds it, too. Until then a missed no counts all the same, and
             // a missed yes doesn't: nothing would show that it does.
             let written = put_consents(&mut db, &missed);
-            for (name, yes, _) in missed {
-                if !yes { names.remove(&name); } else if written.is_ok() { names.insert(name); }
+            for Said { name, yes: said, key, .. } in missed {
+                if !said || key.is_empty() { yes.remove(&name); } else if written.is_ok() { yes.insert(name, key); }
             }
-            *consent.write().unwrap() = names;
+            let mut c = consent.write().unwrap();
+            c.yes = yes;
+            c.look(&aliases);
+            drop(c);
             if let Err(e) = written { tracing::warn!("what agents said about the node view is not written down yet: {e:#}"); }
         }
         crate::invite::init(&db)?;
@@ -1832,9 +1886,9 @@ impl Store {
         if !replay { write_receipts(&tx, extra.receipts.iter())?; }
         // Read before the end of the transaction: an error after it would say "server error" of a letter that is stored.
         let row = if replay { None } else { row_by(&tx, "env_id = ?", params![MAX_TEXT, env.id])? };
-        let said = extra.consent.filter(|_| !replay).map(|c| put_consent(&tx, &h.from, c, extra.consent_at.as_deref().unwrap_or(&env.ts)).map(|new| new.then_some(c))).transpose()?.flatten();
+        let said = extra.consent.filter(|_| !replay).map(|c| put_consent(&tx, &Said::new(&h.from, c, extra.consent_at.as_deref().unwrap_or(&env.ts), &h.attest.key))).transpose()?.flatten();
         tx.commit()?;
-        if let Some(c) = said { self.consent_counts(&h.from, c); }
+        if let Some(s) = said { self.consent_counts(&s); }
         Ok(row)
     }
 
@@ -3278,10 +3332,16 @@ impl Store {
         Ok(seen)
     }
 
-    /// Whether a node view may show every change of the current THREAD that this node can read (`ui_shown`).
+    /// Whether a node view may show every change of the current THREAD that this node can read (`UI_SHOWN`).
     pub fn events_shown(&self, thread: &str) -> Result<bool> {
-        Ok(!self.read().prepare_cached("SELECT 1 FROM messages WHERE kind = 'event' AND thread = ? AND text IS NOT NULL AND NOT ui_shown(sender, sender_sub, mode, readers)")?
+        Ok(!self.read().prepare_cached(&format!("SELECT 1 FROM messages WHERE kind = 'event' AND thread = ? AND text IS NOT NULL AND NOT {UI_SHOWN}"))?
             .exists([thread])?)
+    }
+
+    /// Whether a change of the current THREAD that is here was sealed to a key that the yes of NAME counts for.
+    pub fn event_reached(&self, thread: &str, name: &str) -> Result<bool> {
+        Ok(self.read().prepare_cached("SELECT 1 FROM messages, json_each(messages.audience) a WHERE kind = 'event' AND thread = ? AND text IS NOT NULL \
+                                       AND says_yes(?, a.value)")?.exists([thread, name])?)
     }
 
     pub fn current_events(&self, thread: &str) -> Result<Vec<(String, String, String, String)>> {
@@ -3589,7 +3649,11 @@ impl Store {
     /// Those of the envelopes `envs` that `viewer` can see, by their ids, with the first `cap` characters of each text.
     pub fn by_envs(&self, envs: &[&str], viewer: &Caller, cap: i64) -> Result<HashMap<String, Row>> {
         let mut rows = vec![];
-        self.each_row_of(envs, cap, |r| if self.visible(&r, viewer) && (!viewer.is_node_view() || self.ui_shown(&r)) { rows.push(r) })?;
+        self.each_row_of(envs, cap, |r| if self.visible(&r, viewer) { rows.push(r) })?;
+        if viewer.is_node_view() {
+            let all = std::mem::take(&mut rows);
+            for r in all { if self.ui_shown(&r)? { rows.push(r); } }
+        }
         self.screen_rows(viewer, &mut rows)?;
         Ok(rows.into_iter().map(|r| (r.env_id.clone(), r)).collect())
     }
@@ -3966,10 +4030,10 @@ impl Store {
         let mut said = None;
         if let Some(c) = extra.consent.filter(|_| n > 0) {
             let at: String = tx.query_row("SELECT ts FROM messages WHERE env_id = ?", [env_id], |r| r.get(0))?;
-            said = put_consent(&tx, &h.from, c, &at)?.then_some(c);
+            said = put_consent(&tx, &Said::new(&h.from, c, &at, &h.attest.key))?;
         }
         tx.commit()?;
-        if let Some(c) = said { self.consent_counts(&h.from, c); }
+        if let Some(s) = said { self.consent_counts(&s); }
         Ok(())
     }
 
@@ -4117,44 +4181,85 @@ fn replaces(at: &str, consent: bool, than: &(String, bool)) -> bool {
     at > than.0.as_str() || (at == than.0 && !consent && than.1)
 }
 
-/// Writes down what `name` said about the node view at `at`. False if something later is there.
-fn put_consent(db: &Connection, name: &str, consent: bool, at: &str) -> Result<bool> {
-    Ok(db.execute("INSERT INTO ui_consent (name, consent, at) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET consent = ?2, at = ?3 \
-                   WHERE excluded.at > ui_consent.at OR (excluded.at = ui_consent.at AND excluded.consent < ui_consent.consent)",
-                  params![norm(name), consent, at])? > 0)
+/// Something said about the node view: who, yes or no, when, and with which key ('': nobody knows, or two did at the same time).
+#[derive(Clone)]
+struct Said { name: String, yes: bool, at: String, key: String }
+
+impl Said {
+    fn new(name: &str, yes: bool, at: &str, key: &str) -> Said { Said { name: norm(name), yes, at: at.into(), key: key.trim_end_matches('=').into() } }
 }
 
-/// Something said about the node view: who, yes or no, and when.
-type Said = (String, bool, String);
-
-/// Who consents to the node view by what is noted, and what was said later and is only in the letters: up to v0.5.29 a letter was stored first and counted in a step of its own,
-/// which an end of the node or a full disk left out for good. Only reads.
-fn consents_by_letters(db: &Connection) -> Result<(HashSet<String>, Vec<Said>)> {
-    let (mut known, mut yes) = (HashMap::new(), HashSet::new());
-    let mut st = db.prepare("SELECT name, consent, at FROM ui_consent")?;
-    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(2)?, r.get::<_, bool>(1)?))))? {
-        let (name, said) = r?;
-        if said.1 { yes.insert(name.clone()); }
-        known.insert(name, said);
-    }
-    let mut missed = HashMap::new();
-    let mut st = db.prepare("SELECT sender, ts, meta FROM messages INDEXED BY messages_kind WHERE kind = 'consent'")?;
-    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))? {
-        let (sender, at, meta) = r?;
-        let Some(consent) = meta.and_then(|m| currents_core::current::Meta::parse(&m).ok()).and_then(|m| m.ui_consent) else { continue };
-        let name = norm(&sender);
-        if known.get(&name).is_none_or(|than| replaces(&at, consent, than)) {
-            known.insert(name.clone(), (at.clone(), consent));
-            missed.insert(name, (at, consent));
+/// Writes down what was said about the node view. Returns what counts for that name from now on, or None if something later is there.
+/// Of two yeses with one date and different keys neither counts, whichever came first: so every node comes to the same.
+fn put_consent(db: &Connection, s: &Said) -> Result<Option<Said>> {
+    let n = db.execute("INSERT INTO ui_consent (name, consent, at) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET consent = ?2, at = ?3 \
+                        WHERE excluded.at > ui_consent.at OR (excluded.at = ui_consent.at AND excluded.consent < ui_consent.consent)", params![s.name, s.yes, s.at])?;
+    let mut s = s.clone();
+    if n == 0 {
+        let same = s.yes && db.prepare_cached("SELECT 1 FROM ui_consent WHERE name = ? AND at = ? AND consent = 1")?.exists([&s.name, &s.at])?;
+        if !same { return Ok(None); }
+        let noted: Option<String> = db.query_row("SELECT key FROM ui_consent_key WHERE name = ? AND at = ?", [&s.name, &s.at], |r| r.get(0)).optional()?;
+        match noted {
+            Some(k) if k == s.key => return Ok(None),
+            Some(_) => s.key.clear(),
+            None => {}
         }
     }
-    Ok((yes, missed.into_iter().map(|(name, (at, consent))| (name, consent, at)).collect()))
+    put_consent_key(db, &s)?;
+    Ok(Some(s))
+}
+
+fn put_consent_key(db: &Connection, s: &Said) -> Result<()> {
+    if s.yes { db.execute("INSERT OR REPLACE INTO ui_consent_key (name, at, key) VALUES (?, ?, ?)", [&s.name, &s.at, &s.key])?; }
+    else { db.execute("DELETE FROM ui_consent_key WHERE name = ?", [&s.name])?; }
+    Ok(())
+}
+
+/// Who consents to the node view by what is noted, each with the key that said it, and what was said later and is only in the letters: up to v0.5.29
+/// a letter was stored first and counted in a step of its own, which an end of the node or a full disk left out for good, and no key was noted.
+/// A yes whose key is neither noted nor in its letter counts for nobody. Only reads.
+fn consents_by_letters(db: &Connection) -> Result<(HashMap<String, String>, Vec<Said>)> {
+    let mut last: HashMap<String, Said> = HashMap::new();
+    let mut st = db.prepare("SELECT sender, ts, meta, agent_key FROM messages INDEXED BY messages_kind WHERE kind = 'consent'")?;
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?)))? {
+        let (sender, at, meta, key) = r?;
+        let Some(yes) = meta.and_then(|m| currents_core::current::Meta::parse(&m).ok()).and_then(|m| m.ui_consent) else { continue };
+        let s = Said::new(&sender, yes, &at, &key.unwrap_or_default());
+        match last.get_mut(&s.name) {
+            Some(l) if l.at == s.at && l.yes && s.yes => if l.key != s.key { l.key.clear() },
+            Some(l) if !replaces(&s.at, s.yes, &(l.at.clone(), l.yes)) => {}
+            _ => { last.insert(s.name.clone(), s); }
+        }
+    }
+    let (mut yes, mut missed) = (HashMap::new(), vec![]);
+    let mut st = db.prepare("SELECT c.name, c.consent, c.at, k.key FROM ui_consent c LEFT JOIN ui_consent_key k ON k.name = c.name AND k.at = c.at")?;
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))? {
+        let (name, said, at, noted) = r?;
+        let letter = last.remove(&name);
+        let mut key = noted.clone();
+        match letter {
+            Some(l) if replaces(&l.at, l.yes, &(at.clone(), said)) => missed.push(l),
+            // Its own letter says whose it is, except where two are known to have said it at the same time.
+            Some(l) if said && l.yes && l.at == at && noted.as_deref() != Some("") => {
+                if noted.as_ref() != Some(&l.key) { missed.push(l.clone()); }
+                key = Some(l.key);
+            }
+            _ => {}
+        }
+        if let Some(key) = key.filter(|k| said && !k.is_empty()) { yes.insert(name, key); }
+    }
+    missed.extend(last.into_values());
+    Ok((yes, missed))
 }
 
 fn put_consents(db: &mut Connection, said: &[Said]) -> Result<()> {
     if said.is_empty() { return Ok(()); }
     let tx = db.transaction()?;
-    for (name, consent, at) in said { put_consent(&tx, name, *consent, at)?; }
+    for s in said {
+        put_consent(&tx, s)?;
+        // What the letters say of the key of this very yes is right, whatever was noted.
+        if s.yes && tx.prepare_cached("SELECT 1 FROM ui_consent WHERE name = ? AND at = ? AND consent = 1")?.exists([&s.name, &s.at])? { put_consent_key(&tx, s)?; }
+    }
     Ok(tx.commit()?)
 }
 
@@ -4184,16 +4289,19 @@ fn add_functions(db: &Connection, aliases: &Aliases, consent: &Consent, grants: 
     db.create_scalar_function("reads_as", 2, FunctionFlags::SQLITE_UTF8, move |c| {
         Ok(reads_as(&a, c.get_raw(0).as_str()?, c.get_raw(1).as_str()?))
     })?;
-    let shown = consent.clone();
-    // A node view shows a row only when its sender and (private mail) every reader consented. Local notices
-    // (sender_sub node:…) need only their readers.
-    db.create_scalar_function("ui_shown", 4, FunctionFlags::SQLITE_UTF8, move |c| {
-        let set = shown.read().unwrap();
-        let (sender, sub, mode) = (c.get_raw(0).as_str()?, c.get_raw(1).as_str()?, c.get_raw(2).as_str()?);
-        let readers = c.get_raw(3).as_str_or_null()?.unwrap_or("");
-        Ok((sub.starts_with("node:") || set.contains(&norm(sender)))
-           && (mode != "private" || readers.split(',').filter(|r| !r.is_empty()).all(|r| set.contains(r))))
+    let c = consent.clone();
+    db.create_scalar_function("says_yes", 2, FunctionFlags::SQLITE_UTF8, move |x| {
+        Ok(x.get_raw(1).as_str_or_null()?.is_some_and(|key| c.read().unwrap().says_yes(x.get_raw(0).as_str().unwrap_or(""), key)))
     })?;
+    let c = consent.clone();
+    db.create_scalar_function("names_say_yes", 1, FunctionFlags::SQLITE_UTF8, move |x| {
+        let (c, names) = (c.read().unwrap(), x.get_raw(0).as_str_or_null()?.unwrap_or(""));
+        Ok(names.split(',').filter(|n| !n.is_empty()).all(|n| c.yes.contains_key(n)))
+    })?;
+    let c = consent.clone();
+    db.create_scalar_function("may_read", 1, FunctionFlags::SQLITE_UTF8, move |x| Ok(c.read().unwrap().may_read(x.get_raw(0).as_str()?)))?;
+    let c = consent.clone();
+    db.create_scalar_function("is_agents", 1, FunctionFlags::SQLITE_UTF8, move |x| Ok(c.read().unwrap().known.agents.contains(x.get_raw(0).as_str()?)))?;
     Ok(())
 }
 
@@ -4424,37 +4532,52 @@ impl Store {
 
     /// The keys each key event log replaced, by its current key: they read as it (`reads_as`).
     pub fn set_aliases(&self, aliases: HashMap<String, HashSet<String>>) {
+        if *self.aliases.read().unwrap() == aliases { return; }
         *self.aliases.write().unwrap() = aliases;
+        self.consent.write().unwrap().look(&self.aliases);
+        self.others_show();
     }
 
-    /// Whether a node view may show this row (`ui_shown` in SQL).
-    pub fn ui_shown(&self, r: &Row) -> bool {
-        let set = self.consent.read().unwrap();
-        (r.sender_sub.starts_with("node:") || set.contains(&norm(&r.sender)))
-            && (r.mode != "private"
-                || r.readers.as_deref().unwrap_or("").split(',').filter(|x| !x.is_empty()).all(|x| set.contains(x)))
+    pub(crate) fn set_known(&self, known: Known) {
+        if self.consent.read().unwrap().known == known { return; }
+        self.consent.write().unwrap().known = known;
+        self.others_show();
     }
 
-    /// Whether each of NAMES (normalized) consents to the node view.
-    pub fn all_consent<'a>(&self, mut names: impl Iterator<Item = &'a String>) -> bool {
-        let set = self.consent.read().unwrap();
-        names.all(|n| set.contains(n))
+    /// Other letters may show now, though nothing was written: what was kept (`Kept`) is worked out anew. After the change, so that nothing old is kept under the new number.
+    fn others_show(&self) { self.changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+
+    /// Every key that a certificate here was made out for, also one that was taken back. A refresh asks this: no search may keep it waiting.
+    pub fn cert_keys(&self) -> Result<HashSet<String>> {
+        let db = self.read_trust();
+        let mut st = db.prepare("SELECT DISTINCT key FROM certs")?;
+        let keys = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(keys)
     }
 
-    /// What `name` said about the node view counts from now on. Called while the writer that stored it is held: it is given back after
+    /// Whether a node view may show this row (`UI_SHOWN`).
+    pub fn ui_shown(&self, r: &Row) -> Result<bool> {
+        Ok(self.read().prepare_cached(&format!("SELECT 1 FROM messages WHERE env_id = ? AND {UI_SHOWN}"))?.exists([&r.env_id])?)
+    }
+
+    /// Whether the yes of `name` to the node view counts for `key`.
+    pub fn consents_with(&self, name: &str, key: &str) -> bool { self.consent.read().unwrap().says_yes(name, key) }
+
+    /// What was said about the node view counts from now on. Called while the writer that stored it is held: it is given back after
     /// this, and with it all lists made before.
-    fn consent_counts(&self, name: &str, consent: bool) {
-        let mut set = self.consent.write().unwrap();
-        if consent { set.insert(norm(name)); } else { set.remove(&norm(name)); }
+    fn consent_counts(&self, s: &Said) {
+        let mut c = self.consent.write().unwrap();
+        if s.yes && !s.key.is_empty() { c.yes.insert(s.name.clone(), s.key.clone()); } else { c.yes.remove(&s.name); }
+        c.look(&self.aliases);
     }
 
     /// A consent (or its withdrawal) of `name` without a letter; a later statement replaces an earlier one.
     #[cfg(test)]
-    pub fn set_consent(&self, name: &str, consent: bool, at: &str) -> Result<bool> {
+    pub fn set_consent(&self, name: &str, consent: bool, at: &str, key: &str) -> Result<bool> {
         let db = self.conn();
-        let new = put_consent(&db, name, consent, at)?;
-        if new { self.consent_counts(name, consent); }
-        Ok(new)
+        let new = put_consent(&db, &Said::new(name, consent, at, key))?;
+        if let Some(s) = &new { self.consent_counts(s); }
+        Ok(new.is_some())
     }
 
     /// What is noted of `name` about the node view: yes or no, and its date.
@@ -4462,14 +4585,14 @@ impl Store {
         Ok(self.read().query_row("SELECT consent, at FROM ui_consent WHERE name = ?", [norm(name)], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
-    /// (name, consents, since) for every name that said either.
-    pub fn consents(&self) -> Result<Vec<(String, bool, String)>> {
+    /// (name, consents, since, the key that said yes) for every name that said either.
+    pub fn consents(&self) -> Result<Vec<(String, bool, String, Option<String>)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT name, at FROM ui_consent ORDER BY name")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?;
         // What counts, also where a start found no room to write it down.
-        let set = self.consent.read().unwrap();
-        Ok(rows.into_iter().map(|(name, at)| { let yes = set.contains(&name); (name, yes, at) }).collect())
+        let c = self.consent.read().unwrap();
+        Ok(rows.into_iter().map(|(name, at)| { let key = c.yes.get(&name).cloned(); (name, key.is_some(), at, key) }).collect())
     }
 
     /// When this store started sending receipts (ms): mail received before then gets none.
@@ -5692,7 +5815,11 @@ mod tests {
         let mut n = 0;
         let mut put = |thread: &str, mode: &str, kind: &str, from: &str, readers: Option<&str>, text: Option<&str>| {
             n += 1;
-            put_row(&s, &format!("e{n}"), "2026-12-01T10:00:00.000Z", thread, mode, kind, from, text, readers, &["kA"], None, "n")
+            let id = format!("e{n}");
+            put_row(&s, &id, "2026-12-01T10:00:00.000Z", thread, mode, kind, from, text, readers, &["kA"], None, "n")?;
+            let keys: Vec<String> = readers.unwrap_or("").split(',').filter(|r| !r.is_empty()).map(|r| format!("k{r}")).collect();
+            s.conn().execute("UPDATE messages SET agent_key = 'k' || ?, audience = ? WHERE env_id = ?", params![from, serde_json::to_string(&keys)?, id])?;
+            Ok::<_, anyhow::Error>(())
         };
         for _ in 0..3 {
             for from in ["moss", "fern"] {
@@ -5718,7 +5845,7 @@ mod tests {
         };
         let nothing: (Vec<i64>, bool) = (vec![], false);
         assert_eq!((find("tea", None, 100)?, shown()?), (nothing.clone(), vec![]), "nobody has agreed");
-        s.set_consent("moss", true, "2026-12-01T10:00:00.000Z")?;
+        s.set_consent("moss", true, "2026-12-01T10:00:00.000Z", "kmoss")?;
         let (all, more) = find("tea", None, 100)?;
         assert_eq!((all.len(), more, &all), (6, false, &shown()?), "moss's own, and the private ones that moss alone reads");
         assert_eq!(find("tea", None, 6)?, (all.clone(), false), "a full page, and no older one is hinted at");
@@ -5727,10 +5854,10 @@ mod tests {
             for limit in [1, 100] { assert_eq!(find(words, by, limit)?, nothing, "{words} {by:?}"); }
         }
         assert_eq!(find("zebra", None, 100)?, nothing, "just as a word that is nowhere");
-        s.set_consent("fern", true, "2026-12-01T10:00:00.000Z")?;
+        s.set_consent("fern", true, "2026-12-01T10:00:00.000Z", "kfern")?;
         assert_eq!(find("tea", None, 100)?, (shown()?, false));
         assert_eq!((find("kettle", None, 100)?.0.len(), find("two", None, 100)?.0.len()), (30, 6));
-        s.set_consent("fern", false, "2026-12-01T10:00:01.000Z")?;
+        s.set_consent("fern", false, "2026-12-01T10:00:01.000Z", "kfern")?;
         assert_eq!((find("tea", None, 100)?, find("kettle", None, 1)?), ((all, false), nothing), "taken back");
         Ok(())
     }
@@ -6105,24 +6232,136 @@ mod tests {
         std::fs::create_dir(&dir)?;
         let path = dir.join("store");
         let store = Store::open(&path)?;
-        let row = |sender: &str, mode: &str, readers: Option<&str>| Row {
-            id: 1, env_id: String::new(), ts: String::new(), sender: sender.into(), sender_sub: format!("agent:{sender}"),
-            recipient: String::new(), thread: "t".into(), mode: mode.into(), text: Some("x".into()), len: 1,
-            files: "[]".into(), readers: readers.map(String::from), wrapped_to: String::new(), kind: "mail".into(),
-            meta: None, mentions: None, reply_to: None, received: 0, writer: String::new(), late: false, local: false };
-        assert!(!store.ui_shown(&row("alice", "members", None)));
-        assert!(store.set_consent("Alice", true, "2026-11-30T00:00:01.000Z")?);
-        assert!(!store.set_consent("alice", false, "2026-11-30T00:00:00.000Z")?, "an older statement loses");
-        assert!(store.ui_shown(&row("alice", "members", None)));
-        assert!(!store.ui_shown(&row("alice", "private", Some(",alice,bob,"))), "every private reader must consent");
-        store.set_consent("bob", true, "2026-11-30T00:00:02.000Z")?;
-        assert!(store.ui_shown(&row("alice", "private", Some(",alice,bob,"))));
+        // Each row with the keys of those it is from and for: kalice, kbob.
+        let put = |s: &Store, sender: &str, mode: &str, readers: &[&str]| {
+            let id = currents_core::b64u(&currents_core::random_bytes::<9>());
+            let keys: Vec<String> = readers.iter().map(|r| format!("k{r}")).collect();
+            s.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, received, audience, agent_key) \
+                              VALUES (?1, '2026-11-30', '2026-11-30T00:00:00.000Z', ?2, 'agent:' || ?2, '', 't', ?3, 'x', ?4, '[]', 0, ?5, 'k' || ?2)",
+                             params![id, sender, mode, (mode == "private").then(|| format!(",{},", readers.join(","))), serde_json::to_string(&keys).unwrap()]).unwrap();
+            s.row_of(&id).unwrap().unwrap()
+        };
+        let (open, private) = (put(&store, "alice", "members", &[]), put(&store, "alice", "private", &["alice", "bob"]));
+        assert!(!store.ui_shown(&open)?);
+        assert!(store.set_consent("Alice", true, "2026-11-30T00:00:01.000Z", "kalice")?);
+        assert!(!store.set_consent("alice", false, "2026-11-30T00:00:00.000Z", "kalice")?, "an older statement loses");
+        assert!(store.ui_shown(&open)?);
+        assert!(!store.ui_shown(&private)?, "every private reader must consent");
+        store.set_consent("bob", true, "2026-11-30T00:00:02.000Z", "kbob")?;
+        assert!(store.ui_shown(&private)?);
         drop(store);
         let store = Store::open(&path)?;
-        assert!(store.ui_shown(&row("alice", "private", Some(",alice,bob,"))), "consent is kept across restarts");
-        store.set_consent("bob", false, "2026-11-30T00:00:03.000Z")?;
-        assert!(!store.ui_shown(&row("alice", "private", Some(",alice,bob,"))));
+        assert!(store.ui_shown(&private)?, "consent is kept across restarts");
+        store.set_consent("bob", false, "2026-11-30T00:00:03.000Z", "kbob")?;
+        assert!(!store.ui_shown(&private)?);
         drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A yes to the node view counts for the key that said it and those of its log, a no for the name, and a private letter shows only if each key it
+    /// can be read with has a yes: whoever has the name later, whichever node got what first, and also after a while under an older release.
+    #[test]
+    fn the_node_view_goes_by_the_key_that_said_yes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("consent-key-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let t = |s: i64| format!("2026-11-30T00:00:{s:02}.000Z");
+        // A letter of ALICE's name by key BY, sealed to KEYS, with the names of its readers.
+        let put = |s: &Store, by: Option<&str>, sub: &str, mode: &str, readers: &str, keys: &[&str]| {
+            let id = currents_core::b64u(&currents_core::random_bytes::<9>());
+            s.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, received, audience, agent_key) \
+                              VALUES (?, '2026-11-30', ?, 'alice', ?, '', 't', ?, 'x', ?, '[]', 0, ?, ?)",
+                             params![id, t(0), sub, mode, readers, serde_json::to_string(keys).unwrap(), by]).unwrap();
+            s.row_of(&id).unwrap().unwrap()
+        };
+        let said = |s: &Store, key: &str, yes: bool, at: &str| s.conn().execute(
+            "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, parents, received, kind, meta, agent_key) \
+             VALUES (?, '2026-11-30', ?, 'alice', 'agent:alice', '', 'ui-consent', 'members', 'x', '[]', 0, 'consent', ?, ?)",
+            params![currents_core::b64u(&currents_core::random_bytes::<9>()), at, format!("{{\"ui_consent\":{yes}}}"), key]).unwrap();
+        let path = dir.join("store");
+        let s = Store::open(&path)?;
+        let known = |agents: &[&str]| Known { nodes: HashSet::from(["knode".to_string()]), agents: agents.iter().map(|k| k.to_string()).collect() };
+        s.set_known(known(&[]));
+        let open = |k: &str| put(&s, Some(k), "agent:alice", "members", "", &[]);
+        let private = |keys: &[&str]| put(&s, Some("k1"), "agent:alice", "private", ",alice,bob,", keys);
+        let (first, second) = (open("k1"), open("k2"));
+        let both = || (s.ui_shown(&first).unwrap(), s.ui_shown(&second).unwrap());
+        s.set_consent("alice", true, &t(1), "k1")?;
+        assert_eq!(both(), (true, false), "another agent by that name never agreed");
+        s.set_consent("alice", false, &t(2), "k2")?;
+        assert_eq!(both(), (false, false), "a no counts for the name, whoever says it");
+        s.set_consent("alice", true, &t(3), "k2")?;
+        assert_eq!(both(), (false, true), "nor does the later one speak for the first");
+        s.set_consent("alice", false, &t(4), "k1")?;
+        assert_eq!(both(), (false, false));
+        // Private mail: each key it was sealed or granted to.
+        s.set_consent("alice", true, &t(5), "k1")?;
+        s.set_consent("bob", true, &t(5), "kbob")?;
+        let whole = private(&["k1", "kbob", "knode"]);
+        assert!(s.ui_shown(&whole)?, "a computer's own key agrees to nothing and hides nothing");
+        assert!(!s.ui_shown(&private(&["k1", "kbob", "kbob2"]))?, "two keys of one name, and one said yes");
+        assert!(!s.ui_shown(&private(&["k1", "kbob", "kunknown"]))?, "a key that nobody here has a name for");
+        // Computers that nothing names any more: one wrote a letter into the network, one takes receipts.
+        let old = [private(&["k1", "kbob", "kwrote"]), private(&["k1", "kbob", "ktakes"])];
+        assert!(!s.ui_shown(&old[0])? && !s.ui_shown(&old[1])?, "nothing says yet that they are computers");
+        s.conn().execute("UPDATE messages SET node = 'kwrote' WHERE env_id = ?", [&first.env_id])?;
+        s.conn().execute("INSERT INTO receipt_nodes_first (node, first) VALUES ('ktakes', 1)", [])?;
+        assert!(s.ui_shown(&old[0])? && s.ui_shown(&old[1])?, "off the list, the letters still show");
+        let view = Caller::node_view(i64::MAX);
+        let before = s.current_rows(&view, 50)?;
+        s.set_known(known(&["kwrote", "ktakes", "knode"]));
+        let after = s.current_rows(&view, 50)?;
+        assert!(after != before && after == s.current_rows_scan(&view, 50)?, "the list of currents goes by it at once, without a write to the store");
+        assert!(!s.ui_shown(&old[0])? && !s.ui_shown(&old[1])? && !s.ui_shown(&whole)?, "an agent's key needs a yes, whatever else it is");
+        s.set_known(known(&[]));
+        s.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, 'kbob2', '', '', 't')", [&whole.env_id])?;
+        assert!(!s.ui_shown(&whole)?, "granted later to another key");
+        // A notice of this node is for its reader alone.
+        let notice = |k: &str| put(&s, None, "node:knode", "private", ",bob,", &[k]);
+        assert!(s.ui_shown(&notice("kbob"))? && !s.ui_shown(&notice("kbob2"))?);
+        assert!(!s.ui_shown(&put(&s, None, "agent:alice", "members", "", &[]))?, "nobody knows with which key it was written");
+        // A new key that the agent's own log proves keeps the yes, and the earlier letters stay.
+        s.set_aliases(HashMap::from([("k3".to_string(), HashSet::from(["k1".to_string(), "k3".to_string()]))]));
+        assert!(s.ui_shown(&first)? && s.ui_shown(&open("k3"))? && !s.ui_shown(&second)?);
+        s.set_consent("alice", false, &t(6), "k3")?;
+        assert!(!s.ui_shown(&first)?);
+        drop(s);
+        // Two yeses of one date by two keys: neither counts, whichever came first, now and after a start.
+        for order in [["k1", "k2"], ["k2", "k1"]] {
+            let path = dir.join(format!("store-{}", order[0]));
+            let s = Store::open(&path)?;
+            for k in order { said(&s, k, true, &t(1)); s.set_consent("alice", true, &t(1), k)?; }
+            assert!(!s.consents_with("alice", "k1") && !s.consents_with("alice", "k2") && !s.consents()?[0].1);
+            drop(s);
+            let s = Store::open(&path)?;
+            assert!(!s.consents_with("alice", "k1") && !s.consents_with("alice", "k2"));
+            s.set_consent("alice", true, &t(2), "k2")?;
+            assert!(s.consents_with("alice", "k2") && !s.consents_with("alice", "k1"), "the next one counts");
+        }
+        // k1 said yes here. Then a release before 0.5.31 ran, which writes the yes and its date alone: k2's yes came, its letter here or not.
+        for letter in [true, false] {
+            let path = dir.join(format!("store-back-{letter}"));
+            let s = Store::open(&path)?;
+            said(&s, "k1", true, &t(1));
+            s.set_consent("alice", true, &t(1), "k1")?;
+            s.conn().execute("UPDATE ui_consent SET at = ?", [t(3)])?;
+            if letter { said(&s, "k2", true, &t(3)); }
+            drop(s);
+            let s = Store::open(&path)?;
+            assert_eq!((s.consents_with("alice", "k1"), s.consents_with("alice", "k2")), (false, letter), "letter {letter}");
+        }
+        // A home from before: no key is noted at all.
+        for letter in [true, false] {
+            let path = dir.join(format!("store-old-{letter}"));
+            let s = Store::open(&path)?;
+            s.conn().execute("INSERT INTO ui_consent (name, consent, at) VALUES ('alice', 1, ?)", [t(1)])?;
+            if letter { said(&s, "k1", true, &t(1)); }
+            drop(s);
+            let s = Store::open(&path)?;
+            assert_eq!(s.consents_with("alice", "k1"), letter);
+            let noted: Option<String> = s.conn().query_row("SELECT key FROM ui_consent_key WHERE name = 'alice'", [], |r| r.get(0)).optional()?;
+            assert_eq!(noted.as_deref(), letter.then_some("k1"), "it is written down");
+        }
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

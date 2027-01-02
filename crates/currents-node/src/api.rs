@@ -949,7 +949,11 @@ async fn receipts_setting(State(s): State<AppState>, who: Caller) -> Result<Resp
 /// GET /api/ui-consent: every name that consented or withdrew, as this node knows it, and the agents it holds.
 async fn ui_consents(State(s): State<AppState>, _who: Caller) -> Result<Response, ApiError> {
     let known: Vec<Value> = blocking(&s.node, |n| Ok(n.store.consents()?)).await?.into_iter()
-        .map(|(name, consent, at)| json!({ "name": name, "consent": consent, "at": at })).collect();
+        .map(|(name, consent, at, key)| {
+            // Whose yes it is: that of whoever has the name now, or of somebody who had it before.
+            let now = key.as_ref().map(|_| s.node.agents().iter().any(|a| currents_core::addr::same(&a.name, &name) && s.node.store.consents_with(&name, &currents_core::keys::fmt_key(&a.key))));
+            json!({ "name": name, "consent": consent, "at": at, "key": key, "key_is_current": now })
+        }).collect();
     let held: Vec<String> = s.node.held().into_iter().map(|(n, _)| n).collect();
     Ok(json_resp(json!({ "consents": known, "held": held }), 200))
 }
@@ -1400,7 +1404,7 @@ mod tests {
     async fn a_node_view_shows_every_text_as_it_was_written() {
         let (node, alice, _, _, _rx) = crate::node::tests::setup();
         let who = Caller { key: currents_core::keys::fmt_key(&alice.public()), name: "a.alice".into(), sub: "agent:alice@t".into(), exp_ms: i64::MAX };
-        node.store.set_consent("a.alice", true, &currents_core::now_ts()).unwrap();
+        node.store.set_consent("a.alice", true, &currents_core::now_ts(), &who.key).unwrap();
         let state = AppState { node: Arc::new(node), ui: Arc::new(Default::default()), streams: Default::default(),
                                sockets: Arc::new(Default::default()), addresses: Default::default() };
         let (key, _) = state.ui.open(who, Some(alice.clone()));

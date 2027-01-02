@@ -105,9 +105,14 @@ def main():
         arrives("moss", "the kettle is on", "current", "send", "moss/tea")
         arrives("dana", "two cups, please", "current", "send", "moss/tea")
         liked = next((i for i, v in letters("dana").items() if v[1] == "letter 0 of moss"), "")
-        must("dana", "react", liked, "thanks")
+        reacts = cl("dana", "react", "--help")[0] == 0
+        if reacts:
+            must("dana", "react", liked, "thanks")
+        else:
+            print("not played here: a reaction, which that release doesn't have", flush=True)
         must("dana", "ui-consent", "on")
-        check("the reaction is at moss's", wait_for(lambda: "thanks" in json.dumps(listed("moss", "get", liked)), timeout=90, every=1)[0])
+        if reacts:
+            check("the reaction is at moss's", wait_for(lambda: "thanks" in json.dumps(listed("moss", "get", liked)), timeout=90, every=1)[0])
         stop("dana")
         must("moss", "send", "--to", "dana", "this one waits")
         before = {"moss": letters("moss")}
@@ -115,7 +120,8 @@ def main():
 
         new("moss")
         same("moss", before["moss"], "with the new program")
-        check("the reaction is still there", "thanks" in json.dumps(listed("moss", "get", liked)))
+        if reacts:
+            check("the reaction is still there", "thanks" in json.dumps(listed("moss", "get", liked)))
         # dana's own view from before: read by the older program, which starts once more without moss.
         print("dana's node is still %s" % run(runs["dana"][0], "--version"), flush=True)
         log = open(os.path.join(work, "dana.old.log"), "a")

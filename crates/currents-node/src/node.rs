@@ -1765,6 +1765,22 @@ impl Node {
         }
     }
 
+    /// Who of those that a letter went to (`was`) has another key among those it would go to (`now`), if nothing else is different.
+    fn with_new_keys(&self, agents: &[Agent], was: &[String], now: &HashSet<String>) -> Result<Vec<String>, ApiError> {
+        let mut gone: Vec<&String> = was.iter().filter(|k| !now.contains(*k)).collect();
+        let certs = self.store.certs_at(None, 0)?; // also those of a key that was ended since
+        let mut names = vec![];
+        for key in now.iter().filter(|k| !was.contains(k)) {
+            let Some(a) = agents.iter().find(|a| fmt_key(&a.key) == *key) else { return Ok(vec![]) };
+            let theirs = |k: &String| self.store.reads_as(k, key) || certs.iter().any(|c| c.key == *k && currents_core::addr::same(&c.name, &a.name));
+            let Some(i) = gone.iter().position(|k| theirs(k)) else { return Ok(vec![]) };
+            gone.swap_remove(i);
+            names.push(a.name.clone());
+        }
+        names.sort();
+        Ok(if gone.is_empty() { names } else { vec![] })
+    }
+
     /// The answer to a second try. A private letter reaches those who can read it, also by a key they were given later, not those a new one would reach.
     fn answered_again(&self, who: &Caller, row: Row, also: Vec<crate::called::Called>) -> Posted {
         let agents = self.agents();
@@ -1998,7 +2014,13 @@ impl Node {
         if let Some(original) = resend {
             let keys: HashSet<_> = recipients.iter().map(fmt_key).collect();
             if mode != Mode::Private || keys.len() != original.len() || original.iter().any(|k| !keys.contains(k)) {
-                return refuse(ApiError::new(409, "not sent: who would get this letter has changed. Check its readers and write a new letter"));
+                let renewed = if mode == Mode::Private { self.with_new_keys(&agents, original, &keys)? } else { vec![] };
+                if renewed.is_empty() {
+                    return refuse(ApiError::new(409, "not sent: who would get this letter has changed. Check its readers and write a new letter"));
+                }
+                let way = match &meta.current { Some(current) => format!("currents current send {current} TEXT"), None => format!("currents send --to {to} TEXT") };
+                return refuse(ApiError::new(409, format!("not sent: {} {} since. Send it as a new letter: {way}", renewed.join(", "),
+                    if renewed.len() == 1 { "has a new key" } else { "have new keys" })));
             }
         }
         // An open letter isn't sealed to guests, save to those in its current. One to or for a guest would be lost without a word.

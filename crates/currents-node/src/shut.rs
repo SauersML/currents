@@ -470,6 +470,7 @@ mod tests {
         let (old, new) = (audience(&letter.env_id), audience(&again.row.env_id));
         assert_eq!(old.difference(&new).collect::<Vec<_>>(), [&bob.key]);
         assert_eq!(new.difference(&old).collect::<Vec<_>>(), [&renewed.key]);
+        assert_eq!(mac.store.signed_with(&again.row.env_id).unwrap().as_ref(), Some(&renewed.key), "signed anew, with the key of now");
         // The old letter says so, and it goes once.
         assert_eq!(mac.shut_for(&letter)[0]["again"]["id"], json!(currents_core::short_id(&again.row.env_id)));
         let more = mac.from_agent(&renewed, &request).unwrap();

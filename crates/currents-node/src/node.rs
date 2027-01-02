@@ -5216,7 +5216,7 @@ impl Node {
         let mut granted = self.store.granted_keys(id)?;
         if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted).is_err() { return Ok(false) }
         // As on arrival: for nobody who has ended the contact with its writer. The two may agree again.
-        if crate::people::check_mail(self, &env, &mut o, &mut granted).is_err() { return Ok(false) }
+        if crate::people::check_again(self, &env, &mut o, &mut granted).is_err() { return Ok(false) }
         let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(true) };
         if !open { meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _))))); }
         self.apply_grant(&env, &o.header, &meta, &self.agents())?;

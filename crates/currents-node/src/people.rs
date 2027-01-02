@@ -1458,6 +1458,15 @@ fn under(name: &str, agent: &str) -> bool {
 /// to; one narrower thing is added here: an agent's yes is for the one who asked and ends with the contact, even if the
 /// agent has written to that name before. Of somebody invited, a letter still reaches nobody who has ended their contact.
 pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>) -> Result<()> {
+    check(node, env, o, granted, true)
+}
+
+/// The same for mail that came before and was taken: if it is refused now, that is no news of its writer.
+pub(crate) fn check_again(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>) -> Result<()> {
+    check(node, env, o, granted, false)
+}
+
+fn check(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>, new: bool) -> Result<()> {
     let writer = &currents_core::keys::parse_key(&env.node)?;
     let key = fmt_key(writer);
     let list = node.members.read().unwrap().clone();
@@ -1517,7 +1526,7 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
             .context(format!("no list of the current younger than 30 days, and {} may write here only as one in it", o.header.from)));
     }
-    if !reached { wrote_after_its_end(node, &key, &o.header.from, &audience); }
+    if !reached && new { wrote_after_its_end(node, &key, &o.header.from, &audience); }
     ensure!(reached, crate::guest::NOT_INVITED);
     o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
     Ok(())

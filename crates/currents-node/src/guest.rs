@@ -1456,6 +1456,12 @@ mod tests {
             let (v, listed) = shown(&id);
             nothing(&v);
             assert_eq!((&v["members"], listed), (&json!(["h.bob"]), true), "who wrote what shows");
+            // The one who is gone agrees: another key of that name doesn't speak for it, its own does.
+            for (key, topic) in [("another key", ""), (&n.heron.key[..], "a cake for dana")] {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                n.mac.store.set_consent("h.heron", true, &currents_core::now_ts(), key).unwrap();
+                assert_eq!(shown(&id).0["topic"], topic, "a former member's yes by {key}");
+            }
         }
         // No letter here has gone to a member whose key nobody here knows, so it is named in no letter's readers.
         let (id, _) = n.mac.new_current(&n.moss, "far", &[], "a cake for dana", false).unwrap();

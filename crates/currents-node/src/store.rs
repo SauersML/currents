@@ -6223,7 +6223,11 @@ mod tests {
         s.conn().execute("UPDATE messages SET node = 'kwrote' WHERE env_id = ?", [&first.env_id])?;
         s.conn().execute("INSERT INTO receipt_nodes_first (node, first) VALUES ('ktakes', 1)", [])?;
         assert!(s.ui_shown(&old[0])? && s.ui_shown(&old[1])?, "off the list, the letters still show");
+        let view = Caller::node_view(i64::MAX);
+        let before = s.current_rows(&view, 50)?;
         s.set_known(known(&["kwrote", "ktakes", "knode"]));
+        let after = s.current_rows(&view, 50)?;
+        assert!(after != before && after == s.current_rows_scan(&view, 50)?, "the list of currents goes by it at once, without a write to the store");
         assert!(!s.ui_shown(&old[0])? && !s.ui_shown(&old[1])? && !s.ui_shown(&whole)?, "an agent's key needs a yes, whatever else it is");
         s.set_known(known(&[]));
         s.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, 'kbob2', '', '', 't')", [&whole.env_id])?;

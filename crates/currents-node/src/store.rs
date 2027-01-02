@@ -867,7 +867,7 @@ struct Consents {
 }
 
 /// Which keys are whose. A letter is sealed to its readers' computers, too, and they agree to nothing.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Known {
     /// Computers, by the trust list and the certificates that count. `UI_SHOWN` finds those that are no longer in either.
     pub nodes: HashSet<String>,
@@ -4466,11 +4466,20 @@ impl Store {
 
     /// The keys each key event log replaced, by its current key: they read as it (`reads_as`).
     pub fn set_aliases(&self, aliases: HashMap<String, HashSet<String>>) {
+        if *self.aliases.read().unwrap() == aliases { return; }
         *self.aliases.write().unwrap() = aliases;
         self.consent.write().unwrap().look(&self.aliases);
+        self.others_show();
     }
 
-    pub(crate) fn set_known(&self, known: Known) { self.consent.write().unwrap().known = known; }
+    pub(crate) fn set_known(&self, known: Known) {
+        if self.consent.read().unwrap().known == known { return; }
+        self.consent.write().unwrap().known = known;
+        self.others_show();
+    }
+
+    /// Other letters may show now, though nothing was written: what was kept (`Kept`) is worked out anew. After the change, so that nothing old is kept under the new number.
+    fn others_show(&self) { self.changed.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
 
     /// Every key that a certificate here was made out for, also one that was taken back. A refresh asks this: no search may keep it waiting.
     pub fn cert_keys(&self) -> Result<HashSet<String>> {

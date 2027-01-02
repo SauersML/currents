@@ -22,6 +22,7 @@ pub const PAGE_CHARS: usize = 4_000_000;
 pub const MAX_TEXT: i64 = 100_000;
 /// How long the number of a letter is known. A client forgets it far sooner.
 const NUMBER_MS: i64 = 24 * 3600 * 1000;
+const DAY_MS: i64 = 24 * 3600 * 1000;
 pub const MAX_CERTS_PER_NODE: i64 = 1000;
 /// Identity ML-KEM key records of nobody known here that may stay (`keep_identity_kems`).
 const STALE_KEMS: usize = 10_000;
@@ -3818,12 +3819,14 @@ impl Store {
     }
 
     /// The next `limit` grants (row, envelope id) that aren't taken yet though they had their second look, those that failed least
-    /// first: their letter opened late, or there was no room.
+    /// first: their letter opened late, or there was no room. Those that wait for their day (`grant_failed`) are left out, but for one
+    /// that would wait longer than a day, as the clock was ahead when it was written.
     pub fn grants_again(&self, limit: usize) -> Result<Vec<(i64, String)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT m.id, m.env_id FROM settings s JOIN messages m ON m.id = CAST(substr(s.k, 13) AS INTEGER)
-            WHERE s.k >= 'grant_again:' AND s.k < 'grant_again;' AND m.id <= COALESCE((SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_checked'), 0) ORDER BY CAST(s.v AS INTEGER), m.id LIMIT ?")?;
-        let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            WHERE s.k >= 'grant_again:' AND s.k < 'grant_again;' AND m.id <= COALESCE((SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_checked'), 0)
+            AND CAST(s.v AS INTEGER) NOT BETWEEN ?1 + 1 AND ?1 + ?2 ORDER BY CAST(s.v AS INTEGER), m.id LIMIT ?3")?;
+        let rows = st.query_map([currents_core::now_millis(), DAY_MS, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -3838,8 +3841,11 @@ impl Store {
         Ok(())
     }
 
+    /// The grant in `row` couldn't be taken. Its setting has how often that was so, and after a day of hourly rounds the time (ms) before
+    /// which it isn't tried again, a day from now: its writer may have been revoked for good.
     pub fn grant_failed(&self, row: i64) -> Result<()> {
-        self.conn().execute("UPDATE settings SET v = CAST(v AS INTEGER) + 1 WHERE k = 'grant_again:' || ?", [row])?;
+        self.conn().execute("UPDATE settings SET v = CASE WHEN CAST(v AS INTEGER) < 23 THEN CAST(v AS INTEGER) + 1 ELSE ?2 END WHERE k = 'grant_again:' || ?1",
+                            [row, currents_core::now_millis() + DAY_MS])?;
         Ok(())
     }
 

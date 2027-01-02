@@ -1247,6 +1247,7 @@ impl Node {
             if let Err(e) = self.note_ended_removal(env, o, members) { tracing::warn!("a removal that doesn't count here can't be noted: {e:#}"); }
         })?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.only_the_two(o)?;
         self.keep_to_invited(env, o, members, granted)?;
         self.mark_earlier(env, o, members)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
@@ -1454,7 +1455,13 @@ impl Node {
             return Ok((200, json!({ "cert": c })));
         }
         let agents = self.agents();
-        if let Some(a) = members::named(&agents, name).find(|a| a.key != k) {
+        // Up to 0.5.8 a node could certify the key of a rotation that doesn't stand yet, or a replaced one, in place of the one the
+        // agent signs with. By the identity file that is the same agent, so it is in nobody's way. Its certificate stays: it can't be
+        // given again once it is revoked, and a rotation that doesn't stand yet needs it. A log revokes those that it replaced; until it
+        // comes, a replaced key goes on counting.
+        let others: Vec<&Agent> = members::named(&agents, name).filter(|a| a.key != k).collect();
+        let spare = if others.is_empty() { HashSet::new() } else { crate::config::spare(&self.opts.identities_dir) };
+        if let Some(a) = others.into_iter().find(|a| spare.contains(&k) || !spare.contains(&a.key)) {
             let by = if a.homes.contains(&me) { "this node".to_string() } else {
                 a.homes.iter().filter_map(|h| list.node_by_key(h)).map(|n| n.name.clone()).collect::<Vec<_>>().join(", ")
             };
@@ -2189,10 +2196,19 @@ impl Node {
             };
             Ok::<_, anyhow::Error>(crate::held::Waits { due: 0, who: self.sealed_whom((&who.name, &to), &meta, current.as_deref(), &members, &agents, &recipients)? })
         }).transpose()?;
+        // What was said last about the node view, and whether it is dated so far ahead that no node would take a letter dated after it.
+        let last = if extra.consent.is_some() { self.store.consent_of(&who.name)?.and_then(|(_, at)| Some((currents_core::parse_ts(&at)?, at))) } else { None };
+        let far = last.as_ref().filter(|(ms, _)| *ms >= now + currents_core::envelope::FUTURE_SKEW_MS).map(|(_, at)| at.clone());
+        if let Some(at) = far.as_ref().filter(|_| extra.consent == Some(true)) {
+            return refuse(ApiError::new(409, format!("nothing was changed: what you said last about the node view is dated {at}, as this computer's clock was \
+                ahead then. Say yes again after that time")));
+        }
         // Sent no later for that, and what this node writes next has its own date.
         let t = match (&meta.current, &meta.event) {
             (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, event, &who.name, t, now)?,
             _ if crate::reactions::is_one(&meta) => self.after_reaction(&meta, &who.name, t, now)?,
+            // The later date counts, so this one is after what is noted, also if the clock was ahead then and is right again.
+            _ if far.is_none() => last.map_or(t, |(ms, _)| t.max(ms + 1)),
             _ => t,
         };
         let ahead = hold_ms == 0 && t > now;
@@ -2256,7 +2272,9 @@ impl Node {
             hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide,
             // In one step with the letter. One that nobody owes a receipt for is passed over when it is due.
             alarm: (!bookkeeping && mode == Mode::Private).then(|| t + self.undelivered_minutes() as i64 * 60_000),
-            held: held.map(|h| crate::held::Waits { due: t, ..h }), number, shut_version, ..extra };
+            held: held.map(|h| crate::held::Waits { due: t, ..h }), number, shut_version,
+            // Nobody has to wait for that date to withdraw: the no counts here from now on, as of two with one date the no does.
+            consent_at: far, ..extra };
         let now = now_millis();
         let owing = if bookkeeping { Owing::default() } else { self.owed_from_the_start(&env, &o.header, &v, Some(&text), readers.clone(), &extra, now)? };
         let extra = crate::store::Extra { receipts: owing.kept, ..extra };
@@ -2282,6 +2300,7 @@ impl Node {
         self.gone(leaves);
         if !meta.grant.is_empty() {
             self.apply_grant(&env, &o.header, &meta, &agents)?;
+            self.store.grant_taken(&env.id)?;
         }
         self.take_bookkeeping(&row, &meta, &env.node);
         if says_yes {
@@ -3484,8 +3503,22 @@ impl Node {
 
     /// Fills in the row of an envelope that was kept sealed and opens now, as `store_opened` would have. A private letter is for
     /// the agents too whom a key grant lets read it (`granted`). If all who could read it here block its sender, nobody's words
-    /// are kept.
+    /// are kept. If it is a key grant, what it opens opens now.
     fn open_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &Granted) -> Result<()> {
+        self.fill_stored(env, o, v, agents, granted)?;
+        let meta = currents_core::current::Meta::parse(&o.body.meta).unwrap_or_default();
+        if meta.grant.is_empty() { return Ok(()) }
+        // Its letter is open and isn't tried here again. `retake_grants` does that (`Store::fill_opened`).
+        match self.apply_grant(env, &o.header, &meta, &self.agents()) {
+            Ok(()) => self.store.grant_taken(&env.id)?,
+            Err(e) => tracing::warn!("the key grant {}, which has opened only now: {e:#}", currents_core::short_id(&env.id)),
+        }
+        Ok(())
+    }
+
+    /// The same without what a key grant opens. `apply_grant` uses this one: a chain of grants, each with the key to the next one's
+    /// letter, would have it call itself once for each.
+    fn fill_stored(&self, env: &Envelope, o: &Opened, v: &currents_core::Verified, agents: &[Agent], granted: &Granted) -> Result<()> {
         let h = &o.header;
         let (mut files, meta, mut extra, mut readers) = opened_fields(&env.id, o, &self.reader_agents(agents))?;
         self.change_opens(env, &meta)?;
@@ -3604,6 +3637,7 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.only_the_two(&o)?;
         self.keep_to_current(env, &mut o, &meta, &mut g.keys)?;
         Ok((o, v, g))
     }
@@ -3642,6 +3676,7 @@ impl Node {
         }
         if !meta.grant.is_empty() {
             self.apply_grant(env, h, &meta, &agents)?;
+            self.store.grant_taken(&env.id)?;
         }
         // Not for private mail: `who` would show every local agent when a sender mailed someone here.
         if h.mode == Mode::Members {
@@ -3876,7 +3911,7 @@ impl Node {
         Ok(())
     }
 
-    /// Receipts and consents in a stored row: a receipt counts when its sender is one of the message's readers.
+    /// Receipts in a stored row (a consent counts with its letter, `insert_with`): a receipt counts when its sender is one of the message's readers.
     fn take_bookkeeping(&self, row: &Row, meta: &currents_core::current::Meta, writer: &str) {
         self.note_joined(row, meta);
         if crate::reactions::is_one(meta) { return self.take_reaction(row, meta); }
@@ -3889,11 +3924,6 @@ impl Node {
                     tracing::warn!("receipt {}: {e:#}", currents_core::short_id(&row.env_id));
                 }
                 self.receipt_node(writer);
-            }
-        }
-        if let Some(c) = meta.ui_consent {
-            if let Err(e) = self.store.set_consent(&row.sender, c, &row.ts) {
-                tracing::warn!("consent {}: {e:#}", currents_core::short_id(&row.env_id));
             }
         }
     }
@@ -4348,11 +4378,23 @@ impl Node {
         self.receipts_setting(who)
     }
 
+    /// The caller's yes or no to the node view. An error if it doesn't count afterwards, so that nobody takes it for said.
     pub fn post_consent(&self, who: &Caller, consent: bool) -> Result<Posted, ApiError> {
         let meta = json!({ "ui_consent": consent }).to_string();
         let text = if consent { "consents to showing its mail on its node owners' read-only view" }
                    else { "withdraws its consent to showing its mail on its node owners' read-only view" };
-        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, ..Default::default() })
+        let posted = self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, ..Default::default() })?;
+        match self.store.consent_of(&who.name)? {
+            Some((noted, _)) if noted == consent => Ok(posted),
+            _ => Err(ApiError::new(409, "this does not count: something else was said about the node view at the same time. Look at what counts now, and say it again")),
+        }
+    }
+
+    /// What an agent has to know whose no was noted with the date of a yes from a clock that was ahead: other nodes take that yes when its time comes.
+    pub fn no_to_say_again(&self, who: &Caller) -> Result<Option<String>> {
+        Ok(self.store.consent_of(&who.name)?.filter(|(yes, at)| !yes && currents_core::parse_ts(at).is_some_and(|at| at >= now_millis() + currents_core::envelope::FUTURE_SKEW_MS))
+            .map(|(_, at)| format!("An earlier yes of yours is dated {at}, as this computer's clock was ahead then. On this node your no counts from now on. Other nodes \
+                take that yes when its time comes, so say no once more after {at}.")))
     }
 
     /* Names */
@@ -5199,7 +5241,7 @@ impl Node {
                 let mut granted = self.granted(&env, &o)?;
                 let Ok(v) = self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted.keys) else { return Ok(None) };
                 if crate::people::check_mail(self, &env, &mut o, &mut granted.keys).is_err() { return Ok(None) }
-                self.open_stored(&env, &o, &v, agents, &granted)?;
+                self.fill_stored(&env, &o, &v, agents, &granted)?;
                 // Membership and vouches decide which refused envelopes may now be taken.
                 learned |= currents_core::current::Meta::parse(&o.body.meta).is_ok_and(|m| m.event.is_some());
                 return Ok(None);
@@ -5238,10 +5280,40 @@ impl Node {
 
     /// A second look at stored key grants, each once and GRANTS_PER_ROUND a round: a crash or a full disk came between
     /// a grant's letter and its keys, or mail arrived in the same moment as its grant and was kept sealed. Returns how
-    /// many it looked at.
+    /// many it looked at. First come those that had it and aren't taken yet, until they are.
     pub fn retake_grants(&self) -> Result<usize> {
-        let new = self.retake_new_grants()?;
-        Ok(new + self.retake_waiting()?)
+        let (late, new) = (self.retake_late_grants()?, self.retake_new_grants()?);
+        Ok(late + new + self.retake_waiting()? + self.retake_older_grants()?)
+    }
+
+    fn retake_late_grants(&self) -> Result<usize> {
+        let mut taken = 0;
+        for (row, id) in self.store.grants_again(GRANTS_PER_ROUND)? {
+            match self.retake(&id, true) {
+                Ok(true) => { self.store.grant_taken(&id)?; taken += 1; }
+                Ok(false) => self.store.grant_failed(row)?,
+                Err(e) => {
+                    tracing::warn!("the key grant in row {row}, which isn't taken yet: {e:#}");
+                    self.store.grant_failed(row)?;
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Once: up to 0.5.30 a grant whose letter opened late was left unused, and nothing tells which ones those are. So each
+    /// from before is looked at, the newest first.
+    fn retake_older_grants(&self) -> Result<usize> {
+        let next = self.store.older_grants(GRANTS_PER_ROUND)?;
+        for (row, id) in &next {
+            let taken = self.retake(id, true).unwrap_or_else(|e| {
+                tracing::warn!("the key grant in row {row}, from before this version: {e:#}");
+                false
+            });
+            if !taken { self.store.grant_again(*row)?; }
+            self.store.older_looked_at(*row)?;
+        }
+        Ok(next.len())
     }
 
     /// Grants whose keys are held for mail that is still sealed here: its writer did not count yet, since a certificate, a
@@ -5286,16 +5358,29 @@ impl Node {
     /// Applies a stored grant to what it names that is not open here, if its sender still counts by the rule for stored
     /// mail (`stored_cut`).
     fn retake_grant(&self, row: i64) -> Result<()> {
+        if let Some(id) = self.store.untaken_grant(row)? {
+            return if self.retake(&id, true)? { self.store.grant_taken(&id) } else { self.store.grant_failed(row) };
+        }
         let Some(id) = self.store.unused_grant(row)? else { return Ok(()) };
-        let Some(raw) = self.store.envelopes(std::slice::from_ref(&id))?.pop() else { return Ok(()) };
-        let Some(ck) = self.store.content_key(&id)? else { return Ok(()) };
+        self.retake(&id, false).map(|_| ())
+    }
+
+    /// The grant in letter `id`; OPEN: also for what is open here, as somebody else may read that by now. False if it can't be taken
+    /// now, as its writer doesn't count here or may not write to those it is for, or as its key is missing. All of that may change.
+    fn retake(&self, id: &str, open: bool) -> Result<bool> {
+        let Some(raw) = self.store.envelopes(&[id.to_string()])?.pop() else { return Ok(false) };
+        let Some(ck) = self.store.content_key(id)? else { return Ok(false) };
         let env: Envelope = serde_json::from_str(&raw)?;
-        let Ok(mut o) = env.open_with(&ck) else { return Ok(()) };
+        let Ok(mut o) = env.open_with(&ck) else { return Ok(false) };
         let members = self.members.read().unwrap().clone();
-        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut self.store.granted_keys(&id)?).is_err() { return Ok(()) }
-        let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(()) };
-        meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _)))));
-        self.apply_grant(&env, &o.header, &meta, &self.agents())
+        let mut granted = self.store.granted_keys(id)?;
+        if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted).is_err() { return Ok(false) }
+        // As on arrival: for nobody who has ended the contact with its writer. The two may agree again.
+        if crate::people::check_again(self, &env, &mut o, &mut granted).is_err() { return Ok(false) }
+        let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(true) };
+        if !open { meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _))))); }
+        self.apply_grant(&env, &o.header, &meta, &self.agents())?;
+        Ok(true)
     }
 
     /// Content keys of a private current's messages the caller can read, to re-wrap for a new member (key grants).
@@ -9638,7 +9723,10 @@ pub(crate) mod tests {
 
     /// Everything `from` serves of today but `without`, taken by `to` in order. Returns how many it could not take.
     fn offer(from: &Node, to: &Node, without: &str) -> usize {
-        let ids = from.store.ids_for_day(&now_ts()[..10], "", 1000, &from.served()).unwrap();
+        // A letter can be dated some minutes ahead: in the last ones of a day, by UTC, that is the next day.
+        let mut days = [now_millis(), now_millis() + currents_core::envelope::FUTURE_SKEW_MS].map(|t| ts_from_millis(t)[..10].to_string()).to_vec();
+        days.dedup();
+        let ids: Vec<String> = days.iter().flat_map(|d| from.store.ids_for_day(d, "", 1000, &from.served()).unwrap()).collect();
         let mut all: Vec<Envelope> = from.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect();
         all.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
         all.into_iter().filter(|e| e.id != without).filter(|e| to.ingest(e.clone()).is_err()).count()
@@ -9698,6 +9786,78 @@ pub(crate) mod tests {
             assert_eq!(row.text.as_deref(), Some("from before"), "here before its grant: {here}");
             assert!(row.readers.unwrap().contains(",dana,"));
         }
+    }
+
+    /// A grant's own letter comes while the pod lacks the key for it, and opens when that is back. By then a later grant has had its
+    /// second look: what the first one opens opens all the same.
+    #[test]
+    fn a_grant_whose_letter_opens_later_is_taken_then() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+        mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        let id = current_with_a_letter(&mac, &pod, &bob);
+        mac.new_current(&bob, "tea", &[], "", false).unwrap();
+        let other = mac.current_send(&bob, "h.bob/tea", json!({ "text": "another" }), None).unwrap().row.env_id;
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        let text = |id: &str| pod.store.row_of(id).unwrap().unwrap().text;
+
+        mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        *pod.epoch_keys.write().unwrap() = held;
+        mac.current_add(&bob, "h.bob/tea", &["dana".to_string()]).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        while pod.retake_grants().unwrap() > 0 {}
+        assert_eq!((text(&id), text(&other).as_deref()), (None, Some("another")), "the first grant is shut, the second was taken");
+
+        let retiring = keys.retiring(now + 15 * 86_400_000).unwrap();
+        assert!(pod.rekey_before_retire(&retiring).unwrap() > 0);
+        let opened: i64 = pod.store.conn().query_row("SELECT count(*) FROM messages WHERE kind = 'grant' AND text IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert!(opened >= 2, "the first grant's own letter is open now");
+        while pod.retake_grants().unwrap() > 0 {}
+        assert_eq!(text(&id).as_deref(), Some("from before"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A key grant and the end of a consent that both open late, as there is no room for what the grant opens: the consent ends then,
+    /// and the grant is taken once there is room.
+    #[test]
+    fn what_opens_late_counts_a_grant_and_a_consent() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+        mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        let id = current_with_a_letter(&mac, &pod, &bob);
+        mac.new_current(&bob, "tea", &[], "", false).unwrap();
+        mac.current_send(&bob, "h.bob/tea", json!({ "text": "another" }), None).unwrap();
+        mac.post_consent(&bob, true).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+
+        mac.current_add(&bob, "h.bob/plan", &["dana".to_string()]).unwrap();
+        mac.post_consent(&bob, false).unwrap();
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        *pod.epoch_keys.write().unwrap() = held;
+        // A later grant, so that the look at new grants is past the first.
+        mac.current_add(&bob, "h.bob/tea", &["dana".to_string()]).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        while pod.retake_grants().unwrap() > 0 {}
+        let text = || pod.store.row_of(&id).unwrap().unwrap().text;
+        assert!(text().is_none() && bob_shows(&pod.store), "neither can be read here yet");
+
+        full_disk(&pod, true);
+        assert!(pod.rekey_before_retire(&keys.retiring(now + 15 * 86_400_000).unwrap()).unwrap() > 0);
+        full_disk(&pod, false);
+        assert!(!bob_shows(&pod.store), "the consent ends with its letter");
+        assert!(text().is_none(), "nothing of the grant is written");
+        while pod.retake_grants().unwrap() > 0 {}
+        assert_eq!(text().as_deref(), Some("from before"), "the grant is taken");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The pod gets the key to a letter before it lets the writer's name in, which it does later: the letter opens then, by
@@ -9874,6 +10034,211 @@ pub(crate) mod tests {
         let ck = currents_core::b64u(ck);
         let meta = json!({ "grant": [{ "env": id, "ck": ck }] }).to_string();
         mac.post(bob, &json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private", "meta": meta, "text": format!("key {ck}") })).unwrap();
+    }
+
+    /// bob's consent letters on `n`, each as its yes or no, in the order they came.
+    fn consent_letters(n: &Node) -> Vec<bool> {
+        n.store.conn().prepare("SELECT json_extract(meta, '$.ui_consent') FROM messages WHERE kind = 'consent' ORDER BY id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    fn bob_shows(s: &Store) -> bool { s.all_consent(["h.bob".to_string()].iter()) }
+
+    /// The letters of `from` about the node view, in the order they are signed.
+    fn consent_envelopes(from: &Node) -> Vec<Envelope> {
+        let ids: Vec<String> = from.store.conn().prepare("SELECT env_id FROM messages WHERE kind = 'consent' ORDER BY ts").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        let mut all: Vec<Envelope> = from.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        all.sort_by(|a, b| a.ts.cmp(&b.ts));
+        all
+    }
+
+    /// A withdrawal that can't be written down isn't taken without a word: its letter isn't stored either, who sends it hears of it, and it
+    /// counts when it comes again.
+    #[test]
+    fn a_withdrawn_consent_counts_with_its_letter_or_neither_is_there() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let no_room = |n: &Node, full: bool| n.store.conn().execute_batch(if full {
+            "CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        } else { "DROP TRIGGER no_room" }).unwrap();
+        mac.post_consent(&bob, true).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        assert!(bob_shows(&mac.store) && bob_shows(&pod.store));
+        no_room(&mac, true);
+        assert!(mac.post_consent(&bob, false).is_err(), "bob hears that it didn't go through");
+        assert_eq!((consent_letters(&mac), bob_shows(&mac.store)), (vec![true], true));
+        no_room(&mac, false);
+        mac.post_consent(&bob, false).unwrap();
+        assert!(!bob_shows(&mac.store));
+        no_room(&pod, true);
+        assert_eq!(offer(&mac, &pod, ""), 1, "it isn't taken, so it is offered again");
+        assert_eq!(consent_letters(&pod), [true]);
+        no_room(&pod, false);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        assert_eq!((consent_letters(&pod), bob_shows(&pod.store)), (vec![true, false], false));
+    }
+
+    /// A home of up to v0.5.29 where a withdrawal was stored and never counted. A start puts it right, and never makes a yes of a no: the
+    /// order is the one in which bob signed, not the one in which the letters came.
+    #[test]
+    fn a_start_counts_what_was_said_last_about_the_node_view() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        for yes in [true, false] { mac.post_consent(&bob, yes).unwrap(); }
+        let said = consent_envelopes(&mac);
+        let [yes, no] = &said[..] else { panic!("{}", said.len()) };
+        assert!(yes.ts < no.ts);
+        for e in [no, yes] { pod.ingest(e.clone()).unwrap(); }
+        assert_eq!((consent_letters(&pod), bob_shows(&pod.store)), (vec![false, true], false), "the no came first, and was said last");
+        let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+        drop(pod);
+        // `table`: what the store had noted before the start; `gone`: a letter that is no longer there.
+        let started = |table: Option<(bool, &str)>, gone: Option<&str>| {
+            let before = Store::open(&path).unwrap();
+            let db = before.conn();
+            db.execute("DELETE FROM ui_consent", []).unwrap();
+            if let Some((yes, at)) = table { db.execute("INSERT INTO ui_consent (name, consent, at) VALUES ('h.bob', ?, ?)", rusqlite::params![yes, at]).unwrap(); }
+            if let Some(id) = gone { db.execute("DELETE FROM messages WHERE env_id = ?", [id]).unwrap(); }
+            drop(db);
+            drop(before);
+            let s = Store::open(&path).unwrap();
+            let noted: (bool, String) = s.conn().query_row("SELECT consent, at FROM ui_consent WHERE name = 'h.bob'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(noted.0, bob_shows(&s), "it is written down, too");
+            assert_eq!(s.consents().unwrap(), [("h.bob".to_string(), noted.0, noted.1.clone())]);
+            noted
+        };
+        assert_eq!(started(Some((true, &yes.ts)), None), (false, no.ts.clone()), "the no was stored and not counted");
+        assert_eq!(started(None, None), (false, no.ts.clone()));
+        assert_eq!(started(Some((false, &no.ts)), Some(&no.id)), (false, no.ts.clone()), "the letter of the no is gone, and it still counts");
+        assert_eq!(started(Some((false, &yes.ts)), None), (false, yes.ts.clone()), "said in the same millisecond, the no counts");
+        assert_eq!(started(None, None), (true, yes.ts.clone()), "only the yes is there");
+    }
+
+    /// Off, on and off again within minutes: each is a letter of its own, is noted, and counts on both nodes. No release had this wrong, and no mend
+    /// goes with it: it guards that a consent is never taken for an earlier one sent again (`repeat` asks `visible`, which says no to this kind).
+    #[test]
+    fn each_yes_and_no_to_the_node_view_counts_however_soon_it_follows() {
+        for said in [[false, true, false], [true, false, true]] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            for n in 1..=said.len() {
+                let yes = said[n - 1];
+                assert!(!mac.post_consent(&bob, yes).unwrap().repeated);
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                for node in [&mac, &pod] {
+                    assert_eq!(consent_letters(node), said[..n]);
+                    assert_eq!((node.store.consent_of("h.bob").unwrap().unwrap().0, bob_shows(&node.store)), (yes, yes), "{said:?}, number {n}");
+                }
+            }
+        }
+    }
+
+    /// The yes was said while the clock was ahead, and the clock is right again: a no after it counts here at once all the same, and after a start.
+    #[test]
+    fn a_no_to_the_node_view_counts_at_once_after_a_yes_dated_ahead() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let ahead = ts_from_millis(now_millis() + 5 * 60_000);
+        for n in [&mac, &pod] { assert!(n.store.set_consent("h.bob", true, &ahead).unwrap()); }
+        assert!(mac.post_consent(&bob, false).unwrap().row.ts > ahead);
+        assert_eq!(offer(&mac, &pod, ""), 0, "it goes out at once, and the other node takes it at once");
+        assert!(!bob_shows(&mac.store) && !bob_shows(&pod.store));
+        assert!(mac.no_to_say_again(&bob).unwrap().is_none());
+        // Two hours ahead no letter can be dated after it. The other node has heard nothing of it yet.
+        let far = ts_from_millis(now_millis() + 2 * 3_600_000);
+        assert!(mac.store.set_consent("h.bob", true, &far).unwrap() && bob_shows(&mac.store));
+        assert!(pod.store.set_consent("h.bob", true, &ts_from_millis(now_millis() + 6 * 60_000)).unwrap());
+        pod.store.conn().execute("UPDATE ui_consent SET at = ?", [ts_from_millis(now_millis() - 1)]).unwrap();
+        assert!(mac.post_consent(&bob, false).unwrap().row.ts < ts_from_millis(now_millis() + 1000), "its letter is dated now");
+        assert_eq!((consent_letters(&mac), bob_shows(&mac.store)), (vec![false, false], false));
+        assert_eq!(mac.store.consent_of("h.bob").unwrap().unwrap(), (false, far.clone()));
+        assert!(mac.no_to_say_again(&bob).unwrap().unwrap().contains(&far));
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        assert!(!bob_shows(&pod.store), "a yes from before now is over on the other node, too");
+        // The letter of that yes is here as well: a start compares them again.
+        mac.store.conn().execute("UPDATE messages SET ts = ?1, meta = '{\"ui_consent\":true}' WHERE id = (SELECT min(id) FROM messages WHERE kind = 'consent')", [&far]).unwrap();
+        let e = mac.post_consent(&bob, true).err().expect("a yes waits for that time");
+        assert!(e.status == 409 && e.message.contains(&far), "{}", e.message);
+        assert_eq!((consent_letters(&mac).len(), bob_shows(&mac.store)), (2, false), "nothing was changed");
+        let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+        drop(mac);
+        assert!(!bob_shows(&Store::open(&path).unwrap()));
+    }
+
+    /// A withdrawal that was kept sealed and opens when its key is about to go: with no room it stays sealed, its key stays, and the next look, a
+    /// while later, opens it and it counts.
+    #[test]
+    fn a_withdrawn_consent_kept_sealed_counts_when_it_opens_and_is_tried_again() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-consent-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let network = pod.members.read().unwrap().network.clone();
+        let now = now_millis();
+        let (_, hybrid) = keys.rotate(&pod.seed, &network, now).unwrap();
+        mac.store.remember_hybrid_key(&hybrid).unwrap();
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        for yes in [true, false] { mac.post_consent(&bob, yes).unwrap(); }
+        let said = consent_envelopes(&mac);
+        pod.ingest(said[0].clone()).unwrap();
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert_eq!(pod.ingest(said[1].clone()).unwrap().unwrap().mode, "sealed");
+        *pod.epoch_keys.write().unwrap() = held;
+        assert!(bob_shows(&pod.store), "nobody here could read the no yet");
+        // Fifteen days on, with the other node in touch.
+        let later = now + 15 * 86_400_000;
+        let epoch = later.div_euclid(currents_core::node_key::ROTATION_MS);
+        pod.store.remember_hybrid_key(&currents_core::node_key::NodeHybridKey::issue(&mac.seed, &network, epoch, &Seed::generate())).unwrap();
+        pod.synced.lock().unwrap().insert(mac.me(), later);
+        let (mut retiring, start) = (crate::net::Retiring::default(), std::time::Instant::now());
+        retiring.look(&pod, &keys, later, start).unwrap();
+        let sealed = || pod.store.row_of(&said[1].id).unwrap().unwrap().mode == "sealed";
+        pod.store.conn().execute_batch("CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+        assert!(retiring.look(&pod, &keys, later, start + crate::net::RETIRE_WAIT).is_err());
+        assert!(sealed() && bob_shows(&pod.store) && !keys.retiring(later).unwrap().is_empty(), "all is as before, the key too");
+        pod.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        retiring.look(&pod, &keys, later, start + crate::net::RETIRE_WAIT).unwrap();
+        assert!(!sealed() && keys.retiring(later).unwrap().is_empty());
+        assert_eq!((consent_letters(&pod), bob_shows(&pod.store)), (vec![true, false], false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A yes that was stored and never counted waits for a start that can write it down: until then nothing says that it counts, and it doesn't.
+    #[test]
+    fn a_start_without_room_leaves_a_missed_yes_for_the_next() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        mac.post_consent(&bob, true).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        let path = {
+            let db = pod.store.conn();
+            db.execute_batch("DELETE FROM ui_consent;
+                              CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        drop(pod);
+        let s = Store::open(&path).unwrap();
+        assert!(!bob_shows(&s) && s.consents().unwrap().is_empty());
+        s.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(bob_shows(&s) && s.consents().unwrap()[0].1);
+    }
+
+    /// Without room a start still counts what was said last, and shows it so.
+    #[test]
+    fn a_start_without_room_counts_a_withdrawn_consent_all_the_same() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        for yes in [true, false] { mac.post_consent(&bob, yes).unwrap(); }
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        let path = {
+            let db = pod.store.conn();
+            db.execute_batch("UPDATE ui_consent SET consent = 1, at = '2026-01-01T00:00:00.000Z';
+                              CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        drop(pod);
+        let s = Store::open(&path).unwrap();
+        assert!(!bob_shows(&s) && !s.consents().unwrap()[0].1);
+        s.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        drop(s);
+        let noted: bool = Store::open(&path).unwrap().conn().query_row("SELECT consent FROM ui_consent", [], |r| r.get(0)).unwrap();
+        assert!(!noted, "the next start writes it down");
     }
 
     /// Grants that never open what they name are looked at once, a few each round, and the one behind them gets its
@@ -10330,6 +10695,172 @@ pub(crate) mod tests {
     fn grant_to(mac: &Node, bob: &Caller, to: &str, thread: &str, id: &str, ck: &[u8; 32]) {
         let meta = json!({ "grant": [{ "env": id, "ck": currents_core::b64u(ck) }] }).to_string();
         mac.post(bob, &json!({ "to": to, "thread": thread, "mode": "private", "meta": meta, "text": "key grant" })).unwrap();
+    }
+
+    /// A grant's letter that opens late lets in whom it would have let in when it came, and brings no key back. An agent whose key was
+    /// rotated meanwhile reads by its new one. If the key was revoked, whoever has the name by now doesn't. A grant that came after its
+    /// writer's key was revoked lets nobody in.
+    #[test]
+    fn a_grant_that_opens_late_brings_no_old_key_back() {
+        for (meanwhile, want) in [("nothing", true), ("rotated", true), ("revoked", false), ("its writer was revoked before", false), ("its writer was revoked after", true)] {
+            let (mac, pod, bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+            let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+            let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+            mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+            let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+            let revoke_writer = || {
+                wait();
+                for r in mac.revoke(&revoke_request(&mac, "h.bob")).unwrap() { pod.take_revocation(&r).unwrap(); }
+                wait();
+            };
+            // The pod lacks the key of this interval when the grant comes.
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            if meanwhile == "its writer was revoked before" { revoke_writer(); }
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            assert!(reads(&pod, "dana", &id) && !reads(&pod, "dana.lab", &id));
+            if meanwhile == "its writer was revoked after" { revoke_writer(); }
+
+            let (old, new) = (pod.held().into_iter().find(|h| h.0 == "dana.lab").unwrap().1, Seed::generate());
+            if meanwhile == "rotated" {
+                use crate::kel::tests::{incept, rotate};
+                let (next, w) = (Seed::generate(), currents_core::kel::Witnesses::default());
+                let first = incept(&pod, "dana.lab", "agent:dana.lab", &old, &next, w.clone());
+                let second = rotate(&first, Some(&old), &next, &new, &Seed::generate(), w, now_millis() as u64);
+                for e in [&first, &second] { pod.take_kel(&e.encode(), true).unwrap(); }
+            } else if meanwhile == "revoked" {
+                wait();
+                assert_eq!(pod.revoke(&revoke_request(&pod, "dana.lab")).unwrap().len(), 1);
+            }
+            let replaced = ["rotated", "revoked"].contains(&meanwhile);
+            if replaced {
+                pod.opts.identities.write().unwrap().retain(|h| h.0 != "dana.lab");
+                hold(&pod, "dana.lab", &new);
+                pod.certify_identities();
+            }
+
+            *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+            assert!(pod.rekey_before_retire(&keys.retiring(now + 15 * 86_400_000).unwrap()).unwrap() > 0);
+            while pod.retake_grants().unwrap() > 0 {}
+            assert_eq!(reads(&pod, "dana.lab", &id), want, "{meanwhile}");
+            assert!(reads(&pod, "dana", &id));
+            let keys_of = |name: &str| members::named(&pod.agents(), name).map(|a| a.key).collect::<Vec<_>>();
+            assert_eq!(keys_of("dana.lab"), [if replaced { new.public() } else { old.public() }], "{meanwhile}");
+            assert_eq!(pod.verify(&token(&old, "dana.lab", &pod)).is_err(), replaced, "{meanwhile}");
+            assert_eq!(keys_of("h.bob").is_empty(), meanwhile.starts_with("its writer"), "{meanwhile}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// The disk is full just when a grant's letter opens late, so that it is open and what it grants isn't written. That is made up for
+    /// once there is room, whether what it is for is shut here or open for somebody else. So it is where an older version left it so.
+    #[test]
+    fn a_grant_that_opens_late_on_a_full_disk_is_taken_once_there_is_room() {
+        for older in [false, true] {
+            for shut in [true, false] {
+                let (mac, mut pod, bob, mut id) = letter_beside();
+                let reader = if shut { "dana" } else { "dana.lab" };
+                if shut {
+                    mac.new_current(&bob, "tea", &[], "", false).unwrap();
+                    id = mac.current_send(&bob, "h.bob/tea", json!({ "text": "another" }), None).unwrap().row.env_id;
+                }
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                let dir = std::env::temp_dir().join(format!("currents-retire-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+                let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+                let (network, now) = (pod.members.read().unwrap().network.clone(), now_millis());
+                mac.store.remember_hybrid_key(&keys.rotate(&pod.seed, &network, now).unwrap().1).unwrap();
+                mac.current_add(&bob, if shut { "h.bob/tea" } else { "h.bob/plan" }, &[reader.into()]).unwrap();
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                while pod.retake_grants().unwrap() > 0 {}
+
+                *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+                full_disk(&pod, true);
+                assert!(pod.rekey_before_retire(&keys.retiring(now + 15 * 86_400_000).unwrap()).unwrap() > 0);
+                full_disk(&pod, false);
+                let can = |pod: &Node| pod.store.row_of(&id).unwrap().unwrap().text.is_some() && reads(pod, reader, &id);
+                assert!(!can(&pod), "nothing of the grant is written, shut: {shut}");
+                if older {
+                    pod.store.conn().execute_batch("DELETE FROM settings WHERE k = 'grants_late' OR k LIKE 'grant_again:%';
+                        INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_checked', max(id) FROM messages").unwrap();
+                    let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+                    let (seed, list, held) = (pod.seed.clone(), pod.members.read().unwrap().clone(), pod.held());
+                    drop(pod);
+                    pod = Node::new(Store::open(&path).unwrap(), list, seed, Opts { identities: RwLock::new(held), ..Default::default() }, mpsc::channel(32).0);
+                }
+                while pod.retake_grants().unwrap() > 0 {}
+                assert!(can(&pod), "older: {older}, shut: {shut}");
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    /// The disk is full as a grant comes for a letter that somebody else here reads already: whom it is for reads that once there is room.
+    #[test]
+    fn a_grant_that_comes_on_a_full_disk_is_taken_once_there_is_room() {
+        let (mac, pod, bob, id) = letter_beside();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+        full_disk(&pod, true);
+        assert!(offer(&mac, &pod, "") > 0);
+        full_disk(&pod, false);
+        assert!(reads(&pod, "dana", &id) && !reads(&pod, "dana.lab", &id));
+        while pod.retake_grants().unwrap() > 0 {}
+        assert!(reads(&pod, "dana.lab", &id));
+        let left = || pod.store.read().query_row("SELECT count(*) FROM settings WHERE k LIKE 'grant_again:%'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(left(), 0, "nothing is left to do");
+    }
+
+    /// A grant isn't taken yet, and for a while its writer doesn't count here, as the trust file lacks its name. Once that is back, whom
+    /// the grant is for reads the letter. So it is for one from before this version.
+    #[test]
+    fn a_grant_waits_while_its_writer_does_not_count() {
+        for older in [false, true] {
+            let (mac, pod, bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            full_disk(&pod, true);
+            assert!(offer(&mac, &pod, "") > 0);
+            full_disk(&pod, false);
+            if older {
+                pod.store.conn().execute_batch("DELETE FROM settings WHERE k LIKE 'grant_again:%';
+                    INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_checked', max(id) FROM messages;
+                    INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_late', max(id) FROM messages").unwrap();
+            }
+            let names = std::mem::take(&mut pod.members.write().unwrap().nodes[0].names);
+            pod.refresh();
+            for _ in 0..3 { while pod.retake_grants().unwrap() > 0 {} }
+            assert!(!reads(&pod, "dana.lab", &id), "older: {older}");
+            pod.members.write().unwrap().nodes[0].names = names;
+            pod.refresh();
+            while pod.retake_grants().unwrap() > 0 {}
+            assert!(reads(&pod, "dana.lab", &id), "older: {older}");
+        }
+    }
+
+    /// The writer of a grant doesn't count here for many rounds. Then the grant is tried once a day and not in every round, and it is still
+    /// taken once the writer is back. A clock that was wrong for a while doesn't put that off.
+    #[test]
+    fn a_grant_that_failed_many_times_is_tried_once_a_day() {
+        for clock in ["right", "was ahead"] {
+            let (mac, pod, bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            full_disk(&pod, true);
+            assert!(offer(&mac, &pod, "") > 0);
+            full_disk(&pod, false);
+            let names = std::mem::take(&mut pod.members.write().unwrap().nodes[0].names);
+            pod.refresh();
+            for _ in 0..30 { pod.retake_grants().unwrap(); }
+            pod.members.write().unwrap().nodes[0].names = names;
+            pod.refresh();
+            pod.retake_grants().unwrap();
+            assert!(!reads(&pod, "dana.lab", &id), "tried again on the same day, the clock {clock}");
+            let days = if clock == "right" { -1 } else { 10 };
+            assert!(pod.store.conn().execute("UPDATE settings SET v = v + ? WHERE k LIKE 'grant_again:%'", [days * 86_400_000i64]).unwrap() > 0);
+            pod.retake_grants().unwrap();
+            assert!(reads(&pod, "dana.lab", &id), "the clock {clock}");
+        }
     }
 
     /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,

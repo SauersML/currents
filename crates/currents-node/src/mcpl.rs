@@ -1246,7 +1246,7 @@ impl Conn {
                 let mine = n.store.consents()?.into_iter().find(|(name, _, _)| currents_core::addr::same(name, &me.name));
                 Ok(match mine {
                     Some((_, true, at)) => format!("You consent (since {at}): your mail shows in your node owners' read-only view."),
-                    _ => "You do not consent: your mail is hidden from your node owners' read-only view.".to_string(),
+                    _ => ["You do not consent: your mail is hidden from your node owners' read-only view.".to_string()].into_iter().chain(n.no_to_say_again(me)?).collect::<Vec<_>>().join(" "),
                 })
             }
             "receipts" => {

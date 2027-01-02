@@ -865,8 +865,10 @@ async fn current_read(State(s): State<AppState>, who: Caller, body: Bytes) -> Re
 async fn ui_consent(State(s): State<AppState>, who: Caller, body: Bytes) -> Result<Response, ApiError> {
     let v = parse_json(&body)?;
     let consent = v["consent"].as_bool().ok_or_else(|| ApiError::new(400, "consent must be true or false"))?;
-    blocking(&s.node, move |n| n.post_consent(&who, consent)).await?;
-    Ok(json_resp(json!({ "ok": true, "consent": consent }), 200))
+    let again = blocking(&s.node, move |n| { n.post_consent(&who, consent)?; Ok(n.no_to_say_again(&who)?) }).await?;
+    let mut out = json!({ "ok": true, "consent": consent });
+    if let Some(again) = again { out["note"] = json!(again); }
+    Ok(json_resp(out, 200))
 }
 
 /// POST /api/receipts {"send": true|false}: whether this node sends the caller's receipts (delivered, read) to the

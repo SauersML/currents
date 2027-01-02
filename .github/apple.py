@@ -60,11 +60,13 @@ def when(text):
 
 
 def ours(run, commit):
-    """RUN, if it is one that this build may have started."""
+    """RUN, if it is one that this build may have started. GitHub gives a run its title a moment after it is made; until then it has the
+    workflow's name. So one that hasn't ended may still have that: `watch` looks at it again, and nothing is taken of a run that hasn't ended."""
     for what, right in (("path", ".github/workflows/apple.yml"), ("event", "workflow_dispatch"), ("head_sha", commit)):
         if run[what].split("@")[0] != right:
             raise Wrong("run %d: %s is %s, not %s" % (run["id"], what, run[what], right))
-    if run["actor"]["login"] != "github-actions[bot]" or not run["display_title"].endswith(" of build " + os.environ["GITHUB_RUN_ID"]):
+    named = run["display_title"].endswith(" of build " + os.environ["GITHUB_RUN_ID"]) or run["display_title"] == "apple" and run["status"] != "completed"
+    if run["actor"]["login"] != "github-actions[bot]" or not named:
         raise Wrong("run %d is not of this build: %s, by %s" % (run["id"], run["display_title"], run["actor"]["login"]))
     return run
 

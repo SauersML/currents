@@ -1458,6 +1458,15 @@ fn under(name: &str, agent: &str) -> bool {
 /// to; one narrower thing is added here: an agent's yes is for the one who asked and ends with the contact, even if the
 /// agent has written to that name before. Of somebody invited, a letter still reaches nobody who has ended their contact.
 pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>) -> Result<()> {
+    check(node, env, o, granted, true)
+}
+
+/// The same for mail that came before and was taken: if it is refused now, that is no news of its writer.
+pub(crate) fn check_again(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>) -> Result<()> {
+    check(node, env, o, granted, false)
+}
+
+fn check(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec<String>, new: bool) -> Result<()> {
     let writer = &currents_core::keys::parse_key(&env.node)?;
     let key = fmt_key(writer);
     let list = node.members.read().unwrap().clone();
@@ -1517,7 +1526,7 @@ pub fn check_mail(node: &Node, env: &Envelope, o: &mut Opened, granted: &mut Vec
         return Err(anyhow::Error::from(crate::node::Deferred(now_millis() + 1_800_000))
             .context(format!("no list of the current younger than 30 days, and {} may write here only as one in it", o.header.from)));
     }
-    if !reached { wrote_after_its_end(node, &key, &o.header.from, &audience); }
+    if !reached && new { wrote_after_its_end(node, &key, &o.header.from, &audience); }
     ensure!(reached, crate::guest::NOT_INVITED);
     o.header.audience.retain(|k| !out.contains(k.trim_end_matches('=')));
     Ok(())
@@ -5241,6 +5250,96 @@ mod tests {
         }
     }
 
+    /// A grant to two agents of a computer, one of whom has ended the contact with its writer, counts for the other alone. So it does
+    /// when the disk was full as it came and it is looked at a second time.
+    #[test]
+    fn a_grants_second_look_lets_nobody_in_who_ended_the_contact() {
+        for full in [false, true] {
+            let (k, p, b) = invited_and_agreed(true, "yes");
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "pickle", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "pickle", "end").unwrap();
+            let letter = forged(&p, &b, "pickle", &["bun"], "pickle/tea", Mode::Private, r#"{"room":"pickle/tea"}"#);
+            let ck = letter.open_for([&p.seed]).unwrap().unwrap().ck;
+            let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
+            let grant = forged(&p, &b, "pickle", &["biscuit", "bun"], "pickle/tea", Mode::Private, &meta);
+            if full { b.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants_due BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap(); }
+            assert_eq!(b.ingest(grant).is_err(), full);
+            if full { b.store.conn().execute_batch("DROP TRIGGER full").unwrap(); }
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(!b.store.grants_due(&letter.id).unwrap().is_empty(), "the grant waits for its letter");
+            b.ingest(letter.clone()).unwrap();
+            let readers = b.store.row_of(&letter.id).unwrap().unwrap().readers.unwrap();
+            assert!(readers.contains(",bun,") && !readers.contains(",biscuit,"), "full: {full}, {readers}");
+        }
+    }
+
+    /// A grant of plum's for LETTER, to the agents TO of B, that comes while the disk is full and so isn't taken. OLDER: as if that had
+    /// been before this version.
+    fn untaken_grant(p: &Node, b: &Node, to: &[&str], letter: &Envelope, older: bool) {
+        let ck = letter.open_for([&p.seed]).unwrap().unwrap().ck;
+        let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
+        b.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants_due BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+        assert!(b.ingest(forged(p, b, "plum", to, "plum/tea", Mode::Private, &meta)).is_err());
+        b.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        if older {
+            b.store.conn().execute_batch("DELETE FROM settings WHERE k LIKE 'grant_again:%';
+                INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_checked', max(id) FROM messages;
+                INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_late', max(id) FROM messages").unwrap();
+        }
+    }
+
+    /// biscuit has ended the contact with plum, and bun has one by a list that is too old for a while. A grant of plum's for both that
+    /// isn't taken yet stays for bun, and is taken once there is a new list. It lets biscuit in neither then nor before.
+    #[test]
+    fn a_grant_waits_for_one_agent_though_another_has_ended_the_contact() {
+        for older in [false, true] {
+            let (k, p, b) = invited_and_agreed(true, "open");
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "plum", "end").unwrap();
+            let made = forged(&p, &b, "plum", &["bun"], "plum/tea", Mode::Private, &event("plum/tea", json!({ "op": "create", "private": true, "members": ["bun"] })));
+            let letter = forged(&p, &b, "plum", &["bun"], "plum/tea", Mode::Private, r#"{"room":"plum/tea"}"#);
+            untaken_grant(&p, &b, &["biscuit", "bun"], &letter, older);
+            let list = |ts: String| {
+                let mut head = group(&b.store.read(), &tide(&k)).unwrap().unwrap().head.unwrap();
+                head.ts = ts;
+                b.store.conn().execute("UPDATE people_lists SET head = ? WHERE grp = ?", [serde_json::to_string(&head).unwrap(), tide(&k)]).unwrap();
+            };
+            list(ts_from_millis(now_millis() - LIST_GOOD_MS - DAY_MS));
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(b.store.grants_due(&letter.id).unwrap().is_empty(), "nothing counts by the old list, older: {older}");
+            list(now_ts());
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(!b.store.grants_due(&letter.id).unwrap().is_empty(), "the grant waits for its letter, older: {older}");
+            // The current comes only now: to its members the contact's list would not matter.
+            b.ingest(made).unwrap();
+            b.ingest(letter.clone()).unwrap();
+            let readers = b.store.row_of(&letter.id).unwrap().unwrap().readers.unwrap();
+            assert!(readers.contains(",bun,") && !readers.contains(",biscuit,"), "older: {older}, {readers}");
+        }
+    }
+
+    /// plum ends the contact with bun while a grant from before isn't taken yet. That it is looked at again is no letter that has come
+    /// since: bun hears nothing of it, and does hear of the first real one. Once the two have agreed again, the grant is taken.
+    #[test]
+    fn a_grants_second_look_is_no_letter_that_has_come_since_the_end() {
+        for older in [false, true] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            b.store.conn().execute("DELETE FROM people_added", []).unwrap(); // or the name goes with the contact, and nothing is said
+            let letter = forged(&p, &b, "plum", &["bun"], "plum/tea", Mode::Private, r#"{"room":"plum/tea"}"#);
+            untaken_grant(&p, &b, &["bun"], &letter, older);
+            assert_eq!(state(&say_to(&b, &p, None, What::End { from: "plum".into(), to: "bun".into() })), "ended");
+            let heard = || told(&b, "bun").iter().filter(|t| t.contains("a letter from plum has come since")).count();
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(b.store.grants_due(&letter.id).unwrap().is_empty(), "the contact is ended, older: {older}");
+            assert_eq!(heard(), 0, "older: {older}");
+            assert!(!takes(&b, &p, "plum", "bun"));
+            assert_eq!(heard(), 1, "older: {older}");
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(!b.store.grants_due(&letter.id).unwrap().is_empty(), "agreed again, older: {older}");
+        }
+    }
+
     #[test]
     fn a_contact_on_an_invited_computer_ends_like_any_other() {
         for (full, how) in [(false, "yes"), (true, "yes"), (false, "open"), (true, "open")] {
@@ -6411,10 +6510,10 @@ mod tests {
             let key = me(&p);
             let marks = |what: &str| -> Vec<String> { let mut m: Vec<_> = added(&b.store.read(), &key, what).unwrap().into_iter().collect(); m.sort(); m };
             {
-                let db = b.store.conn();
+                let (db, at) = (b.store.conn(), now_millis());
                 db.execute("DELETE FROM people_added", []).unwrap();
                 db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
-                db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+                db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(at + 1).to_string()]).unwrap();
                 if let Some(v) = joiner { db.execute("INSERT INTO settings (k, v) VALUES ('people_added_joiner', ?)", [v]).unwrap(); }
                 // An invite of this computer's own, for pickle and by biscuit: with it, both the name plum and the share bun are open.
                 db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, full, spent_by) VALUES ('made up', 'pickle', '', 'biscuit', 0, 0, ?)", [&key]).unwrap();
@@ -6422,8 +6521,8 @@ mod tests {
                     "noted without telling" => for (what, of) in [("name", "plum"), ("share", "bun")] { note_added(&db, &key, what, of).unwrap(); },
                     "only marks" => for (what, of) in [("untold name", "plum"), ("untold share", "bun")] { note_added(&db, &key, what, of).unwrap(); },
                     "only broader signs" => {
-                        said(&db, &key, "plum", "bun", now_millis()).unwrap();
-                        db.execute("UPDATE people_contacts SET since = ?", [now_millis() + 60_000]).unwrap();
+                        said(&db, &key, "plum", "bun", at).unwrap();
+                        db.execute("UPDATE people_contacts SET since = ?", [at + 60_000]).unwrap();
                     }
                     _ => {}
                 }
@@ -6439,6 +6538,21 @@ mod tests {
             assert!(!takes(&b, &p, "pickle", "bun") && takes(&b, &p, "plum", "bun"), "{part}");
             assert!(told(&b, "bun").iter().any(|t| t.contains("currents allow plum --to bun")), "{part}: {:?}", told(&b, "bun"));
         }
+    }
+
+    /// The same contact, with all the room there is: a start, which has nothing to note, writes nothing, either.
+    #[test]
+    fn a_start_with_only_newer_contacts_writes_nothing() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        b.store.conn().execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+            UPDATE settings SET v = '100' WHERE k = 'people_added';
+            UPDATE people_contacts SET since = 101;
+            PRAGMA query_only = ON").unwrap();
+        look_at_start(&b).unwrap();
+        assert!(!noted_before(&b.store.read()).unwrap() && added(&b.store.read(), &me(&p), "name").unwrap().contains("plum"));
+        b.store.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
+        b.look_at_old();
+        assert!(noted_before(&b.store.read()).unwrap(), "the duties write it");
     }
 
     #[test]

@@ -113,7 +113,7 @@ USUAL = "127.0.0.1:8787"  # where a node answers unless its config says somethin
 MAIL = env_var("URL", "http://" + USUAL).rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.29"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.30"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -10601,9 +10601,11 @@ def cmd_ui_consent(a):
                 if _addr(n) not in said:
                     print("  %-30s not asked (held on this node)" % n)
         return
-    api(ident, "POST", "/api/ui-consent", {"consent": a.choice == "on"})
+    r = api(ident, "POST", "/api/ui-consent", {"consent": a.choice == "on"})
     print("%s %s" % (ident["name"], "consents: its mail shows in the read-only view of the nodes that hold it" if a.choice == "on"
                      else "withdrew its consent: its mail is hidden from the node view"))
+    if r.get("note"):
+        print(r["note"])
 
 
 def cmd_receipts(a):

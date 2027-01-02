@@ -18,6 +18,7 @@ from current import ui_call, ui_req
 from two_nodes import Network, check, report, suite_args, wait_for
 
 LARGE = 30 << 20
+BUSY = "this computer is sending other files to its pages just now; try again in some seconds"
 
 
 def memory(pid):
@@ -69,30 +70,44 @@ def sealed_request(raw, path):
     return vid + nonce + AESGCM(mac(b"request")).encrypt(nonce, (len(inner).to_bytes(4, "big") + inner).ljust(1024, b"\0"), vid)
 
 
+def opened(raw, sealed):
+    """(status, data) of a sealed answer under the view key RAW."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    mac = lambda label: hmac.new(raw, b"islandmail ui " + label, hashlib.sha256).digest()  # noqa: E731
+    plain = AESGCM(mac(b"response")).decrypt(sealed[:12], sealed[12:], mac(b"id")[:16])
+    plain = plain[4:4 + int.from_bytes(plain[:4], "big")]
+    n = 4 + int.from_bytes(plain[:4], "big")
+    return json.loads(plain[4:n])["s"], plain[n:]
+
+
 class Reader:
     """A sealed request whose answer is taken only when all() is called."""
 
     def __init__(self, port, sealed):
         self.s = socket.socket()
         self.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
-        self.s.settimeout(120)
+        self.s.settimeout(180)  # a file waits up to 60 s for its turn, and as long for room
         self.s.connect(("127.0.0.1", port))
         self.s.sendall(b"POST /ui/api/x HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n"
                        b"Connection: close\r\n\r\n" % (port, len(sealed)) + sealed)
 
     def all(self, rate=None):
         """(status, length of the body), read at RATE bytes a second."""
-        got, n = b"", 0
+        status, body = self.whole(rate)
+        return status, len(body)
+
+    def whole(self, rate=None):
+        """(status, body), read at RATE bytes a second."""
+        got = bytearray()
         while True:
             part = self.s.recv(65536 if rate is None else rate // 10)
             if not part:
                 break
-            n += len(part)
-            got = got if b"\r\n\r\n" in got else got + part
+            got += part
             if rate:
                 time.sleep(len(part) / rate)
-        head = got.split(b"\r\n\r\n")[0]
-        return int(head.split(b" ")[1]), n - len(head) - 4
+        end = got.index(b"\r\n\r\n")
+        return int(got[:end].split(b" ")[1]), bytes(got[end + 4:])
 
 
 def main():
@@ -173,9 +188,32 @@ def main():
             time.sleep(0.1)
         check("a file asked for thirty times at once does not fill the memory", before is None or most - before < 450, "%s MB, then up to %.0f MB" % (before, most))
         check("small calls go on beside them", small() < 10)
+        began = time.monotonic()
+
+        def reads(n):
+            """What reader N gets in the end: the file whole, or the words of the answer. On a slow computer the node tells the last ones to
+            try again: they do, for five minutes, and only when it says exactly that."""
+            reader = readers[n]
+            while True:
+                st, body = reader.whole()
+                if st == 200:
+                    st, body = opened(raw, body)
+                if st == 200 and body == data:
+                    return "whole"
+                said, took = "%s, %d bytes: %s" % (st, len(body), body[:300].decode("utf-8", "replace")), time.monotonic() - began
+                print("reader %d after %.0f s: %s" % (n, took, said), flush=True)
+                try:
+                    busy = st == 503 and json.loads(body) == {"error": BUSY}
+                except ValueError:
+                    busy = False
+                if not busy or took > 300:
+                    return said
+                time.sleep(3)
+                reader = Reader(port, sealed_request(raw, "/ui/api/files/" + file))
+                open_now.append(reader)
         with ThreadPoolExecutor(30) as pool:
-            got = list(pool.map(Reader.all, readers))
-        check("and each gets it, when it reads", got == [(200, (16 << 20) + 28)] * 30, got)
+            got = list(pool.map(reads, range(30)))
+        check("and each gets it, when it reads", got == ["whole"] * 30, got)
         note = upload(os.urandom(200_000))[2]["file"]["id"]
         slow = Reader(port, sealed_request(raw, "/ui/api/files/" + note))
         open_now.append(slow)

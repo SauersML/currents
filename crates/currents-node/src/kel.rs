@@ -1898,6 +1898,52 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A store in which a node up to 0.5.8 certified the replaced key of an identity, or the one of a rotation that doesn't stand yet:
+    /// the key the agent signs with is certified beside it, before its log is here too, and the rotation can still come.
+    #[test]
+    fn a_wrong_key_certified_by_an_older_version_keeps_the_right_one_out_no_more() {
+        for waits in [false, true] {
+            let (mut mac, pod, _ops, list) = homes();
+            let dir = std::env::temp_dir().join(format!("currents-keys-{}", b64u(&currents_core::random_bytes::<9>())));
+            crate::private_fs::create_dir(&dir).unwrap();
+            let (old, now_key, next) = (Seed::generate(), Seed::generate(), Seed::generate());
+            let file = crate::private_fs::options().write(true).create_new(true).open(dir.join("dana.json")).unwrap();
+            serde_json::to_writer(file, &json!({ "name": "dana", "sub": "agent:dana", "seed": now_key.to_hex(),
+                "pending": { "seed": next.to_hex() }, "previous": [{ "seed": old.to_hex() }] })).unwrap();
+            mac.opts.identities_dir = vec![dir.clone()];
+            *mac.opts.identities.get_mut().unwrap() = crate::config::held(&[dir.clone()], &list);
+            let (wrong, other) = if waits { (&next, &old) } else { (&old, &next) };
+            mac.store.put_cert(&Cert::issue(mac.own_seed(), Some(&list.network), "dana", &wrong.public(), &currents_core::now_ts())).unwrap();
+            mac.refresh();
+            mac.certify_identities();
+            let me = fmt_key(&mac.me());
+            let certified = |s: &Seed| mac.store.cert(&me, &fmt_key(&s.public())).unwrap().is_some();
+            assert!(certified(&now_key), "the key of a rotation that waits: {waits}");
+            mac.verify(&token(&now_key, "dana", &mac)).unwrap();
+            assert!(mac.store.revoked_at(&me, &fmt_key(&wrong.public())).unwrap().is_none());
+            // Only the key that the file says the agent signs with.
+            let (key, ts) = (fmt_key(&other.public()), currents_core::now_ts());
+            let st = currents_core::statement(currents_core::cert::CERTIFY, Some(&list.network), &["dana", &key, &me, &ts]);
+            let asked = mac.certify(&json!({ "name": "dana", "key": key, "ts": ts, "sig": b64u(&other.sign(&st)) }));
+            assert_eq!(asked.err().map(|e| e.status), Some(409));
+            // Another computer that has the wrong certificate takes the right one too.
+            for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+            assert!(pod.agents().iter().any(|a| a.name == "dana" && a.key == now_key.public() && a.homes == [mac.me()]));
+            // The log comes, and then the rotation stands.
+            let (r1, r2) = (Seed::generate(), Seed::generate());
+            let icp = incept(&mac, "dana", "agent:dana", &old, &r1, Witnesses::default());
+            let first = rotate(&icp, Some(&old), &r1, &now_key, &r2, Witnesses::default(), now());
+            let second = rotate(&first, Some(&now_key), &r2, &next, &Seed::generate(), Witnesses::default(), now());
+            for e in [&icp, &first] { mac.take_kel(&e.encode(), true).unwrap(); }
+            mac.kel_duties();
+            mac.verify(&token(&now_key, "dana", &mac)).unwrap();
+            mac.take_kel(&second.encode(), true).unwrap();
+            mac.kel_duties();
+            mac.verify(&token(&next, "dana", &mac)).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// Where an agent's first key is pinned, a file brings the certificate for its later one, as a sync does.
     #[test]
     fn a_file_follows_a_pinned_agents_rotation() {

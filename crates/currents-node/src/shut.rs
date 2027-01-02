@@ -587,4 +587,29 @@ mod tests {
         assert!(!e.message.contains(&currents_core::short_id(&copy.env_id)), "{}", e.message);
         assert_eq!(copies(&mac, "tea at nine"), 2);
     }
+
+    /// What became of a letter is its writer's to see, whether their key has a log or not. Who only has the name sees the letter, if they
+    /// were given it, and nothing beside it.
+    #[test]
+    fn who_only_has_the_writers_name_does_not_see_what_became_of_the_letter() {
+        let (mac, pod, _, bob) = sealed_net();
+        let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row);
+        mac.from_agent(&bob, &json!({"resend": letter.env_id})).unwrap();
+        let beside = |who: &_| {
+            let m = crate::api::messages_json(&mac, &[crate::api::resolve(&mac, &letter.env_id, who).ok().expect("it reads the letter")], who).remove(0);
+            ["sent_again", "may_stay_shut", "receipts"].into_iter().filter(|k| !m[*k].is_null()).collect::<Vec<_>>()
+        };
+        let all = beside(&bob);
+        assert!(all.contains(&"sent_again") && all.contains(&"may_stay_shut"), "no log, and the key it was signed with: {all:?}");
+        let first = currents_core::keys::parse_key(&bob.key).unwrap();
+        mac.take_revocation(&currents_core::cert::Revocation::sign(&mac.seed, None, "h.bob", &first, &currents_core::now_ts())).unwrap();
+        mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        hold(&mac, "h.bob", &Seed::generate());
+        mac.certify_identities();
+        let other = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
+        mac.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, '', 'grant', ?)",
+                                 [&letter.env_id, &other.key, &letter.thread]).unwrap();
+        assert_eq!(beside(&other), [""; 0]);
+    }
 }

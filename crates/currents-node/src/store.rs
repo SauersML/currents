@@ -136,9 +136,6 @@ CREATE INDEX IF NOT EXISTS receipts_out_node ON receipts_out (node, acked, since
 CREATE TABLE IF NOT EXISTS live_kept (me TEXT NOT NULL, id TEXT NOT NULL, other TEXT NOT NULL, key TEXT NOT NULL,
   PRIMARY KEY (me, id, other, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
--- The key that said the yes of `ui_consent` with this date, '' where two did. By itself, as a release before 0.5.31 writes the other table alone:
--- then the dates differ, and the key here says nothing of that yes.
-CREATE TABLE IF NOT EXISTS ui_consent_key (name TEXT PRIMARY KEY, at TEXT NOT NULL, key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 -- Readers notices: what each local agent's audience held when last checked (certificates, pins, trusted nodes,
 -- private rooms; `Node::check_audience`), and when its baseline was taken (no notices for what was there then).
@@ -1482,8 +1479,6 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO settings (k, v)
                     SELECT 'receipts_since', CASE WHEN EXISTS (SELECT 1 FROM messages) THEN ? ELSE '0' END",
                    [currents_core::now_millis().to_string()])?;
-        // Up to which row grants get one more look (`older_grants`).
-        db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('grants_late', COALESCE((SELECT max(id) FROM messages), 0))", [])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
             let (mut yes, missed) = consents_by_letters(&db)?;
@@ -1545,10 +1540,13 @@ impl Store {
         Ok(store)
     }
 
-    /// Writes down up to which row the ids of letters go by the row, once: before the first row after it, in the same step.
+    /// Writes down up to which row the ids of letters go by the row, and up to which grants get one more look (`older_grants`), once: before
+    /// the first row after it, in the same step.
     fn keep_named_after(tx: &Connection) -> Result<()> {
         tx.prepare_cached("INSERT INTO settings (k, v) SELECT ?1, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'messages'), 0)
             WHERE NOT EXISTS (SELECT 1 FROM settings WHERE k = ?1)")?.execute([NAMED_AFTER])?;
+        tx.prepare_cached("INSERT INTO settings (k, v) SELECT 'grants_late', COALESCE((SELECT max(id) FROM messages), 0)
+            WHERE NOT EXISTS (SELECT 1 FROM settings WHERE k = 'grants_late')")?.execute([])?;
         Ok(())
     }
 
@@ -3974,17 +3972,17 @@ impl Store {
     }
 
     /// The next `limit` of the grants that were here before this version and haven't been looked at since, the newest first. The setting
-    /// has the row up to which there are any; `Store::open` writes it.
+    /// has the row up to which there are any. It comes with the next letter (`keep_named_after`), and until then that is the last row.
     pub fn older_grants(&self, limit: usize) -> Result<Vec<(i64, String)>> {
         let db = self.read();
         let mut st = db.prepare("SELECT id, env_id FROM messages INDEXED BY messages_kind WHERE kind = 'grant' AND id <=
-            (SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_late') ORDER BY id DESC LIMIT ?")?;
+            COALESCE((SELECT CAST(v AS INTEGER) FROM settings WHERE k = 'grants_late'), (SELECT max(id) FROM messages)) ORDER BY id DESC LIMIT ?")?;
         let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
     pub fn older_looked_at(&self, row: i64) -> Result<()> {
-        self.conn().execute("UPDATE settings SET v = ? WHERE k = 'grants_late'", [(row - 1).to_string()])?;
+        self.conn().execute("INSERT OR REPLACE INTO settings (k, v) VALUES ('grants_late', ?)", [(row - 1).to_string()])?;
         Ok(())
     }
 
@@ -4198,8 +4196,7 @@ fn put_consent(db: &Connection, s: &Said) -> Result<Option<Said>> {
     if n == 0 {
         let same = s.yes && db.prepare_cached("SELECT 1 FROM ui_consent WHERE name = ? AND at = ? AND consent = 1")?.exists([&s.name, &s.at])?;
         if !same { return Ok(None); }
-        let noted: Option<String> = db.query_row("SELECT key FROM ui_consent_key WHERE name = ? AND at = ?", [&s.name, &s.at], |r| r.get(0)).optional()?;
-        match noted {
+        match consent_key(db, &s.name, &s.at)? {
             Some(k) if k == s.key => return Ok(None),
             Some(_) => s.key.clear(),
             None => {}
@@ -4209,10 +4206,22 @@ fn put_consent(db: &Connection, s: &Said) -> Result<Option<Said>> {
     Ok(Some(s))
 }
 
+/// The setting with the key that said the yes of `ui_consent` for the name that follows: the date of that yes, a space, and the key, '' where two
+/// said it. With the date, as a release before 0.5.31 writes `ui_consent` alone: then the dates differ, and the key says nothing of that yes. No
+/// table of its own: that takes room at a start.
+const CONSENT_KEY: &str = "ui_consent_key:";
+
 fn put_consent_key(db: &Connection, s: &Said) -> Result<()> {
-    if s.yes { db.execute("INSERT OR REPLACE INTO ui_consent_key (name, at, key) VALUES (?, ?, ?)", [&s.name, &s.at, &s.key])?; }
-    else { db.execute("DELETE FROM ui_consent_key WHERE name = ?", [&s.name])?; }
+    let k = format!("{CONSENT_KEY}{}", s.name);
+    if s.yes { db.execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, ?)", [k, format!("{} {}", s.at, s.key)])?; }
+    else { db.execute("DELETE FROM settings WHERE k = ?", [k])?; }
     Ok(())
+}
+
+/// The key noted for the yes of `name` with the date `at`.
+fn consent_key(db: &Connection, name: &str, at: &str) -> Result<Option<String>> {
+    let noted: Option<String> = db.prepare_cached("SELECT v FROM settings WHERE k = ?")?.query_row([format!("{CONSENT_KEY}{name}")], |r| r.get(0)).optional()?;
+    Ok(noted.and_then(|v| Some(v.strip_prefix(at)?.strip_prefix(' ')?.to_string())))
 }
 
 /// Who consents to the node view by what is noted, each with the key that said it, and what was said later and is only in the letters: up to v0.5.29
@@ -4232,9 +4241,10 @@ fn consents_by_letters(db: &Connection) -> Result<(HashMap<String, String>, Vec<
         }
     }
     let (mut yes, mut missed) = (HashMap::new(), vec![]);
-    let mut st = db.prepare("SELECT c.name, c.consent, c.at, k.key FROM ui_consent c LEFT JOIN ui_consent_key k ON k.name = c.name AND k.at = c.at")?;
-    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?)))? {
-        let (name, said, at, noted) = r?;
+    let mut st = db.prepare("SELECT name, consent, at FROM ui_consent")?;
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, String>(2)?)))? {
+        let (name, said, at) = r?;
+        let noted = consent_key(db, &name, &at)?;
         let letter = last.remove(&name);
         let mut key = noted.clone();
         match letter {
@@ -6359,9 +6369,53 @@ mod tests {
             drop(s);
             let s = Store::open(&path)?;
             assert_eq!(s.consents_with("alice", "k1"), letter);
-            let noted: Option<String> = s.conn().query_row("SELECT key FROM ui_consent_key WHERE name = 'alice'", [], |r| r.get(0)).optional()?;
+            let noted = consent_key(&s.conn(), "alice", &t(1))?;
             assert_eq!(noted.as_deref(), letter.then_some("k1"), "it is written down");
         }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// With a few KB on the disk a page more decides whether the node starts. So the first start with this version writes as much as the next one,
+    /// and what it has to note of a store from before is noted with the next letter.
+    #[test]
+    fn the_first_start_with_a_store_of_v0_5_30_writes_no_page_more_than_the_next() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("first-start-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("store");
+        let s = Store::open(&path)?;
+        for i in 0..50 {
+            put_row(&s, &format!("g{i}"), "2026-12-01T10:00:00.000Z", "t", "private", "grant", "a.carol", Some(&"x".repeat(500)), Some(",a.bob,"), &["kB"], None, "n")?;
+        }
+        // What v0.5.30 has in its store: none of this.
+        s.conn().execute_batch("DROP TABLE IF EXISTS ui_consent_key; DELETE FROM settings WHERE k = 'grants_late' OR k LIKE 'ui_consent_key:%';
+            INSERT OR IGNORE INTO settings (k, v) VALUES ('events_named_after', '0')")?;
+        drop(s);
+        let wal = dir.join("store-wal");
+        let start = || -> Result<(u64, Store)> {
+            assert!(!wal.exists(), "folded back at the end");
+            let s = Store::open(&path)?;
+            Ok((std::fs::metadata(&wal)?.len(), s))
+        };
+        let (first, s) = start()?;
+        drop(s);
+        let (next, s) = start()?;
+        assert_eq!(first, next, "bytes written by the first start and the next");
+        // Nothing is noted yet, and each grant that was here has its look all the same: one from now on isn't among them.
+        let noted = |s: &Store| s.conn().query_row("SELECT v FROM settings WHERE k = 'grants_late'", [], |r| r.get::<_, String>(0)).optional();
+        assert_eq!((noted(&s)?, s.older_grants(100)?.len()), (None, 50));
+        s.insert_notice("n", "a.bob", "kB", "t", "a letter")?;
+        assert_eq!(noted(&s)?.as_deref(), Some("50"));
+        put_row(&s, "later", "2026-12-01T10:00:00.000Z", "t", "private", "grant", "a.carol", Some("x"), Some(",a.bob,"), &["kB"], None, "n")?;
+        assert_eq!(s.older_grants(100)?.len(), 50);
+        for (row, _) in s.older_grants(100)? { s.older_looked_at(row)?; }
+        assert!(s.older_grants(100)?.is_empty());
+        // Looked at before any letter came: that is noted by itself, and not written over by the next letter.
+        s.conn().execute("DELETE FROM settings WHERE k = 'grants_late'", [])?;
+        for (row, _) in s.older_grants(100)? { s.older_looked_at(row)?; }
+        s.insert_notice("n", "a.bob", "kB", "t", "another letter")?;
+        assert!(s.older_grants(100)?.is_empty(), "once");
+        drop(s);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

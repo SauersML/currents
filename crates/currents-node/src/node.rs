@@ -10147,6 +10147,26 @@ pub(crate) mod tests {
         assert_eq!((consent_letters(&pod), bob_shows(&pod.store)), (vec![true, false], false));
     }
 
+    /// The key of a yes is noted with the yes and its letter, or none of the three is there.
+    #[test]
+    fn a_yes_without_room_for_its_key_is_not_there() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let no_room = |n: &Node, full: bool| n.store.conn().execute_batch(if full {
+            "CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k LIKE 'ui_consent_key:%' BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        } else { "DROP TRIGGER no_room" }).unwrap();
+        no_room(&mac, true);
+        assert!(mac.post_consent(&bob, true).is_err(), "bob hears that it didn't go through");
+        assert!(consent_letters(&mac).is_empty() && mac.store.consent_of("h.bob").unwrap().is_none() && !bob_shows(&mac.store));
+        no_room(&mac, false);
+        mac.post_consent(&bob, true).unwrap();
+        no_room(&pod, true);
+        assert_eq!(offer(&mac, &pod, ""), 1, "it isn't taken, so it is offered again");
+        assert!(consent_letters(&pod).is_empty() && pod.store.consent_of("h.bob").unwrap().is_none());
+        no_room(&pod, false);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        for n in [&mac, &pod] { assert!(bob_shows(&n.store) && n.store.consents_with("h.bob", &bob.key)); }
+    }
+
     /// A home of up to v0.5.29 where a withdrawal was stored and never counted. A start puts it right, and never makes a yes of a no: the
     /// order is the one in which bob signed, not the one in which the letters came.
     #[test]

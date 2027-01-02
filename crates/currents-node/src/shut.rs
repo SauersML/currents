@@ -544,4 +544,47 @@ mod tests {
             refused(&bob);
         }
     }
+
+    /// Somebody else can have got the name since. Where no key event log shows that it is the same agent, no words of ours send them the letter.
+    #[test]
+    fn who_only_has_a_readers_name_is_not_called_the_reader() {
+        let (mac, pod, _, bob) = sealed_net();
+        for n in [&mac, &pod] { n.members.write().unwrap().nodes[1].names.push("dana.".into()); }
+        hold(&pod, "dana.lab", &Seed::generate());
+        pod.certify_identities();
+        for c in pod.store.certs_at(None, i64::MAX).unwrap() { let _ = mac.take_cert(&c); }
+        let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana,dana.lab", "text": "tea at nine"})).unwrap().row);
+        let first = crate::late::tests::seed_at(&pod, "dana").public();
+        assert!(mac.take_revocation(&currents_core::cert::Revocation::sign(&pod.seed, None, "dana", &first, &currents_core::now_ts())).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let other = Seed::generate().public();
+        mac.take_cert(&currents_core::cert::Cert::issue(&pod.seed, None, "dana", &other, &currents_core::now_ts())).unwrap();
+        assert!(mac.agents().iter().any(|a| a.name == "dana" && a.key == other));
+        for both in [false, true] {
+            // Also if another reader has a new key that their log shows.
+            if both { crate::late::tests::new_key_of("dana.lab", &pod, &mac, now_millis() as u64, true); }
+            let e = mac.from_agent(&bob, &json!({"resend": letter.env_id})).err().expect("another key");
+            assert_eq!((e.status, e.message.as_str()), (409, "not sent: the name dana has another key now, and nothing here shows that it is the same agent. \
+                                                              Check who it is before you write a new letter"));
+            assert_eq!(copies(&mac, "tea at nine"), 1);
+        }
+    }
+
+    /// Each letter goes again once, also where the writer can't see the copy any more: as if it was made with a key that counts no more here.
+    #[test]
+    fn a_copy_that_its_writer_cannot_see_has_gone_all_the_same() {
+        let (mac, pod, _, bob) = sealed_net();
+        let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row);
+        let request = json!({"resend": letter.env_id});
+        let copy = mac.from_agent(&bob, &request).unwrap().row;
+        let db = mac.store.conn();
+        db.execute("UPDATE messages SET audience = '[\"ed25519:fell-away\"]', agent_key = 'ed25519:fell-away' WHERE env_id = ?", [&copy.env_id]).unwrap();
+        db.execute("UPDATE sent_with SET agent = 'ed25519:fell-away' WHERE env_id = ?", [&copy.env_id]).unwrap();
+        drop(db);
+        assert!(!mac.store.visible(&mac.store.row_of(&copy.env_id).unwrap().unwrap(), &bob));
+        let e = mac.from_agent(&bob, &request).err().expect("it went already");
+        assert!(e.status == 409 && e.message.contains("went again already"), "{}", e.message);
+        assert!(!e.message.contains(&currents_core::short_id(&copy.env_id)), "{}", e.message);
+        assert_eq!(copies(&mac, "tea at nine"), 2);
+    }
 }

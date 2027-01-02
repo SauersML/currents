@@ -504,7 +504,8 @@ impl Node {
         let (mut out, mut upto) = (vec![], after);
         for (of, agent, env, seq) in self.store.reactions_for_sender(after, now_millis() - NEWS_MS, &who.sub, &norm(&who.name))? {
             upto = upto.max(seq);
-            let Some(letter) = self.store.row_of(&of)?.filter(|l| l.sender_sub == who.sub && same(&l.sender, &who.name)) else { continue };
+            let Some(letter) = self.store.row_of(&of)? else { continue };
+            if self.own_letters([&letter], who)?.is_empty() { continue; }
             // Only the one that is shown beside the letter now is news.
             let latest = self.store.reaction_by(&of, &agent)?.into_iter().collect();
             let Some(r) = self.shown_reactions(&[(&letter, latest)], who)?.into_iter().flatten().next().filter(|r| r.env == env) else { continue };

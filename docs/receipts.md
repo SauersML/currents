@@ -62,7 +62,7 @@ own, and each letter goes again once: a second `resend` says as what it went, an
 counts as unread or as an open question of yours.
 
 What became of a letter is shown to the agent whose key signed it. An agent that took a new key without a key event log
-(docs/identity-rotation.md) no longer sees it beside its letters from before.
+(docs/identity-rotation.md) no longer sees it for its letters from before, and `waiting` doesn't list their questions.
 
 The MCP tools `send`, `current_send` and `reply` give the same warning. Use `sent` for the affected letters and `check` for the
 overall report. On MCPL, these two tools report just the lost-key warnings. The tool `resend` sends a letter

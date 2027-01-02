@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use currents_core::addr::norm;
 use currents_core::current::{creator_of, dm_pair, Event};
 use currents_core::envelope::{Envelope, Opened};
@@ -38,6 +38,10 @@ pub(crate) const SAYS_NOTHING: &str = "";
 const BEGAN: &str = "last_exchange_began";
 /// A sign of this kind is for one current alone.
 pub(crate) const AWAY: &str = "away:";
+/// One of this kind holds nothing: those in that current are only asked, as they wrote nothing for long and may have been out of touch or not.
+pub(crate) const QUIET: &str = "quiet:";
+/// A silence that ended longer ago than this (ms) before the first start with a version that notes exchanges holds nothing.
+const SILENCE_COUNTS: i64 = 60 * 86_400_000;
 /// Whole exchanges come every few seconds: noted is one in so long (ms).
 const NOTE_EVERY: i64 = 600_000;
 
@@ -169,6 +173,13 @@ impl Store {
         })
     }
 
+    /// The last stretch of `long` ms or more in which no letter came from another computer than `me`, before one that did: its begin and its end.
+    fn last_silence(&self, me: &str, long: i64) -> Result<Option<(i64, i64)>> {
+        Ok(self.read().prepare("SELECT before, received FROM (SELECT received, lag(received) OVER (ORDER BY received) AS before FROM messages
+                WHERE day != 'local' AND NOT reads_as(node, ?1)) WHERE received - before >= ?2 ORDER BY received DESC LIMIT 1")?
+            .query_row(params![me, long], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
+    }
+
     /// When the first change of `current` came.
     fn first_change_came(&self, current: &str) -> Result<Option<i64>> {
         Ok(self.read().prepare_cached("SELECT min(received) FROM messages WHERE thread = ? AND kind = 'event'")?.query_row([current], |r| r.get(0))?)
@@ -187,9 +198,21 @@ impl Store {
 }
 
 impl Node {
+    /// An earlier version noted no absence. A long time without a letter from any other computer can have been one, also if letters came since:
+    /// that holds what was there then.
+    fn silence_before(&self, now: i64) -> Result<()> {
+        let Some((since, until)) = self.store.last_silence(&fmt_key(&self.me()), self.long_ms())?.filter(|(_, until)| *until >= now - SILENCE_COUNTS) else { return Ok(()) };
+        for current in self.store.event_threads()? {
+            if self.store.first_change_came(&current)?.is_none_or(|at| at >= until) || self.others_homes(&current)?.is_none() { continue; }
+            self.store.away_sign(&current, since, now)?;
+        }
+        Ok(())
+    }
+
     /// Older nodes recorded the arrival of each letter but not every exchange. Merge the stretches of
-    /// contact with the other members' computers. Mail from outside the group cannot fill a gap.
-    fn earlier_absences(&self, now: i64) -> Result<()> {
+    /// contact with the other members' computers. Mail from outside the group cannot fill a gap. Nobody need have been
+    /// away in one, so those computers are only asked, until each has answered (`asked_for_quiet`).
+    fn quiet_before(&self, now: i64) -> Result<()> {
         let long = self.long_ms();
         let mut times: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
         let mut groups = Vec::new();
@@ -226,27 +249,46 @@ impl Node {
                 last = last.max(end);
             }
             if self.is_long(last, now) { gap = Some(last); }
-            if let Some(since) = gap { self.store.away_sign(&current, since, now)?; }
+            // While it is held all of them are asked anyway.
+            if let Some(since) = gap { if !self.store.is_held_for_a_sign(&current)? { self.store.quiet_sign(&current, since, now)?; } }
         }
         Ok(())
     }
 
     /// Called before any exchange. A v1 store already records exchanges. Until one takes place,
-    /// checking it again is harmless: the same gap cannot hold a current twice.
+    /// checking it again is harmless: the same gap is no second sign.
     pub(crate) fn begin_exchanges(&self) -> Result<()> {
         let began: Option<String> = self.store.read().prepare_cached("SELECT v FROM settings WHERE k = ?")?
             .query_row([BEGAN], |r| r.get(0)).optional()?;
         if began.as_deref() == Some("2") { return Ok(()); }
-        self.earlier_absences(now_millis())?;
+        if began.is_none() { self.silence_before(now_millis())?; }
+        self.quiet_before(now_millis())?;
         if began.is_some() { return Ok(()); }
         let me = self.me();
         let nodes: Vec<String> = self.members.read().unwrap().node_keys().iter().filter(|k| **k != me).map(fmt_key).collect();
         self.store.begin_exchanges(&fmt_key(&me), &nodes)
     }
 
+    /// The same at a start, which an error, as of a full disk, doesn't end: then it is tried again (`begin_if_due`).
+    pub(crate) fn begin_exchanges_or_later(&self) {
+        let Err(e) = self.begin_exchanges() else { return };
+        self.begin_due.store(true, std::sync::atomic::Ordering::Relaxed);
+        tracing::warn!("whether this computer missed a change of a current before this version can't be looked at now; until it can, nothing goes out in private currents: {e:#}");
+    }
+
+    /// Before a contact is noted, before something goes out in a private current, and every half minute: what failed at the start.
+    pub(crate) fn begin_if_due(&self) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.begin_due.load(Relaxed) { return Ok(()); }
+        self.begin_exchanges().context("whether this computer missed a change of a current can't be looked at now")?;
+        if self.begin_due.swap(false, Relaxed) { tracing::info!("whether this computer missed a change of a current has been looked at now"); }
+        Ok(())
+    }
+
     /// This node has all that `peer` had at `at`, letters and removals of others among it. Before that is noted, each current is judged by the
     /// contact from before. A letter alone notes nothing: it can come before a removal does.
     pub(crate) fn note_exchange(&self, peer: &PublicKey, at: i64) -> Result<()> {
+        self.begin_if_due()?;
         let (key, now) = (fmt_key(peer), now_millis());
         let last = self.store.last_exchange(&key)?;
         if last.is_some_and(|l| l <= now && at < l.saturating_add(NOTE_EVERY)) { return Ok(()); }
@@ -822,7 +864,7 @@ pub(crate) mod tests {
     /// The first start with this version, after letters have come again: what an earlier one did not note is seen by the silence before them.
     #[test]
     fn a_silence_before_the_first_start_holds_what_was_there_then() {
-        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, true)] {
+        for (days, ago, held) in [(15, 0, true), (13, 0, false), (15, 59, true), (15, 61, false)] {
             let (mac, pod, _) = after(0);
             mac.store.conn().execute("DELETE FROM last_exchange", []).unwrap();
             mac.store.conn().execute("UPDATE messages SET received = received - ? WHERE NOT reads_as(node, ?)", params![days * DAY, fmt_key(&mac.me())]).unwrap();
@@ -840,6 +882,7 @@ pub(crate) mod tests {
             mac.store.note_exchange(&fmt_key(&pod.me()), now_millis(), false).unwrap(); // nothing is silent now
             mac.begin_exchanges().unwrap();
             assert_eq!(mac.put_back_hold("dana/plum").unwrap().is_some(), held, "{days} days, {ago} days ago");
+            assert_eq!(mac.asks_for_changes(&pod.me()).unwrap().is_some(), days > 14, "longer ago it is asked all the same");
             assert_eq!(mac.put_back_hold("dana/fir").unwrap(), None, "made after it");
             assert_eq!(mac.put_back_hold("h.bob/pear").unwrap(), None, "made here");
         }
@@ -858,8 +901,9 @@ pub(crate) mod tests {
         assert_eq!(version(), "2");
     }
 
+    /// Mail from others goes on, and only those in dana/plum wrote nothing: nobody need have been away. So they are asked, and nothing is held.
     #[test]
-    fn unrelated_mail_cannot_hide_an_absence_even_after_the_first_upgrade() {
+    fn unrelated_mail_hides_no_quiet_time_even_after_the_first_upgrade() {
         for upgraded in [false, true] {
             let (mac, pod, _) = after(0);
             let now = now_millis();
@@ -870,14 +914,13 @@ pub(crate) mod tests {
                 if upgraded { db.execute("INSERT OR REPLACE INTO settings (k, v) VALUES (?, '1')", [BEGAN]).unwrap(); }
             }
             mac.begin_exchanges().unwrap();
-            assert_eq!(mac.put_back_hold("dana/plum").unwrap().unwrap().since, now - 15 * DAY);
-            let n = mac.asks_for_changes(&pod.me()).unwrap().unwrap();
+            assert_eq!(mac.put_back_hold("dana/plum").unwrap(), None);
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("it is asked");
             mac.heard_changes(&pod.me(), n, now, now).unwrap();
-            assert!(mac.put_back_hold("dana/plum").unwrap().is_none());
             mac.store.conn().execute_batch("PRAGMA query_only = ON").unwrap();
             mac.begin_exchanges().unwrap();
             mac.store.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
-            assert!(mac.put_back_hold("dana/plum").unwrap().is_none(), "a settled absence stays settled");
+            assert_eq!(mac.asks_for_changes(&pod.me()).unwrap(), None, "once it has answered it isn't asked again");
         }
     }
 
@@ -1017,6 +1060,113 @@ pub(crate) mod tests {
         assert_eq!(at(&mac), last);
         mac.note_exchange(&third(&mac, &pod), now_millis()).unwrap();
         assert!((now_millis() - DAY - at(&mac)).abs() < DAY / 2);
+    }
+
+    /// A current of dana's with h.bob and `members`, in which nobody wrote for 20 days, though nobody was away. fourth has the agents of a.
+    fn quiet_for_20_days(members: &[&str]) -> (Node, Node, Node, PublicKey) {
+        let (mac, pod, ops, _) = sealed_net();
+        let fourth = currents_core::keys::Seed::generate();
+        // pod's doesn't know that one: it has shown no key that a letter could be sealed to.
+        mac.members.write().unwrap().nodes.push(currents_core::NodeEntry { name: "fourth".into(), key: fmt_key(&fourth.public()), names: vec!["a.".into()], addrs: vec![] });
+        for (by, name) in [(ops.own_seed(), "ops.wren"), (ops.own_seed(), "ops.moss"), (&fourth, "a.fern")] { // ops.fig has no key here
+            let cert = currents_core::cert::Cert::issue(by, None, name, &currents_core::keys::Seed::generate().public(), &currents_core::now_ts());
+            mac.take_cert(&cert).unwrap();
+            if !name.starts_with("a.") { pod.take_cert(&cert).unwrap(); }
+        }
+        let all: Vec<&str> = std::iter::once("h.bob").chain(members.iter().copied()).collect();
+        comes(&mac, &change(&pod, create(&all)));
+        mac.store.conn().execute("UPDATE messages SET received = received - ?", [20 * DAY]).unwrap();
+        for node in [pod.me(), ops.me(), fourth.public()] { mac.store.note_exchange(&fmt_key(&node), now_millis(), false).unwrap(); }
+        assert_eq!(mac.out_of_touch("dana/plum").unwrap(), None, "nobody was away");
+        (mac, pod, ops, fourth.public())
+    }
+
+    /// What dana does in dana/plum on `pod`.
+    fn change(pod: &Node, event: Event) -> Envelope {
+        let row = pod.current_send(&pod.caller_for_tests("dana"), "dana/plum", json!({ "text": "x" }), Some(&event)).unwrap().row;
+        serde_json::from_str(&pod.store.env_state(&row.env_id).unwrap().unwrap().0).unwrap()
+    }
+
+    fn comes(to: &Node, env: &Envelope) { to.ingest(env.clone()).unwrap().expect("it is new"); }
+
+    /// After the update every computer of a quiet current is asked until it has answered, and nothing is held, whoever answers or is gone.
+    #[test]
+    fn a_quiet_current_is_asked_after_the_update_and_never_held() {
+        for (members, answer) in [(&["ops.wren"][..], &["pod"][..]), (&[], &[]), (&["ops.wren"], &["ops"]), (&["ops.wren", "a.fern"], &["ops", "fourth"]),
+                                  (&["ops.wren", "ops.moss"], &["ops"]), (&["ops.wren", "a.fern"], &["ops"]), (&["ops.fig"], &["ops"])] {
+            let (mac, pod, ops, fourth) = quiet_for_20_days(members);
+            mac.begin_exchanges().unwrap();
+            let case = format!("besides dana and bob: {members:?}, answered: {answer:?}");
+            let free = || {
+                assert_eq!(mac.put_back_hold("dana/plum").unwrap(), None, "{case}");
+                assert!(mac.may_seal_in("dana/plum", None, None, &[mac.me()], None, None).is_ok(), "{case}: no post takes a word");
+            };
+            free();
+            let computers = [("pod", pod.me()), ("ops", ops.me()), ("fourth", fourth)];
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("it is asked");
+            assert!(computers.iter().all(|(_, key)| mac.asks_for_changes(key).unwrap() == Some(n)), "{case}: all are asked");
+            for (name, key) in &computers {
+                if answer.contains(name) { mac.heard_changes(key, n, now_millis(), now_millis()).unwrap(); }
+                mac.note_exchange(key, now_millis()).unwrap();
+            }
+            free();
+            // However long it takes.
+            mac.store.conn().execute("UPDATE put_back SET at = at - ?", [400 * DAY]).unwrap();
+            mac.begin_exchanges().unwrap();
+            for (name, key) in &computers { assert_eq!(mac.asks_for_changes(key).unwrap().is_none(), answer.contains(name), "{case}: {name}"); }
+            free();
+        }
+    }
+
+    /// The removal that was missed in a quiet time comes with an answer, or before it with the mail: those here who are in that current hear once who
+    /// is out, since when, and which posts went to them after it. No post takes a word.
+    #[test]
+    fn a_removal_missed_in_a_quiet_time_is_told_when_an_answer_brings_it() {
+        for answered in [true, false] {
+            let (mac, pod, _ops, _) = quiet_for_20_days(&["ops.wren"]);
+            let bob = mac.caller_for_tests("h.bob");
+            let post = |text: &str| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let id = mac.current_send(&bob, "dana/plum", json!({ "text": text }), None).unwrap().row.env_id;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                id
+            };
+            let before = post("before it");
+            let removal = change(&pod, Event::Remove { members: vec!["ops.wren".into()] });
+            let old = post("after it");
+            mac.begin_exchanges().unwrap();
+            let new = post("after the update");
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("it is asked");
+            comes(&mac, &removal);
+            if answered { mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap(); }
+            let waiting = mac.say_late_changes(&[]).unwrap();
+            mac.say_late_changes(&waiting).unwrap();
+            let told: Vec<String> = mac.store.read().prepare("SELECT text FROM messages WHERE thread = 'put-back' AND recipient = 'h.bob'").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(told.len(), 1, "{told:?}");
+            let has = |t: &str| told[0].contains(t);
+            assert!(has("dana/plum") && has(&format!("No longer in it: ops.wren (since {}Z)", &removal.ts[..16])), "{told:?}");
+            assert!(has(&currents_core::short_id(&old)) && has(&currents_core::short_id(&new)) && !has(&currents_core::short_id(&before)), "{told:?}");
+            assert_eq!(has("as far as known here"), !answered, "{told:?}");
+            assert_eq!(mac.put_back_hold("dana/plum").unwrap(), None);
+            post("without a word");
+        }
+    }
+
+    /// Whoever was away there itself may learn of a removal later. As nothing waits for it, it is asked again once an hour, not at each contact.
+    #[test]
+    fn who_was_away_in_a_quiet_current_is_asked_again_each_hour_until_its_maker_has_answered() {
+        let (mac, pod, ops, _) = quiet_for_20_days(&["ops.wren"]);
+        mac.begin_exchanges().unwrap();
+        let n = mac.asks_for_changes(&ops.me()).unwrap().unwrap();
+        let unsure: HashSet<String> = ["dana/plum".to_string()].into();
+        let asks = |ago: i64| {
+            mac.heard_changes_but(&ops.me(), n, now_millis(), now_millis() - ago, Some(&unsure)).unwrap();
+            mac.asks_for_changes(&ops.me()).unwrap().is_some()
+        };
+        assert_eq!((asks(0), asks(2 * 3_600_000)), (false, true));
+        mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap();
+        assert!(!asks(2 * 3_600_000), "the maker knows");
     }
 
     fn stranger() -> PublicKey { currents_core::keys::Seed::from_bytes([7; 32]).public() }

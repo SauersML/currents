@@ -6555,9 +6555,23 @@ mod tests {
         assert!(noted_before(&b.store.read()).unwrap(), "the duties write it");
     }
 
-    /// A nearly full disk, and no contact here is older than the notes: the look writes nothing, and the time from which there were notes stays.
     #[test]
     fn checking_a_store_with_no_old_contacts_writes_nothing() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        let db = b.store.conn();
+        db.execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+            UPDATE settings SET v = '100' WHERE k = 'people_added';
+            UPDATE people_contacts SET since = 101;
+            PRAGMA query_only = ON").unwrap();
+        note_added_before(&db).unwrap();
+        assert!(!db.prepare("SELECT 1 FROM settings WHERE k = 'people_added_joiner'").unwrap().exists([]).unwrap());
+        assert!(added(&db, &me(&p), "name").unwrap().contains("plum"));
+        db.execute_batch("PRAGMA query_only = OFF").unwrap();
+    }
+
+    /// A nearly full disk, and no contact here is older than the notes: the look writes nothing, and the time from which there were notes stays.
+    #[test]
+    fn little_room_and_no_old_contacts_write_nothing() {
         let (_, p, b) = invited_and_agreed(true, "yes");
         let before = {
             let db = b.store.conn();

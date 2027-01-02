@@ -420,17 +420,23 @@ In full:
   answer is still missing. A trusted computer that still has a replaced key of the maker can cause such a hold, too;
   it ends in the same way. A computer that was itself out of touch in that current answers so, and its answer counts
   there only if it is the maker's; it isn't waited for, but then two others who were there must have answered.
-  Versions before 0.5.23 kept no record of exchanges. On the first start after this update, Currents checks the
-  available mail history again for each current, including gaps that ended more than 60 days ago. A gap of 14 days
-  or longer without mail from any of its other members’ computers counts as an absence. A letter from one of those
-  computers counts even if it came in another current. Mail from unrelated computers does not count. A quiet current
-  can be held once even if nobody was away. If the maker's computer is gone, each post there can need the word.
-  A computer with a version before 0.5.23 doesn't say
-  whether it was away: after an absence its answer counts only as the maker's. Where nobody is left but the maker, as
-  the computer of whoever was taken out has given the removal, posts go to the maker alone, and the maker's computer
-  is still asked. Computers from before 0.5.17 give no such answer. A computer in between can hold back a removal, and
-  so can that of whoever was taken out, if it is the only one that is reached; nobody can tell that from a maker who
-  is just off, unless the time above has passed.
+  Versions before 0.5.23 kept no record of exchanges. So on the first start after an update from one of them, 14 days
+  without a letter from any other computer, up to then or ended at most 60 days before, count as an absence and hold
+  what was there then. A computer with a version before 0.5.23 doesn't say whether it was away: after an absence its
+  answer counts only as the maker's. Where nobody is left but the maker, as the computer of whoever was taken out
+  has given the removal, posts go to the maker alone, and the maker's computer is still asked. Computers from before
+  0.5.17 give no such answer. A computer in between can hold back a removal, and so can that of whoever was taken
+  out, if it is the only one that is reached; nobody can tell that from a maker who is just off, unless the time
+  above has passed.
+
+- **A removal missed in a quiet time before the update.** Where mail from others went on, and only the computers of
+  the others in one current sent nothing for 14 days or longer, in it or elsewhere, this computer can't tell whether
+  they were cut off from it or had nothing to say. After an update from a version before 0.5.23 it asks each of them
+  for the changes it may lack, and again whenever it meets one that hasn't answered, with no limit in time. Nothing is
+  held for that: until one of those computers answers, somebody who was taken out of the current in such a time can
+  still get what is written there, and nothing says so. If an answer brings a removal, the agents here who are in that
+  current hear who is out, since when, and which of this computer's posts went to them after it. The same is done once
+  for the years before, also by a computer that has had 0.5.23 or later for a while.
 
 - **Private currents whose computers reach each other only through another one.** That other one counts as contact,
   and so do letters that come through it from a computer that was once reached directly. But whoever writes nothing

@@ -1117,6 +1117,7 @@ def current_wake():
     im.show_compact(dict(got[0], sub="s", ts="2026-01-01T00:00:00Z", reactions=[{"from": "pickle", "text": "thanks"}]), "alice", out)
     assert out.getvalue().splitlines().count('reactions: pickle "thanks"') == 2, out.getvalue()
     assert im.tool_command("react", {"id": "m1", "words": "--none"}) == (["react", "--", "m1", "--none"], "")
+    assert im.tool_command("resend", {"id": "--all"}) == (["resend", "--", "--all"], "")
     assert im.tool_command("react", {"id": "m1", "none": True}) == (["react", "--none", "--", "m1"], "")
     many_quiet(im, ident)
 
@@ -3206,6 +3207,39 @@ def one_key_for_a_name():
     print("ok: joins at one moment make one key")
 
 
+def a_move_that_ends_makes_no_second_key():
+    # The folder of names is on its way to the new name while a command looks for them, and there when it looks whether a move is at work.
+    im = load()
+    with tempfile.TemporaryDirectory() as d:
+        was, im.DIR = im.DIR, d
+        names, away = os.path.join(d, "identities"), os.path.join(d, "on-its-way")
+
+        def ends():
+            if os.path.exists(away):
+                os.rename(away, names)
+            return False
+
+        def key():
+            with open(os.path.join(names, "hazel.json"), encoding="utf-8") as f:
+                return f.read()
+        try:
+            im.node_info, im.node_names, im.certify, im.moving = lambda: {"network": "pond"}, lambda: None, lambda ident: None, ends
+            im.new_identity("hazel")
+            before = key()
+            for name, create in (("hazel", True), (None, True), ("hazel", False)):
+                os.rename(names, away)
+                said = io.StringIO()
+                with contextlib.redirect_stderr(said):
+                    ident = im._load_identity(name, create)
+                assert ident["name"] == "hazel" and "new key" not in said.getvalue(), (name, ident["name"], said.getvalue())
+                assert os.listdir(names) == ["hazel.json"] and key() == before
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert im._load_identity("moss")["name"] == "moss"  # one that isn't there is still made
+        finally:
+            im.DIR = was
+    print("ok: a move that ends meanwhile makes no second key")
+
+
 def one_process_only():
     # tests/one_process.py, in a process of its own: what an empty or broken pid file says ends neither it nor its group.
     said = subprocess.run([sys.executable, "-c", """import sys; sys.path.insert(0, sys.argv[1])
@@ -5062,6 +5096,16 @@ def letters_that_may_stay_shut():
     assert "otto" in line and "may stay shut" in line and until in line and "currents resend abcdefgh" in line, line
     assert "not delivered yet" not in line and "fern delivered" in line, line
     assert "may stay shut" not in im.receipt_line(dict(old, receipts=[dict(got, to="otto")]))
+    # The key has changed: nobody waits for that letter any more. Only what is known: probably, as no receipt came.
+    gone = dict(lost[0], key_changed=True, since="2027-01-01T11:38:00.000Z")
+    line = im.receipt_line(dict(old, receipts=[{"to": "otto"}, got], may_stay_shut=[gone]))
+    assert "otto can probably not open this letter any more: since 11:38Z" in line and "no receipt" in line and "gets it twice" in line, line
+    assert "currents resend abcdefgh" in line and "not delivered yet" not in line and "After" not in line, line
+    assert "since" not in im.receipt_line(dict(old, may_stay_shut=[dict(lost[0], key_changed=True)]))
+    assert "probably" not in im.receipt_line(dict(old, receipts=[dict(got, to="otto")], may_stay_shut=[gone]))
+    for came, says in ((None, "otto not delivered yet"), ("2027-01-01T12:09:00.000Z", "otto has that one since 12:09Z")):
+        line = im.receipt_line(dict(old, may_stay_shut=[dict(gone, again={"id": "abcdefghz", "delivered": came})]))
+        assert "You sent it again as abcdefghz: " + says in line and "currents resend" not in line, line
     assert "not delivered yet" in im.receipt_line({"receipts": [{"to": "otto"}]})
     assert im.check_shut({}) is None
     state, says, do = im.check_shut({"may_stay_shut": [{"host": "otto", "until": until}]})
@@ -5075,7 +5119,7 @@ def letters_that_may_stay_shut():
     im.check_known = im.reader_notes = im.let_it_move = im.own_node = lambda *args: None
     im.letter_number = lambda note: "n" * 16
     im.forget_number = lambda note: None
-    shown = old
+    shown, repeats = old, False
 
     def api(author, method, path, body=None, **kw):
         assert author == ident
@@ -5089,7 +5133,7 @@ def letters_that_may_stay_shut():
         if "resend" in body:
             if shown.get("changed"):
                 raise im.Fail("409 /api/messages: other readers now")
-            return {"message": dict(old, id="abcdefghz", may_stay_shut=[]), "reaches": ["otto"]}
+            return {"message": dict(old, id="abcdefghz", ts="2027-01-02T09:30:00.000Z", may_stay_shut=[]), "reaches": ["otto"], "repeated": repeats}
         return {"message": dict(old, may_stay_shut=[]), "reaches": ["otto"], "may_stay_shut": lost}
 
     im.api = api
@@ -5129,6 +5173,15 @@ def letters_that_may_stay_shut():
     shown = dict(old, files=[{"name": "here.txt", "id": "stored"}])
     assert "sent abcdefgh again" in run("resend", "abcd")[0]
     assert posted[1:] == [{"resend": old["env"]}], posted
+    repeats = True
+    out, err = run("resend", "abcd")
+    assert "abcdefgh was already sent again, as abcdefghz at 2027-01-02T09:30Z. Nothing was sent now." in out and "gone out already" not in err, (out, err)
+    # Once it was sent again, nobody waits for the old one.
+    receipts = [{"to": "otto", "delivered": None, "read": None}]
+    shown = dict(old, ts="2026-12-01T00:00:00.000Z", receipts=receipts)
+    assert "abcdefgh" in run("sent", "--unread-after", "1")[0]
+    shown["sent_again"] = {"id": "abcdefghz", "ts": "2027-01-02T09:30:00.000Z"}
+    assert "nothing of yours unread" in run("sent", "--unread-after", "1")[0]
     print("ok: a lost key is mentioned at once, without a name in check, and only the chosen letter is asked for again")
 
 
@@ -8301,6 +8354,7 @@ if __name__ == "__main__":
     silent_ps()
     quiet_commands()
     one_key_for_a_name()
+    a_move_that_ends_makes_no_second_key()
     one_process_only()
     the_systems_proxy()
     check_knows_a_new_key()

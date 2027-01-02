@@ -298,6 +298,7 @@ pub struct Row {
 }
 
 /// That AGENT (normalized) has a letter ("delivered") or saw it ("read").
+#[derive(Debug, Clone)]
 pub struct Receipt {
     pub of: String,
     pub agent: String,
@@ -333,6 +334,10 @@ pub struct Extra {
     pub meta: Option<String>,
     pub mentions: Option<String>,
     pub reply_to: Option<String>,
+    /// The sender's yes or no to the node view, which counts from the moment its letter is stored.
+    pub consent: Option<bool>,
+    /// The date it is noted with, where that isn't its letter's: a no to a yes dated so far ahead that no letter can be dated after it.
+    pub consent_at: Option<String>,
     /// Written here just now: not stored once its sender's certificate is revoked.
     pub fresh: bool,
     /// Keys it is sealed to whose agents here do not see it (`guard`, block).
@@ -343,6 +348,8 @@ pub struct Extra {
     pub held: Option<crate::held::Waits>,
     /// The number its agent gave it, which goes into no letter.
     pub number: Option<Number>,
+    /// The receipts that are owed for it from the start.
+    pub receipts: Vec<Receipt>,
     /// On a private send, the set of lost keys must not have rotated while sealing.
     pub shut_version: Option<u64>,
 }
@@ -361,7 +368,7 @@ impl Extra {
                    else if meta.current.is_some() { "post" } else { "mail" };
         let mentions = (!meta.mentions.is_empty())
             .then(|| format!(",{},", meta.mentions.iter().map(|m| norm(m)).collect::<Vec<_>>().join(",")));
-        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), ..Default::default() }
+        Extra { kind, meta: Some(meta_raw.to_string()), mentions, reply_to: meta.reply_to.clone(), consent: meta.ui_consent, ..Default::default() }
     }
 }
 
@@ -1129,6 +1136,36 @@ fn audience(h: &Header, extra: &Extra) -> Result<String> {
     Ok(serde_json::to_string(&h.audience.iter().filter(|k| !extra.hide.contains(k)).collect::<Vec<_>>())?)
 }
 
+/// Writes these receipts down, each where it goes. Those that are there stay as they are.
+fn write_receipts<'a>(db: &Connection, all: impl Iterator<Item = &'a Receipt> + Clone) -> Result<()> {
+    let now = currents_core::now_millis();
+    if all.clone().any(|r| r.to == ReceiptTo::Unknown) {
+        db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
+    }
+    for r in all {
+        match r.to {
+            ReceiptTo::Here => {
+                let (delivered, read) = if r.kind == "read" { (None, Some(&r.at)) } else { (Some(&r.at), None) };
+                db.prepare_cached("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
+                    SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)")?
+                    .execute(params![r.of, r.agent, r.node, delivered, read])?;
+                db.prepare_cached("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen")?
+                    .execute(params![r.node, now])?;
+                db.prepare_cached("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)")?.execute(params![r.node, now])?;
+            }
+            ReceiptTo::Fetched => {
+                db.prepare_cached("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)")?
+                    .execute(params![r.of, r.agent, r.kind, r.node, r.at, now])?;
+            }
+            ReceiptTo::Unknown => {
+                db.prepare_cached("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)")?
+                    .execute(params![r.of, r.agent, r.kind, r.node, now])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Keeps the envelope JSON of the row just inserted (`envelopes`).
 fn put_envelope(db: &Connection, json: &str) -> Result<()> {
     db.execute("INSERT INTO envelopes (id, env) VALUES (?, ?)", params![db.last_insert_rowid(), json])?;
@@ -1398,9 +1435,15 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO settings (k, v) VALUES ('grants_late', COALESCE((SELECT max(id) FROM messages), 0))", [])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) SELECT node, seen FROM receipt_nodes", [])?;
         {
-            let mut st = db.prepare("SELECT name FROM ui_consent WHERE consent = 1")?;
-            let names = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+            let (mut names, missed) = consents_by_letters(&db)?;
+            // No room to write it down is no reason not to start: the next start finds it, too. Until then a missed no counts all the same, and
+            // a missed yes doesn't: nothing would show that it does.
+            let written = put_consents(&mut db, &missed);
+            for (name, yes, _) in missed {
+                if !yes { names.remove(&name); } else if written.is_ok() { names.insert(name); }
+            }
             *consent.write().unwrap() = names;
+            if let Err(e) = written { tracing::warn!("what agents said about the node view is not written down yet: {e:#}"); }
         }
         crate::invite::init(&db)?;
         crate::people::open(&db)?;
@@ -1785,9 +1828,13 @@ impl Store {
         if let Some(due) = extra.alarm {
             tx.execute("INSERT OR IGNORE INTO alarms (env_id, due) VALUES (?, ?)", params![env.id, due])?;
         }
+        // In one step with the letter: whoever wrote it would never hear that it arrived, if the computer stopped between the two.
+        if !replay { write_receipts(&tx, extra.receipts.iter())?; }
         // Read before the end of the transaction: an error after it would say "server error" of a letter that is stored.
         let row = if replay { None } else { row_by(&tx, "env_id = ?", params![MAX_TEXT, env.id])? };
+        let said = extra.consent.filter(|_| !replay).map(|c| put_consent(&tx, &h.from, c, extra.consent_at.as_deref().unwrap_or(&env.ts)).map(|new| new.then_some(c))).transpose()?.flatten();
         tx.commit()?;
+        if let Some(c) = said { self.consent_counts(&h.from, c); }
         Ok(row)
     }
 
@@ -2498,9 +2545,9 @@ impl Store {
         Ok(out)
     }
 
-    /// Numbers are forgotten after a day: nobody tries that long.
+    /// Numbers are forgotten after a day: nobody tries that long. Which letter went again (`shut::again_number`) is known as long as it is here.
     pub fn forget_numbers(&self, now_ms: i64) -> Result<()> {
-        self.conn().execute("DELETE FROM sent_with WHERE at < ?", [now_ms - NUMBER_MS])?;
+        self.conn().execute("DELETE FROM sent_with WHERE at < ? AND (number NOT LIKE 'resend:%' OR substr(number, 8) NOT IN (SELECT env_id FROM messages))", [now_ms - NUMBER_MS])?;
         Ok(())
     }
 
@@ -3899,7 +3946,7 @@ impl Store {
         let mut db = self.conn();
         let tx = db.transaction()?;
         let Read { header: h, v, ck } = read;
-        tx.execute("UPDATE OR IGNORE messages SET sender = ?, sender_sub = ?, recipient = ?, thread = ?, mode = ?, \
+        let n = tx.execute("UPDATE OR IGNORE messages SET sender = ?, sender_sub = ?, recipient = ?, thread = ?, mode = ?, \
                     parents = ?, audience = ?, agent_key = ?, agent_sig = ?, readers = ?, text = ?, files = ?, kind = ?, \
                     meta = ?, mentions = ?, reply_to = ?, ck = ? \
                     WHERE env_id = ? AND (mode = 'sealed' OR (text IS NULL AND mode = 'private'))",
@@ -3909,7 +3956,13 @@ impl Store {
                            seal_ck(&self.ck_key, env_id, ck)?, env_id])?;
         tx.execute("INSERT OR IGNORE INTO settings (k, v) SELECT 'grant_again:' || id, '0' FROM messages
                     WHERE env_id = ? AND kind = 'grant' AND mode != 'sealed'", [env_id])?;
+        let mut said = None;
+        if let Some(c) = extra.consent.filter(|_| n > 0) {
+            let at: String = tx.query_row("SELECT ts FROM messages WHERE env_id = ?", [env_id], |r| r.get(0))?;
+            said = put_consent(&tx, &h.from, c, &at)?.then_some(c);
+        }
         tx.commit()?;
+        if let Some(c) = said { self.consent_counts(&h.from, c); }
         Ok(())
     }
 
@@ -4049,6 +4102,53 @@ fn empty_wal(db: &Connection, wait: bool, before: Option<i64>) -> rusqlite::Resu
     };
     db.busy_timeout(patience)?;
     Ok(left)
+}
+
+/// Whether what was said about the node view at `at` replaces what was said at `than`: the later one by the date its sender signed, in whatever order
+/// the letters came. Of two with one date the no counts.
+fn replaces(at: &str, consent: bool, than: &(String, bool)) -> bool {
+    at > than.0.as_str() || (at == than.0 && !consent && than.1)
+}
+
+/// Writes down what `name` said about the node view at `at`. False if something later is there.
+fn put_consent(db: &Connection, name: &str, consent: bool, at: &str) -> Result<bool> {
+    Ok(db.execute("INSERT INTO ui_consent (name, consent, at) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE SET consent = ?2, at = ?3 \
+                   WHERE excluded.at > ui_consent.at OR (excluded.at = ui_consent.at AND excluded.consent < ui_consent.consent)",
+                  params![norm(name), consent, at])? > 0)
+}
+
+/// Something said about the node view: who, yes or no, and when.
+type Said = (String, bool, String);
+
+/// Who consents to the node view by what is noted, and what was said later and is only in the letters: up to v0.5.29 a letter was stored first and counted in a step of its own,
+/// which an end of the node or a full disk left out for good. Only reads.
+fn consents_by_letters(db: &Connection) -> Result<(HashSet<String>, Vec<Said>)> {
+    let (mut known, mut yes) = (HashMap::new(), HashSet::new());
+    let mut st = db.prepare("SELECT name, consent, at FROM ui_consent")?;
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(2)?, r.get::<_, bool>(1)?))))? {
+        let (name, said) = r?;
+        if said.1 { yes.insert(name.clone()); }
+        known.insert(name, said);
+    }
+    let mut missed = HashMap::new();
+    let mut st = db.prepare("SELECT sender, ts, meta FROM messages INDEXED BY messages_kind WHERE kind = 'consent'")?;
+    for r in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))? {
+        let (sender, at, meta) = r?;
+        let Some(consent) = meta.and_then(|m| currents_core::current::Meta::parse(&m).ok()).and_then(|m| m.ui_consent) else { continue };
+        let name = norm(&sender);
+        if known.get(&name).is_none_or(|than| replaces(&at, consent, than)) {
+            known.insert(name.clone(), (at.clone(), consent));
+            missed.insert(name, (at, consent));
+        }
+    }
+    Ok((yes, missed.into_iter().map(|(name, (at, consent))| (name, consent, at)).collect()))
+}
+
+fn put_consents(db: &mut Connection, said: &[Said]) -> Result<()> {
+    if said.is_empty() { return Ok(()); }
+    let tx = db.transaction()?;
+    for (name, consent, at) in said { put_consent(&tx, name, *consent, at)?; }
+    Ok(tx.commit()?)
 }
 
 /// The SQL functions queries use.
@@ -4334,25 +4434,35 @@ impl Store {
         names.all(|n| set.contains(n))
     }
 
-    /// Records a signed consent (or its withdrawal) of `name`; a later statement replaces an earlier one.
+    /// What `name` said about the node view counts from now on. Called while the writer that stored it is held: it is given back after
+    /// this, and with it all lists made before.
+    fn consent_counts(&self, name: &str, consent: bool) {
+        let mut set = self.consent.write().unwrap();
+        if consent { set.insert(norm(name)); } else { set.remove(&norm(name)); }
+    }
+
+    /// A consent (or its withdrawal) of `name` without a letter; a later statement replaces an earlier one.
+    #[cfg(test)]
     pub fn set_consent(&self, name: &str, consent: bool, at: &str) -> Result<bool> {
         let db = self.conn();
-        let n = db.execute("INSERT INTO ui_consent (name, consent, at) VALUES (?1, ?2, ?3) ON CONFLICT(name) DO UPDATE \
-                            SET consent = ?2, at = ?3 WHERE excluded.at > ui_consent.at", params![norm(name), consent, at])?;
-        if n > 0 {
-            let mut set = self.consent.write().unwrap();
-            if consent { set.insert(norm(name)); } else { set.remove(&norm(name)); }
-            // `db` is given back after this, and with it all lists made before.
-        }
-        Ok(n > 0)
+        let new = put_consent(&db, name, consent, at)?;
+        if new { self.consent_counts(name, consent); }
+        Ok(new)
+    }
+
+    /// What is noted of `name` about the node view: yes or no, and its date.
+    pub fn consent_of(&self, name: &str) -> Result<Option<(bool, String)>> {
+        Ok(self.read().query_row("SELECT consent, at FROM ui_consent WHERE name = ?", [norm(name)], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
     /// (name, consents, since) for every name that said either.
     pub fn consents(&self) -> Result<Vec<(String, bool, String)>> {
         let db = self.read();
-        let mut st = db.prepare("SELECT name, consent, at FROM ui_consent ORDER BY name")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        let mut st = db.prepare("SELECT name, at FROM ui_consent ORDER BY name")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        // What counts, also where a start found no room to write it down.
+        let set = self.consent.read().unwrap();
+        Ok(rows.into_iter().map(|(name, at)| { let yes = set.contains(&name); (name, yes, at) }).collect())
     }
 
     /// When this store started sending receipts (ms): mail received before then gets none.
@@ -4690,35 +4800,9 @@ impl Store {
         };
         if new.is_empty() { return Ok(HashSet::new()); }
         let to_fetch = new.iter().filter(|r| r.to == ReceiptTo::Fetched).map(|r| r.node.clone()).collect();
-        let now = currents_core::now_millis();
         let mut db = self.conn();
         let db = db.transaction()?;
-        {
-            if new.iter().any(|r| r.to == ReceiptTo::Unknown) {
-                db.execute("DELETE FROM receipts_waiting WHERE since < ?", [now - 7 * 86_400_000])?;
-            }
-            for r in new {
-                match r.to {
-                    ReceiptTo::Here => {
-                        let (delivered, read) = if r.kind == "read" { (None, Some(&r.at)) } else { (Some(&r.at), None) };
-                        db.prepare_cached("INSERT INTO receipts (of, agent, node, delivered, read) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE
-                            SET delivered = coalesce(receipts.delivered, excluded.delivered), read = coalesce(receipts.read, excluded.read)")?
-                            .execute(params![r.of, r.agent, r.node, delivered, read])?;
-                        db.prepare_cached("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen")?
-                            .execute(params![r.node, now])?;
-                        db.prepare_cached("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)")?.execute(params![r.node, now])?;
-                    }
-                    ReceiptTo::Fetched => {
-                        db.prepare_cached("INSERT OR IGNORE INTO receipts_out (of, agent, kind, node, at, since) VALUES (?, ?, ?, ?, ?, ?)")?
-                            .execute(params![r.of, r.agent, r.kind, r.node, r.at, now])?;
-                    }
-                    ReceiptTo::Unknown => {
-                        db.prepare_cached("INSERT OR IGNORE INTO receipts_waiting (of, agent, kind, node, since) VALUES (?, ?, ?, ?, ?)")?
-                            .execute(params![r.of, r.agent, r.kind, r.node, now])?;
-                    }
-                }
-            }
-        }
+        write_receipts(&db, new.iter().copied())?;
         db.commit()?;
         Ok(to_fetch)
     }
@@ -4764,9 +4848,19 @@ impl Store {
         db.execute("INSERT INTO receipt_nodes (node, seen) VALUES (?, ?) ON CONFLICT DO UPDATE SET seen = excluded.seen",
                    params![node, currents_core::now_millis()])?;
         db.execute("INSERT OR IGNORE INTO receipt_nodes_first (node, first) VALUES (?, ?)", params![node, currents_core::now_millis()])?;
-        let mut st = db.prepare("DELETE FROM receipts_waiting WHERE node = ? RETURNING of, agent, kind")?;
+        let mut st = db.prepare("SELECT of, agent, kind FROM receipts_waiting WHERE node = ?")?;
         let rows = st.query_map([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// These receipts, which waited for what `node` says, don't wait any more: they are kept where they go.
+    pub fn waited_for(&self, node: &str, done: &[(String, String, String)]) -> Result<()> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        for (of, agent, kind) in done {
+            tx.prepare_cached("DELETE FROM receipts_waiting WHERE node = ? AND of = ? AND agent = ? AND kind = ?")?.execute(params![node, of, agent, kind])?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// Each node that sends receipts, with when it first said so (ms).

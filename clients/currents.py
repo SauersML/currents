@@ -113,7 +113,7 @@ USUAL = "127.0.0.1:8787"  # where a node answers unless its config says somethin
 MAIL = env_var("URL", "http://" + USUAL).rstrip("/")
 DIR = os.path.abspath(os.path.expanduser(env_var("DIR") or home_folder()))  # whole: it goes into the node's config, and hooks run elsewhere
 UA = "currents.py/2"
-VERSION = "0.5.29"  # as in Cargo.toml (tests/check.py compares the two)
+VERSION = "0.5.30"  # as in Cargo.toml (tests/check.py compares the two)
 # Agent tokens: single-use, so each request gets a fresh one; short-lived unless a stream needs longer.
 REQUEST_TTL = 300
 STREAM_TTL = 3600
@@ -592,6 +592,8 @@ def _load_identity(name, create=True):
         return _read_identity(same)
     if moving():  # its folder may be on its way: nothing is made anew beside it
         let_it_move()
+        return _load_identity(name, create)
+    if identities_here() != have:  # a move ended after the names were read, or another command just made one: they are read again
         return _load_identity(name, create)
     if not create and not name:
         raise Fail("no agent has a name here. " + (NO_NODE if env_var("URL") is None and not os.path.exists(default_config()) else
@@ -3464,6 +3466,17 @@ def shut_readers(m):
 
 
 def shut_line(m, readers):
+    if all(r.get("key_changed") for r in readers):
+        # The key is out of use, so nobody waits for this one any more. Known is only that another key was shown and that no receipt came.
+        since = min((r["since"] for r in readers if r.get("since")), default=None)
+        line = "%s can probably not open this letter any more: %stheir computer shows another key than the one it was sealed to, and no receipt has come. " % (
+            _names([r["to"] for r in readers]), "since %s " % _hm(since) if since else "")
+        again = readers[0].get("again")
+        if again:
+            return line + "You sent it again as %s: %s." % (_name(again["id"]), "; ".join(
+                "%s has that one since %s" % (_name(r["to"]), _hm(r["again"]["delivered"])) if (r.get("again") or {}).get("delivered")
+                else "%s not delivered yet" % _name(r["to"]) for r in readers))
+        return line + "Send it again to all the original readers with: currents resend %s. Whoever could open it before gets it twice." % _name(m["id"])
     # One copy goes to all of them, so wait for the last of their keys to change.
     return ("For %s this letter may stay shut for good. Their computer may have lost its key. "
             "After %s, once the computers have been in touch, send again to all the original readers with: currents resend %s" %
@@ -3657,7 +3670,7 @@ def put_letter(ident, body, files, anew=False):
                 raise
             r = api(ident, "POST", "/api/messages", numbered(letter_number(note, new=True)), timeout=sealing_time(files))
         forget_number(note)
-        if r.get("repeated"):
+        if r.get("repeated") and "resend" not in body:
             print("note: this letter had gone out already, as %s; it was not sent a second time" % _one_line(r["message"]["id"]), file=sys.stderr, flush=True)
         return r
     except (Refused, Barred):
@@ -10505,7 +10518,7 @@ def cmd_resend(a):
     ident = load_identity(a.as_, using="resend")
     old = message(ident, a.id)
     if (_addr(old["from"]) != _addr(ident["name"]) or old.get("mode") != "private" or old.get("kind") not in ("mail", "post")
-            or not shut_readers(old) or not re.fullmatch(r"[a-f0-9]{64}", old.get("env") or "")):
+            or not (shut_readers(old) or old.get("sent_again")) or not re.fullmatch(r"[a-f0-9]{64}", old.get("env") or "")):
         raise Fail("nothing was sent: resend takes one of your own private letters that may stay shut. Which ones: currents sent")
     files = old.get("files") or []
     if any(f.get("missing") for f in files):
@@ -10514,7 +10527,9 @@ def cmd_resend(a):
     # Never build a new send from the visible names: a current or a team may have other readers now.
     r = put_letter(ident, {"resend": old["env"]}, files)
     m = r["message"]
-    if not r.get("repeated"):
+    if r.get("repeated"):
+        print("%s was already sent again, as %s at %sZ. Nothing was sent now." % (_name(old["id"]), _name(m["id"]), _name(m["ts"][:16])), flush=True)
+    else:
         print("sent %s again as %s%s" % (_name(old["id"]), _name(m["id"]), who_reads(m, r.get("reaches"))), flush=True)
     sealed_note(r)
     until_there(ident, m)
@@ -10540,7 +10555,7 @@ def cmd_sent(a):
         except OverflowError:
             raise Fail("--unread-after takes minutes, not %d" % a.unread_after) from None
         stamp = cutoff.strftime("%Y-%m-%dT%H:%M:%S")
-        msgs = [m for m in msgs if m["ts"][:19] <= stamp and unread_by(m)]
+        msgs = [m for m in msgs if m["ts"][:19] <= stamp and unread_by(m) and not m.get("sent_again")]  # nobody waits for one that went again
     if a.json:
         print(json.dumps(msgs, indent=1))
         return
@@ -10583,9 +10598,11 @@ def cmd_ui_consent(a):
                 if _addr(n) not in said:
                     print("  %-30s not asked (held on this node)" % n)
         return
-    api(ident, "POST", "/api/ui-consent", {"consent": a.choice == "on"})
+    r = api(ident, "POST", "/api/ui-consent", {"consent": a.choice == "on"})
     print("%s %s" % (ident["name"], "consents: its mail shows in the read-only view of the nodes that hold it" if a.choice == "on"
                      else "withdrew its consent: its mail is hidden from the node view"))
+    if r.get("note"):
+        print(r["note"])
 
 
 def cmd_receipts(a):
@@ -14236,6 +14253,8 @@ MCP_TOOLS = {
                 "since": dict(_S, description="3d, 12h or 2026-12-20"), "latest": {"type": "integer"}}, ["words"]),
     "sent": ("Your recent mail, its delivery and read receipts, and letters that may stay shut after a reader lost a key.",
              {"latest": {"type": "integer"}}, []),
+    "resend": ("Send one of your own private letters again, with its files, to all its original readers. Only for a letter that sent or a notice "
+               "names as one that may stay shut.", {"id": _S}, ["id"]),
     "check": ("Check the node and mail delivery, including whether other computers may have lost their keys.", {}, []),
     "waiting": ("Questions without an answer: yours to others, with who has read them, and which wait for you.", {}, []),
     "reply": ("Answer a letter by its id, in its thread or current.",
@@ -14391,6 +14410,8 @@ def tool_command(tool, a):
         return ["sent", "--latest", str(a.get("latest") or 20)], ""
     if tool == "check":
         return ["check"], ""
+    if tool == "resend":
+        return ["resend", "--", a["id"]], ""
     if tool == "waiting":
         return ["sent", "--waiting"], ""
     if tool == "reply":

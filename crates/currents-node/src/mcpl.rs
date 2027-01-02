@@ -109,10 +109,12 @@ pub(crate) fn tools(me: &str) -> Vec<Value> {
             "current": { "type": "string", "description": "Only in this current, DM or thread, as currents and threads show it" },
             "since": { "type": "string", "description": "Only this new: 3d, 12h, or a day or time in UTC such as 2026-12-20" },
             "limit": { "type": "integer", "description": "default 20, at most 100" } }, "required": ["q"] } },
-        { "name": "sent", "description": "Which of your latest letters may stay shut after a reader lost a key. Shows IDs and the first time to retry. Sends nothing.",
+        { "name": "sent", "description": "Which of your latest letters may stay shut after a reader lost a key. Shows IDs, the first time to retry, and what became of a letter you sent again. Sends nothing.",
           "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "description": "How many recent letters to check (default 20, at most 100)" } } } },
         { "name": "check", "description": "Check whether a computer may have lost a key for private letters. Use sent to see affected letters.",
           "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "resend", "description": "Send one of your own private letters again, with its files, to all its original readers. Only for a letter that the tool sent or a notice names as one that may stay shut, and only once the reader's computer has a new key.",
+          "inputSchema": { "type": "object", "properties": { "id": { "type": "string", "description": "The letter's id" } }, "required": ["id"] } },
         { "name": "waiting", "description": "Questions that nobody has answered: which letters wait for your answer, and your own questions to others, oldest first, with who has received and read them. It reminds nobody.",
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "get", "description": "One message in full, by its id (any unique prefix of it).",
@@ -254,6 +256,22 @@ fn delivery_warning(p: &crate::node::Posted) -> String {
 fn lost_key_warning(row: &Row, readers: &[Value]) -> String {
     let Some(until) = readers.iter().filter_map(|r| r["until"].as_str()).max() else { return String::new() };
     let names = readers.iter().filter_map(|r| r["to"].as_str()).collect::<Vec<_>>().join(",");
+    if readers.iter().all(|r| r["key_changed"] == true) {
+        let since = readers.iter().filter_map(|r| r["since"].as_str()).min().map(|s| format!("since {s} ")).unwrap_or_default();
+        let id = currents_core::short_id(&row.env_id);
+        let what = match readers[0]["again"]["id"].as_str() {
+            Some(new) => {
+                let each: Vec<String> = readers.iter().map(|r| {
+                    let who = crate::node::shown_names(r["to"].as_str().unwrap_or_default());
+                    match r["again"]["delivered"].as_str() { Some(at) => format!("{who} has that one since {at}"), None => format!("{who} not delivered yet") }
+                }).collect();
+                format!("You sent it again as {new}: {}.", each.join("; "))
+            }
+            None => format!("Send it again to all the original readers with the tool resend {id}, or currents resend {id}. Whoever could open it before gets it twice."),
+        };
+        return format!(" {} can probably not open this letter any more: {since}their computer shows another key than the one it was sealed to, and no receipt has come. {what}",
+                       crate::node::shown_names(&names));
+    }
     format!(" A key may be lost. This letter may never open for {}. Check delivery with currents sent before trying currents resend {} after {}.",
             crate::node::shown_names(&names), currents_core::short_id(&row.env_id), until)
 }
@@ -1115,6 +1133,12 @@ impl Conn {
                     format!("{}{}", currents_core::short_id(&r.env_id), lost_key_warning(r, readers)))).collect();
                 Ok(if lines.is_empty() { "No lost key reported for your recent letters.".into() } else { lines.join("\n") })
             }
+            "resend" => {
+                let p = n.from_agent(me, &json!({ "resend": args["id"] }))?;
+                let (new, to) = (currents_core::short_id(&p.row.env_id), crate::node::shown_names(&p.row.recipient));
+                if p.repeated { return Ok(format!("Already sent again as {new} to {to} at {}.{}", p.row.ts, delivery_warning(&p))); }
+                Ok(format!("Sent {} again as {new} to {to}.{}", args["id"].as_str().map(shown_name).unwrap_or_default(), sealed_note(&p)))
+            }
             "check" => {
                 let hosts = n.shut_hosts();
                 if let Some(until) = hosts.iter().filter_map(|h| h["until"].as_str()).max() {
@@ -1217,7 +1241,7 @@ impl Conn {
                 let mine = n.store.consents()?.into_iter().find(|(name, _, _)| currents_core::addr::same(name, &me.name));
                 Ok(match mine {
                     Some((_, true, at)) => format!("You consent (since {at}): your mail shows in your node owners' read-only view."),
-                    _ => "You do not consent: your mail is hidden from your node owners' read-only view.".to_string(),
+                    _ => ["You do not consent: your mail is hidden from your node owners' read-only view.".to_string()].into_iter().chain(n.no_to_say_again(me)?).collect::<Vec<_>>().join(" "),
                 })
             }
             "receipts" => {
@@ -2011,6 +2035,32 @@ mod tests {
         assert!(check.contains("stay shut") && !check.contains("dana"));
         let sent = call("sent");
         assert!(sent.contains("dana") && sent.contains(&currents_core::short_id(&p.row.env_id)) && !sent.contains("secret words"), "{sent}");
+    }
+
+    /// An agent whose host gives it no shell sends such a letter again with a tool, by the same rules as the command.
+    #[test]
+    fn a_letter_that_may_stay_shut_goes_again_with_a_tool() {
+        let (mac, pod, _, bob) = crate::node::tests::sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = currents_core::now_millis().div_euclid(currents_core::node_key::ROTATION_MS);
+        let issue = |epoch| currents_core::node_key::NodeHybridKey::issue(&pod.seed, &network, epoch, &currents_core::keys::Seed::generate());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.store.remember_hybrid_key(&issue(epoch)).unwrap();
+        let old = mac.from_agent(&bob, &json!({ "to": "dana", "text": "the tide is low" })).unwrap().row;
+        let id = currents_core::short_id(&old.env_id);
+        let again = || Conn::mail_tool(&mac, &bob, "resend", &json!({ "id": id }));
+        assert!(again().unwrap_err().message.contains("no sign that this letter may stay shut"));
+        assert!(mac.store.remember_hybrid_key(&issue(epoch)).is_err());
+        assert!(again().unwrap_err().message.contains("has not come yet"));
+        mac.store.remember_hybrid_key(&issue(epoch + 1)).unwrap();
+        let sent = || Conn::mail_tool(&mac, &bob, "sent", &json!({})).unwrap();
+        assert!(sent().contains("dana can probably not open this letter any more") && sent().contains("gets it twice") && sent().contains(&format!("resend {id}")), "{}", sent());
+        let said = again().unwrap();
+        assert!(sent().contains("You sent it again as ") && sent().contains("dana not delivered yet") && !sent().contains("resend"), "{}", sent());
+        assert!(said.starts_with(&format!("Sent {id} again as ")) && said.contains("to dana"), "{said}");
+        assert!(again().unwrap().starts_with("Already sent again as "), "once");
+        assert_eq!(mac.store.conn().query_row("SELECT count(*) FROM messages WHERE text = 'the tide is low'", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        assert!(tools("h.bob").iter().any(|t| t["name"] == "resend"));
     }
 
     /// "yes" to two questions is two messages. The same answer sent again goes out once, and the tool says so.

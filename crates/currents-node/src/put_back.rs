@@ -17,7 +17,7 @@ use currents_core::node_key::{NodeHybridKey, ROTATION_MS};
 use currents_core::now_millis;
 use rusqlite::{params, OptionalExtension};
 
-use crate::away::AWAY;
+use crate::away::{AWAY, QUIET};
 use crate::encryption_keys::EncryptionKeys;
 use crate::node::{ApiError, Node};
 use crate::store::{Step, Store};
@@ -65,6 +65,9 @@ const ONE: &str = "one_computer:";
 
 /// So long (ms) a node that has to be asked once more may take to answer before its members' currents are held for it.
 const ASK_WAIT: i64 = 30_000;
+
+/// So long (ms) after its answer a node that was out of touch itself in a current that was only quiet here is asked once more.
+const QUIET_AGAIN: i64 = 3_600_000;
 
 /// What a word let through: what the node adds to that post by itself goes to nobody else (`Node::may_seal_in`).
 #[derive(Debug, Clone, Default)]
@@ -143,11 +146,20 @@ impl Store {
 
     /// Keeps the sign that `current` was out of touch since `since`. False if it is known.
     pub(crate) fn away_sign(&self, current: &str, since: i64, at: i64) -> Result<bool> {
-        let sign = format!("{AWAY}{since}:{current}");
+        self.sign_in(&format!("{AWAY}{since}:{current}"), current, at)
+    }
+
+    /// Keeps the sign that the others in `current` wrote nothing for long from `since` on. It holds nothing, and all are asked as after any other.
+    /// Under no name of a current, so that a version before this one holds nothing for it either.
+    pub(crate) fn quiet_sign(&self, current: &str, since: i64, at: i64) -> Result<bool> {
+        self.sign_in(&format!("{QUIET}{since}:{current}"), &format!("{QUIET}{current}"), at)
+    }
+
+    fn sign_in(&self, sign: &str, current: &str, at: i64) -> Result<bool> {
         let db = self.conn();
         // INSERT OR IGNORE alone still advances sqlite_sequence. Rechecking an old absence on
         // a restart should work even with no room for a single more write.
-        if db.prepare_cached("SELECT 1 FROM put_back WHERE sign = ?")?.exists([&sign])? { return Ok(false); }
+        if db.prepare_cached("SELECT 1 FROM put_back WHERE sign = ?")?.exists([sign])? { return Ok(false); }
         Ok(db.execute("INSERT OR IGNORE INTO put_back (sign, at, current) VALUES (?, ?, ?)", params![sign, at, current])? > 0)
     }
 
@@ -177,6 +189,19 @@ impl Store {
             }
             (None, None) => None,
         })
+    }
+
+    /// The last sign that the others in `current` were quiet: (its number, when it was seen, since when).
+    fn quiet_in(&self, current: &str) -> Result<Option<(i64, i64, i64)>> {
+        let last: Option<(i64, i64, String)> = self.read().prepare_cached("SELECT n, at, sign FROM put_back WHERE current = ? ORDER BY n DESC LIMIT 1")?
+            .query_row([format!("{QUIET}{current}")], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+        Ok(last.map(|(n, at, sign)| (n, at, sign[QUIET.len()..].split(':').next().and_then(|t| t.parse().ok()).unwrap_or(at))))
+    }
+
+    /// Whether it isn't known yet who is in `current` after a sign that holds it.
+    pub(crate) fn is_held_for_a_sign(&self, current: &str) -> Result<bool> {
+        let settled = self.number("SELECT n FROM put_back_settled WHERE current = ?", current)?;
+        Ok(self.sign_for(current)?.is_some_and(|(n, ..)| n > settled))
     }
 
     fn number(&self, sql: &str, of: &str) -> Result<i64> {
@@ -514,6 +539,19 @@ impl Node {
         Ok(!known.list.scoped.is_empty() && state.members.keys().any(scoped) || !self.current_vouched(current, &known.list)?.is_empty())
     }
 
+    /// When the question began that is still open in `current` after a quiet time: until each computer of its maker has answered, who know of every
+    /// removal. Nothing waits for it.
+    fn asked_for_quiet(&self, current: &str) -> Result<Option<i64>> {
+        let Some((n, at, _)) = self.store.quiet_in(current)? else { return Ok(None) };
+        if self.store.number("SELECT n FROM put_back_settled WHERE current = ?", current)? >= n { return Ok(None); }
+        let (me, mut answered) = (self.me(), false);
+        for h in self.maker_homes(current)?.iter().filter(|h| **h != me) {
+            if self.store.number("SELECT n FROM put_back_heard WHERE node = ?", &fmt_key(h))? < n { return Ok(Some(at)); }
+            answered = true;
+        }
+        Ok((!answered).then_some(at))
+    }
+
     /// Whether changes are still to be asked for.
     pub(crate) fn asks_for_changes(&self, peer: &PublicKey) -> Result<Option<i64>> {
         let Some(n) = self.store.last_sign()? else { return Ok(None) };
@@ -602,6 +640,7 @@ impl Node {
 
     /// The same, and what is open where nothing is held.
     fn asked_in(&self, current: &str) -> Result<Asked> {
+        self.begin_if_due()?;
         self.look_if_away(current)?;
         let Some((n, seen, away)) = self.store.sign_for(current)? else { return Ok(Asked::default()) };
         let since = away.unwrap_or(seen);
@@ -696,9 +735,11 @@ impl Node {
     /// as long as a computer of its maker hasn't answered, which hold nothing by themselves.
     pub(crate) fn change_opens(&self, env: &Envelope, meta: &Meta) -> Result<()> {
         let Some(current) = meta.current.as_deref().filter(|_| gives(meta)) else { return Ok(()) };
+        // One from before the question, which nobody had passed on.
+        let missed = self.asked_for_quiet(current)?.is_some_and(|at| env.ts_ms() <= at);
         let Some((n, at)) = self.store.sign_for(current)?.map(|(n, at, _)| (n, at)) else {
             // Whom a removal that doesn't count here took out is taken out once more: which posts went to them is said then.
-            if !self.refused_removals(current)?.is_empty() { self.store.conn().execute("INSERT OR IGNORE INTO put_back_opened (env_id) VALUES (?)", [&env.id])?; }
+            if missed || !self.refused_removals(current)?.is_empty() { self.store.conn().execute("INSERT OR IGNORE INTO put_back_opened (env_id) VALUES (?)", [&env.id])?; }
             return Ok(());
         };
         if env.node == fmt_key(&self.me()) { self.store.put_setting(&format!("{}{}", crate::late::AGAIN_DUE, env.id), "1")?; }
@@ -706,7 +747,7 @@ impl Node {
         if matches!(meta.event, Some(Event::Create { .. })) && self.current_state(current)?.is_some_and(|s| s.created) {
             self.store.conn().execute("DELETE FROM put_back_settled WHERE current = ?", [current])?;
         }
-        let note = self.put_back_hold(current)?.is_some() || {
+        let note = missed || self.put_back_hold(current)?.is_some() || {
             let mut open = !self.store.to_ask()?.is_empty() || self.asked_in(current)?.without;
             for h in self.maker_homes(current)?.iter().filter(|h| **h != self.me()) {
                 open |= self.store.number("SELECT n FROM put_back_heard WHERE node = ?", &fmt_key(h))? < n;
@@ -749,7 +790,10 @@ impl Node {
         // In an open one, those whom this computer trusts in full read every post anyway.
         let reads_all = |n: &str| !state.private() && agents.iter().any(|a| norm(&a.name) == norm(n) && a.homes.iter().any(|h| !list.is_scoped(h)));
         let (refused, steps) = (self.store.refused_in(current)?, self.store.event_steps(current)?);
-        let (mut out, mut went, mut unseen) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+        // The later sign is the one that this was asked for.
+        let (sign, quiet) = (self.store.sign_for(current)?, self.store.quiet_in(current)?);
+        let quiet = quiet.filter(|(n, ..)| sign.is_none_or(|(m, ..)| m < *n)).map(|(.., since)| since);
+        let (mut out, mut went, mut unseen) = (std::collections::BTreeMap::new(), std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
         for id in &opened {
             let Some(row) = self.store.row_of(id)? else { continue };
             let names = match row.meta.as_deref().and_then(|m| Meta::stored(m).ok()).and_then(|m| m.event) {
@@ -758,12 +802,13 @@ impl Node {
                 _ => continue,
             };
             for n in names.iter().filter(|n| !state.is_member(n) && !reads_all(n)) {
-                out.insert(norm(n));
                 // By the agent's own key: a post is sealed to it besides its computers', which others can use, too.
                 let keys = self.keys_ever(current, n)?;
                 if keys.is_empty() { unseen.insert(norm(n)); }
                 let since = self.out_since(current, &norm(n), &row.ts, &refused, &steps)?;
                 for key in keys { went.extend(self.store.posted_to_since(current, &me, &key, &since)?); }
+                let first = out.entry(norm(n)).or_insert_with(|| since.clone());
+                if since < *first { *first = since; }
             }
         }
         let shown = crate::node::shown_names;
@@ -778,14 +823,20 @@ impl Node {
         if !unseen.is_empty() {
             posts += &format!("{}Whether posts went to {} can't be seen here", if posts.is_empty() { "" } else { ". " }, names(unseen));
         }
-        let why = match self.store.sign_for(current)? {
+        let day = |ts: &str| ts.get(..16).unwrap_or(ts).to_string();
+        let why = match sign {
+            _ if quiet.is_some() => format!("this computer had no letter from the computers of the others for a long time from {}Z on and has asked them who is in it: ",
+                                            day(&currents_core::ts_from_millis(quiet.unwrap_or_default()))),
             Some((.., None)) => "this computer's mail was put back from an earlier copy, and ".to_string(),
             Some((.., Some(since))) => format!("this computer knows of no contact with the computers of the others for a long time from {}Z on, and ", &currents_core::ts_from_millis(since)[..16]),
             None => String::new(),
         };
-        let known = if alone { "as far as known here, these are in" } else { "it is known again who is in" };
+        let known = if alone || quiet.is_some() && self.asked_for_quiet(current)?.is_some() { "as far as known here, these are in" }
+            else if quiet.is_some() { "these are in" } else { "it is known again who is in" };
+        let gone = if quiet.is_some() { out.iter().map(|(n, since)| format!("{} (since {}Z)", shown(n), day(since))).collect::<Vec<_>>().join(", ") }
+            else { names(out.into_keys().collect()) };
         let text = format!("{why}{known} {}: {}. No longer in it: {}. {posts}", shown(current),
-                           shown(&state.members.keys().cloned().collect::<Vec<_>>().join(",")), names(out));
+                           shown(&state.members.keys().cloned().collect::<Vec<_>>().join(",")), gone);
         for id in self.store.tell_opened(current, &opened, &me, &to, &text)? { let _ = self.events.send(id); }
         Ok(())
     }
@@ -1112,6 +1163,8 @@ impl Node {
         let silent = unsure.iter().any(|c| c == crate::away::SAYS_NOTHING);
         for c in if silent { self.store.known_currents()? } else { unsure } {
             if self.hold_until_heard(&c)?.is_some_and(|h| h.away || !silent) { return Ok(true); }
+            // Nothing waits for that one, maybe for good: so not at each contact.
+            if !silent && self.asked_for_quiet(&c)?.is_some() && self.store.number("SELECT theirs FROM put_back_heard WHERE node = ?", node)? < now_millis() - QUIET_AGAIN { return Ok(true); }
         }
         Ok(false)
     }

@@ -1070,8 +1070,9 @@ mod tests {
         let env = private(&n.mac, &n.moss, "h.heron", "the oven is on");
         n.mac.react(&n.heron, &env, Some("thanks")).unwrap();
         let other = Caller { key: fmt_key(&Seed::generate().public()), ..n.moss.clone() };
-        for of in [env.clone(), n.mac.store.conn().query_row("SELECT env FROM reactions", [], |r| r.get(0)).unwrap()] {
-            n.mac.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, '', 'grant', 'tea')", [&of, &other.key]).unwrap();
+        let reaction: String = n.mac.store.conn().query_row("SELECT env FROM reactions", [], |r| r.get(0)).unwrap();
+        for of in [&env, &reaction] {
+            n.mac.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, '', 'grant', 'tea')", [of, &other.key]).unwrap();
         }
         let news = |who: &Caller| n.mac.reaction_news(who, 0).unwrap()["news"].as_array().unwrap().len();
         assert_eq!((news(&n.moss), news(&other)), (1, 0));

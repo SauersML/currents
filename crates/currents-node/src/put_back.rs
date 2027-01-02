@@ -1661,6 +1661,50 @@ mod tests {
         assert_eq!(mac.current_send(&bob, "dana/plum", json!({ "text": "is it held" }), None).err().expect("held").status, 409);
     }
 
+    /// The removal comes from one computer, and only what another gives later shows that the folder was put back: for the first time, or once more
+    /// long after an earlier time.
+    #[test]
+    fn a_post_to_somebody_who_was_out_is_told_also_if_the_removal_came_before_the_sign() {
+        for before in [false, true] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            crate::node::tests::hold(&mac, "h.carol", &Seed::generate());
+            mac.certify_identities();
+            for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+            for r in mac.kem_records(None) { pod.store.put_identity_kem(&r, false).unwrap(); }
+            if before {
+                let at = now_millis() - 20 * 86_400_000;
+                mac.store.conn().execute("INSERT INTO put_back (sign, at) VALUES ('test:1', ?)", [at]).unwrap();
+                let n = mac.store.put_back_last().unwrap().unwrap().0;
+                mac.heard_changes(&pod.me(), n, at, at).unwrap();
+            }
+            let dana = pod.caller_for_tests("dana");
+            let env = |n: &Node, id: &str| -> Envelope { serde_json::from_str(&n.store.env_state(id).unwrap().unwrap().0).unwrap() };
+            let change = |text: &str, e: Event| {
+                let row = pod.current_send(&dana, "dana/plum", json!({ "text": text }), Some(&e)).unwrap().row;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                env(&pod, &row.env_id)
+            };
+            let post = |text: &str| mac.current_send(&bob, "dana/plum", json!({ "text": text }), None).unwrap().row.env_id;
+            let told = || mac.store.notices("put-back").unwrap().into_iter().map(|n| n.1).collect::<Vec<_>>();
+            let made = change("made", Event::Create { private: true, history: Default::default(), topic: String::new(), members: vec!["h.bob".into(), "h.carol".into()] });
+            crate::net::take_in_order(&mac, vec![made], "pod");
+            let out = change("out", Event::Remove { members: vec!["h.carol".into()] });
+            // One that the copy lacks, and one that is written before anything has come.
+            let lost = post("after the copy");
+            let own = env(&mac, &lost);
+            mac.store.conn().execute("DELETE FROM messages WHERE env_id = ?", [&lost]).unwrap();
+            let went = post("nothing has come yet");
+            crate::net::take_in_order(&mac, vec![out], "pod");
+            assert!(!mac.current_state("dana/plum").unwrap().unwrap().is_member("h.carol"));
+            assert!(told().is_empty(), "as any removal: {:?}", told());
+            crate::net::take_in_order(&mac, vec![own], "ops");
+            let n = mac.asks_for_changes(&pod.me()).unwrap().expect("held, so dana's computer is asked");
+            for _ in 0..2 { mac.heard_changes(&pod.me(), n, now_millis(), now_millis()).unwrap(); }
+            let told = told();
+            assert_eq!(told.iter().filter(|t| t.contains("No longer in it: h.carol") && t.contains(currents_core::short_id(&went).as_str())).count(), 1, "before: {before}, {told:?}");
+        }
+    }
+
     #[test]
     fn which_shut_letters_ask_again() {
         let (mac, pod, _ops, _bob) = sealed_net();

@@ -5269,6 +5269,70 @@ mod tests {
         }
     }
 
+    /// A grant of plum's for LETTER, to the agents TO of B, that comes while the disk is full and so isn't taken. OLDER: as if that had
+    /// been before this version.
+    fn untaken_grant(p: &Node, b: &Node, to: &[&str], letter: &Envelope, older: bool) {
+        let ck = letter.open_for([&p.seed]).unwrap().unwrap().ck;
+        let meta = serde_json::json!({ "grant": [{ "env": letter.id, "ck": b64u(&ck) }] }).to_string();
+        b.store.conn().execute_batch("CREATE TRIGGER full BEFORE INSERT ON grants_due BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+        assert!(b.ingest(forged(p, b, "plum", to, "plum/tea", Mode::Private, &meta)).is_err());
+        b.store.conn().execute_batch("DROP TRIGGER full").unwrap();
+        if older {
+            b.store.conn().execute_batch("DELETE FROM settings WHERE k LIKE 'grant_again:%';
+                INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_checked', max(id) FROM messages;
+                INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_late', max(id) FROM messages").unwrap();
+        }
+    }
+
+    /// biscuit has ended the contact with plum, and bun has one by a list that is too old for a while. A grant of plum's for both that
+    /// isn't taken yet stays for bun, and is taken once there is a new list. It lets biscuit in neither then nor before.
+    #[test]
+    fn a_grant_waits_for_one_agent_though_another_has_ended_the_contact() {
+        for older in [false, true] {
+            let (k, p, b) = invited_and_agreed(true, "open");
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "biscuit", grp: &tide(&k), how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            part(&b, &who(&b, "biscuit"), "plum", "end").unwrap();
+            let letter = forged(&p, &b, "plum", &["bun"], "plum/tea", Mode::Private, r#"{"room":"plum/tea"}"#);
+            untaken_grant(&p, &b, &["biscuit", "bun"], &letter, older);
+            let list = |ts: String| {
+                let mut head = group(&b.store.read(), &tide(&k)).unwrap().unwrap().head.unwrap();
+                head.ts = ts;
+                b.store.conn().execute("UPDATE people_lists SET head = ? WHERE grp = ?", [serde_json::to_string(&head).unwrap(), tide(&k)]).unwrap();
+            };
+            list(ts_from_millis(now_millis() - LIST_GOOD_MS - DAY_MS));
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(b.store.grants_due(&letter.id).unwrap().is_empty(), "nothing counts by the old list, older: {older}");
+            list(now_ts());
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(!b.store.grants_due(&letter.id).unwrap().is_empty(), "the grant waits for its letter, older: {older}");
+            b.ingest(letter.clone()).unwrap();
+            let readers = b.store.row_of(&letter.id).unwrap().unwrap().readers.unwrap();
+            assert!(readers.contains(",bun,") && !readers.contains(",biscuit,"), "older: {older}, {readers}");
+        }
+    }
+
+    /// plum ends the contact with bun while a grant from before isn't taken yet. That it is looked at again is no letter that has come
+    /// since: bun hears nothing of it, and does hear of the first real one. Once the two have agreed again, the grant is taken.
+    #[test]
+    fn a_grants_second_look_is_no_letter_that_has_come_since_the_end() {
+        for older in [false, true] {
+            let (_, p, b) = invited_and_agreed(true, "yes");
+            b.store.conn().execute("DELETE FROM people_added", []).unwrap(); // or the name goes with the contact, and nothing is said
+            let letter = forged(&p, &b, "plum", &["bun"], "plum/tea", Mode::Private, r#"{"room":"plum/tea"}"#);
+            untaken_grant(&p, &b, &["bun"], &letter, older);
+            assert_eq!(state(&say_to(&b, &p, None, What::End { from: "plum".into(), to: "bun".into() })), "ended");
+            let heard = || told(&b, "bun").iter().filter(|t| t.contains("a letter from plum has come since")).count();
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(b.store.grants_due(&letter.id).unwrap().is_empty(), "the contact is ended, older: {older}");
+            assert_eq!(heard(), 0, "older: {older}");
+            assert!(!takes(&b, &p, "plum", "bun"));
+            assert_eq!(heard(), 1, "older: {older}");
+            add_contact(&b, &Contact { node: &me(&p), addrs: &[], them: "plum", me: "bun", grp: "", how: "yes", mark: "", seen: 0, meant: false }).unwrap();
+            while b.retake_grants().unwrap() > 0 {}
+            assert!(!b.store.grants_due(&letter.id).unwrap().is_empty(), "agreed again, older: {older}");
+        }
+    }
+
     #[test]
     fn a_contact_on_an_invited_computer_ends_like_any_other() {
         for (full, how) in [(false, "yes"), (true, "yes"), (false, "open"), (true, "open")] {

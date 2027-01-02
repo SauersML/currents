@@ -5206,7 +5206,7 @@ impl Node {
     }
 
     /// The grant in letter `id`; OPEN: also for what is open here, as somebody else may read that by now. False if it can't be taken
-    /// now, as its writer doesn't count here or its key is missing. That may change; an ended contact is final.
+    /// now, as its writer doesn't count here or may not write to those it is for, or as its key is missing. All of that may change.
     fn retake(&self, id: &str, open: bool) -> Result<bool> {
         let Some(raw) = self.store.envelopes(&[id.to_string()])?.pop() else { return Ok(false) };
         let Some(ck) = self.store.content_key(id)? else { return Ok(false) };
@@ -5215,8 +5215,8 @@ impl Node {
         let members = self.members.read().unwrap().clone();
         let mut granted = self.store.granted_keys(id)?;
         if self.verify_read(&env, &mut o, &members, self.stored_cut(&env), &mut granted).is_err() { return Ok(false) }
-        // As on arrival: for nobody who has ended the contact with its writer.
-        if crate::people::check_mail(self, &env, &mut o, &mut granted).is_err() { return crate::people::has_ended(self, &env.node, &o.header.from) }
+        // As on arrival: for nobody who has ended the contact with its writer. The two may agree again.
+        if crate::people::check_mail(self, &env, &mut o, &mut granted).is_err() { return Ok(false) }
         let Ok(mut meta) = currents_core::current::Meta::parse(&o.body.meta) else { return Ok(true) };
         if !open { meta.grant.retain(|g| !matches!(self.store.env_state(&g.env), Ok(Some((_, true, _))))); }
         self.apply_grant(&env, &o.header, &meta, &self.agents())?;

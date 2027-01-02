@@ -4199,11 +4199,23 @@ fn put_consent(db: &Connection, s: &Said) -> Result<Option<Said>> {
         match consent_key(db, &s.name, &s.at)? {
             Some(k) if k == s.key => return Ok(None),
             Some(_) => s.key.clear(),
-            None => {}
+            // From before there were notes: the letters say whether another key said it, too.
+            None => if another_said_yes(db, &s)? { s.key.clear() },
         }
     }
     put_consent_key(db, &s)?;
     Ok(Some(s))
+}
+
+/// Whether a letter here has the same yes, by its name and date, with another key.
+fn another_said_yes(db: &Connection, s: &Said) -> Result<bool> {
+    let mut st = db.prepare_cached("SELECT sender, meta, agent_key FROM messages INDEXED BY messages_kind WHERE kind = 'consent' AND ts = ?")?;
+    for r in st.query_map([&s.at], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?)))? {
+        let (sender, meta, key) = r?;
+        let yes = meta.and_then(|m| currents_core::current::Meta::parse(&m).ok()).and_then(|m| m.ui_consent) == Some(true);
+        if yes && norm(&sender) == s.name && Said::new(&sender, true, &s.at, &key.unwrap_or_default()).key != s.key { return Ok(true); }
+    }
+    Ok(false)
 }
 
 /// The setting with the key that said the yes of `ui_consent` for the name that follows: the date of that yes, a space, and the key, '' where two
@@ -4226,7 +4238,8 @@ fn consent_key(db: &Connection, name: &str, at: &str) -> Result<Option<String>> 
 
 /// Who consents to the node view by what is noted, each with the key that said it, and what was said later and is only in the letters: up to v0.5.29
 /// a letter was stored first and counted in a step of its own, which an end of the node or a full disk left out for good, and no key was noted.
-/// A yes whose key is neither noted nor in its letter counts for nobody. Only reads.
+/// A yes whose key is neither noted nor in its letter counts for nobody. One that counts already and whose letter alone has the key isn't among the
+/// missed: letters stay, so each start finds it again, and needs no room for it. Only reads.
 fn consents_by_letters(db: &Connection) -> Result<(HashMap<String, String>, Vec<Said>)> {
     let mut last: HashMap<String, Said> = HashMap::new();
     let mut st = db.prepare("SELECT sender, ts, meta, agent_key FROM messages INDEXED BY messages_kind WHERE kind = 'consent'")?;
@@ -4250,10 +4263,7 @@ fn consents_by_letters(db: &Connection) -> Result<(HashMap<String, String>, Vec<
         match letter {
             Some(l) if replaces(&l.at, l.yes, &(at.clone(), said)) => missed.push(l),
             // Its own letter says whose it is, except where two are known to have said it at the same time.
-            Some(l) if said && l.yes && l.at == at && noted.as_deref() != Some("") => {
-                if noted.as_ref() != Some(&l.key) { missed.push(l.clone()); }
-                key = Some(l.key);
-            }
+            Some(l) if said && l.yes && l.at == at && noted.as_deref() != Some("") => key = Some(l.key),
             _ => {}
         }
         if let Some(key) = key.filter(|k| said && !k.is_empty()) { yes.insert(name, key); }
@@ -4265,11 +4275,7 @@ fn consents_by_letters(db: &Connection) -> Result<(HashMap<String, String>, Vec<
 fn put_consents(db: &mut Connection, said: &[Said]) -> Result<()> {
     if said.is_empty() { return Ok(()); }
     let tx = db.transaction()?;
-    for s in said {
-        put_consent(&tx, s)?;
-        // What the letters say of the key of this very yes is right, whatever was noted.
-        if s.yes && tx.prepare_cached("SELECT 1 FROM ui_consent WHERE name = ? AND at = ? AND consent = 1")?.exists([&s.name, &s.at])? { put_consent_key(&tx, s)?; }
-    }
+    for s in said { put_consent(&tx, s)?; }
     Ok(tx.commit()?)
 }
 
@@ -6369,37 +6375,65 @@ mod tests {
             drop(s);
             let s = Store::open(&path)?;
             assert_eq!(s.consents_with("alice", "k1"), letter);
-            let noted = consent_key(&s.conn(), "alice", &t(1))?;
-            assert_eq!(noted.as_deref(), letter.then_some("k1"), "it is written down");
+            let noted: i64 = s.conn().query_row("SELECT count(*) FROM settings WHERE k LIKE 'ui_consent_key:%'", [], |r| r.get(0))?;
+            assert_eq!(noted, 0, "its letter says it at each start");
+            drop(s);
+            // No room to note it, and another start: it is the same.
+            let s = Store::open(&path)?;
+            s.conn().execute_batch("CREATE TRIGGER no_room BEFORE INSERT ON settings WHEN NEW.k LIKE 'ui_consent_key:%' BEGIN SELECT RAISE(ABORT, 'disk full'); END")?;
+            drop(s);
+            let s = Store::open(&path)?;
+            assert_eq!((s.consents_with("alice", "k1"), s.consents_with("alice", "k2")), (letter, false));
+            s.conn().execute_batch("DROP TRIGGER no_room")?;
+            // Another key says yes with the same date: neither counts, now and after a start.
+            if letter {
+                said(&s, "k2", true, &t(1));
+                s.set_consent("alice", true, &t(1), "k2")?;
+                assert!(!s.consents_with("alice", "k1") && !s.consents_with("alice", "k2"));
+                drop(s);
+                let s = Store::open(&path)?;
+                assert!(!s.consents_with("alice", "k1") && !s.consents_with("alice", "k2"));
+            }
         }
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    /// The bytes that the first start with this version writes for a store of v0.5.30, and those of the next one. In the store are 50 key
+    /// grants and YESES to the node view, each with its letter.
+    fn first_and_next_start(yeses: usize) -> Result<(u64, u64, std::path::PathBuf, Store)> {
+        let dir = std::env::temp_dir().join(format!("first-start-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        std::fs::create_dir(&dir)?;
+        let (path, wal, at) = (dir.join("store"), dir.join("store-wal"), "2026-12-01T10:00:00.000Z");
+        let s = Store::open(&path)?;
+        for i in 0..yeses {
+            let name = format!("a.yes{i}");
+            put_row(&s, &format!("y{i}"), at, "t", "members", "consent", &name, Some("yes"), None, &[], None, "n")?;
+            s.conn().execute("UPDATE messages SET meta = '{\"ui_consent\":true}', agent_key = ? WHERE env_id = ?", [format!("k{i}"), format!("y{i}")])?;
+            s.conn().execute("INSERT INTO ui_consent (name, consent, at) VALUES (?, 1, ?)", [&name, at])?;
+        }
+        for i in 0..50 {
+            put_row(&s, &format!("g{i}"), at, "t", "private", "grant", "a.carol", Some(&"x".repeat(500)), Some(",a.bob,"), &["kB"], None, "n")?;
+        }
+        // What v0.5.30 has in its store: none of this.
+        s.conn().execute_batch("DROP TABLE IF EXISTS ui_consent_key; DELETE FROM settings WHERE k = 'grants_late' OR k LIKE 'ui_consent_key:%';
+            INSERT OR IGNORE INTO settings (k, v) VALUES ('events_named_after', '0')")?;
+        drop(s);
+        let start = || -> Result<(u64, Store)> {
+            assert!(!wal.exists(), "folded back at the end");
+            let s = Store::open(&path)?;
+            Ok((std::fs::metadata(&wal)?.len(), s))
+        };
+        let first = start()?.0;
+        let (next, s) = start()?;
+        Ok((first, next, dir, s))
     }
 
     /// With a few KB on the disk a page more decides whether the node starts. So the first start with this version writes as much as the next one,
     /// and what it has to note of a store from before is noted with the next letter.
     #[test]
     fn the_first_start_with_a_store_of_v0_5_30_writes_no_page_more_than_the_next() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("first-start-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
-        std::fs::create_dir(&dir)?;
-        let path = dir.join("store");
-        let s = Store::open(&path)?;
-        for i in 0..50 {
-            put_row(&s, &format!("g{i}"), "2026-12-01T10:00:00.000Z", "t", "private", "grant", "a.carol", Some(&"x".repeat(500)), Some(",a.bob,"), &["kB"], None, "n")?;
-        }
-        // What v0.5.30 has in its store: none of this.
-        s.conn().execute_batch("DROP TABLE IF EXISTS ui_consent_key; DELETE FROM settings WHERE k = 'grants_late' OR k LIKE 'ui_consent_key:%';
-            INSERT OR IGNORE INTO settings (k, v) VALUES ('events_named_after', '0')")?;
-        drop(s);
-        let wal = dir.join("store-wal");
-        let start = || -> Result<(u64, Store)> {
-            assert!(!wal.exists(), "folded back at the end");
-            let s = Store::open(&path)?;
-            Ok((std::fs::metadata(&wal)?.len(), s))
-        };
-        let (first, s) = start()?;
-        drop(s);
-        let (next, s) = start()?;
+        let (first, next, dir, s) = first_and_next_start(0)?;
         assert_eq!(first, next, "bytes written by the first start and the next");
         // Nothing is noted yet, and each grant that was here has its look all the same: one from now on isn't among them.
         let noted = |s: &Store| s.conn().query_row("SELECT v FROM settings WHERE k = 'grants_late'", [], |r| r.get::<_, String>(0)).optional();
@@ -6415,6 +6449,19 @@ mod tests {
         for (row, _) in s.older_grants(100)? { s.older_looked_at(row)?; }
         s.insert_notice("n", "a.bob", "kB", "t", "another letter")?;
         assert!(s.older_grants(100)?.is_empty(), "once");
+        drop(s);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Nor does it for the yeses to the node view that are in it, and each counts for the key in its letter.
+    #[test]
+    fn the_first_start_writes_nothing_for_a_yes_that_counts_already() -> Result<()> {
+        let (first, next, dir, s) = first_and_next_start(3)?;
+        for i in 0..3 {
+            assert!(s.consents_with(&format!("a.yes{i}"), &format!("k{i}")) && !s.consents_with(&format!("a.yes{i}"), "kB"));
+        }
+        assert_eq!(first, next, "bytes written by the first start and the next");
         drop(s);
         std::fs::remove_dir_all(dir)?;
         Ok(())

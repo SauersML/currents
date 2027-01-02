@@ -4,12 +4,14 @@
   python3 tests/view_keys.py --bin target/debug/currents-node --currents clients/currents.py [--old-bin NODE] [--home-bin NODE] [--workdir DIR]
 
 ivy lives on node a, wren on node b, moss on node c. Each page is opened with its node's key, and each letter is looked for by a word of its own. With
---old-bin node b is that release until the end: its page goes by the name alone. With --home-bin all three are that release until the first letters are
-there; how many of them have no sender's key in the store is counted, as such a letter doesn't show.
+--old-bin node b is that release until the end: its page goes by the name alone. That has to be v0.5.19 to v0.5.30: the page is asked with its search, and
+the view of a node has one only since v0.5.19. With any other release this says NOT PLAYED, and that is a red. With --home-bin all three are that release
+(v0.5.4 will do) until the first letters are there; how many of them have no sender's key in the store is counted, as such a letter doesn't show.
 """
 import argparse
 import json
 import os
+import re
 import subprocess
 
 from current import ui_req
@@ -27,6 +29,12 @@ def main():
     ap.add_argument("--workdir")
     a = ap.parse_args()
     work = work_directory(a.workdir)
+    if a.old_bin:
+        was = run(a.old_bin, "--version").strip()
+        v = re.search(r"(\d+)\.(\d+)\.(\d+)", was)
+        if not v or not (0, 5, 19) <= tuple(map(int, v.groups())) <= (0, 5, 30):
+            check("NOT PLAYED: --old-bin is %s, and this can only stand beside v0.5.19 to v0.5.30: before them the view of a node has no search, after them it goes by the key" % was, False)
+            return report(work)
     old = a.old_bin or a.bin
     bins = {"a": a.bin, "b": old, "c": a.bin}
     net = Network(a.bin, work, {"a": ["ivy"], "b": ["wren"], "c": ["moss"]}, 1, a.currents, bins={h: a.home_bin or bins[h] for h in bins})

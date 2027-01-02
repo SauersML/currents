@@ -2350,24 +2350,29 @@ pub(crate) mod tests {
 
     /// The same, with the rotation and the key that the next one has to show.
     pub(crate) fn new_key_with(mac: &Node, pod: &Node, since: u64, cosigned: bool) -> (Caller, currents_core::kel::Event, Seed) {
+        new_key_of("h.bob", mac, pod, since, cosigned)
+    }
+
+    /// The same for NAME, who is at home at `mac`.
+    pub(crate) fn new_key_of(name: &str, mac: &Node, pod: &Node, since: u64, cosigned: bool) -> (Caller, currents_core::kel::Event, Seed) {
         use currents_core::kel::{commitment, Event as KeyEvent, Witnesses, ROLE_KEY};
         use currents_core::sigs::KeyPair;
-        let (old, r1, k1, r2) = (seed_at(mac, "h.bob"), Seed::generate(), Seed::generate(), Seed::generate());
+        let (old, r1, k1, r2) = (seed_at(mac, name), Seed::generate(), Seed::generate(), Seed::generate());
         let kp = |s: &Seed| KeyPair::ed25519(s.clone());
-        let mut icp = KeyEvent::inception(mac.network_id().unwrap(), "h.bob", "agent:h.bob", &kp(&old).spec(), commitment(&kp(&r1).spec()),
+        let mut icp = KeyEvent::inception(mac.network_id().unwrap(), name, &format!("agent:{name}"), &kp(&old).spec(), commitment(&kp(&r1).spec()),
                                           Witnesses::default(), since - 60_000).unwrap();
         icp.sign(ROLE_KEY, &kp(&old));
         let rot = crate::kel::tests::rotate(&icp, Some(&old).filter(|_| cosigned), &r1, &k1, &r2, Witnesses::default(), since);
         for n in [mac, pod] { n.take_kel(&icp.encode(), true).unwrap(); }
-        mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
-        hold(mac, "h.bob", &k1);
+        mac.opts.identities.write().unwrap().retain(|(n, _)| n != name);
+        hold(mac, name, &k1);
         for n in [mac, pod] { n.take_kel(&rot.encode(), true).unwrap(); }
         mac.certify_identities();
         for c in mac.store.certs_at(None, i64::MAX).unwrap() { let _ = pod.take_cert(&c); }
         for r in mac.kem_records(None) { pod.store.put_identity_kem(&r, false).unwrap(); }
-        let bob = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
-        assert_eq!(bob.key, fmt_key(&k1.public()));
-        (bob, rot, r2)
+        let now = mac.local_agents().into_iter().find(|w| w.name == name).unwrap();
+        assert_eq!(now.key, fmt_key(&k1.public()));
+        (now, rot, r2)
     }
 
     /// A moment that lies after all that was written so far and before what comes, however busy this computer is.

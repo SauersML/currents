@@ -156,7 +156,7 @@ struct By<'a> {
     word: Option<&'a str>,
     /// What the node adds to something that was let through with such a word: for whom the word was.
     passed: Option<&'a crate::put_back::Pass>,
-    /// On a resend the audience must still be exactly the original one, on every try after the guard.
+    /// On a resend the audience must still be exactly the original one (with the writer's key of now), on every try after the guard.
     resend: Option<&'a [String]>,
 }
 
@@ -1733,15 +1733,20 @@ impl Node {
     /// As with a numbered send, a second try at the same ID gets the same answer, also if there were files.
     fn resend(&self, who: &Caller, id: &str) -> Result<Posted, ApiError> {
         let mut r = crate::api::resolve(self, id, who)?;
-        if r.sender_sub != who.sub || !currents_core::addr::same(&r.sender, &who.name) || r.writer != fmt_key(&self.me())
+        // The writer, also with a new key since: one that their key event log leads to. The name alone makes nobody the writer.
+        let by_key = self.store.signed_with(&r.env_id)?;
+        if !by_key.as_ref().is_some_and(|k| self.store.reads_as(k, &who.key))
+            || r.sender_sub != who.sub || !currents_core::addr::same(&r.sender, &who.name) || r.writer != fmt_key(&self.me())
             || r.mode != "private" || !matches!(r.kind.as_str(), "post" | "mail") || r.local
             || !self.store.not_out([&r.env_id])?.is_empty() || !self.store.screen_rows(who, std::slice::from_mut(&mut r))?.is_empty() {
             return Err(ApiError::new(409, "not sent: only your own private letters already sent from here can go again"));
         }
         let n = crate::store::Number { agent: who.key.clone(), number: crate::shut::again_number(&r.env_id), what: r.env_id.clone() };
-        if let Some(row) = self.sent_already(who, &n)? { return Ok(self.answered_again(who, row, vec![])); }
+        if let Some(row) = self.store.copy_of(&r.env_id)?.filter(|c| self.store.visible(c, who)) { return Ok(self.answered_again(who, row, vec![])); }
         self.ready_to_resend(&r)?;
-        let original = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default();
+        // It went to the writer as well: to the key they had then, and now to the one they have. Everybody else has to be the same.
+        let original: Vec<String> = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default().into_iter()
+            .map(|k| if Some(&k) == by_key.as_ref() { who.key.clone() } else { k }).collect();
         let by = By { resend: Some(&original), ..Default::default() };
         let files: Vec<Value> = serde_json::from_str(&r.files).map_err(anyhow::Error::from)?;
         let mut body = json!({ "numbered": n, "text": r.text, "reply_to": r.reply_to,
@@ -1761,6 +1766,22 @@ impl Node {
             Some((row, what)) if what == n.what && self.store.visible(&row, who) => Ok(Some(row)),
             Some(_) => Err(ApiError::new(409, OTHER_LETTER)),
         }
+    }
+
+    /// Who of those that a letter went to (`was`) has another key among those it would go to (`now`), if nothing else is different.
+    fn with_new_keys(&self, agents: &[Agent], was: &[String], now: &HashSet<String>) -> Result<Vec<String>, ApiError> {
+        let mut gone: Vec<&String> = was.iter().filter(|k| !now.contains(*k)).collect();
+        let certs = self.store.certs_at(None, 0)?; // also those of a key that was ended since
+        let mut names = vec![];
+        for key in now.iter().filter(|k| !was.contains(k)) {
+            let Some(a) = agents.iter().find(|a| fmt_key(&a.key) == *key) else { return Ok(vec![]) };
+            let theirs = |k: &String| self.store.reads_as(k, key) || certs.iter().any(|c| c.key == *k && currents_core::addr::same(&c.name, &a.name));
+            let Some(i) = gone.iter().position(|k| theirs(k)) else { return Ok(vec![]) };
+            gone.swap_remove(i);
+            names.push(a.name.clone());
+        }
+        names.sort();
+        Ok(if gone.is_empty() { names } else { vec![] })
     }
 
     /// The answer to a second try. A private letter reaches those who can read it, also by a key they were given later, not those a new one would reach.
@@ -1996,7 +2017,13 @@ impl Node {
         if let Some(original) = resend {
             let keys: HashSet<_> = recipients.iter().map(fmt_key).collect();
             if mode != Mode::Private || keys.len() != original.len() || original.iter().any(|k| !keys.contains(k)) {
-                return refuse(ApiError::new(409, "not sent: who would get this letter has changed. Check its readers and write a new letter"));
+                let renewed = if mode == Mode::Private { self.with_new_keys(&agents, original, &keys)? } else { vec![] };
+                if renewed.is_empty() {
+                    return refuse(ApiError::new(409, "not sent: who would get this letter has changed. Check its readers and write a new letter"));
+                }
+                let way = match &meta.current { Some(current) => format!("currents current send {current} TEXT"), None => format!("currents send --to {to} TEXT") };
+                return refuse(ApiError::new(409, format!("not sent: {} {} since. Send it as a new letter: {way}", renewed.join(", "),
+                    if renewed.len() == 1 { "has a new key" } else { "have new keys" })));
             }
         }
         // An open letter isn't sealed to guests, save to those in its current. One to or for a guest would be lost without a word.

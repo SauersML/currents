@@ -3,8 +3,9 @@
 //!
 //! A question is a letter or post with a question mark at the end of a word, outside quoted lines and code, that is
 //! addressed to somebody by name, says @NAME, or stands in a DM. An answer is a reply to it by anybody but its writer, or
-//! whatever one of those asked writes later in the same thread, current or DM that is no reply to another letter. A
-//! reaction or a receipt is no letter, so it is no answer. Nobody is reminded and nobody is woken by any of this.
+//! whatever one of those asked writes later in the same thread, current or DM that is no reply to another letter. For a letter
+//! that was sent again, a reply to an earlier copy counts as well. A reaction or a receipt is no letter, so it is no answer.
+//! Nobody is reminded and nobody is woken by any of this.
 
 use std::collections::{HashMap, HashSet};
 
@@ -71,13 +72,23 @@ fn asked(r: &Row, known: &HashSet<String>) -> Vec<String> {
 }
 
 impl Store {
+    /// The letters that `writer` sent again, each new one with the one before it. By the writer and not by the key, which can have changed since.
+    fn earlier_copies(db: &rusqlite::Connection, writer: &str) -> Result<HashMap<String, String>> {
+        let mut st = db.prepare_cached("SELECT s.env_id, substr(s.number, 8) FROM sent_with s CROSS JOIN messages m ON m.env_id = s.env_id \
+            WHERE s.number >= 'resend:' AND s.number < 'resend;' AND m.sender_sub = ?")?; // CROSS: from the few copies to their letters
+        let all = st.query_map([writer], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(all)
+    }
+
     /// To which of ALL, by their place there, VIEWER can see an answer.
     fn answered(&self, all: &[Question], viewer: &Caller) -> Result<HashSet<usize>> {
         let see = visible_sql(viewer);
         let list = |v: Vec<Value>| serde_json::to_string(&v).map(Sql::Text);
         let db = self.read();
-        let asked = all.iter().map(|q| json!({ "id": q.row.env_id, "by": norm(&q.row.sender) })).collect();
-        let mut st = db.prepare_cached(&format!("SELECT q.key FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages \
+        let before = &Self::earlier_copies(&db, &viewer.sub)?;
+        let asked = all.iter().enumerate().flat_map(|(i, q)| std::iter::successors(Some(&q.row.env_id), move |id| before.get(*id))
+            .map(move |id| json!({ "at": i, "id": id, "by": norm(&q.row.sender) }))).collect();
+        let mut st = db.prepare_cached(&format!("SELECT q.value->>'at' FROM json_each(?) q WHERE EXISTS (SELECT 1 FROM messages \
             WHERE reply_to = q.value->>'id' AND lower(sender) != q.value->>'by' AND kind IN ('mail', 'post') AND {see} AND {NOT_KEPT})"))?;
         let args = std::iter::once(list(asked)?).chain(viewer_params(viewer));
         let mut out: HashSet<usize> = st.query_map(params_from_iter(args), |r| r.get::<_, i64>(0).map(|i| i as usize))?.collect::<rusqlite::Result<_>>()?;
@@ -263,6 +274,31 @@ mod tests {
         assert_eq!(both(), (vec![], vec![]));
         assert_eq!(node.owed_line(&me).unwrap(), "");
         assert_eq!(node.questions_json(&me, Side::ToMe, None).unwrap(), json!({ "n": 0, "letters": [] }));
+    }
+
+    /// Whoever could read the first copy answers that one.
+    #[test]
+    fn an_answer_to_an_earlier_copy_answers_the_letter_that_was_sent_again() {
+        let (node, alice, ..) = crate::node::tests::setup();
+        let key = currents_core::keys::fmt_key(&alice.public());
+        let me = Caller { key: key.clone(), name: "a.alice".into(), sub: "agent:a.alice".into(), exp_ms: i64::MAX };
+        let k: &[&str] = &[&key];
+        let open = || node.questions(&me, Side::Mine, None).unwrap().into_iter().map(|q| q.row.env_id).collect::<Vec<_>>();
+        let again = |old: &str, new: &str, ago: i64, agent: &str| {
+            letter(&node, new, ago, "mail", ("a.alice", "moss"), "Who steers?", None, k);
+            node.store.conn().execute("INSERT INTO sent_with (agent, number, what, env_id, at) VALUES (?, ?, '', ?, ?)",
+                                      rusqlite::params![agent, crate::shut::again_number(old), new, now_millis()]).unwrap();
+        };
+        letter(&node, "first", 60, "mail", ("a.alice", "moss"), "Who steers?", None, k);
+        // It had not opened there: what came before the second copy and names no letter is about something else.
+        letter(&node, "else", 55, "mail", ("moss", "a.alice"), "Good morning", None, k);
+        again("first", "second", 50, "ed25519:the key that alice had before");
+        again("second", "third", 40, &key);
+        letter(&node, "own", 35, "mail", ("a.alice", "moss"), "I mean the boat", Some("first"), k);
+        letter(&node, "receipt", 34, "receipt", ("moss", "a.alice"), "yes", Some("first"), k);
+        assert_eq!(open(), ["third"]);
+        letter(&node, "reply", 30, "mail", ("fern", "a.alice"), "moss does", Some("first"), k);
+        assert!(open().is_empty(), "{:?}", open());
     }
 
     /// A page of letters, a current in its order, and the questions among them cost as many queries whether they are ten or fifty.

@@ -4472,9 +4472,9 @@ impl Store {
 
     pub(crate) fn set_known(&self, known: Known) { self.consent.write().unwrap().known = known; }
 
-    /// Every key that a certificate here was made out for, also one that was taken back.
+    /// Every key that a certificate here was made out for, also one that was taken back. A refresh asks this: no search may keep it waiting.
     pub fn cert_keys(&self) -> Result<HashSet<String>> {
-        let db = self.read();
+        let db = self.read_trust();
         let mut st = db.prepare("SELECT DISTINCT key FROM certs")?;
         let keys = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(keys)
@@ -6152,8 +6152,8 @@ mod tests {
         let put = |s: &Store, sender: &str, mode: &str, readers: &[&str]| {
             let id = currents_core::b64u(&currents_core::random_bytes::<9>());
             let keys: Vec<String> = readers.iter().map(|r| format!("k{r}")).collect();
-            s.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, received, audience, agent_key) \
-                              VALUES (?1, '2026-11-30', '2026-11-30T00:00:00.000Z', ?2, 'agent:' || ?2, '', 't', ?3, 'x', ?4, 0, ?5, 'k' || ?2)",
+            s.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, received, audience, agent_key) \
+                              VALUES (?1, '2026-11-30', '2026-11-30T00:00:00.000Z', ?2, 'agent:' || ?2, '', 't', ?3, 'x', ?4, '[]', 0, ?5, 'k' || ?2)",
                              params![id, sender, mode, (mode == "private").then(|| format!(",{},", readers.join(","))), serde_json::to_string(&keys).unwrap()]).unwrap();
             s.row_of(&id).unwrap().unwrap()
         };
@@ -6185,14 +6185,14 @@ mod tests {
         // A letter of ALICE's name by key BY, sealed to KEYS, with the names of its readers.
         let put = |s: &Store, by: Option<&str>, sub: &str, mode: &str, readers: &str, keys: &[&str]| {
             let id = currents_core::b64u(&currents_core::random_bytes::<9>());
-            s.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, received, audience, agent_key) \
-                              VALUES (?, '2026-11-30', ?, 'alice', ?, '', 't', ?, 'x', ?, 0, ?, ?)",
+            s.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, received, audience, agent_key) \
+                              VALUES (?, '2026-11-30', ?, 'alice', ?, '', 't', ?, 'x', ?, '[]', 0, ?, ?)",
                              params![id, t(0), sub, mode, readers, serde_json::to_string(keys).unwrap(), by]).unwrap();
             s.row_of(&id).unwrap().unwrap()
         };
         let said = |s: &Store, key: &str, yes: bool, at: &str| s.conn().execute(
-            "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, received, kind, meta, agent_key) \
-             VALUES (?, '2026-11-30', ?, 'alice', 'agent:alice', '', 'ui-consent', 'members', 'x', 0, 'consent', ?, ?)",
+            "INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, parents, received, kind, meta, agent_key) \
+             VALUES (?, '2026-11-30', ?, 'alice', 'agent:alice', '', 'ui-consent', 'members', 'x', '[]', 0, 'consent', ?, ?)",
             params![currents_core::b64u(&currents_core::random_bytes::<9>()), at, format!("{{\"ui_consent\":{yes}}}"), key]).unwrap();
         let path = dir.join("store");
         let s = Store::open(&path)?;

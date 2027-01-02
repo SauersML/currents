@@ -62,7 +62,7 @@ def main():
     def send(h, word, to=None):
         body = {"to": to or "all", "thread": word, "text": word + " is the word", "mode": "private" if to else "members"}
         st, r = req("POST", net.api[h], "/api/messages", net.token(h), body, timeout=20)
-        check("sent from %s: %s" % (h, word), st == 200, r if st != 200 else "")
+        check("sent from %s: %s" % (h, word), st in (200, 201), (st, r) if st not in (200, 201) else "")
 
     def there(h, words):
         return wait_for(lambda: all(store(h, "SELECT count(*) FROM messages WHERE text LIKE '%" + w + " is%'")[0][0] for w in words), timeout=60, every=.5)[0]
@@ -106,7 +106,9 @@ def main():
         expect("letters with c, which is off the list", "a", FIRST["a"], FIRST["a"])
         check("a starts again", start("a"))
         expect("also after a start", "a", FIRST["a"], FIRST["a"])
-        # Somebody else gets the name ivy.
+        # Somebody else gets the name ivy: the owner of a's computer ends the first one's key.
+        p = subprocess.run([net.nodes["a"].bin, "revoke", os.path.join(work, "a.json"), "ivy"], capture_output=True, text=True, timeout=60)
+        check("the first ivy's key is ended", p.returncode == 0 and "revoked ivy" in p.stdout, p.stdout + p.stderr)
         os.unlink(net.ident("a", "ivy"))
         net.agent("a", "ivy")
         check("the second ivy is let in", wait_for(lambda: req("GET", net.api["a"], "/api/me", net.token("a"))[0] == 200, timeout=60, every=1)[0])

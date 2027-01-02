@@ -10360,6 +10360,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// The writer of a grant doesn't count here for many rounds. Then the grant is tried once a day and not in every round, and it is still
+    /// taken once the writer is back. A clock that was wrong for a while doesn't put that off.
+    #[test]
+    fn a_grant_that_failed_many_times_is_tried_once_a_day() {
+        for clock in ["right", "was ahead"] {
+            let (mac, pod, bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            full_disk(&pod, true);
+            assert!(offer(&mac, &pod, "") > 0);
+            full_disk(&pod, false);
+            let names = std::mem::take(&mut pod.members.write().unwrap().nodes[0].names);
+            pod.refresh();
+            for _ in 0..30 { pod.retake_grants().unwrap(); }
+            pod.members.write().unwrap().nodes[0].names = names;
+            pod.refresh();
+            pod.retake_grants().unwrap();
+            assert!(!reads(&pod, "dana.lab", &id), "tried again on the same day, the clock {clock}");
+            let days = if clock == "right" { -1 } else { 10 };
+            assert!(pod.store.conn().execute("UPDATE settings SET v = v + ? WHERE k LIKE 'grant_again:%'", [days * 86_400_000i64]).unwrap() > 0);
+            pod.retake_grants().unwrap();
+            assert!(reads(&pod, "dana.lab", &id), "the clock {clock}");
+        }
+    }
+
     /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,
     /// however the letter opens and whichever comes first. It takes no right one with it and stands in the way of none.
     #[test]

@@ -135,7 +135,7 @@ CREATE INDEX IF NOT EXISTS receipts_out_node ON receipts_out (node, acked, since
 CREATE TABLE IF NOT EXISTS live_kept (me TEXT NOT NULL, id TEXT NOT NULL, other TEXT NOT NULL, key TEXT NOT NULL,
   PRIMARY KEY (me, id, other, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ui_consent (name TEXT PRIMARY KEY, consent INTEGER NOT NULL, at TEXT NOT NULL);
--- The key that said the yes of `ui_consent` with this date, '' where two did. By itself, as a release before 0.5.30 writes the other table alone:
+-- The key that said the yes of `ui_consent` with this date, '' where two did. By itself, as a release before 0.5.31 writes the other table alone:
 -- then the dates differ, and the key here says nothing of that yes.
 CREATE TABLE IF NOT EXISTS ui_consent_key (name TEXT PRIMARY KEY, at TEXT NOT NULL, key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -6250,7 +6250,7 @@ mod tests {
             s.set_consent("alice", true, &t(2), "k2")?;
             assert!(s.consents_with("alice", "k2") && !s.consents_with("alice", "k1"), "the next one counts");
         }
-        // k1 said yes here. Then a release before 0.5.30 ran, which writes the yes and its date alone: k2's yes came, its letter here or not.
+        // k1 said yes here. Then a release before 0.5.31 ran, which writes the yes and its date alone: k2's yes came, its letter here or not.
         for letter in [true, false] {
             let path = dir.join(format!("store-back-{letter}"));
             let s = Store::open(&path)?;

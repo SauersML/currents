@@ -2542,10 +2542,11 @@ impl Store {
         Ok(row_by(&db, &format!("env_id = ? AND {}", crate::held::NOT_KEPT), params![MAX_TEXT, env])?.map(|r| (r, what)))
     }
 
-    /// The letter as which `writer` sent the letter `env` again, whatever key they had then. One that was not sent (`held`) is none.
-    pub fn copy_of(&self, writer: &str, env: &str) -> Result<Option<Row>> {
-        row_by(&self.read(), &format!("env_id IN (SELECT env_id FROM sent_with WHERE number = ?) AND sender_sub = ? AND {} ORDER BY id LIMIT 1", crate::held::NOT_KEPT),
-               params![MAX_TEXT, crate::shut::again_number(env), writer])
+    /// The letter as which its writer sent the letter `env` again, whatever key they had then. One that was not sent (`held`) is none.
+    pub fn copy_of(&self, env: &str) -> Result<Option<Row>> {
+        row_by(&self.read(), &format!("env_id IN (SELECT env_id FROM sent_with WHERE number = ?) \
+               AND sender_sub = (SELECT sender_sub FROM messages WHERE env_id = ?) AND {} ORDER BY id LIMIT 1", crate::held::NOT_KEPT),
+               params![MAX_TEXT, crate::shut::again_number(env), env])
     }
 
     /// The same sender's identical message within the repeat window (a client resending after a dropped answer).

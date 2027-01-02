@@ -156,7 +156,7 @@ struct By<'a> {
     word: Option<&'a str>,
     /// What the node adds to something that was let through with such a word: for whom the word was.
     passed: Option<&'a crate::put_back::Pass>,
-    /// On a resend the audience must still be exactly the original one, on every try after the guard.
+    /// On a resend the audience must still be exactly the original one (with the writer's key of now), on every try after the guard.
     resend: Option<&'a [String]>,
 }
 
@@ -1730,16 +1730,20 @@ impl Node {
     /// As with a numbered send, a second try at the same ID gets the same answer, also if there were files.
     fn resend(&self, who: &Caller, id: &str) -> Result<Posted, ApiError> {
         let mut r = crate::api::resolve(self, id, who)?;
-        if r.sender_sub != who.sub || !currents_core::addr::same(&r.sender, &who.name) || r.writer != fmt_key(&self.me())
+        // The writer, also with a new key since: one that their key event log leads to. The name alone makes nobody the writer.
+        let by_key = self.store.signed_with(&r.env_id)?;
+        if !by_key.as_ref().is_some_and(|k| self.store.reads_as(k, &who.key))
+            || r.sender_sub != who.sub || !currents_core::addr::same(&r.sender, &who.name) || r.writer != fmt_key(&self.me())
             || r.mode != "private" || !matches!(r.kind.as_str(), "post" | "mail") || r.local
             || !self.store.not_out([&r.env_id])?.is_empty() || !self.store.screen_rows(who, std::slice::from_mut(&mut r))?.is_empty() {
             return Err(ApiError::new(409, "not sent: only your own private letters already sent from here can go again"));
         }
         let n = crate::store::Number { agent: who.key.clone(), number: crate::shut::again_number(&r.env_id), what: r.env_id.clone() };
-        // By the writer, who can have got a new key since.
-        if let Some(row) = self.store.copy_of(&who.sub, &r.env_id)?.filter(|c| self.store.visible(c, who)) { return Ok(self.answered_again(who, row, vec![])); }
+        if let Some(row) = self.store.copy_of(&r.env_id)?.filter(|c| self.store.visible(c, who)) { return Ok(self.answered_again(who, row, vec![])); }
         self.ready_to_resend(&r)?;
-        let original = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default();
+        // It went to the writer as well: to the key they had then, and now to the one they have. Everybody else has to be the same.
+        let original: Vec<String> = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default().into_iter()
+            .map(|k| if Some(&k) == by_key.as_ref() { who.key.clone() } else { k }).collect();
         let by = By { resend: Some(&original), ..Default::default() };
         let files: Vec<Value> = serde_json::from_str(&r.files).map_err(anyhow::Error::from)?;
         let mut body = json!({ "numbered": n, "text": r.text, "reply_to": r.reply_to,

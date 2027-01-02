@@ -141,7 +141,7 @@ impl Node {
 
     /// The second copy of a letter that was sent again: its id, and the receipts for it.
     fn sent_again(&self, r: &AtRisk) -> Result<Option<(String, Vec<crate::store::ReceiptRow>)>> {
-        let Some((row, _)) = self.store.sent_with(&r.key, &again_number(&r.env))? else { return Ok(None) };
+        let Some(row) = self.store.copy_of(&r.env)? else { return Ok(None) };
         Ok(Some((currents_core::short_id(&row.env_id), self.store.receipts_for(&row.env_id)?)))
     }
 

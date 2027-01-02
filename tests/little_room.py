@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A node starts while its disk has a few KB of room, or some hundred. Its store lies on a small disk of its own, and there this build has to start
 wherever v0.5.23 did, from the same store and with the same room. Where it can't, it waits and says why, and how much room is enough. With just that
-it starts by itself, and no letter is lost. The part with the named room is not played on Windows.
+it starts by itself, and no letter is lost. The part with the named room is not played on Windows. Both agents in that store have said yes to the node
+view, while v0.5.23 ran: a start may not need room for what they said.
 
   python tests/little_room.py --bin NODE --currents clients/currents.py [--workdir DIR]
 
@@ -213,6 +214,10 @@ def main():
             return out[-600:]
         return json.loads(run(before, "query", config, "SELECT count(*) FROM messages WHERE text LIKE 'letter number %'"))[0]
 
+    def yeses():
+        """How many yeses to the node view count, and how many letters with one there are."""
+        return [json.loads(run(before, "query", config, "SELECT count(*) FROM " + what))[0] for what in ("ui_consent WHERE consent = 1", "messages WHERE kind = 'consent'")]
+
     def send(many):
         nonlocal sent
         for _ in range(many):
@@ -268,6 +273,12 @@ def main():
             return
         for name in ("moss", "fern"):
             check("%s is there" % name, net.client("a", "--as", name, "whoami")[0] == 0)
+        # Before the copy of the store is made, so that no start of v0.5.23 has anything left to do about it.
+        for name in ("moss", "fern"):
+            st, out = req("POST", net.api["a"], "/api/ui-consent", net.token("a", name), {"consent": True})
+            check("%s says yes to the node view" % name, st == 200, (st, out))
+        if not check("v%s has both yeses, each with its letter" % BEFORE, yeses() == [2, 2], yeses()):
+            return
         if not send(LETTERS):
             return
         check("%d letters are there" % sent, letters() == sent, letters())
@@ -341,6 +352,8 @@ def main():
         back()
         check("with room this build starts from that store", begin(a.bin)[0] == "up")
         check("with room every letter is there", letters() == sent, letters())
+        said_yes = [req("GET", net.api["a"], "/api/readers", net.token("a", name)) for name in ("moss", "fern")]
+        check("and this build counts both yeses", [(st, out.get("ui_consent", {}).get("consent")) for st, out in said_yes] == [(200, True)] * 2, said_yes)
     finally:
         net.stop()
         disk.away()

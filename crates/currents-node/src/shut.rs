@@ -517,4 +517,30 @@ mod tests {
             assert_eq!(copies(&mac, "tea at nine"), 1);
         }
     }
+
+    /// The writer hears which reader has a new key, and what to do: with a letter as with a post.
+    #[test]
+    fn a_reader_with_a_new_key_is_named_and_gets_no_second_copy() {
+        for post in [false, true] {
+            let (mac, pod, _, mut bob) = sealed_net();
+            let letter = may_be_shut(&mac, &pod, || if post {
+                mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+                mac.current_send(&bob, "h.bob/plan", json!({"text": "tea at nine"}), None).unwrap().row
+            } else {
+                mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row
+            });
+            crate::late::tests::new_key_of("dana", &pod, &mac, now_millis() as u64, true);
+            let way = if post { "currents current send h.bob/plan TEXT" } else { "currents send --to dana TEXT" };
+            let refused = |who: &_| {
+                let e = mac.from_agent(who, &json!({"resend": letter.env_id})).err().expect("another key");
+                assert_eq!((e.status, e.message), (409, format!("not sent: dana has a new key since. Send it as a new letter: {way}")));
+                assert_eq!(copies(&mac, "tea at nine"), 1);
+            };
+            refused(&bob);
+            // The same if the writer has one, too.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            bob = crate::late::tests::new_key(&mac, &pod, now_millis() as u64, true);
+            refused(&bob);
+        }
+    }
 }

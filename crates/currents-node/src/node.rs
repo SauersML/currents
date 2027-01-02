@@ -2135,10 +2135,19 @@ impl Node {
             };
             Ok::<_, anyhow::Error>(crate::held::Waits { due: 0, who: self.sealed_whom((&who.name, &to), &meta, current.as_deref(), &members, &agents, &recipients)? })
         }).transpose()?;
+        // What was said last about the node view, and whether it is dated so far ahead that no node would take a letter dated after it.
+        let last = if extra.consent.is_some() { self.store.consent_of(&who.name)?.and_then(|(_, at)| Some((currents_core::parse_ts(&at)?, at))) } else { None };
+        let far = last.as_ref().filter(|(ms, _)| *ms >= now + currents_core::envelope::FUTURE_SKEW_MS).map(|(_, at)| at.clone());
+        if let Some(at) = far.as_ref().filter(|_| extra.consent == Some(true)) {
+            return refuse(ApiError::new(409, format!("nothing was changed: what you said last about the node view is dated {at}, as this computer's clock was \
+                ahead then. Say yes again after that time")));
+        }
         // Sent no later for that, and what this node writes next has its own date.
         let t = match (&meta.current, &meta.event) {
             (Some(current), Some(event)) if !matches!(event, currents_core::current::Event::Vouch { .. }) => self.after_known_events(current, event, &who.name, t, now)?,
             _ if crate::reactions::is_one(&meta) => self.after_reaction(&meta, &who.name, t, now)?,
+            // The later date counts, so this one is after what is noted, also if the clock was ahead then and is right again.
+            _ if far.is_none() => last.map_or(t, |(ms, _)| t.max(ms + 1)),
             _ => t,
         };
         let ahead = hold_ms == 0 && t > now;
@@ -2202,7 +2211,9 @@ impl Node {
             hide: self.screen(&o.header.from, &env.node, screened_as(&extra, &meta), mode, &mut readers, &o.header.audience, &agents)?.hide,
             // In one step with the letter. One that nobody owes a receipt for is passed over when it is due.
             alarm: (!bookkeeping && mode == Mode::Private).then(|| t + self.undelivered_minutes() as i64 * 60_000),
-            held: held.map(|h| crate::held::Waits { due: t, ..h }), number, shut_version, ..extra };
+            held: held.map(|h| crate::held::Waits { due: t, ..h }), number, shut_version,
+            // Nobody has to wait for that date to withdraw: the no counts here from now on, as of two with one date the no does.
+            consent_at: far, ..extra };
         let files_json = serde_json::to_string(&files).map_err(anyhow::Error::from)?;
         let read = Read { header: &o.header, v: &v, ck: &o.ck };
         if ahead { self.store.note_sent_ahead(&env.id)?; }
@@ -3776,7 +3787,7 @@ impl Node {
         Ok(())
     }
 
-    /// Receipts and consents in a stored row: a receipt counts when its sender is one of the message's readers.
+    /// Receipts in a stored row (a consent counts with its letter, `insert_with`): a receipt counts when its sender is one of the message's readers.
     fn take_bookkeeping(&self, row: &Row, meta: &currents_core::current::Meta, writer: &str) {
         self.note_joined(row, meta);
         if crate::reactions::is_one(meta) { return self.take_reaction(row, meta); }
@@ -3789,11 +3800,6 @@ impl Node {
                     tracing::warn!("receipt {}: {e:#}", currents_core::short_id(&row.env_id));
                 }
                 self.receipt_node(writer);
-            }
-        }
-        if let Some(c) = meta.ui_consent {
-            if let Err(e) = self.store.set_consent(&row.sender, c, &row.ts) {
-                tracing::warn!("consent {}: {e:#}", currents_core::short_id(&row.env_id));
             }
         }
     }
@@ -4206,11 +4212,23 @@ impl Node {
         self.receipts_setting(who)
     }
 
+    /// The caller's yes or no to the node view. An error if it doesn't count afterwards, so that nobody takes it for said.
     pub fn post_consent(&self, who: &Caller, consent: bool) -> Result<Posted, ApiError> {
         let meta = json!({ "ui_consent": consent }).to_string();
         let text = if consent { "consents to showing its mail on its node owners' read-only view" }
                    else { "withdraws its consent to showing its mail on its node owners' read-only view" };
-        self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, ..Default::default() })
+        let posted = self.post_by(who, &json!({ "to": who.name, "thread": "ui-consent", "mode": "members", "text": text, "meta": meta }), None, By { own: true, ..Default::default() })?;
+        match self.store.consent_of(&who.name)? {
+            Some((noted, _)) if noted == consent => Ok(posted),
+            _ => Err(ApiError::new(409, "this does not count: something else was said about the node view at the same time. Look at what counts now, and say it again")),
+        }
+    }
+
+    /// What an agent has to know whose no was noted with the date of a yes from a clock that was ahead: other nodes take that yes when its time comes.
+    pub fn no_to_say_again(&self, who: &Caller) -> Result<Option<String>> {
+        Ok(self.store.consent_of(&who.name)?.filter(|(yes, at)| !yes && currents_core::parse_ts(at).is_some_and(|at| at >= now_millis() + currents_core::envelope::FUTURE_SKEW_MS))
+            .map(|(_, at)| format!("An earlier yes of yours is dated {at}, as this computer's clock was ahead then. On this node your no counts from now on. Other nodes \
+                take that yes when its time comes, so say no once more after {at}.")))
     }
 
     /* Names */
@@ -9660,6 +9678,211 @@ pub(crate) mod tests {
         let ck = currents_core::b64u(ck);
         let meta = json!({ "grant": [{ "env": id, "ck": ck }] }).to_string();
         mac.post(bob, &json!({ "to": "dana", "thread": "h.bob/plan", "mode": "private", "meta": meta, "text": format!("key {ck}") })).unwrap();
+    }
+
+    /// bob's consent letters on `n`, each as its yes or no, in the order they came.
+    fn consent_letters(n: &Node) -> Vec<bool> {
+        n.store.conn().prepare("SELECT json_extract(meta, '$.ui_consent') FROM messages WHERE kind = 'consent' ORDER BY id").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect()
+    }
+
+    fn bob_shows(s: &Store) -> bool { s.all_consent(["h.bob".to_string()].iter()) }
+
+    /// The letters of `from` about the node view, in the order they are signed.
+    fn consent_envelopes(from: &Node) -> Vec<Envelope> {
+        let ids: Vec<String> = from.store.conn().prepare("SELECT env_id FROM messages WHERE kind = 'consent' ORDER BY ts").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+        let mut all: Vec<Envelope> = from.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect();
+        all.sort_by(|a, b| a.ts.cmp(&b.ts));
+        all
+    }
+
+    /// A withdrawal that can't be written down isn't taken without a word: its letter isn't stored either, who sends it hears of it, and it
+    /// counts when it comes again.
+    #[test]
+    fn a_withdrawn_consent_counts_with_its_letter_or_neither_is_there() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let no_room = |n: &Node, full: bool| n.store.conn().execute_batch(if full {
+            "CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        } else { "DROP TRIGGER no_room" }).unwrap();
+        mac.post_consent(&bob, true).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        assert!(bob_shows(&mac.store) && bob_shows(&pod.store));
+        no_room(&mac, true);
+        assert!(mac.post_consent(&bob, false).is_err(), "bob hears that it didn't go through");
+        assert_eq!((consent_letters(&mac), bob_shows(&mac.store)), (vec![true], true));
+        no_room(&mac, false);
+        mac.post_consent(&bob, false).unwrap();
+        assert!(!bob_shows(&mac.store));
+        no_room(&pod, true);
+        assert_eq!(offer(&mac, &pod, ""), 1, "it isn't taken, so it is offered again");
+        assert_eq!(consent_letters(&pod), [true]);
+        no_room(&pod, false);
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        assert_eq!((consent_letters(&pod), bob_shows(&pod.store)), (vec![true, false], false));
+    }
+
+    /// A home of up to v0.5.29 where a withdrawal was stored and never counted. A start puts it right, and never makes a yes of a no: the
+    /// order is the one in which bob signed, not the one in which the letters came.
+    #[test]
+    fn a_start_counts_what_was_said_last_about_the_node_view() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        for yes in [true, false] { mac.post_consent(&bob, yes).unwrap(); }
+        let said = consent_envelopes(&mac);
+        let [yes, no] = &said[..] else { panic!("{}", said.len()) };
+        assert!(yes.ts < no.ts);
+        for e in [no, yes] { pod.ingest(e.clone()).unwrap(); }
+        assert_eq!((consent_letters(&pod), bob_shows(&pod.store)), (vec![false, true], false), "the no came first, and was said last");
+        let path = std::path::PathBuf::from(pod.store.conn().path().unwrap());
+        drop(pod);
+        // `table`: what the store had noted before the start; `gone`: a letter that is no longer there.
+        let started = |table: Option<(bool, &str)>, gone: Option<&str>| {
+            let before = Store::open(&path).unwrap();
+            let db = before.conn();
+            db.execute("DELETE FROM ui_consent", []).unwrap();
+            if let Some((yes, at)) = table { db.execute("INSERT INTO ui_consent (name, consent, at) VALUES ('h.bob', ?, ?)", rusqlite::params![yes, at]).unwrap(); }
+            if let Some(id) = gone { db.execute("DELETE FROM messages WHERE env_id = ?", [id]).unwrap(); }
+            drop(db);
+            drop(before);
+            let s = Store::open(&path).unwrap();
+            let noted: (bool, String) = s.conn().query_row("SELECT consent, at FROM ui_consent WHERE name = 'h.bob'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(noted.0, bob_shows(&s), "it is written down, too");
+            assert_eq!(s.consents().unwrap(), [("h.bob".to_string(), noted.0, noted.1.clone())]);
+            noted
+        };
+        assert_eq!(started(Some((true, &yes.ts)), None), (false, no.ts.clone()), "the no was stored and not counted");
+        assert_eq!(started(None, None), (false, no.ts.clone()));
+        assert_eq!(started(Some((false, &no.ts)), Some(&no.id)), (false, no.ts.clone()), "the letter of the no is gone, and it still counts");
+        assert_eq!(started(Some((false, &yes.ts)), None), (false, yes.ts.clone()), "said in the same millisecond, the no counts");
+        assert_eq!(started(None, None), (true, yes.ts.clone()), "only the yes is there");
+    }
+
+    /// Off, on and off again within minutes: each is a letter of its own, is noted, and counts on both nodes. No release had this wrong, and no mend
+    /// goes with it: it guards that a consent is never taken for an earlier one sent again (`repeat` asks `visible`, which says no to this kind).
+    #[test]
+    fn each_yes_and_no_to_the_node_view_counts_however_soon_it_follows() {
+        for said in [[false, true, false], [true, false, true]] {
+            let (mac, pod, _ops, bob) = sealed_net();
+            for n in 1..=said.len() {
+                let yes = said[n - 1];
+                assert!(!mac.post_consent(&bob, yes).unwrap().repeated);
+                assert_eq!(offer(&mac, &pod, ""), 0);
+                for node in [&mac, &pod] {
+                    assert_eq!(consent_letters(node), said[..n]);
+                    assert_eq!((node.store.consent_of("h.bob").unwrap().unwrap().0, bob_shows(&node.store)), (yes, yes), "{said:?}, number {n}");
+                }
+            }
+        }
+    }
+
+    /// The yes was said while the clock was ahead, and the clock is right again: a no after it counts here at once all the same, and after a start.
+    #[test]
+    fn a_no_to_the_node_view_counts_at_once_after_a_yes_dated_ahead() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let ahead = ts_from_millis(now_millis() + 5 * 60_000);
+        for n in [&mac, &pod] { assert!(n.store.set_consent("h.bob", true, &ahead).unwrap()); }
+        assert!(mac.post_consent(&bob, false).unwrap().row.ts > ahead);
+        assert_eq!(offer(&mac, &pod, ""), 0, "it goes out at once, and the other node takes it at once");
+        assert!(!bob_shows(&mac.store) && !bob_shows(&pod.store));
+        assert!(mac.no_to_say_again(&bob).unwrap().is_none());
+        // Two hours ahead no letter can be dated after it. The other node has heard nothing of it yet.
+        let far = ts_from_millis(now_millis() + 2 * 3_600_000);
+        assert!(mac.store.set_consent("h.bob", true, &far).unwrap() && bob_shows(&mac.store));
+        assert!(pod.store.set_consent("h.bob", true, &ts_from_millis(now_millis() + 6 * 60_000)).unwrap());
+        pod.store.conn().execute("UPDATE ui_consent SET at = ?", [ts_from_millis(now_millis() - 1)]).unwrap();
+        assert!(mac.post_consent(&bob, false).unwrap().row.ts < ts_from_millis(now_millis() + 1000), "its letter is dated now");
+        assert_eq!((consent_letters(&mac), bob_shows(&mac.store)), (vec![false, false], false));
+        assert_eq!(mac.store.consent_of("h.bob").unwrap().unwrap(), (false, far.clone()));
+        assert!(mac.no_to_say_again(&bob).unwrap().unwrap().contains(&far));
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        assert!(!bob_shows(&pod.store), "a yes from before now is over on the other node, too");
+        // The letter of that yes is here as well: a start compares them again.
+        mac.store.conn().execute("UPDATE messages SET ts = ?1, meta = '{\"ui_consent\":true}' WHERE id = (SELECT min(id) FROM messages WHERE kind = 'consent')", [&far]).unwrap();
+        let e = mac.post_consent(&bob, true).err().expect("a yes waits for that time");
+        assert!(e.status == 409 && e.message.contains(&far), "{}", e.message);
+        assert_eq!((consent_letters(&mac).len(), bob_shows(&mac.store)), (2, false), "nothing was changed");
+        let path = std::path::PathBuf::from(mac.store.conn().path().unwrap());
+        drop(mac);
+        assert!(!bob_shows(&Store::open(&path).unwrap()));
+    }
+
+    /// A withdrawal that was kept sealed and opens when its key is about to go: with no room it stays sealed, its key stays, and the next look, a
+    /// while later, opens it and it counts.
+    #[test]
+    fn a_withdrawn_consent_kept_sealed_counts_when_it_opens_and_is_tried_again() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        let dir = std::env::temp_dir().join(format!("currents-consent-{}", currents_core::b64u(&currents_core::random_bytes::<9>())));
+        let keys = crate::encryption_keys::EncryptionKeys::new(&dir).unwrap();
+        let network = pod.members.read().unwrap().network.clone();
+        let now = now_millis();
+        let (_, hybrid) = keys.rotate(&pod.seed, &network, now).unwrap();
+        mac.store.remember_hybrid_key(&hybrid).unwrap();
+        *pod.epoch_keys.write().unwrap() = keys.retained().unwrap();
+        for yes in [true, false] { mac.post_consent(&bob, yes).unwrap(); }
+        let said = consent_envelopes(&mac);
+        pod.ingest(said[0].clone()).unwrap();
+        let held = std::mem::take(&mut *pod.epoch_keys.write().unwrap());
+        assert_eq!(pod.ingest(said[1].clone()).unwrap().unwrap().mode, "sealed");
+        *pod.epoch_keys.write().unwrap() = held;
+        assert!(bob_shows(&pod.store), "nobody here could read the no yet");
+        // Fifteen days on, with the other node in touch.
+        let later = now + 15 * 86_400_000;
+        let epoch = later.div_euclid(currents_core::node_key::ROTATION_MS);
+        pod.store.remember_hybrid_key(&currents_core::node_key::NodeHybridKey::issue(&mac.seed, &network, epoch, &Seed::generate())).unwrap();
+        pod.synced.lock().unwrap().insert(mac.me(), later);
+        let (mut retiring, start) = (crate::net::Retiring::default(), std::time::Instant::now());
+        retiring.look(&pod, &keys, later, start).unwrap();
+        let sealed = || pod.store.row_of(&said[1].id).unwrap().unwrap().mode == "sealed";
+        pod.store.conn().execute_batch("CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+        assert!(retiring.look(&pod, &keys, later, start + crate::net::RETIRE_WAIT).is_err());
+        assert!(sealed() && bob_shows(&pod.store) && !keys.retiring(later).unwrap().is_empty(), "all is as before, the key too");
+        pod.store.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        retiring.look(&pod, &keys, later, start + crate::net::RETIRE_WAIT).unwrap();
+        assert!(!sealed() && keys.retiring(later).unwrap().is_empty());
+        assert_eq!((consent_letters(&pod), bob_shows(&pod.store)), (vec![true, false], false));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A yes that was stored and never counted waits for a start that can write it down: until then nothing says that it counts, and it doesn't.
+    #[test]
+    fn a_start_without_room_leaves_a_missed_yes_for_the_next() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        mac.post_consent(&bob, true).unwrap();
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        let path = {
+            let db = pod.store.conn();
+            db.execute_batch("DELETE FROM ui_consent;
+                              CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        drop(pod);
+        let s = Store::open(&path).unwrap();
+        assert!(!bob_shows(&s) && s.consents().unwrap().is_empty());
+        s.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(bob_shows(&s) && s.consents().unwrap()[0].1);
+    }
+
+    /// Without room a start still counts what was said last, and shows it so.
+    #[test]
+    fn a_start_without_room_counts_a_withdrawn_consent_all_the_same() {
+        let (mac, pod, _ops, bob) = sealed_net();
+        for yes in [true, false] { mac.post_consent(&bob, yes).unwrap(); }
+        assert_eq!(offer(&mac, &pod, ""), 0);
+        let path = {
+            let db = pod.store.conn();
+            db.execute_batch("UPDATE ui_consent SET consent = 1, at = '2026-01-01T00:00:00.000Z';
+                              CREATE TRIGGER no_room BEFORE INSERT ON ui_consent BEGIN SELECT RAISE(ABORT, 'disk full'); END").unwrap();
+            std::path::PathBuf::from(db.path().unwrap())
+        };
+        drop(pod);
+        let s = Store::open(&path).unwrap();
+        assert!(!bob_shows(&s) && !s.consents().unwrap()[0].1);
+        s.conn().execute_batch("DROP TRIGGER no_room").unwrap();
+        drop(s);
+        let noted: bool = Store::open(&path).unwrap().conn().query_row("SELECT consent FROM ui_consent", [], |r| r.get(0)).unwrap();
+        assert!(!noted, "the next start writes it down");
     }
 
     /// Grants that never open what they name are looked at once, a few each round, and the one behind them gets its

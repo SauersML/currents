@@ -10583,9 +10583,11 @@ def cmd_ui_consent(a):
                 if _addr(n) not in said:
                     print("  %-30s not asked (held on this node)" % n)
         return
-    api(ident, "POST", "/api/ui-consent", {"consent": a.choice == "on"})
+    r = api(ident, "POST", "/api/ui-consent", {"consent": a.choice == "on"})
     print("%s %s" % (ident["name"], "consents: its mail shows in the read-only view of the nodes that hold it" if a.choice == "on"
                      else "withdrew its consent: its mail is hidden from the node view"))
+    if r.get("note"):
+        print(r["note"])
 
 
 def cmd_receipts(a):

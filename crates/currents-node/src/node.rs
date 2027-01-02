@@ -1244,6 +1244,7 @@ impl Node {
             if let Err(e) = self.note_ended_removal(env, o, members) { tracing::warn!("a removal that doesn't count here can't be noted: {e:#}"); }
         })?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.only_the_two(o)?;
         self.keep_to_invited(env, o, members, granted)?;
         self.mark_earlier(env, o, members)?;
         // Keep the carried certificate (best effort: a node at its certificate cap still delivers the mail).
@@ -1451,7 +1452,13 @@ impl Node {
             return Ok((200, json!({ "cert": c })));
         }
         let agents = self.agents();
-        if let Some(a) = members::named(&agents, name).find(|a| a.key != k) {
+        // Up to 0.5.8 a node could certify the key of a rotation that doesn't stand yet, or a replaced one, in place of the one the
+        // agent signs with. By the identity file that is the same agent, so it is in nobody's way. Its certificate stays: it can't be
+        // given again once it is revoked, and a rotation that doesn't stand yet needs it. A log revokes those that it replaced; until it
+        // comes, a replaced key goes on counting.
+        let others: Vec<&Agent> = members::named(&agents, name).filter(|a| a.key != k).collect();
+        let spare = if others.is_empty() { HashSet::new() } else { crate::config::spare(&self.opts.identities_dir) };
+        if let Some(a) = others.into_iter().find(|a| spare.contains(&k) || !spare.contains(&a.key)) {
             let by = if a.homes.contains(&me) { "this node".to_string() } else {
                 a.homes.iter().filter_map(|h| list.node_by_key(h)).map(|n| n.name.clone()).collect::<Vec<_>>().join(", ")
             };
@@ -3562,6 +3569,7 @@ impl Node {
         }
         let v = env.verify_opened(&o, members, &vouched)?;
         anyhow::ensure!(o.body.text.encode_utf16().count() <= MAX_TEXT as usize, "message exceeds text limit");
+        self.only_the_two(&o)?;
         self.keep_to_current(env, &mut o, &meta, &mut g.keys)?;
         Ok((o, v, g))
     }

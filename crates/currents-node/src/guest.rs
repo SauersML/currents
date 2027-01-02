@@ -384,6 +384,15 @@ impl Node {
         }
     }
 
+    /// Refuses a post or an event in a DM by anybody but its two agents, whichever computer brings it.
+    pub(crate) fn only_the_two(&self, o: &Opened) -> Result<()> {
+        let Some((a, b)) = current::dm_pair(&o.header.thread) else { return Ok(()) };
+        let from = &o.header.from;
+        let posted = Meta::parse(&o.body.meta).is_ok_and(|m| m.current.as_ref() == Some(&o.header.thread));
+        ensure!(!posted || same(&a, from) || same(&b, from), "{from} is not one of the two in {}", o.header.thread);
+        Ok(())
+    }
+
     /// Keeps a letter that a guest's node wrote to the readers here it may write to. Refused if none is left.
     pub(crate) fn keep_to_invited(&self, env: &Envelope, o: &mut Opened, members: &MemberList, granted: &mut Vec<String>) -> Result<()> {
         let writer = parse_key(&env.node)?;
@@ -2744,6 +2753,31 @@ mod vouched_tests {
         if !early && *n.mac.trust.borrow() == trust { wrong.push("what was refused is not offered again when the one after it is here"); }
         if !give(&craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", "h.bob", "hello", "", "a letter", &[&n.bob.key])) { wrong.push("a letter is refused"); }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// In a DM only its two write, from whatever computer, a post or an event. To a private current a computer trusted in
+    /// full does bring a post by somebody who was never in it, shown under the name of whoever signed it.
+    #[test]
+    fn nobody_but_the_two_posts_in_a_dm() {
+        for how in ["a guest", "trusted in full"] {
+            let (n, _ops) = net_and_ops();
+            if how == "trusted in full" {
+                n.mac.members.write().unwrap().scoped.clear();
+                n.mac.refresh();
+            }
+            let write = |to: &str, current: &str, meta: &str| craft(&n, &n.pod.seed, &seed_of(&n.pod), "dana", "agent:dana", to, current, meta, "a post", &[&n.bob.key]);
+            let taken = |e: &Envelope| { let taken = n.mac.ingest(e.clone()).is_ok(); (taken, n.sees(&n.bob, &e.id)) };
+            let (theirs, others) = ("dm:dana+h.bob", "dm:h.bob+h.heron");
+            assert_eq!(taken(&write("h.bob", theirs, &json!({ "room": theirs }).to_string())), (true, true), "{how}: one of the two");
+            assert_eq!(taken(&write("h.bob", others, &json!({ "room": others }).to_string())), (false, false), "{how}: a third");
+            assert_eq!(taken(&write("h.bob", others, &json!({ "room": others, "event": { "op": "topic", "topic": "x" } }).to_string())), (false, false), "{how}: an event by a third");
+            assert_eq!(taken(&write("h.bob", "hello", "")), (true, true), "{how}: a letter");
+            if how == "a guest" { continue }
+            n.mac.new_current(&n.bob, "other", &["h.heron".into()], "", false).unwrap();
+            let post = write("all", "h.bob/other", r#"{"room":"h.bob/other"}"#);
+            assert_eq!(taken(&post), (true, true));
+            assert_eq!(n.mac.store.row_of(&post.id).unwrap().unwrap().sender, "dana");
+        }
     }
 
     /// What a guest wrote in a current before it was taken out reaches everybody there whom it was for, also when it comes late.

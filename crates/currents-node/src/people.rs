@@ -6441,6 +6441,21 @@ mod tests {
         }
     }
 
+    /// The same contact, with all the room there is: a start, which has nothing to note, writes nothing, either.
+    #[test]
+    fn a_start_with_only_newer_contacts_writes_nothing() {
+        let (_, p, b) = invited_and_agreed(true, "yes");
+        b.store.conn().execute_batch("DELETE FROM settings WHERE k = 'people_added_joiner';
+            UPDATE settings SET v = '100' WHERE k = 'people_added';
+            UPDATE people_contacts SET since = 101;
+            PRAGMA query_only = ON").unwrap();
+        look_at_start(&b).unwrap();
+        assert!(!noted_before(&b.store.read()).unwrap() && added(&b.store.read(), &me(&p), "name").unwrap().contains("plum"));
+        b.store.conn().execute_batch("PRAGMA query_only = OFF").unwrap();
+        b.look_at_old();
+        assert!(noted_before(&b.store.read()).unwrap(), "the duties write it");
+    }
+
     #[test]
     fn checking_a_store_with_no_old_contacts_writes_nothing() {
         let (_, p, b) = invited_and_agreed(true, "yes");

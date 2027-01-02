@@ -10330,6 +10330,33 @@ pub(crate) mod tests {
         assert_eq!(left(), 0, "nothing is left to do");
     }
 
+    /// A grant isn't taken yet, and for a while its writer doesn't count here, as the trust file lacks its name. Once that is back, whom
+    /// the grant is for reads the letter. So it is for one from before this version.
+    #[test]
+    fn a_grant_waits_while_its_writer_does_not_count() {
+        for older in [false, true] {
+            let (mac, pod, bob, id) = letter_beside();
+            assert_eq!(offer(&mac, &pod, ""), 0);
+            mac.current_add(&bob, "h.bob/plan", &["dana.lab".into()]).unwrap();
+            full_disk(&pod, true);
+            assert!(offer(&mac, &pod, "") > 0);
+            full_disk(&pod, false);
+            if older {
+                pod.store.conn().execute_batch("DELETE FROM settings WHERE k LIKE 'grant_again:%';
+                    INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_checked', max(id) FROM messages;
+                    INSERT OR REPLACE INTO settings (k, v) SELECT 'grants_late', max(id) FROM messages").unwrap();
+            }
+            let names = std::mem::take(&mut pod.members.write().unwrap().nodes[0].names);
+            pod.refresh();
+            for _ in 0..3 { while pod.retake_grants().unwrap() > 0 {} }
+            assert!(!reads(&pod, "dana.lab", &id), "older: {older}");
+            pod.members.write().unwrap().nodes[0].names = names;
+            pod.refresh();
+            while pod.retake_grants().unwrap() > 0 {}
+            assert!(reads(&pod, "dana.lab", &id), "older: {older}");
+        }
+    }
+
     /// Whom a grant lets read a letter is asked of the letter: one with another key, or for another thread, lets nobody in,
     /// however the letter opens and whichever comes first. It takes no right one with it and stands in the way of none.
     #[test]

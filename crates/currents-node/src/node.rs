@@ -6123,10 +6123,15 @@ pub(crate) mod tests {
         check(&mac);
         let t = told(&mac);
         assert!(t.len() == 1 && t[0].contains("currents current add ID @dana"), "on the second: {t:?}");
+        let which = format!("node {} ({})", mac.host_name(&fmt_key(&pod.me())), short_key(&fmt_key(&pod.me())));
+        assert!(t[0].contains(&format!("Your key is at another computer too, by that computer's own word: {which}.")), "it says which: {t:?}");
         let absent = mac.current_absent("dana", "dana/plum");
         assert!(absent.contains("run there: currents current add dana/plum @dana") && !absent.contains("invite-only") && !absent.contains("vouch"), "{absent}");
         assert!(mac.current_absent("h.bob", "dana/plum").contains("invite-only"), "who has one computer");
         assert_eq!(absent.replace("plum", "fig"), mac.current_absent("dana", "dana/fig"), "it doesn't say whether there is one");
+        let others = mac.current_absent("dana", "h.bob/fig");
+        assert!(others.contains("If h.bob added dana only just now, it comes as the nodes sync") && others.contains("current add h.bob/fig @dana"), "{others}");
+        assert!(!absent.contains("only just now"), "nobody else added the one who made it");
     }
 
     /// A vouch names no look-alike of a name this host knows or a trusted node's names cover ("a-alice" beside a.alice,

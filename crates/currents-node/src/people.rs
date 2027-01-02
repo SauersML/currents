@@ -6411,10 +6411,10 @@ mod tests {
             let key = me(&p);
             let marks = |what: &str| -> Vec<String> { let mut m: Vec<_> = added(&b.store.read(), &key, what).unwrap().into_iter().collect(); m.sort(); m };
             {
-                let db = b.store.conn();
+                let (db, at) = (b.store.conn(), now_millis());
                 db.execute("DELETE FROM people_added", []).unwrap();
                 db.execute("DELETE FROM settings WHERE k = 'people_added_joiner'", []).unwrap();
-                db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(now_millis() + 1).to_string()]).unwrap();
+                db.execute("UPDATE settings SET v = ? WHERE k = 'people_added'", [(at + 1).to_string()]).unwrap();
                 if let Some(v) = joiner { db.execute("INSERT INTO settings (k, v) VALUES ('people_added_joiner', ?)", [v]).unwrap(); }
                 // An invite of this computer's own, for pickle and by biscuit: with it, both the name plum and the share bun are open.
                 db.execute("INSERT INTO join_invites (nonce, name, room, from_, exp, full, spent_by) VALUES ('made up', 'pickle', '', 'biscuit', 0, 0, ?)", [&key]).unwrap();
@@ -6422,8 +6422,8 @@ mod tests {
                     "noted without telling" => for (what, of) in [("name", "plum"), ("share", "bun")] { note_added(&db, &key, what, of).unwrap(); },
                     "only marks" => for (what, of) in [("untold name", "plum"), ("untold share", "bun")] { note_added(&db, &key, what, of).unwrap(); },
                     "only broader signs" => {
-                        said(&db, &key, "plum", "bun", now_millis()).unwrap();
-                        db.execute("UPDATE people_contacts SET since = ?", [now_millis() + 60_000]).unwrap();
+                        said(&db, &key, "plum", "bun", at).unwrap();
+                        db.execute("UPDATE people_contacts SET since = ?", [at + 60_000]).unwrap();
                     }
                     _ => {}
                 }

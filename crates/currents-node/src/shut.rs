@@ -382,4 +382,60 @@ mod tests {
         assert_eq!(error.status, 409);
         assert!(error.message.contains("has changed"), "{}", error.message);
     }
+
+    /// Whoever could read the first copy of a post answers that one, as with a letter.
+    #[test]
+    fn an_answer_to_the_first_copy_of_a_post_answers_the_one_that_was_sent_again() {
+        let (mac, pod, _, bob) = sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let key = |epoch| NodeHybridKey::issue(&pod.seed, &network, epoch, &Seed::generate());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        mac.store.remember_hybrid_key(&key(epoch)).unwrap();
+        mac.new_current(&bob, "plan", &["dana".into()], "", false).unwrap();
+        let old = mac.current_send(&bob, "h.bob/plan", json!({"text": "@dana is there tea?"}), None).unwrap().row;
+        assert!(mac.store.remember_hybrid_key(&key(epoch)).is_err());
+        mac.store.remember_hybrid_key(&key(epoch + 1)).unwrap();
+        let new = mac.from_agent(&bob, &json!({"resend": old.env_id})).unwrap().row;
+        assert!(new.kind == "post" && new.thread == old.thread && new.env_id != old.env_id);
+        let open = || mac.questions(&bob, crate::questions::Side::Mine, None).unwrap().into_iter().map(|q| q.row.env_id).collect::<Vec<_>>();
+        assert_eq!(open(), [new.env_id.clone()]);
+        let ts = currents_core::now_ts();
+        mac.store.conn().execute("INSERT INTO messages (env_id, day, ts, sender, sender_sub, recipient, thread, mode, text, readers, parents, received, kind, audience, reply_to, node) \
+                VALUES ('answer', ?, ?, 'dana', 'agent:dana', ?, ?, 'private', 'there is', ',dana,h.bob,', '[]', 0, 'post', ?, ?, ?)",
+            params![&ts[..10], ts, old.recipient, old.thread, json!([bob.key]).to_string(), old.env_id, fmt_key(&pod.me())]).unwrap();
+        assert!(open().is_empty(), "{:?}", open());
+    }
+
+    /// The letter goes again once, also if its writer has a new key by then, and only its writer sends it: not somebody else here who reads it.
+    #[test]
+    fn a_letter_goes_again_once_whatever_key_its_writer_has_and_for_nobody_else() {
+        let (mac, pod, _, bob) = sealed_net();
+        let network = mac.members.read().unwrap().network.clone();
+        let epoch = now_millis().div_euclid(ROTATION_MS);
+        let key = |epoch| NodeHybridKey::issue(&pod.seed, &network, epoch, &Seed::generate());
+        for r in pod.kem_records(None) { mac.store.put_identity_kem(&r, false).unwrap(); }
+        let seed = Seed::generate();
+        hold(&mac, "h.heron", &seed);
+        mac.certify_identities();
+        let heron = mac.verify(&token(&seed, "h.heron", &mac)).unwrap();
+        mac.store.remember_hybrid_key(&key(epoch)).unwrap();
+        let letter = mac.from_agent(&bob, &json!({"to": "dana,h.heron", "text": "tea at nine"})).unwrap().row;
+        assert!(mac.store.visible(&letter, &heron));
+        assert!(mac.store.remember_hybrid_key(&key(epoch)).is_err());
+        mac.store.remember_hybrid_key(&key(epoch + 1)).unwrap();
+        let request = json!({"resend": letter.env_id});
+        let copies = || mac.store.conn().query_row("SELECT count(*) FROM messages WHERE text = 'tea at nine'", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(mac.from_agent(&heron, &request).err().expect("not heron's").status, 409);
+        assert_eq!(copies(), 1);
+        let again = mac.from_agent(&bob, &request).unwrap();
+        assert!(!again.repeated);
+        assert_eq!(mac.from_agent(&heron, &request).err().expect("still not heron's").status, 409);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let renewed = crate::late::tests::new_key(&mac, &pod, now_millis() as u64, true);
+        assert_ne!(renewed.key, bob.key);
+        let more = mac.from_agent(&renewed, &request).unwrap_or_else(|e| panic!("it says as what it went: {}", e.message));
+        assert!(more.repeated && more.row.env_id == again.row.env_id);
+        assert_eq!(copies(), 2);
+    }
 }

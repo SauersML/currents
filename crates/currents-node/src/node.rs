@@ -1736,7 +1736,8 @@ impl Node {
             return Err(ApiError::new(409, "not sent: only your own private letters already sent from here can go again"));
         }
         let n = crate::store::Number { agent: who.key.clone(), number: crate::shut::again_number(&r.env_id), what: r.env_id.clone() };
-        if let Some(row) = self.sent_already(who, &n)? { return Ok(self.answered_again(who, row, vec![])); }
+        // By the writer, who can have got a new key since.
+        if let Some(row) = self.store.copy_of(&who.sub, &r.env_id)?.filter(|c| self.store.visible(c, who)) { return Ok(self.answered_again(who, row, vec![])); }
         self.ready_to_resend(&r)?;
         let original = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default();
         let by = By { resend: Some(&original), ..Default::default() };

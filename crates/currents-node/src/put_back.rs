@@ -139,9 +139,14 @@ impl Asked {
 }
 
 impl Store {
-    /// Keeps a sign. False if it is known.
-    fn put_back_sign(&self, sign: &str, at: i64) -> Result<bool> {
-        Ok(self.conn().execute("INSERT OR IGNORE INTO put_back (sign, at) VALUES (?, ?)", params![sign, at])? > 0)
+    /// Keeps a sign, and with it the changes `opened`, of which the agents here are still to hear. False if it is known: then nothing changes.
+    fn put_back_sign(&self, sign: &str, at: i64, opened: &[String]) -> Result<bool> {
+        let mut db = self.conn();
+        let tx = db.transaction()?;
+        let new = tx.execute("INSERT OR IGNORE INTO put_back (sign, at) VALUES (?, ?)", params![sign, at])? > 0;
+        for id in opened.iter().filter(|_| new) { tx.execute("INSERT OR IGNORE INTO put_back_opened (env_id) VALUES (?)", [id])?; }
+        tx.commit()?;
+        Ok(new)
     }
 
     /// Keeps the sign that `current` was out of touch since `since`. False if it is known.
@@ -381,7 +386,12 @@ pub(crate) fn gives(meta: &Meta) -> bool {
 
 impl Node {
     pub(crate) fn sign(&self, sign: &str) -> Result<()> {
-        if self.store.put_back_sign(sign, now_millis())? {
+        // What was written before a removal came can have gone to whoever it took out, and only the sign says that this has to be told.
+        let mut out = self.out_since_start.lock().unwrap();
+        let new = self.store.put_back_sign(sign, now_millis(), out.as_deref().unwrap_or_default())?;
+        if new { *out = None; }
+        drop(out);
+        if new {
             tracing::warn!("this node's folder was put back from an earlier copy ({}): who is in the private currents is asked for again", sign.split(':').next().unwrap_or(""));
         }
         Ok(())
@@ -745,11 +755,14 @@ impl Node {
     /// as long as a computer of its maker hasn't answered, which hold nothing by themselves.
     pub(crate) fn change_opens(&self, env: &Envelope, meta: &Meta) -> Result<()> {
         let Some(current) = meta.current.as_deref().filter(|_| gives(meta)) else { return Ok(()) };
+        // Before the look at the signs: one that is written down meanwhile either has it in this list or is seen below.
+        let goes = matches!(meta.event, Some(Event::Remove { .. } | Event::Leave { .. }));
+        if goes { if let Some(out) = self.out_since_start.lock().unwrap().as_mut() { out.push(env.id.clone()); } }
         // One from before the question, which nobody had passed on.
         let missed = self.asked_for_quiet(current)?.is_some_and(|at| env.ts_ms() <= at);
         let Some((n, at)) = self.store.sign_for(current)?.map(|(n, at, _)| (n, at)) else {
             // Whom a removal that doesn't count here took out is taken out once more: which posts went to them is said then.
-            if missed || !self.refused_removals(current)?.is_empty() { self.store.conn().execute("INSERT OR IGNORE INTO put_back_opened (env_id) VALUES (?)", [&env.id])?; }
+            if missed || !self.refused_removals(current)?.is_empty() { self.note_opened(&env.id)?; }
             return Ok(());
         };
         if env.node == fmt_key(&self.me()) { self.store.put_setting(&format!("{}{}", crate::late::AGAIN_DUE, env.id), "1")?; }
@@ -765,7 +778,14 @@ impl Node {
             // One written later comes as any change does.
             open && env.ts_ms() <= at + 2 * ROTATION_MS + currents_core::envelope::FUTURE_SKEW_MS
         };
-        if note { self.store.conn().execute("INSERT OR IGNORE INTO put_back_opened (env_id) VALUES (?)", [&env.id])?; }
+        if note { self.note_opened(&env.id)?; }
+        Ok(())
+    }
+
+    /// The agents here are to hear of the change `id`: once, so no later sign brings it again.
+    fn note_opened(&self, id: &str) -> Result<()> {
+        self.store.conn().execute("INSERT OR IGNORE INTO put_back_opened (env_id) VALUES (?)", [id])?;
+        if let Some(out) = self.out_since_start.lock().unwrap().as_mut() { out.retain(|o| o != id); }
         Ok(())
     }
 

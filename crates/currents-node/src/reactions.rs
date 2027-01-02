@@ -504,7 +504,8 @@ impl Node {
         let (mut out, mut upto) = (vec![], after);
         for (of, agent, env, seq) in self.store.reactions_for_sender(after, now_millis() - NEWS_MS, &who.sub, &norm(&who.name))? {
             upto = upto.max(seq);
-            let Some(letter) = self.store.row_of(&of)?.filter(|l| l.sender_sub == who.sub && same(&l.sender, &who.name)) else { continue };
+            let Some(letter) = self.store.row_of(&of)? else { continue };
+            if self.own_letters([&letter], who)?.is_empty() { continue; }
             // Only the one that is shown beside the letter now is news.
             let latest = self.store.reaction_by(&of, &agent)?.into_iter().collect();
             let Some(r) = self.shown_reactions(&[(&letter, latest)], who)?.into_iter().flatten().next().filter(|r| r.env == env) else { continue };
@@ -1060,5 +1061,19 @@ mod tests {
         assert_eq!(ui.len(), 1, "reactions_since must not be blinded: {ui:?}");
         assert_eq!(ui[0]["env"], json!(letter));
         assert_eq!(ui[0]["reactions"][0]["text"], json!("thanks"));
+    }
+
+    /// Who only has the name of a letter's writer hears nothing of the reactions to it.
+    #[test]
+    fn reactions_are_news_for_the_writer_and_not_for_the_name() {
+        let n = net();
+        let env = private(&n.mac, &n.moss, "h.heron", "the oven is on");
+        n.mac.react(&n.heron, &env, Some("thanks")).unwrap();
+        let other = Caller { key: fmt_key(&Seed::generate().public()), ..n.moss.clone() };
+        for of in [env.clone(), n.mac.store.conn().query_row("SELECT env FROM reactions", [], |r| r.get(0)).unwrap()] {
+            n.mac.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, '', 'grant', 'tea')", [&of, &other.key]).unwrap();
+        }
+        let news = |who: &Caller| n.mac.reaction_news(who, 0).unwrap()["news"].as_array().unwrap().len();
+        assert_eq!((news(&n.moss), news(&other)), (1, 0));
     }
 }

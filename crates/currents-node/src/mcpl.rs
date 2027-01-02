@@ -1131,7 +1131,8 @@ impl Conn {
                 let limit = cap(&args["limit"], 20);
                 let query = Query { from: Some(me.name.clone()), latest: Some(limit), limit: Some(limit), ..Default::default() };
                 let (rows, _) = n.store.query(&query, me, 0)?;
-                let mine: Vec<_> = rows.iter().filter(|r| r.sender_sub == me.sub && currents_core::addr::same(&r.sender, &me.name)).collect();
+                let own = n.own_letters(&rows, me)?;
+                let mine: Vec<_> = rows.iter().filter(|r| own.contains(&r.env_id)).collect();
                 let risks = n.shut_beside(&mine);
                 let lines: Vec<_> = mine.into_iter().filter_map(|r| risks.get(&r.env_id).map(|readers|
                     format!("{}{}", currents_core::short_id(&r.env_id), lost_key_warning(r, readers)))).collect();
@@ -1853,11 +1854,16 @@ pub fn readers_text(r: &Value) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn conn(node: Arc<Node>, who: Caller) -> Conn {
         Conn::new(node, who, mpsc::unbounded_channel().0)
+    }
+
+    /// What the tool `name` answers `who`, asked without arguments.
+    pub(crate) fn mail_tool(node: &Node, who: &Caller, name: &str) -> String {
+        Conn::mail_tool(node, who, name, &json!({})).unwrap_or_else(|e| panic!("{name}: {}", e.message))
     }
 
     /// A host waits 15 s for its featureSets/update reply. The reply goes out before the scan of the currents the new

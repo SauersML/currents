@@ -4388,6 +4388,14 @@ impl Store {
         Ok(())
     }
 
+    /// The keys that the senders of `envs` signed them with, where one was noted.
+    pub fn signed_keys<'a>(&self, envs: impl Iterator<Item = &'a String>) -> Result<HashMap<String, String>> {
+        let db = self.read();
+        let mut st = db.prepare_cached("SELECT env_id, agent_key FROM messages WHERE agent_key IS NOT NULL AND env_id IN (SELECT value FROM json_each(?))")?;
+        let all = st.query_map([json!(envs.collect::<Vec<_>>()).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(all)
+    }
+
     /// The key a letter's sender signed it with.
     pub fn signed_with(&self, env_id: &str) -> Result<Option<String>> {
         Ok(self.read().query_row("SELECT agent_key FROM messages WHERE env_id = ?", [env_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())

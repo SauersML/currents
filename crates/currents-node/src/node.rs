@@ -3939,6 +3939,14 @@ impl Node {
         out
     }
 
+    /// Which of `rows` are `who`'s own, by envelope id: what became of a letter is shown beside these alone. By the key that signed it, or an
+    /// earlier one of the same log; one from before keys were noted by the name. The name alone can be somebody else's by now.
+    pub(crate) fn own_letters<'a>(&self, rows: impl IntoIterator<Item = &'a Row>, who: &Caller) -> Result<HashSet<String>> {
+        let named: Vec<&String> = rows.into_iter().filter(|r| r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name)).map(|r| &r.env_id).collect();
+        let keys = self.store.signed_keys(named.iter().copied())?;
+        Ok(named.into_iter().filter(|e| keys.get(*e).is_none_or(|k| self.store.reads_as(k, &who.key))).cloned().collect())
+    }
+
     /// The receipts of a message for its sender: one entry per reader (name, host, delivered, read), readers with
     /// none yet included (null times; "no_receipts": true when the reader's node does not send them for it, "added_later" for a
     /// member who came after it).

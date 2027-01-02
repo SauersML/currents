@@ -597,6 +597,42 @@ mod tests {
         assert_eq!(copies(&mac, "tea at nine"), 2);
     }
 
+    /// What became of a letter is its writer's to see, whether their key has a log or not. Who only has the name sees the letter, if they
+    /// were given it, and nothing beside it.
+    #[test]
+    fn who_only_has_the_writers_name_does_not_see_what_became_of_the_letter() {
+        let (mac, pod, _, bob) = sealed_net();
+        let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row);
+        mac.from_agent(&bob, &json!({"resend": letter.env_id})).unwrap();
+        let beside = |who: &_| {
+            let m = crate::api::messages_json(&mac, &[crate::api::resolve(&mac, &letter.env_id, who).ok().expect("it reads the letter")], who).remove(0);
+            ["sent_again", "may_stay_shut", "receipts"].into_iter().filter(|k| !m[*k].is_null()).collect::<Vec<_>>()
+        };
+        let question = mac.from_agent(&bob, &json!({"to": "dana", "text": "When is tea?"})).unwrap().row;
+        // The same by the tools `sent` and `waiting`, and in the news of reactions.
+        let said = |who: &_, tool: &str| crate::mcpl::tests::mail_tool(&mac, who, tool);
+        let ids = [currents_core::short_id(&letter.env_id), currents_core::short_id(&question.env_id)];
+        assert!(said(&bob, "sent").contains(&ids[0]) && said(&bob, "waiting").contains(&ids[1]), "{}\n{}", said(&bob, "sent"), said(&bob, "waiting"));
+        let all = beside(&bob);
+        assert!(all.contains(&"sent_again") && all.contains(&"may_stay_shut"), "no log, and the key it was signed with: {all:?}");
+        let first = currents_core::keys::parse_key(&bob.key).unwrap();
+        mac.take_revocation(&currents_core::cert::Revocation::sign(&mac.seed, None, "h.bob", &first, &currents_core::now_ts())).unwrap();
+        mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        hold(&mac, "h.bob", &Seed::generate());
+        mac.certify_identities();
+        let other = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
+        for l in [&letter, &question] {
+            mac.store.conn().execute("INSERT INTO grants (env_id, key, ck, grant_env, thread) VALUES (?, ?, '', 'grant', ?)", [&l.env_id, &other.key, &l.thread]).unwrap();
+            assert!(crate::api::resolve(&mac, &l.env_id, &other).is_ok(), "it reads both");
+        }
+        assert_eq!(beside(&other), [""; 0]);
+        for tool in ["sent", "waiting"] {
+            let text = said(&other, tool);
+            assert!(!ids.iter().any(|id| text.contains(id)), "{tool}: {text}");
+        }
+    }
+
     /// Whoever had a key that was given up as lost or stolen may have written the letter: it doesn't go out under the good key, and nothing
     /// offers that. A letter from a key that was replaced in order goes, also if a later one was stolen.
     #[test]

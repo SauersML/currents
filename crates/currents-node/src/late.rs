@@ -1864,6 +1864,8 @@ pub(crate) mod tests {
         hold(&pod, "dana.lab", &Seed::generate());
         pod.certify_identities();
         let before = pod.store.last_id().unwrap();
+        // The current is older than what follows: an add dated before the making doesn't count.
+        pod.store.conn().execute("UPDATE messages SET ts = ?, received = received - 1200000", [currents_core::ts_from_millis(currents_core::now_millis() - 1_200_000)]).unwrap();
         pod.current_add(&dana, PLAN, &["dana.lab".into()]).unwrap();
         let early = post(&pod, &dana, "ten minutes ago");
         // What the list of members doesn't need: a topic, and somebody who is gone again.

@@ -6415,6 +6415,9 @@ mod tests {
         for i in 0..50 {
             put_row(&s, &format!("g{i}"), at, "t", "private", "grant", "a.carol", Some(&"x".repeat(500)), Some(",a.bob,"), &["kB"], None, "n")?;
         }
+        // The first reopening of any new store, with v0.5.30 too, writes one page more, as making the view `replicated` anew moves it in the list of tables.
+        drop(s);
+        let s = Store::open(&path)?;
         // What v0.5.30 has in its store: none of this.
         s.conn().execute_batch("DROP TABLE IF EXISTS ui_consent_key; DELETE FROM settings WHERE k = 'grants_late' OR k LIKE 'ui_consent_key:%';
             INSERT OR IGNORE INTO settings (k, v) VALUES ('events_named_after', '0')")?;

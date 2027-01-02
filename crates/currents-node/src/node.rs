@@ -9532,7 +9532,10 @@ pub(crate) mod tests {
 
     /// Everything `from` serves of today but `without`, taken by `to` in order. Returns how many it could not take.
     fn offer(from: &Node, to: &Node, without: &str) -> usize {
-        let ids = from.store.ids_for_day(&now_ts()[..10], "", 1000, &from.served()).unwrap();
+        // A letter can be dated some minutes ahead: in the last ones of a day, by UTC, that is the next day.
+        let mut days = [now_millis(), now_millis() + currents_core::envelope::FUTURE_SKEW_MS].map(|t| ts_from_millis(t)[..10].to_string()).to_vec();
+        days.dedup();
+        let ids: Vec<String> = days.iter().flat_map(|d| from.store.ids_for_day(d, "", 1000, &from.served()).unwrap()).collect();
         let mut all: Vec<Envelope> = from.store.envelopes(&ids).unwrap().iter().map(|e| serde_json::from_str(e).unwrap()).collect();
         all.sort_by(|a, b| (&a.ts, &a.id).cmp(&(&b.ts, &b.id)));
         all.into_iter().filter(|e| e.id != without).filter(|e| to.ingest(e.clone()).is_err()).count()

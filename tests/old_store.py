@@ -69,11 +69,12 @@ def main():
             return int(f.read())
 
     def stop(h):
-        os.kill(pid(h), signal.SIGTERM)
+        mine = [p for p in started if p.poll() is None and p.args[2].startswith(folder(h))]
+        # Older releases started like this leave the number of the process before in node.pid.
+        os.kill(mine[0].pid if mine else pid(h), signal.SIGTERM)
         check("the node of %s has ended" % h, wait_for(lambda: not in_use(ports[h][0]), timeout=20)[0])
-        for p in started:
-            if p.poll() is None and p.args[2].startswith(folder(h)):
-                p.wait(20)
+        for p in mine:
+            p.wait(20)
 
     def new(h):
         runs[h] = (a.bin, a.currents)
@@ -152,8 +153,9 @@ def main():
         for w in WHO:
             same(w, before[w], "started once more")
         old = next((i for i, v in before["moss"].items() if v[1] == "letter 1 of moss"), "")
-        must("moss", "resend", old)
-        check("a letter from before, sent again, arrives", wait_for(lambda: texts("dana").count("letter 1 of moss") == 2, timeout=90, every=1)[0], texts("dana"))
+        rc, out = cl("moss", "resend", old)
+        check("a letter from before that has arrived isn't sent again", rc != 0 and "nothing was sent" in out, out[-300:])
+        check("and is there once", texts("dana").count("letter 1 of moss") == 1)
         for w in WHO:
             with open(os.path.join(work, w + ".log")) as f:
                 bad = [x.strip()[:300] for x in f if " ERROR " in x or "panicked" in x]

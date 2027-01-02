@@ -1739,7 +1739,10 @@ impl Node {
             return Err(ApiError::new(409, "not sent: only your own private letters already sent from here can go again"));
         }
         let n = crate::store::Number { agent: who.key.clone(), number: crate::shut::again_number(&r.env_id), what: r.env_id.clone() };
-        if let Some(row) = self.store.copy_of(&r.env_id)?.filter(|c| self.store.visible(c, who)) { return Ok(self.answered_again(who, row, vec![])); }
+        if let Some(row) = self.store.copy_of(&r.env_id)? {
+            if self.store.visible(&row, who) { return Ok(self.answered_again(who, row, vec![])); }
+            return Err(ApiError::new(409, "not sent: this letter went again already, and each goes again once. That copy isn't yours to read any more with the key you have now"));
+        }
         self.ready_to_resend(&r)?;
         // It went to the writer as well: to the key they had then, and now to the one they have. Everybody else has to be the same.
         let original: Vec<String> = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default().into_iter()
@@ -1765,17 +1768,19 @@ impl Node {
         }
     }
 
-    /// Who of those that a letter went to (`was`) has another key among those it would go to (`now`), if nothing else is different.
-    fn with_new_keys(&self, agents: &[Agent], was: &[String], now: &HashSet<String>) -> Result<Vec<String>, ApiError> {
+    /// Who of those that a letter went to (`was`) has another key among those it would go to (`now`), if nothing else is different; and
+    /// whether their key event log shows that it is the same agent, and not only the same name.
+    fn with_new_keys(&self, agents: &[Agent], was: &[String], now: &HashSet<String>) -> Result<Vec<(String, bool)>, ApiError> {
         let mut gone: Vec<&String> = was.iter().filter(|k| !now.contains(*k)).collect();
         let certs = self.store.certs_at(None, 0)?; // also those of a key that was ended since
         let mut names = vec![];
         for key in now.iter().filter(|k| !was.contains(k)) {
             let Some(a) = agents.iter().find(|a| fmt_key(&a.key) == *key) else { return Ok(vec![]) };
-            let theirs = |k: &String| self.store.reads_as(k, key) || certs.iter().any(|c| c.key == *k && currents_core::addr::same(&c.name, &a.name));
-            let Some(i) = gone.iter().position(|k| theirs(k)) else { return Ok(vec![]) };
+            let same = gone.iter().position(|k| self.store.reads_as(k, key));
+            let named = || gone.iter().position(|k| certs.iter().any(|c| c.key == **k && currents_core::addr::same(&c.name, &a.name)));
+            let Some(i) = same.or_else(named) else { return Ok(vec![]) };
             gone.swap_remove(i);
-            names.push(a.name.clone());
+            names.push((a.name.clone(), same.is_some()));
         }
         names.sort();
         Ok(if gone.is_empty() { names } else { vec![] })
@@ -2018,6 +2023,14 @@ impl Node {
                 if renewed.is_empty() {
                     return refuse(ApiError::new(409, "not sent: who would get this letter has changed. Check its readers and write a new letter"));
                 }
+                // No way to send it to somebody who may only have the name.
+                let unknown: Vec<&str> = renewed.iter().filter(|r| !r.1).map(|r| r.0.as_str()).collect();
+                if !unknown.is_empty() {
+                    let (names, one) = (unknown.join(", "), unknown.len() == 1);
+                    return refuse(ApiError::new(409, format!("not sent: {} another key now, and nothing here shows that it is the same agent. \
+                        Check who it is before you write a new letter", if one { format!("the name {names} has") } else { format!("the names {names} each have") })));
+                }
+                let renewed: Vec<&str> = renewed.iter().map(|r| r.0.as_str()).collect();
                 let way = match &meta.current { Some(current) => format!("currents current send {current} TEXT"), None => format!("currents send --to {to} TEXT") };
                 return refuse(ApiError::new(409, format!("not sent: {} {} since. Send it as a new letter: {way}", renewed.join(", "),
                     if renewed.len() == 1 { "has a new key" } else { "have new keys" })));

@@ -587,4 +587,57 @@ mod tests {
         assert!(!e.message.contains(&currents_core::short_id(&copy.env_id)), "{}", e.message);
         assert_eq!(copies(&mac, "tea at nine"), 2);
     }
+
+    /// Whoever had a key that was given up as lost or stolen may have written the letter: it doesn't go out under the good key, and nothing
+    /// offers that. A letter from a key that was replaced in order goes, also if a later one was stolen.
+    #[test]
+    fn a_letter_of_a_key_that_was_given_up_does_not_go_again() {
+        use crate::late::tests::{new_key_with, seed_at};
+        use currents_core::kel::{Event, Kill, Witnesses};
+        use currents_core::sigs::KeyPair;
+        let next_key = |mac: &Node, pod: &Node, last: &Event, reveal: &Seed, cosigned: bool| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let (old, key, next) = (seed_at(mac, "h.bob"), Seed::generate(), Seed::generate());
+            let rot = crate::kel::tests::rotate(last, Some(&old).filter(|_| cosigned), reveal, &key, &next, Witnesses::default(), now_millis() as u64);
+            mac.opts.identities.write().unwrap().retain(|(n, _)| n != "h.bob");
+            hold(mac, "h.bob", &key);
+            for n in [mac, pod] { n.take_kel(&rot.encode(), true).unwrap(); }
+            mac.certify_identities();
+            let bob = mac.local_agents().into_iter().find(|w| w.name == "h.bob").unwrap();
+            assert_eq!(bob.key, fmt_key(&key.public()));
+            (bob, rot, next)
+        };
+        for (how, goes) in [("killed", false), ("replaced without its own signature", false), ("replaced with it", true), ("a later one stolen", true)] {
+            let (mac, pod, _, _) = sealed_net();
+            let (bob, first, reveal) = new_key_with(&mac, &pod, now_millis() as u64, true);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let letter = may_be_shut(&mac, &pod, || mac.from_agent(&bob, &json!({"to": "dana", "text": "tea at nine"})).unwrap().row);
+            let key = seed_at(&mac, "h.bob");
+            let (mut now, second, reveal) = next_key(&mac, &pod, &first, &reveal, how != "replaced without its own signature");
+            match how {
+                "killed" => {
+                    let at = now_millis() as u64;
+                    mac.take_kel(&Kill::sign(&KeyPair::ed25519(key), &first, at, at).unwrap().encode(), true).unwrap();
+                }
+                "a later one stolen" => now = next_key(&mac, &pod, &second, &reveal, false).0,
+                _ => {}
+            }
+            let beside = &mac.shut_for(&letter)[0];
+            assert_eq!(beside["given_up"].as_bool(), (!goes).then_some(true), "{how}: {beside}");
+            mac.tell_shut((now_millis().div_euclid(ROTATION_MS) + 1) * ROTATION_MS).unwrap();
+            let told = mac.store.notices("computers").unwrap();
+            assert_eq!(told.len(), 1, "{how}");
+            assert!(told[0].1.contains(&currents_core::short_id(&letter.env_id)), "{how}: {}", told[0].1);
+            assert_eq!(told[0].1.contains("currents resend"), goes, "{how}: {}", told[0].1);
+            let sent = mac.from_agent(&now, &json!({"resend": letter.env_id}));
+            if goes {
+                assert!(!sent.unwrap_or_else(|e| panic!("{how}: {}", e.message)).repeated);
+            } else {
+                let e = sent.err().unwrap_or_else(|| panic!("{how}: it went"));
+                assert_eq!((e.status, e.message.as_str()), (409, "not sent: this letter was signed with a key that was given up as lost or stolen, so somebody else \
+                    may have written it. If it is yours, write it as a new letter"), "{how}");
+            }
+            assert_eq!(copies(&mac, "tea at nine"), if goes { 2 } else { 1 }, "{how}");
+        }
+    }
 }

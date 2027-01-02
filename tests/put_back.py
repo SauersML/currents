@@ -96,6 +96,9 @@ class Scene:
     def begin(self):
         ok = self.net.start() and wait_for(lambda: all(n in self.cl("moss", "who")[1] for n in ("fern", "wren", "dana"))
                                            and (self.vouched or "wren" in self.cl("fern", "who")[1]), timeout=90, every=1)[0]
+        if ok and "f" in self.who:  # a current is sealed to the computers known by then: one that is heard of later doesn't get it
+            knows = lambda h: self.query(h, "SELECT count(*) FROM certs WHERE node = '%s'" % self.net.pub["f"])[0] > 0
+            ok = self.check("moss's and fern's computers know %s's second one" % self.who["f"], *wait_for(lambda: knows("a") and knows("b"), timeout=60, every=1))
         rc, out = self.cl("moss", "current", "new", "plum", *(["--open"] if self.open else []), "@fern", "@wren", "@dana")
         ok = ok and rc == 0 and wait_for(lambda: self.members("fern") == set(WHO.values()), timeout=60, every=1)[0]
         if ok and "f" in self.who:  # the second computer of one of them has to have it as well, before anybody writes there

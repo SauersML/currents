@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A computer's folder is put back from a copy, and somebody was taken out of a private current since: what is written there
 then must not go to them, and the computer learns by itself who is in. Clocks move on Linux only, by tests/lives.c."""
-import json, os, shutil, subprocess, sys, threading, time
+import json, os, re, shutil, subprocess, sys, threading, time
 from two_nodes import Network, check, report, suite_args, wait_for
 
 HOUR = 3_600_000
@@ -14,6 +14,11 @@ a, work = suite_args("currents")
 OLD, OLDEST = os.environ.get("CURRENTS_OLD_NODE"), os.environ.get("CURRENTS_OLDEST_NODE")
 # A folder that gets the logs and stores of each scene with a red check, whole: of the work folder only 40 MB stay.
 KEEP = os.environ.get("CURRENTS_PUT_BACK_KEEP")
+# What these scenes show is a computer that can't say who was taken out: 0.5.17 and later can.
+for old in filter(None, (OLD, OLDEST)):
+    v = subprocess.run([old, "--version"], capture_output=True, text=True, timeout=60).stdout.split()[-1:]
+    if not v or tuple(int(n) for n in re.findall(r"\d+", v[0])[:3]) >= (0, 5, 17):
+        sys.exit("CURRENTS_OLD_NODE and CURRENTS_OLDEST_NODE have to be 0.5.16 or earlier: %s is %s" % (old, v[0] if v else "no node that says its version"))
 CLOCKS, SHIM = sys.platform == "linux", os.path.join(work, "lives.so")
 if CLOCKS:
     subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", SHIM, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lives.c"), "-ldl"], check=True)
@@ -315,16 +320,18 @@ def nobody_there(s, first="acd"):  # fern writes before its computer has reached
     s.net.nodes["b"].start()
     rc, out = s.send("while the others were off")
     print("%s: %s" % (s.name, out), flush=True)
+    tries = []  # other words each time: one from before this computer has noticed anything can go to wren, none after that
+
+    def held():
+        t = "only wren is there, try %d;" % (len(tries) + 1)
+        tries.append((t, *s.send(t)))
+        return tries[-1][1] != 0
+    if first != "acd":  # two that surely go before: nobody is there yet who could show this computer anything
+        s.check("two more go out before anybody is there", not held() and not held(), tries[-1][2])
     for h in first:
         s.net.nodes[h].start()
     if first != "acd":  # wren's computer is there a minute before the others
         s.check("wren gets that letter", wait_for(lambda: s.has("wren", "while the others were off"), timeout=60, every=2)[0])
-        tries = []  # other words each time: one from before this computer has noticed anything can go to wren, none after that
-
-        def held():
-            t = "only wren is there, try %d;" % (len(tries) + 1)
-            tries.append((t, *s.send(t)))
-            return tries[-1][1] != 0
         s.check("the next one is held", wait_for(held, timeout=30, every=1)[0], tries[-1][2])
         before = len(tries) - 1
         for _ in range(3):

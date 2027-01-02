@@ -7822,9 +7822,11 @@ mod tests {
                     let half = matches!(req, Req::Blob { .. });
                     let resp = if let Req::Blob { id } = req { let _ = self.0.send(id); b"{\"blob\":\"".to_vec() } else { serde_json::to_vec(&Resp::default()).unwrap() };
                     send.write_all(&resp).await.map_err(AcceptError::from_err)?;
-                    while half && self.1 {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        send.write_all(b"A").await.map_err(AcceptError::from_err)?;
+                    if half && self.1 {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            send.write_all(b"A").await.map_err(AcceptError::from_err)?;
+                        }
                     }
                     send.finish().map_err(AcceptError::from_err)?;
                 }

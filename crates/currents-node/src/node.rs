@@ -2911,7 +2911,7 @@ impl Node {
         };
         if plan.mode == Mode::Private {
             let state = self.current_state(current)?;
-            for n in names.iter().filter(|n| !agents.iter().any(|a| currents_core::addr::same(&a.name, n)) && !key_is_coming(&members, n)) {
+            if let Some(n) = names.iter().find(|n| !agents.iter().any(|a| currents_core::addr::same(&a.name, n)) && !key_is_coming(&members, n)) {
                 let into = if state.as_ref().is_some_and(|s| s.is_member(n)) { String::new() } else { format!(" --current {current}") };
                 return Err(ApiError::new(400, format!("nothing was changed, as {n} isn't known on this computer. If they are on another one, connect the \
                     two: currents invite --name {n}{into}")));

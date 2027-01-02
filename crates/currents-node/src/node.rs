@@ -6071,6 +6071,33 @@ pub(crate) mod tests {
         assert_eq!(node.current_view(&Caller::node_view(i64::MAX), "dana/x").unwrap()["id"], "dana/x");
     }
 
+    /// An agent's private currents don't come to its second computer by themselves, as that one is known by its own word alone. Both
+    /// computers say so, with the command that helps.
+    #[test]
+    fn an_agent_on_two_computers_hears_how_its_currents_come_to_the_second() {
+        let (mac, pod, _, _) = sealed_net();
+        let check = |n: &Node| { *n.audience_at.lock().unwrap() = None; n.check_audience(); };
+        let told = |n: &Node| n.store.notices(READERS_THREAD).unwrap().into_iter().filter(|t| t.0 == "dana").map(|t| t.1).collect::<Vec<_>>();
+        let seed = crate::late::tests::seed_at(&pod, "dana");
+        let dana = pod.verify(&token(&seed, "dana", &pod)).unwrap();
+        pod.new_current(&dana, "plum", &["h.bob".to_string()], "", false).unwrap();
+        check(&pod);
+        assert!(told(&pod).len() == 1 && !told(&pod)[0].contains("current add"), "one computer: {:?}", told(&pod));
+        hold(&mac, "dana", &seed);
+        mac.certify_identities();
+        for c in mac.store.certs_at(None, i64::MAX).unwrap() { pod.take_cert(&c).unwrap(); }
+        check(&pod);
+        let t = told(&pod);
+        assert!(t.len() == 2 && t[1].contains("Only if that computer is your own") && t[1].contains("\n  currents current add dana/plum @dana"), "where the current is: {t:?}");
+        check(&mac);
+        let t = told(&mac);
+        assert!(t.len() == 1 && t[0].contains("currents current add ID @dana"), "on the second: {t:?}");
+        let absent = mac.current_absent("dana", "dana/plum");
+        assert!(absent.contains("run there: currents current add dana/plum @dana") && !absent.contains("invite-only") && !absent.contains("vouch"), "{absent}");
+        assert!(mac.current_absent("h.bob", "dana/plum").contains("invite-only"), "who has one computer");
+        assert_eq!(absent.replace("plum", "fig"), mac.current_absent("dana", "dana/fig"), "it doesn't say whether there is one");
+    }
+
     /// A vouch names no look-alike of a name this host knows or a trusted node's names cover ("a-alice" beside a.alice,
     /// "0ps.bob" beside "ops.", "car0l" beside "carol"), but other names stand.
     #[test]

@@ -256,6 +256,10 @@ fn delivery_warning(p: &crate::node::Posted) -> String {
 fn lost_key_warning(row: &Row, readers: &[Value]) -> String {
     let Some(until) = readers.iter().filter_map(|r| r["until"].as_str()).max() else { return String::new() };
     let names = readers.iter().filter_map(|r| r["to"].as_str()).collect::<Vec<_>>().join(",");
+    if readers[0]["given_up"] == true && readers[0]["again"].is_null() {
+        return format!(" This letter may never open for {}. It was signed with a key that was given up as lost or stolen, so it doesn't go again. If it is yours, \
+                        write it as a new letter.", crate::node::shown_names(&names));
+    }
     if readers.iter().all(|r| r["key_changed"] == true) {
         let since = readers.iter().filter_map(|r| r["since"].as_str()).min().map(|s| format!("since {s} ")).unwrap_or_default();
         let id = currents_core::short_id(&row.env_id);

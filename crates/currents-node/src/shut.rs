@@ -165,10 +165,12 @@ impl Node {
         });
         match risks {
             Ok(risks) => for r in risks {
+                let given_up = self.given_up_key(&r.writer, &r.key);
                 let again = self.sent_again(&r).unwrap_or_else(|e| { tracing::warn!("whether a letter was sent again: {e:#}"); None });
                 for to in r.readers {
                     let mut one = json!({ "to": to, "until": ts_from_millis(r.until) });
                     if r.changed { one["key_changed"] = json!(true); }
+                    if given_up { one["given_up"] = json!(true); } // it doesn't go again (`Node::resend`)
                     if let Some(since) = r.since.as_ref().filter(|_| r.changed) { one["since"] = json!(since); }
                     if let Some((id, got)) = &again {
                         let delivered = got.iter().filter(|g| g.0 == to).filter_map(|g| g.2.as_ref().or(g.3.as_ref())).min();
@@ -208,23 +210,30 @@ impl Node {
         for (told, losses) in groups {
             if losses.iter().any(|l| l.active(now)) || self.store.read().prepare_cached("SELECT 1 FROM settings WHERE k = ?")?.exists([&told])? { continue; }
             let host = self.host_name(&losses[0].node);
-            let mut letters = BTreeMap::<(String, String), Vec<String>>::new();
+            let mut letters = BTreeMap::<(String, String), (bool, Vec<String>)>::new();
             let risks = self.at_risk(&losses, None)?;
             // A scheduled letter can still be withdrawn by the node. Wait for it to leave before
             // offering to resend it, and check for delivery receipts again at that point.
             if !self.store.not_out(risks.iter().map(|r| &r.env))?.is_empty() { continue; }
             for risk in risks {
                 if self.sent_again(&risk)?.is_some() { continue; }
-                letters.entry((risk.writer, risk.key)).or_default().push(currents_core::short_id(&risk.env));
+                let given_up = self.given_up_key(&risk.writer, &risk.key);
+                letters.entry((risk.writer, risk.key)).or_insert((given_up, vec![])).1.push(currents_core::short_id(&risk.env));
             }
             let mut db = self.store.conn();
             let tx = db.transaction()?;
             if tx.execute("INSERT OR IGNORE INTO settings (k, v) VALUES (?, '1')", [&told])? == 0 { continue; }
             let mut events = vec![];
-            for ((name, key), ids) in letters {
+            for ((name, key), (given_up, ids)) in letters {
                 let mut text = format!("The computer {host} showed two keys for the same time. These letters may stay shut there for good. \
-                    The old key is no longer used. Check whether they arrived: whoever could open one before gets it twice. To send each again to all its original readers:");
-                for id in ids { text.push_str(&format!("\ncurrents resend {id}")); }
+                    The old key is no longer used. ");
+                if given_up {
+                    text.push_str(&format!("They were signed with a key of yours that was given up as lost or stolen, so somebody else may have written them, \
+                        and they don't go again. What is yours, write as a new letter: {}", ids.join(", ")));
+                } else {
+                    text.push_str("Check whether they arrived: whoever could open one before gets it twice. To send each again to all its original readers:");
+                    for id in ids { text.push_str(&format!("\ncurrents resend {id}")); }
+                }
                 if let Some(row) = Store::notice_in(&tx, &fmt_key(&self.me()), &name, &key, "computers", &text)? { events.push(row.id); }
             }
             tx.commit()?;

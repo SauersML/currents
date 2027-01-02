@@ -1743,6 +1743,10 @@ impl Node {
             if self.store.visible(&row, who) { return Ok(self.answered_again(who, row, vec![])); }
             return Err(ApiError::new(409, "not sent: this letter went again already, and each goes again once. That copy isn't yours to read any more with the key you have now"));
         }
+        if by_key.as_ref().is_some_and(|k| self.given_up_key(&who.name, k)) {
+            return Err(ApiError::new(409, "not sent: this letter was signed with a key that was given up as lost or stolen, so somebody else may have written it. \
+                If it is yours, write it as a new letter"));
+        }
         self.ready_to_resend(&r)?;
         // It went to the writer as well: to the key they had then, and now to the one they have. Everybody else has to be the same.
         let original: Vec<String> = self.store.audiences(&[&r.env_id])?.remove(&r.env_id).unwrap_or_default().into_iter()

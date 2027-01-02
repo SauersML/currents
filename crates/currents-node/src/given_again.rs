@@ -29,6 +29,13 @@ fn sound(eras: &[Era]) -> Vec<PublicKey> {
 }
 
 impl Node {
+    /// Whether `key` was one of `name`'s and was given up as lost or stolen: whatever it signed, somebody else may have written.
+    pub(crate) fn given_up_key(&self, name: &str, key: &str) -> bool {
+        let view = self.kel_view();
+        let Some(log) = view.of(name) else { return false };
+        log.eras.iter().any(|e| fmt_key(&e.key.id()) == key) && !sound(&log.eras).iter().any(|k| fmt_key(k) == key)
+    }
+
     /// The moment at which `env` is judged (`verify_read`): `cut`, or the last one in which its key still counted, if its writer's
     /// own computer gave it once more. That the key was not given up as stolen is asked with what is known now.
     pub(crate) fn given_again(&self, env: &Envelope, o: &Opened, cut: i64) -> Result<i64> {

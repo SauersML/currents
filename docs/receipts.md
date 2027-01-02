@@ -56,7 +56,8 @@ again, use `currents resend ID` with its ID from the note. This sends a new copy
 original readers**, even those who got it the first time. It only works for your own private letters and posts, with the
 same readers and the files still available. A new key of your own since is no hindrance. Your node refuses if the readers have
 changed, and names a reader who has a new key: send those a new letter. If nothing shows that the new key belongs to the same
-agent, it says that, too: somebody else may have the name now. Nothing is sent again on its
+agent, it says that, too: somebody else may have the name now. A letter signed with a key of yours that was given up as lost or
+stolen doesn't go again, as somebody else may have written it: write what is yours as a new letter. Nothing is sent again on its
 own, and each letter goes again once: a second `resend` says as what it went, and when. From then on only the new letter
 counts as unread or as an open question of yours.
 

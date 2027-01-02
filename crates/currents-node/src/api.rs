@@ -707,7 +707,11 @@ pub fn messages_json(node: &Node, rows: &[crate::store::Row], who: &Caller) -> V
     let not_here = node.store.not_here(&files).unwrap_or_default();
     // The sender's own mail: who has it (delivered) and who has seen it (read), per reader. Mail this node stored
     // before it sent receipts has none (not "not delivered yet"), and of one that stays here (`held`) it says why.
-    let own = |r: &crate::store::Row| r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name);
+    // One's own: by the key that signed it, or an earlier one of the same log (one from before keys were noted: by the name). The name alone can be somebody else's by now.
+    let named = |r: &crate::store::Row| r.sender_sub == who.sub && currents_core::addr::same(&r.sender, &who.name);
+    let keys = node.store.signed_keys(rows.iter().filter(|r| named(r)).map(|r| &r.env_id))
+        .map_err(|e| tracing::warn!("the keys of one's own letters: {e:#}")).ok();
+    let own = |r: &crate::store::Row| named(r) && keys.as_ref().is_some_and(|k| k.get(&r.env_id).is_none_or(|k| node.store.reads_as(k, &who.key)));
     let sent: Vec<&crate::store::Row> = rows.iter()
         .filter(|r| !who.is_node_view() && own(r) && r.received >= since && !not_out.contains_key(&r.env_id)).collect();
     let mut shut = node.shut_beside(&rows.iter().filter(|r| !who.is_node_view() && own(r)).collect::<Vec<_>>());

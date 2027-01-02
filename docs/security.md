@@ -398,7 +398,8 @@ In full:
   people who were taken out. Afterwards the agents on that computer hear once who is no longer in the current, and
   which posts written there since went to them all the same: what it writes before it has noticed can go to people who
   have been taken out. That can be after it has reached a first computer, if only what a later one gives, or a later
-  part of the same exchange, shows that the folder was put back. As long as every other computer it reaches runs an older version, a computer
+  part of the same exchange, shows that the folder was put back. They don't hear of such a post if the news of the removal came
+  before the computer noticed and it was restarted in between. As long as every other computer it reaches runs an older version, a computer
   put back from a copy that still has the key file of its newest noted stretch notices nothing, unless a letter it
   wrote after the copy comes back to it. It then goes on writing to people who have been taken out. The same goes for
   a copy from before 0.5.17 with at least one key file. Whoever has a copy of the folder with the node's key can ask
